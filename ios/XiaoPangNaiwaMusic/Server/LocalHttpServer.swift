@@ -663,7 +663,7 @@ final class LocalHttpServer {
             return handleHealth()
         }
         if path == "/__app" || path == "/__app/" || path.hasPrefix("/__app/") {
-            return handleStaticAsset(path: path)
+            return handleStaticAsset(path: path, headers: req.headers)
         }
         if path == "/local-file" {
             return handleLocalFile(req)
@@ -713,7 +713,23 @@ final class LocalHttpServer {
         return jsonResponse(status: 200, obj: obj)
     }
 
-    private func handleStaticAsset(path: String) -> HttpResponse {
+    static let workerSandboxCsp =
+        "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
+
+    static func workerCspHeaderFor(path: String, secFetchDest: String? = nil) -> String? {
+        let dest = (secFetchDest ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if dest == "worker" || dest == "sharedworker" {
+            return workerSandboxCsp
+        }
+        let lowerPath = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerPath.hasSuffix(".js") &&
+            (lowerPath.contains("lxscriptsandbox") || lowerPath.contains(".worker") || lowerPath.contains("worker-")) {
+            return workerSandboxCsp
+        }
+        return nil
+    }
+
+    private func handleStaticAsset(path: String, headers: [String: String] = [:]) -> HttpResponse {
         guard let wwwDir = Bundle.main.resourceURL?.appendingPathComponent("www", isDirectory: true) else {
             return HttpResponse(status: 404, statusText: "Not Found", contentType: "text/plain", body: Data("www bundle missing".utf8))
         }
@@ -738,6 +754,9 @@ final class LocalHttpServer {
             resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         } else {
             resp.headers["Cache-Control"] = "no-cache"
+        }
+        if let workerCsp = Self.workerCspHeaderFor(path: cleaned, secFetchDest: headers["sec-fetch-dest"]) {
+            resp.headers["Content-Security-Policy"] = workerCsp
         }
         return resp
     }

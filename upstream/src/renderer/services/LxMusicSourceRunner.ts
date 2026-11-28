@@ -458,16 +458,18 @@ export class LxMusicSourceRunner {
     return this.sources;
   }
 
-  private ensureWorker(): Worker {
+  private async ensureWorker(): Promise<Worker> {
     if (this.worker) {
       return this.worker;
     }
 
-    const worker = this.workerFactory
-      ? this.workerFactory()
-      : new Worker(new URL('./workers/lxScriptSandbox.worker.ts', import.meta.url), {
-          type: 'module'
-        });
+    let worker: Worker;
+    if (this.workerFactory) {
+      worker = this.workerFactory();
+    } else {
+      const { createLxSandboxTransport } = await import('./lxSandboxTransport');
+      worker = createLxSandboxTransport();
+    }
 
     worker.onmessage = (event: MessageEvent<WorkerToRunnerMessage>) => {
       this.handleWorkerMessage(event.data);
@@ -532,8 +534,10 @@ export class LxMusicSourceRunner {
   }
 
   private postToWorker(message: RunnerToWorkerMessage) {
-    const worker = this.ensureWorker();
-    worker.postMessage(message);
+    if (!this.worker) {
+      throw new Error('脚本 Worker 尚未就绪');
+    }
+    this.worker.postMessage(message);
   }
 
   private handleWorkerMessage(message: WorkerToRunnerMessage) {
@@ -684,6 +688,8 @@ export class LxMusicSourceRunner {
         sources: this.sources
       };
     }
+
+    await this.ensureWorker();
 
     this.initPromise = new Promise<LxInitedData>((resolve, reject) => {
       this.initResolver = resolve;

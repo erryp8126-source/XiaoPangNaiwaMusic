@@ -5175,6 +5175,14 @@ test("Batch 1 [C-03 & H-04 & H-01]: hardened LX sandbox, terminateWorker on time
     "caches",
     "BroadcastChannel",
     "importScripts",
+    "Worker",
+    "SharedWorker",
+    "WebTransport",
+    "RTCPeerConnection",
+    "webkitRTCPeerConnection",
+    "FileReaderSync",
+    "openDatabase",
+    "ServiceWorkerRegistration",
   ]);
 
   const fakeProto = {};
@@ -6987,4 +6995,69 @@ test("Item 6 repro/fix: native persisted HTTPS sync hosts allow self-hosted WebD
   assert.match(cloudSyncSrc, /syncNativeAllowedHosts/);
   assert.match(cloudSyncSrc, /scope:\s*'sync'/);
   assert.doesNotMatch(cloudSyncSrc, /scope:\s*['"]lx['"]/);
+});
+
+test("Item 7 repro/fix: LX sandbox blocks Worker/SharedWorker/WebTransport globals and enforces CSP on Web, Android, and iOS", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+  const workerSource = read("upstream/src/renderer/services/workers/lxScriptSandbox.worker.ts");
+  const patchedWorkerSource = workerSource.replace(
+    /import\s+\*\s+as\s+lxCrypto\s+from\s+['"]@\/utils\/lxCrypto['"];/,
+    "const lxCrypto: any = {};",
+  );
+  const jsWorkerSource = stripTypeScriptTypes(patchedWorkerSource, { mode: "strip" });
+  const workerMod = await import(
+    `data:text/javascript;base64,${Buffer.from(jsWorkerSource, "utf-8").toString("base64")}`
+  );
+
+  for (const requiredGlobal of [
+    "fetch",
+    "XMLHttpRequest",
+    "WebSocket",
+    "EventSource",
+    "indexedDB",
+    "caches",
+    "BroadcastChannel",
+    "importScripts",
+    "Worker",
+    "SharedWorker",
+    "WebTransport",
+    "RTCPeerConnection",
+  ]) {
+    assert.ok(
+      workerMod.BLOCKED_LX_SANDBOX_GLOBALS.includes(requiredGlobal),
+      `BLOCKED_LX_SANDBOX_GLOBALS must include ${requiredGlobal}`,
+    );
+  }
+
+  // Opaque Web iframe sandbox transport exists and LxMusicSourceRunner loads it dynamically (Node-safe)
+  assert.equal(
+    fs.existsSync(path.join(repoRoot, "upstream/src/renderer/services/lxSandboxTransport.ts")),
+    true,
+    "lxSandboxTransport.ts must exist for Web opaque sandbox iframe & native Worker dispatch",
+  );
+  const transportSrc = read("upstream/src/renderer/services/lxSandboxTransport.ts");
+  const runnerSrc = read("upstream/src/renderer/services/LxMusicSourceRunner.ts");
+  assert.match(transportSrc, /sandbox=["']allow-scripts["']|setAttribute\(['"]sandbox['"],\s*['"]allow-scripts['"]\)/);
+  assert.match(transportSrc, /Content-Security-Policy/);
+  assert.match(transportSrc, /worker-src\s+'none'/);
+  assert.match(transportSrc, /connect-src\s+'none'/);
+  assert.match(transportSrc, /blob:/);
+  assert.match(runnerSrc, /import\(['"]\.\/lxSandboxTransport['"]\)/);
+
+  // 3-platform Worker CSP headers (Web Netlify, Android MainActivity, iOS LocalHttpServer)
+  const netlifyToml = read("netlify.toml");
+  const mainActivity = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/MainActivity.kt");
+  const iosServer = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
+  for (const [label, src] of [
+    ["netlify.toml", netlifyToml],
+    ["MainActivity.kt", mainActivity],
+    ["LocalHttpServer.swift", iosServer],
+  ]) {
+    assert.match(src, /Content-Security-Policy/, `${label} must set Worker Content-Security-Policy`);
+    assert.match(src, /worker-src\s+'none'/, `${label} Worker CSP must include worker-src 'none'`);
+    assert.match(src, /connect-src\s+'none'/, `${label} Worker CSP must include connect-src 'none'`);
+    assert.match(src, /lxScriptSandbox/i, `${label} Worker CSP rule must match lxScriptSandbox worker assets`);
+  }
 });

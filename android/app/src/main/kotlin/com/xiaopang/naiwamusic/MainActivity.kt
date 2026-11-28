@@ -332,9 +332,23 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): WebResourceResponse? {
                 val res = assetLoader.shouldInterceptRequest(request.url)
-                if (res != null && request.url.path?.endsWith("index.html") == true) {
-                    res.responseHeaders = (res.responseHeaders?.toMutableMap() ?: mutableMapOf()).apply {
-                        put("Cache-Control", "no-store, no-cache, must-revalidate")
+                if (res != null) {
+                    val headers = res.responseHeaders?.toMutableMap() ?: mutableMapOf()
+                    var modified = false
+                    if (request.url.path?.endsWith("index.html") == true) {
+                        headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                        modified = true
+                    }
+                    val workerCsp = workerCspHeaderFor(
+                        request.url.path,
+                        request.requestHeaders?.get("Sec-Fetch-Dest")
+                    )
+                    if (workerCsp != null) {
+                        headers["Content-Security-Policy"] = workerCsp
+                        modified = true
+                    }
+                    if (modified) {
+                        res.responseHeaders = headers
                     }
                 }
                 return res
@@ -532,7 +546,23 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         internal const val INTERNAL_WEBVIEW_HOST = "appassets.androidplatform.net"
+        internal const val WORKER_SANDBOX_CSP =
+            "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
         private val EXTERNAL_BROWSER_SCHEMES = setOf("http", "https")
+
+        internal fun workerCspHeaderFor(urlPath: String?, secFetchDest: String? = null): String? {
+            val dest = secFetchDest?.trim()?.lowercase().orEmpty()
+            if (dest == "worker" || dest == "sharedworker") {
+                return WORKER_SANDBOX_CSP
+            }
+            val path = urlPath?.trim()?.lowercase().orEmpty()
+            if (path.endsWith(".js") &&
+                (path.contains("lxscriptsandbox") || path.contains(".worker") || path.contains("worker-"))
+            ) {
+                return WORKER_SANDBOX_CSP
+            }
+            return null
+        }
 
         private fun hasAuthorityBackslashOrControl(raw: String): Boolean {
             if (raw.any { it.code < 0x20 || it.code == 0x7F }) return true

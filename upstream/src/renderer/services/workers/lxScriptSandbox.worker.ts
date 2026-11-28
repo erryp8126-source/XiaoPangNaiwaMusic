@@ -97,21 +97,40 @@ export const BLOCKED_LX_SANDBOX_GLOBALS = [
   'indexedDB',
   'caches',
   'BroadcastChannel',
-  'importScripts'
+  'importScripts',
+  'Worker',
+  'SharedWorker',
+  'WebTransport',
+  'RTCPeerConnection',
+  'webkitRTCPeerConnection',
+  'FileReaderSync',
+  'openDatabase',
+  'ServiceWorkerRegistration'
 ] as const;
 
-export const hardenGlobalScope = (target: any = globalThis) => {
+export const BLOCKED_LX_NAVIGATOR_KEYS = [
+  'sendBeacon',
+  'serviceWorker',
+  'storage',
+  'clipboard',
+  'credentials',
+  'mediaDevices',
+  'geolocation'
+] as const;
+
+const lockObjectKeys = (root: any, keys: readonly string[]) => {
+  if (!root || typeof root !== 'object') return;
   const targets: any[] = [];
-  let cur: any = target;
+  let cur: any = root;
   while (cur && cur !== Object.prototype) {
     targets.push(cur);
     cur = Object.getPrototypeOf(cur);
   }
 
-  for (const key of BLOCKED_LX_SANDBOX_GLOBALS) {
+  for (const key of keys) {
     for (const obj of targets) {
       const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (obj !== target && !desc) continue;
+      if (obj !== root && !desc) continue;
       if (desc && desc.configurable === false && desc.writable === false && desc.value === undefined) {
         continue;
       }
@@ -125,6 +144,13 @@ export const hardenGlobalScope = (target: any = globalThis) => {
         // ignore non-configurable host properties
       }
     }
+  }
+};
+
+export const hardenGlobalScope = (target: any = globalThis) => {
+  lockObjectKeys(target, BLOCKED_LX_SANDBOX_GLOBALS);
+  if (target?.navigator && typeof target.navigator === 'object') {
+    lockObjectKeys(target.navigator, BLOCKED_LX_NAVIGATOR_KEYS);
   }
 };
 

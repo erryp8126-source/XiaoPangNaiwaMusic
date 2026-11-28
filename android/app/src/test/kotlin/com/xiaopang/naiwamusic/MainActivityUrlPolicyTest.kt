@@ -36,4 +36,22 @@ class MainActivityUrlPolicyTest {
         assertFalse(MainActivity.isAllowedExternalBrowserUrl(""))
         assertFalse(MainActivity.isAllowedExternalBrowserUrl(null))
     }
+
+    @Test
+    fun workerCspHeaderTargetsSandboxWorkersAndWorkerFetchDestWithoutAffectingMainPage() {
+        assertTrue(
+            MainActivity.workerCspHeaderFor("/assets/www/assets/lxScriptSandbox.worker-a1b2c3.js", null) ==
+                MainActivity.WORKER_SANDBOX_CSP
+        )
+        assertTrue(
+            MainActivity.workerCspHeaderFor("/assets/www/assets/worker-xyz.js", null) ==
+                MainActivity.WORKER_SANDBOX_CSP
+        )
+        assertTrue(
+            MainActivity.workerCspHeaderFor("/assets/www/assets/chunk-123.js", "worker") ==
+                MainActivity.WORKER_SANDBOX_CSP
+        )
+        assertFalse(MainActivity.workerCspHeaderFor("/assets/www/index.html", "document") != null)
+        assertFalse(MainActivity.workerCspHeaderFor("/assets/www/assets/index-123.js", "script") != null)
+    }
 }
