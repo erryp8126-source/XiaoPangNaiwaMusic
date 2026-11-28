@@ -11,6 +11,7 @@ import {
   getEffectiveLaunchHomeMode,
   type LaunchHomeMode
 } from '@/utils/launchPolicy';
+import { createPreferencesTimestampTracker } from '@/utils/syncPreferences';
 import {
   applyTheme,
   getCurrentTheme,
@@ -37,14 +38,21 @@ export const useSettingsStore = defineStore('settings', () => {
   // 系统主题监听器清理函数
   let systemThemeCleanup: (() => void) | null = null;
 
+  const prefTimestampTracker = createPreferencesTimestampTracker();
+  const preferencesUpdatedAt = ref<number>(prefTimestampTracker.getUpdatedAt());
+
   // 先声明 setData ref 但不初始化
   const setData = ref<any>({});
 
   // 先定义 setSetData 函数
-  const setSetData = (data: any) => {
+  const setSetData = (
+    data: any,
+    options?: { source?: 'user' | 'init' | 'remote'; remoteUpdatedAt?: number }
+  ) => {
+    const prevData = setData.value;
     // 合并现有设置和新设置
     const mergedData = {
-      ...setData.value,
+      ...prevData,
       ...data
     };
 
@@ -54,6 +62,22 @@ export const useSettingsStore = defineStore('settings', () => {
       localStorage.setItem('appSettings', JSON.stringify(cloneDeep(mergedData)));
     }
     setData.value = cloneDeep(mergedData);
+    preferencesUpdatedAt.value = prefTimestampTracker.applyUpdate({
+      prevData,
+      nextData: mergedData,
+      source: options?.source || 'user',
+      remoteUpdatedAt: options?.remoteUpdatedAt
+    });
+  };
+
+  const applySyncedPreferences = (
+    nextPrefs: Record<string, any>,
+    remoteUpdatedAt: number
+  ) => {
+    setSetData(nextPrefs, {
+      source: 'remote',
+      remoteUpdatedAt
+    });
   };
 
   // 初始化时先从存储中读取设置
@@ -81,8 +105,8 @@ export const useSettingsStore = defineStore('settings', () => {
     mergedSettings.launchAutoPlayMode = getEffectiveLaunchAutoPlayMode(mergedSettings, isAndroid());
     mergedSettings.autoPlay = mergedSettings.launchAutoPlayMode !== 'off';
 
-    // 更新设置并返回
-    setSetData(mergedSettings);
+    // 更新设置并返回（初始化写入绝不触发云同步设置时间戳推进）
+    setSetData(mergedSettings, { source: 'init' });
     return mergedSettings;
   };
 
@@ -356,7 +380,9 @@ export const useSettingsStore = defineStore('settings', () => {
     systemPrefersReducedMotion,
     effectiveReducedMotion,
     effectiveDynamicBackground,
+    preferencesUpdatedAt,
     setSetData,
+    applySyncedPreferences,
     setHomeDisplayMode,
     toggleTheme,
     setAutoTheme,

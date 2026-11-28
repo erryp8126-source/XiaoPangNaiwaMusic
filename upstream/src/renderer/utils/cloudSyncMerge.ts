@@ -822,25 +822,36 @@ export function smartMergeCloudSnapshots(
   }
   if (Object.keys(histAdded).length > 0) nextItemTimestamps.playHistory = histAdded;
 
-  const localPrefTs = Number(local.preferences?.updatedAt) || Number(local.clientUpdatedAt) || Number(local.updatedAt) || 0;
-  const remotePrefTs = Number(remote.preferences?.updatedAt) || Number(remote.clientUpdatedAt) || Number(remote.updatedAt) || 0;
+  const localPrefTs = resolvePreferencesUpdatedAt(local);
+  const remotePrefTs = resolvePreferencesUpdatedAt(remote);
 
   let mergedPreferences: SyncPreferencesBlock | undefined;
   if (local.preferences && remote.preferences) {
-    mergedPreferences =
-      remotePrefTs > localPrefTs
-        ? {
-            updatedAt: remotePrefTs,
-            data: { ...local.preferences.data, ...remote.preferences.data }
-          }
-        : {
-            updatedAt: localPrefTs,
-            data: { ...remote.preferences.data, ...local.preferences.data }
-          };
+    if (remotePrefTs > localPrefTs) {
+      mergedPreferences = {
+        updatedAt: remotePrefTs,
+        data: { ...local.preferences.data, ...remote.preferences.data }
+      };
+    } else if (localPrefTs > remotePrefTs) {
+      mergedPreferences = {
+        updatedAt: localPrefTs,
+        data: { ...remote.preferences.data, ...local.preferences.data }
+      };
+    } else if (localPrefTs === 0) {
+      mergedPreferences = {
+        updatedAt: 0,
+        data: { ...local.preferences.data, ...remote.preferences.data }
+      };
+    } else {
+      mergedPreferences = {
+        updatedAt: localPrefTs,
+        data: { ...remote.preferences.data, ...local.preferences.data }
+      };
+    }
   } else if (local.preferences) {
-    mergedPreferences = { ...local.preferences, data: { ...local.preferences.data } };
+    mergedPreferences = { updatedAt: localPrefTs, data: { ...local.preferences.data } };
   } else if (remote.preferences) {
-    mergedPreferences = { ...remote.preferences, data: { ...remote.preferences.data } };
+    mergedPreferences = { updatedAt: remotePrefTs, data: { ...remote.preferences.data } };
   }
 
   return {
@@ -859,6 +870,16 @@ export function smartMergeCloudSnapshots(
     ...(hasAnyTombstoneEntries(nextTombstones) ? { tombstones: nextTombstones } : {}),
     ...(Object.keys(nextItemTimestamps).length > 0 ? { itemTimestamps: nextItemTimestamps } : {})
   };
+}
+
+export function resolvePreferencesUpdatedAt(
+  snapshot: Partial<CloudSyncSnapshot> | null | undefined
+): number {
+  const raw = snapshot?.preferences?.updatedAt;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return raw;
+  }
+  return 0;
 }
 
 export interface SyncConflictDiffPreview {

@@ -6311,3 +6311,155 @@ test("Item 2 repro/fix: cloud sync deletion tombstones prevent resurrection acro
   assert.match(cloudSrc, /syncTombstoneStore\.markRestoredSnapshot/);
   assert.match(cloudSrc, /syncTombstoneStore\.replaceState/);
 });
+
+test("Item 3 repro/fix: fresh device preferences (updatedAt=0) receive cloud settings while newer local edits overwrite cloud", async () => {
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+
+  // 1. Fresh device has preferences.updatedAt = 0, even though snapshot clientUpdatedAt = 5000 (now)
+  const freshDeviceLocal = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 0,
+    clientUpdatedAt: 5000,
+    updatedAt: 5000,
+    deviceId: "dev_fresh",
+    deviceName: "Fresh Phone",
+    preferences: {
+      updatedAt: 0,
+      data: {
+        musicQuality: "higher",
+        crossfadeEnabled: false,
+        autoTheme: true,
+      },
+    },
+  };
+
+  const remoteSettingsSnap = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 3,
+    clientUpdatedAt: 2000,
+    updatedAt: 2000,
+    deviceId: "dev_old",
+    deviceName: "Primary Device",
+    preferences: {
+      updatedAt: 2000,
+      data: {
+        musicQuality: "lossless",
+        crossfadeEnabled: true,
+        autoTheme: false,
+      },
+    },
+  };
+
+  const mergedOnFreshDevice = mergeMod.smartMergeCloudSnapshots(freshDeviceLocal, remoteSettingsSnap, 5100);
+  assert.equal(
+    mergedOnFreshDevice.preferences.updatedAt,
+    2000,
+    "Fresh device (updatedAt=0) must adopt remote preferences.updatedAt=2000 instead of falling back to clientUpdatedAt"
+  );
+  assert.equal(mergedOnFreshDevice.preferences.data.musicQuality, "lossless");
+  assert.equal(mergedOnFreshDevice.preferences.data.crossfadeEnabled, true);
+  assert.equal(mergedOnFreshDevice.preferences.data.autoTheme, false);
+
+  // 2. Device with newer local user modification overwrites older cloud settings
+  const locallyEditedDevice = {
+    ...freshDeviceLocal,
+    preferences: {
+      updatedAt: 6000,
+      data: {
+        musicQuality: "hires",
+        crossfadeEnabled: false,
+        autoTheme: true,
+      },
+    },
+  };
+  const mergedWithLocalEdit = mergeMod.smartMergeCloudSnapshots(
+    locallyEditedDevice,
+    remoteSettingsSnap,
+    6100
+  );
+  assert.equal(mergedWithLocalEdit.preferences.updatedAt, 6000);
+  assert.equal(mergedWithLocalEdit.preferences.data.musicQuality, "hires");
+  assert.equal(mergedWithLocalEdit.preferences.data.crossfadeEnabled, false);
+
+  // 3. Persistence tracker: fresh=0, init=0, identical-echo=unchanged, non-syncable=unchanged, syncable-edit=bumped, remote-apply=adopts remote
+  const prefMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncPreferences.ts")).href
+  );
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, String(v)),
+  };
+  const tracker = prefMod.createPreferencesTimestampTracker(mockStorage);
+  assert.equal(tracker.getUpdatedAt(), 0, "Brand-new device starts at updatedAt=0");
+
+  // App init load does NOT bump timestamp
+  assert.equal(
+    tracker.applyUpdate({
+      prevData: {},
+      nextData: { musicQuality: "higher", crossfadeEnabled: false, autoTheme: true },
+      source: "init",
+      nowMs: 1000,
+    }),
+    0
+  );
+
+  // Non-syncable setting change does NOT bump timestamp
+  assert.equal(
+    tracker.applyUpdate({
+      prevData: { musicQuality: "higher", isMenuExpanded: false },
+      nextData: { musicQuality: "higher", isMenuExpanded: true },
+      source: "user",
+      nowMs: 1200,
+    }),
+    0
+  );
+
+  // Applying remote cloud settings adopts remote timestamp (2000) without bumping to now (5000)
+  assert.equal(
+    tracker.applyUpdate({
+      prevData: { musicQuality: "higher", crossfadeEnabled: false },
+      nextData: { musicQuality: "lossless", crossfadeEnabled: true },
+      source: "remote",
+      remoteUpdatedAt: 2000,
+      nowMs: 5000,
+    }),
+    2000
+  );
+  // Reloading from persisted storage retains 2000
+  assert.equal(prefMod.loadPreferencesUpdatedAt(mockStorage), 2000);
+
+  // Identical writeback echo (e.g., Settings unmount) leaves timestamp at 2000
+  assert.equal(
+    tracker.applyUpdate({
+      prevData: { musicQuality: "lossless", crossfadeEnabled: true },
+      nextData: { musicQuality: "lossless", crossfadeEnabled: true },
+      source: "user",
+      nowMs: 5500,
+    }),
+    2000
+  );
+
+  // Real user change to a syncable key bumps timestamp to 6000 and persists
+  assert.equal(
+    tracker.applyUpdate({
+      prevData: { musicQuality: "lossless", crossfadeEnabled: true },
+      nextData: { musicQuality: "hires", crossfadeEnabled: true },
+      source: "user",
+      nowMs: 6000,
+    }),
+    6000
+  );
+  assert.equal(prefMod.loadPreferencesUpdatedAt(mockStorage), 6000);
+
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const settingsSrc = read("upstream/src/renderer/store/modules/settings.ts");
+  assert.match(settingsSrc, /source:\s*'init'/);
+  assert.match(settingsSrc, /applySyncedPreferences/);
+  assert.match(settingsSrc, /createPreferencesTimestampTracker/);
+  const cloudSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  assert.match(cloudSrc, /updatedAt:\s*settingsStore\.preferencesUpdatedAt/);
+  assert.match(cloudSrc, /settingsStore\.applySyncedPreferences\(/);
+});

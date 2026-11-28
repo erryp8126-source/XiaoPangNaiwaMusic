@@ -27,11 +27,13 @@ import {
   type LocalBackupReason,
   type LocalSyncBackupRecord,
   pruneBackupSnapshots,
+  resolvePreferencesUpdatedAt,
   smartMergeCloudSnapshots,
   type SyncConflictDiffPreview,
   type SyncCustomPlaylist,
   type SyncMergePreview
 } from '@/utils/cloudSyncMerge';
+import { SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
 import {
   decryptSyncPayload,
   deriveSyncId,
@@ -149,20 +151,6 @@ const MAX_LOCAL_BACKUP_SNAPSHOTS = 5;
 const CUSTOM_PLAYLISTS_STORAGE_KEY = 'xiaopang_custom_playlists_v1';
 const GIST_FILENAME = 'xiaopang-music-sync-v1.json';
 const QUICK_MAX_PAYLOAD_BYTES = 480 * 1024;
-const SYNCABLE_PREF_KEYS = [
-  'musicQuality',
-  'enableMusicUnblock',
-  'enabledMusicSources',
-  'enableDynamicBackground',
-  'crossfadeEnabled',
-  'crossfadeDurationSec',
-  'volumeNormalizationEnabled',
-  'autoPlay',
-  'autoTheme',
-  'manualTheme',
-  'powerSavingMode',
-  'language'
-] as const;
 
 const DEFAULT_CONFIG: CloudSyncConfig = {
   provider: 'quick',
@@ -621,7 +609,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       deviceName: effectiveDeviceName.value,
       customPlaylists: loadLocalCustomPlaylists(),
       preferences: {
-        updatedAt: now,
+        updatedAt: settingsStore.preferencesUpdatedAt,
         data: prefData
       }
     };
@@ -716,7 +704,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           }
         }
         if (Object.keys(nextPrefs).length > 0) {
-          settingsStore.setSetData(nextPrefs);
+          if (options.restoreFromBackup) {
+            settingsStore.setSetData(nextPrefs, { source: 'user' });
+          } else {
+            settingsStore.applySyncedPreferences(nextPrefs, resolvePreferencesUpdatedAt(remote));
+          }
         }
       }
 
