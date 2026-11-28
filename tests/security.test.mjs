@@ -7086,3 +7086,60 @@ test("Item 8 repro/fix: deploy-pages depends on security-tests and netlify-cli i
     "netlify-cli must be pinned to an explicit semver version",
   );
 });
+
+test("Low-priority repro/fix: Android backup rules exclude WebView data and credential stores for cloud backup and device transfer", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const manifest = read("android/app/src/main/AndroidManifest.xml");
+  assert.match(
+    manifest,
+    /android:dataExtractionRules="@xml\/data_extraction_rules"/,
+    "AndroidManifest must declare android:dataExtractionRules",
+  );
+  assert.match(
+    manifest,
+    /android:fullBackupContent="@xml\/backup_rules"/,
+    "AndroidManifest must declare android:fullBackupContent",
+  );
+
+  const stripXmlComments = (xml) => xml.replace(/<!--[\s\S]*?-->/g, "");
+  const extractionXml = stripXmlComments(
+    read("android/app/src/main/res/xml/data_extraction_rules.xml"),
+  );
+  const backupXml = stripXmlComments(
+    read("android/app/src/main/res/xml/backup_rules.xml"),
+  );
+
+  const cloudBackupMatch = extractionXml.match(/<cloud-backup\b[^>]*>([\s\S]*?)<\/cloud-backup>/);
+  const deviceTransferMatch = extractionXml.match(/<device-transfer\b[^>]*>([\s\S]*?)<\/device-transfer>/);
+  const fullBackupMatch = backupXml.match(/<full-backup-content\b[^>]*>([\s\S]*?)<\/full-backup-content>/);
+  assert.ok(cloudBackupMatch, "data_extraction_rules.xml must declare active <cloud-backup>");
+  assert.ok(deviceTransferMatch, "data_extraction_rules.xml must declare active <device-transfer>");
+  assert.ok(fullBackupMatch, "backup_rules.xml must declare active <full-backup-content>");
+
+  const requiredExcludes = [
+    ["root", "app_webview"],
+    ["database", "."],
+    ["sharedpref", "alger_secure_secrets.xml"],
+    ["sharedpref", "alger_music_prefs.xml"],
+    ["sharedpref", "alger_webview_meta.xml"],
+    ["sharedpref", "WebViewChromiumPrefs.xml"],
+  ];
+
+  for (const [sectionName, sectionBody] of [
+    ["cloud-backup", cloudBackupMatch[1]],
+    ["device-transfer", deviceTransferMatch[1]],
+    ["full-backup-content", fullBackupMatch[1]],
+  ]) {
+    for (const [domain, excludePath] of requiredExcludes) {
+      const escapedPath = excludePath.replace(/\./g, "\\.");
+      const re = new RegExp(
+        `<exclude\\s+[^>]*domain=["']${domain}["'][^>]*path=["']${escapedPath}["']|<exclude\\s+[^>]*path=["']${escapedPath}["'][^>]*domain=["']${domain}["']`,
+      );
+      assert.match(
+        sectionBody,
+        re,
+        `${sectionName} must exclude domain="${domain}" path="${excludePath}"`,
+      );
+    }
+  }
+});

@@ -1,13 +1,14 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 8-11 (API 26-30) Auto Backup rules.
+     Excludes WebView storage (cookies/localStorage/IndexedDB/cache), databases,
+     Keystore-encrypted secrets, and prefs containing session tokens/sync hosts. -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="root" path="app_webview" />
+    <exclude domain="root" path="app_textures" />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="alger_secure_secrets.xml" />
+    <exclude domain="sharedpref" path="alger_music_prefs.xml" />
+    <exclude domain="sharedpref" path="alger_webview_meta.xml" />
+    <exclude domain="sharedpref" path="WebViewChromiumPrefs.xml" />
+    <exclude domain="file" path="last_crash.log" />
 </full-backup-content>
