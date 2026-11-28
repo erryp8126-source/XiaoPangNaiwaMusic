@@ -34,8 +34,18 @@
       <button type="button" class="header-pill-btn" @click="openSearch">
         <i class="ri-search-2-line"></i>
       </button>
-      <button type="button" class="header-pill-btn" @click="openSettings">
+      <button
+        type="button"
+        class="header-pill-btn relative"
+        :title="settingsButtonTitle"
+        @click="openSettings"
+      >
         <i class="ri-settings-4-line"></i>
+        <span
+          v-if="syncAlertBadge"
+          class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#1c1c22]"
+          :class="syncAlertBadge === 'offline' ? 'bg-amber-500' : 'bg-rose-500'"
+        ></span>
       </button>
     </div>
   </header>
@@ -47,12 +57,30 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
 import mascotIcon from '@/assets/icon.png';
+import { useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useSettingsStore } from '@/store/modules/settings';
 
 const route = useRoute();
 const router = useRouter();
 const { t } = useI18n();
 const settingsStore = useSettingsStore();
+const cloudSyncStore = useCloudSyncStore();
+
+const syncAlertBadge = computed<'offline' | 'failure' | null>(() => {
+  if (cloudSyncStore.isWaitingForNetwork) return 'offline';
+  if (cloudSyncStore.lastFailureAt > 0) return 'failure';
+  return null;
+});
+
+const settingsButtonTitle = computed(() => {
+  if (syncAlertBadge.value === 'offline') {
+    return '设置 · 云同步等待联网';
+  }
+  if (syncAlertBadge.value === 'failure') {
+    return `设置 · 自动同步失败：${cloudSyncStore.lastFailureReason || '点击重试'}`;
+  }
+  return '设置';
+});
 
 const hasSafeArea = inject('hasSafeArea', false);
 

@@ -1,9 +1,10 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import { BUILTIN_QUICK_SYNC_CONFIG, hasBuiltinQuickSync } from '@/config/quickSyncConfig';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import { useListeningStatsStore } from '@/store/modules/listeningStats';
+import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useSettingsStore } from '@/store/modules/settings';
 import {
@@ -49,10 +50,32 @@ import {
   type SyncTombstones
 } from '@/utils/syncTombstones';
 import { executeQuickSyncWithOptimisticRetry } from '@/utils/quickSyncTransport';
+import {
+  type ClassifiedSyncError,
+  classifyCloudSyncError,
+  type CloudSyncErrorCategory,
+  INITIAL_SYNC_FAILURE_STATE,
+  redactSyncSecrets,
+  reduceSyncFailureState,
+  type SyncFailureEvent,
+  type SyncFailureState
+} from '@/utils/cloudSyncErrors';
 
-export type { CloudSyncSnapshot };
+export type { ClassifiedSyncError, CloudSyncErrorCategory, CloudSyncSnapshot };
 export type SyncProvider = 'quick' | 'webdav' | 'github';
 export type ConflictResolutionStrategy = 'smart-merge' | 'use-remote' | 'overwrite-remote';
+
+export type CloudSyncToastSink = (
+  message: string,
+  iconName?: string,
+  durationMs?: number
+) => void;
+
+let registeredCloudSyncToastSink: CloudSyncToastSink | null = null;
+
+export function registerCloudSyncToastSink(sink: CloudSyncToastSink | null): void {
+  registeredCloudSyncToastSink = sink;
+}
 
 export interface CloudSyncConfig {
   provider: SyncProvider;
@@ -109,8 +132,11 @@ export interface CloudSyncResult {
   ok: boolean;
   message: string;
   conflict?: boolean;
+  busy?: boolean;
+  waitingForNetwork?: boolean;
   previewPending?: boolean;
   needsPassphrase?: boolean;
+  errorInfo?: ClassifiedSyncError;
   syncCode?: string;
   songsCount?: number;
   favoritesCount?: number;
@@ -213,6 +239,7 @@ interface SyncBaselineMeta {
   lastSyncedRevision: number;
   lastRemoteUpdatedAt: number;
   lastSyncedLocalDigest: string;
+  failureState: SyncFailureState;
 }
 
 function loadMeta(): SyncBaselineMeta {
@@ -226,7 +253,18 @@ function loadMeta(): SyncBaselineMeta {
         lastSyncProvider: String(parsed.lastSyncProvider || ''),
         lastSyncedRevision: Number(parsed.lastSyncedRevision) || 0,
         lastRemoteUpdatedAt: Number(parsed.lastRemoteUpdatedAt) || 0,
-        lastSyncedLocalDigest: String(parsed.lastSyncedLocalDigest || '')
+        lastSyncedLocalDigest: String(parsed.lastSyncedLocalDigest || ''),
+        failureState: {
+          lastFailureAt: Number(parsed.lastFailureAt) || 0,
+          lastFailureCategory: (parsed.lastFailureCategory || '') as CloudSyncErrorCategory | '',
+          lastFailureTitle: String(parsed.lastFailureTitle || ''),
+          lastFailureReason: redactSyncSecrets(parsed.lastFailureReason || ''),
+          lastFailureActionHint: String(parsed.lastFailureActionHint || ''),
+          lastFailureRaw: redactSyncSecrets(parsed.lastFailureRaw || ''),
+          consecutiveFailures: Math.max(0, Number(parsed.consecutiveFailures) || 0),
+          alertedStreak: Boolean(parsed.alertedStreak),
+          waitingForNetwork: false
+        }
       };
     }
   } catch {
@@ -238,7 +276,8 @@ function loadMeta(): SyncBaselineMeta {
     lastSyncProvider: '',
     lastSyncedRevision: 0,
     lastRemoteUpdatedAt: 0,
-    lastSyncedLocalDigest: ''
+    lastSyncedLocalDigest: '',
+    failureState: { ...INITIAL_SYNC_FAILURE_STATE }
   };
 }
 
@@ -433,6 +472,80 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncing = ref(false);
   const previewing = ref(false);
   const testing = ref(false);
+  const offlineStore = useOfflineAvailabilityStore();
+
+  const lastFailureAt = ref<number>(meta.failureState.lastFailureAt || 0);
+  const lastFailureCategory = ref<CloudSyncErrorCategory | ''>(
+    meta.failureState.lastFailureCategory || ''
+  );
+  const lastFailureTitle = ref<string>(meta.failureState.lastFailureTitle || '');
+  const lastFailureReason = ref<string>(meta.failureState.lastFailureReason || '');
+  const lastFailureActionHint = ref<string>(meta.failureState.lastFailureActionHint || '');
+  const lastFailureRaw = ref<string>(meta.failureState.lastFailureRaw || '');
+  const consecutiveFailures = ref<number>(meta.failureState.consecutiveFailures || 0);
+  const alertedStreak = ref<boolean>(Boolean(meta.failureState.alertedStreak));
+  const waitingForNetwork = ref<boolean>(false);
+
+  const persistMetaStorage = () => {
+    try {
+      localStorage.setItem(
+        META_STORAGE_KEY,
+        JSON.stringify({
+          lastSyncAt: lastSyncAt.value,
+          lastSyncMsg: lastSyncMsg.value,
+          lastSyncProvider: lastSyncProvider.value,
+          lastSyncedRevision: lastSyncedRevision.value,
+          lastRemoteUpdatedAt: lastRemoteUpdatedAt.value,
+          lastSyncedLocalDigest: lastSyncedLocalDigest.value,
+          lastFailureAt: lastFailureAt.value,
+          lastFailureCategory: lastFailureCategory.value,
+          lastFailureTitle: lastFailureTitle.value,
+          lastFailureReason: lastFailureReason.value,
+          lastFailureActionHint: lastFailureActionHint.value,
+          lastFailureRaw: lastFailureRaw.value,
+          consecutiveFailures: consecutiveFailures.value,
+          alertedStreak: alertedStreak.value
+        })
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  const applyFailureEvent = (event: SyncFailureEvent): { shouldToast: boolean } => {
+    const prev: SyncFailureState = {
+      lastFailureAt: lastFailureAt.value,
+      lastFailureCategory: lastFailureCategory.value,
+      lastFailureTitle: lastFailureTitle.value,
+      lastFailureReason: lastFailureReason.value,
+      lastFailureActionHint: lastFailureActionHint.value,
+      lastFailureRaw: lastFailureRaw.value,
+      consecutiveFailures: consecutiveFailures.value,
+      alertedStreak: alertedStreak.value,
+      waitingForNetwork: waitingForNetwork.value
+    };
+    const next = reduceSyncFailureState(prev, event);
+    lastFailureAt.value = next.state.lastFailureAt;
+    lastFailureCategory.value = next.state.lastFailureCategory;
+    lastFailureTitle.value = next.state.lastFailureTitle;
+    lastFailureReason.value = next.state.lastFailureReason;
+    lastFailureActionHint.value = next.state.lastFailureActionHint;
+    lastFailureRaw.value = next.state.lastFailureRaw;
+    consecutiveFailures.value = next.state.consecutiveFailures;
+    alertedStreak.value = next.state.alertedStreak;
+    waitingForNetwork.value = next.state.waitingForNetwork;
+    if (event.type === 'success' || event.type === 'failure') {
+      persistMetaStorage();
+    }
+    return { shouldToast: next.shouldToast };
+  };
+
+  const getActiveSecretsList = (): string[] => [
+    config.value.quick.syncCode,
+    config.value.quick.customSupabaseAnonKey,
+    config.value.webdav.password,
+    config.value.github.token
+  ];
 
   const effectiveDeviceName = computed(() => {
     const custom = (config.value.customDeviceName || '').trim();
@@ -518,6 +631,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     return isWebdavConfigured.value;
   });
 
+  const isWaitingForNetwork = computed(
+    () => isConfigured.value && (waitingForNetwork.value || offlineStore.isOffline)
+  );
+
   const providerDisplayName = computed(() => {
     if (config.value.provider === 'quick') return '同步口令云';
     if (config.value.provider === 'github') return 'GitHub 云';
@@ -563,21 +680,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         lastSyncedLocalDigest.value = baseline.localDigest;
       }
     }
-    try {
-      localStorage.setItem(
-        META_STORAGE_KEY,
-        JSON.stringify({
-          lastSyncAt: lastSyncAt.value,
-          lastSyncMsg: lastSyncMsg.value,
-          lastSyncProvider: lastSyncProvider.value,
-          lastSyncedRevision: lastSyncedRevision.value,
-          lastRemoteUpdatedAt: lastRemoteUpdatedAt.value,
-          lastSyncedLocalDigest: lastSyncedLocalDigest.value
-        })
-      );
-    } catch {
-      // ignore
-    }
+    persistMetaStorage();
   };
 
   /**
@@ -1227,6 +1330,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     lastRemoteUpdatedAt.value = 0;
     lastSyncedLocalDigest.value = '';
     pendingConflict.value = null;
+    applyFailureEvent({ type: 'success' });
     saveConfig();
   };
 
@@ -1811,17 +1915,37 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
    */
   const prepareSyncPreview = async (): Promise<CloudSyncResult> => {
     if (syncing.value || previewing.value) {
-      return { ok: false, message: '正在同步中，请稍候...' };
+      applyFailureEvent({ type: 'busy' });
+      return { ok: false, busy: true, message: '正在同步中，请稍候...' };
     }
     if (!isConfigured.value) {
       return { ok: false, message: '尚未开启云同步，点一下即可生成专属同步口令' };
+    }
+    if (isOfflineRightNow()) {
+      applyFailureEvent({ type: 'offline' });
+      return { ok: false, waitingForNetwork: true, message: '等待联网 · 网络恢复后将自动同步' };
     }
 
     previewing.value = true;
     try {
       const remoteRes = await fetchRemoteSnapshotReadOnly();
       if (!remoteRes.ok) {
-        return { ok: false, message: remoteRes.message || '读取云端状态失败' };
+        if (isOfflineRightNow()) {
+          applyFailureEvent({ type: 'offline' });
+          return { ok: false, waitingForNetwork: true, message: '等待联网 · 网络恢复后将自动同步' };
+        }
+        const classified = classifyCloudSyncError({
+          rawMessage: remoteRes.message || '读取云端状态失败',
+          provider: config.value.provider,
+          isNativeEnv: isAndroid(),
+          activeSecrets: getActiveSecretsList()
+        });
+        applyFailureEvent({ type: 'failure', error: classified, silent: false });
+        return {
+          ok: false,
+          message: redactSyncSecrets(remoteRes.message || classified.reason, getActiveSecretsList()),
+          errorInfo: classified
+        };
       }
 
       const localSnapshot = await buildLocalSnapshot();
@@ -1839,8 +1963,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
               Date.now(),
             localDigest: digest
           });
+          applyFailureEvent({ type: 'success' });
           return { ok: true, message: '本地与云端数据已一致，无需合并' };
         }
+        previewing.value = false;
         return await syncNow(false, 'smart-merge');
       }
 
@@ -1876,18 +2002,23 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         message: preview.summaryText
       };
     } catch (err: any) {
-      const errMsg = String(err?.message || err || '同步预览失败');
-      if (
-        !isAndroid() &&
-        config.value.provider === 'webdav' &&
-        /Failed to fetch|NetworkError|CORS|Load failed/i.test(errMsg)
-      ) {
-        return {
-          ok: false,
-          message: '浏览器跨域限制拦截了 WebDAV，建议使用顶部的「一键同步口令」'
-        };
+      if (isOfflineRightNow()) {
+        applyFailureEvent({ type: 'offline' });
+        return { ok: false, waitingForNetwork: true, message: '等待联网 · 网络恢复后将自动同步' };
       }
-      return { ok: false, message: `检查云端变更失败：${errMsg}` };
+      const rawErr = redactSyncSecrets(err?.message || err || '同步预览失败', getActiveSecretsList());
+      const classified = classifyCloudSyncError({
+        rawMessage: rawErr,
+        provider: config.value.provider,
+        isNativeEnv: isAndroid(),
+        activeSecrets: getActiveSecretsList()
+      });
+      applyFailureEvent({ type: 'failure', error: classified, silent: false });
+      return {
+        ok: false,
+        message: classified.category === 'unsupported_url' ? classified.reason : `检查云端变更失败：${classified.reason}`,
+        errorInfo: classified
+      };
     } finally {
       previewing.value = false;
     }
@@ -1909,38 +2040,102 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     pendingSyncPreview.value = null;
   };
 
+  const isOfflineRightNow = () => {
+    if (offlineStore.isOffline) return true;
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  };
+
+  watch(
+    () => offlineStore.isOnline,
+    (online) => {
+      if (online && waitingForNetwork.value && isConfigured.value) {
+        waitingForNetwork.value = false;
+        void syncNow(true).catch(() => {});
+      }
+    }
+  );
+
   const syncNow = async (
     silent = false,
     strategy?: ConflictResolutionStrategy
   ): Promise<CloudSyncResult> => {
     if (syncing.value) {
-      return { ok: false, message: '正在同步中，请稍候...' };
+      applyFailureEvent({ type: 'busy' });
+      return { ok: false, busy: true, message: '正在同步中，请稍候...' };
     }
     if (!isConfigured.value) {
       return { ok: false, message: '尚未开启云同步，点一下即可生成专属同步口令' };
     }
+    if (isOfflineRightNow()) {
+      applyFailureEvent({ type: 'offline' });
+      return { ok: false, waitingForNetwork: true, message: '等待联网 · 网络恢复后将自动同步' };
+    }
 
     syncing.value = true;
     try {
-      if (config.value.provider === 'quick') return await syncQuickCode(silent, strategy);
-      if (config.value.provider === 'github') return await syncGithubGist(silent, strategy);
-      return await syncWebdav(silent, strategy);
-    } catch (err: any) {
-      const errMsg = String(err?.message || err || '同步异常');
-      if (!silent) {
-        console.error('[CloudSync] sync failed:', err);
-      }
-      if (
-        !isAndroid() &&
-        config.value.provider === 'webdav' &&
-        /Failed to fetch|NetworkError|CORS|Load failed/i.test(errMsg)
-      ) {
-        return {
+      let res: CloudSyncResult;
+      try {
+        if (config.value.provider === 'quick') res = await syncQuickCode(silent, strategy);
+        else if (config.value.provider === 'github') res = await syncGithubGist(silent, strategy);
+        else res = await syncWebdav(silent, strategy);
+      } catch (err: any) {
+        const rawErr = redactSyncSecrets(err?.message || err || '同步异常', getActiveSecretsList());
+        if (!silent) {
+          console.error('[CloudSync] sync failed:', rawErr);
+        }
+        const errInfo = classifyCloudSyncError({
+          rawMessage: rawErr,
+          provider: config.value.provider,
+          isNativeEnv: isAndroid(),
+          activeSecrets: getActiveSecretsList()
+        });
+        res = {
           ok: false,
-          message: '浏览器跨域限制拦截了 WebDAV，建议使用顶部的「一键同步口令」'
+          message: errInfo.category === 'unsupported_url' ? errInfo.reason : `云同步失败：${errInfo.reason}`,
+          errorInfo: errInfo
         };
       }
-      return { ok: false, message: `云同步失败：${errMsg}` };
+
+      if (res.ok) {
+        applyFailureEvent({ type: 'success' });
+        return res;
+      }
+
+      if (res.conflict || res.busy) {
+        return res;
+      }
+
+      if (res.waitingForNetwork || isOfflineRightNow()) {
+        applyFailureEvent({ type: 'offline' });
+        return {
+          ...res,
+          waitingForNetwork: true,
+          message: '等待联网 · 网络恢复后将自动同步'
+        };
+      }
+
+      const classified =
+        res.errorInfo ||
+        classifyCloudSyncError({
+          rawMessage: res.message,
+          provider: config.value.provider,
+          isNativeEnv: isAndroid(),
+          activeSecrets: getActiveSecretsList()
+        });
+      const enrichedRes: CloudSyncResult = {
+        ...res,
+        message: redactSyncSecrets(res.message, getActiveSecretsList()),
+        errorInfo: classified
+      };
+      const { shouldToast } = applyFailureEvent({ type: 'failure', error: classified, silent });
+      if (silent && shouldToast && registeredCloudSyncToastSink) {
+        registeredCloudSyncToastSink(
+          `连续 3 次自动同步失败（${classified.title}）：${classified.reason}`,
+          'ri-error-warning-line',
+          5000
+        );
+      }
+      return enrichedRes;
     } finally {
       syncing.value = false;
     }
@@ -2122,6 +2317,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     syncing,
     previewing,
     testing,
+    lastFailureAt,
+    lastFailureCategory,
+    lastFailureTitle,
+    lastFailureReason,
+    lastFailureActionHint,
+    lastFailureRaw,
+    consecutiveFailures,
+    waitingForNetwork,
+    isWaitingForNetwork,
     hasQuickSyncEndpoint,
     isBuiltinQuickSyncReady,
     isQuickSyncConfigured,

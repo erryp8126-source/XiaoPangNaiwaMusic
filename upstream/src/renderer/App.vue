@@ -28,7 +28,7 @@ import AppFloatingToast from '@/components/common/AppFloatingToast.vue';
 import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
 import OnboardingGuideModal from '@/components/common/OnboardingGuideModal.vue';
 import ReleaseAnnouncementModal from '@/components/common/ReleaseAnnouncementModal.vue';
-import { useCloudSyncStore } from '@/store/modules/cloudSync';
+import { registerCloudSyncToastSink, useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useListeningStatsStore } from '@/store/modules/listeningStats';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayerStore } from '@/store/modules/player';
@@ -372,6 +372,7 @@ onMounted(async () => {
   offlineStore.ensureInitialized();
 
   registerPlaybackToastSink(showFloatingToast);
+  registerCloudSyncToastSink(showFloatingToast);
   registerPlaybackSearchNavigator((keyword: string) => {
     const cleanKeyword = keyword.trim();
     if (!cleanKeyword) return;

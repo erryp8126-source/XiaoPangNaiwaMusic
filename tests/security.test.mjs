@@ -6621,3 +6621,105 @@ test("Item 5 repro/fix: put_sync_blob atomic CAS schema, conflict retry up to 3x
   assert.equal(legacyCalls[0].p_expected_updated_at, 0);
   assert.equal("p_expected_updated_at" in legacyCalls[1], false);
 });
+
+test("U1 auto-sync failures record timestamp/reason, toast once on 3rd strike, distinguish offline/busy, and wire UI retry", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const errModUrl = pathToFileURL(
+    path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncErrors.ts"),
+  ).href;
+  const errMod = await import(errModUrl);
+
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const appSrc = read("upstream/src/renderer/App.vue");
+  const mobileHeaderSrc = read("upstream/src/renderer/layout/components/MobileHeader.vue");
+  const searchBarSrc = read("upstream/src/renderer/layout/components/SearchBar.vue");
+  const setIndexSrc = read("upstream/src/renderer/views/set/index.vue");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  const netErr = errMod.classifyCloudSyncError({
+    rawMessage: "ETIMEDOUT connecting to cloud",
+    provider: "quick",
+  });
+
+  // Busy must NOT increment consecutiveFailures or clear waitingForNetwork
+  let state = { ...errMod.INITIAL_SYNC_FAILURE_STATE };
+  let step = errMod.reduceSyncFailureState(state, { type: "busy" });
+  state = step.state;
+  assert.equal(state.consecutiveFailures, 0);
+  assert.equal(step.shouldToast, false);
+
+  // Offline sets waitingForNetwork without incrementing consecutiveFailures
+  step = errMod.reduceSyncFailureState(state, { type: "offline" });
+  state = step.state;
+  assert.equal(state.waitingForNetwork, true);
+  assert.equal(state.consecutiveFailures, 0);
+  assert.equal(step.shouldToast, false);
+
+  // Failures 1 & 2 record time + reason, no toast yet
+  step = errMod.reduceSyncFailureState(state, { type: "failure", error: netErr, nowMs: 1001, silent: true });
+  state = step.state;
+  assert.equal(state.lastFailureAt, 1001);
+  assert.equal(state.lastFailureReason, netErr.reason);
+  assert.equal(state.consecutiveFailures, 1);
+  assert.equal(state.waitingForNetwork, false);
+  assert.equal(step.shouldToast, false);
+
+  step = errMod.reduceSyncFailureState(state, { type: "failure", error: netErr, nowMs: 1002, silent: true });
+  state = step.state;
+  assert.equal(state.consecutiveFailures, 2);
+  assert.equal(step.shouldToast, false);
+
+  // Manual failure on #3 does not swallow silent 3-strike toast
+  step = errMod.reduceSyncFailureState(state, { type: "failure", error: netErr, nowMs: 1002.5, silent: false });
+  state = step.state;
+  assert.equal(state.consecutiveFailures, 3);
+  assert.equal(step.shouldToast, false);
+
+  // Silent failure after >= 3 failures triggers toast ONCE
+  step = errMod.reduceSyncFailureState(state, { type: "failure", error: netErr, nowMs: 1003, silent: true });
+  state = step.state;
+  assert.equal(state.consecutiveFailures, 4);
+  assert.equal(state.alertedStreak, true);
+  assert.equal(step.shouldToast, true);
+
+  // Subsequent failures in same streak never toast again
+  step = errMod.reduceSyncFailureState(state, { type: "failure", error: netErr, nowMs: 1004, silent: true });
+  state = step.state;
+  assert.equal(state.consecutiveFailures, 5);
+  assert.equal(step.shouldToast, false);
+
+  // Exact 3 silent failures trigger toast on 3rd and suppress 4th
+  let fresh = { ...errMod.INITIAL_SYNC_FAILURE_STATE };
+  const f1 = errMod.reduceSyncFailureState(fresh, { type: "failure", error: netErr, nowMs: 2001, silent: true });
+  const f2 = errMod.reduceSyncFailureState(f1.state, { type: "failure", error: netErr, nowMs: 2002, silent: true });
+  const f3 = errMod.reduceSyncFailureState(f2.state, { type: "failure", error: netErr, nowMs: 2003, silent: true });
+  const f4 = errMod.reduceSyncFailureState(f3.state, { type: "failure", error: netErr, nowMs: 2004, silent: true });
+  assert.deepEqual([f1.shouldToast, f2.shouldToast, f3.shouldToast, f4.shouldToast], [false, false, true, false]);
+
+  // Success clears all failure state & streak
+  const recovered = errMod.reduceSyncFailureState(f4.state, { type: "success" });
+  assert.equal(recovered.state.lastFailureAt, 0);
+  assert.equal(recovered.state.lastFailureReason, "");
+  assert.equal(recovered.state.consecutiveFailures, 0);
+  assert.equal(recovered.state.alertedStreak, false);
+  assert.equal(recovered.shouldToast, false);
+
+  // Verify App / Store / Entry points / CloudSyncTab UI wiring
+  assert.match(appSrc, /registerCloudSyncToastSink\(showFloatingToast\)/);
+  assert.match(mobileHeaderSrc, /useCloudSyncStore/);
+  assert.match(mobileHeaderSrc, /lastFailureAt/);
+  assert.match(searchBarSrc, /useCloudSyncStore/);
+  assert.match(searchBarSrc, /等待联网/);
+  assert.match(searchBarSrc, /同步失败/);
+  assert.match(setIndexSrc, /正在同步中/);
+  assert.match(setIndexSrc, /等待联网/);
+  assert.match(setIndexSrc, /上次成功时间/);
+  assert.match(setIndexSrc, /立即重试/);
+  assert.match(syncTabSrc, /等待联网/);
+  assert.match(syncTabSrc, /上次成功时间/);
+  assert.match(syncTabSrc, /立即重试/);
+  assert.match(cloudSyncSrc, /applyFailureEvent\(\{\s*type:\s*['"]busy['"]/);
+  assert.match(cloudSyncSrc, /applyFailureEvent\(\{\s*type:\s*['"]offline['"]/);
+  assert.match(cloudSyncSrc, /waitingForNetwork/);
+});

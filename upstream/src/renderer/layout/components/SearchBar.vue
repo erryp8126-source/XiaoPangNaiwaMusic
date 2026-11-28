@@ -153,6 +153,18 @@
           </div>
           <div class="menu-row" @click="selectItem('set')">
             <i class="ri-settings-3-line" /><span>{{ t('comp.searchBar.set') }}</span>
+            <span
+              v-if="cloudSyncStore.isWaitingForNetwork"
+              class="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
+            >
+              等待联网
+            </span>
+            <span
+              v-else-if="cloudSyncStore.lastFailureAt > 0"
+              class="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300"
+            >
+              同步失败
+            </span>
           </div>
           <div v-if="isElectron" class="menu-row">
             <i class="ri-zoom-in-line" /><span>{{ t('comp.searchBar.zoom') }}</span>
@@ -219,6 +231,7 @@ import { getSearchSuggestions } from '@/api/search';
 import { SEARCH_TYPES, USER_SET_OPTIONS } from '@/const/bar-const';
 import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { useZoom } from '@/hooks/useZoom';
+import { useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useIntelligenceModeStore } from '@/store/modules/intelligenceMode';
 import { useNavTitleStore } from '@/store/modules/navTitle';
 import { useSearchStore } from '@/store/modules/search';
@@ -238,6 +251,7 @@ const route = useRoute();
 const navTitleStore = useNavTitleStore();
 const searchStore = useSearchStore();
 const settingsStore = useSettingsStore();
+const cloudSyncStore = useCloudSyncStore();
 const userStore = useUserStore();
 const userSetOptions = ref(USER_SET_OPTIONS);
 const { t, locale } = useI18n();

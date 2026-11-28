@@ -1,5 +1,68 @@
 <template>
   <div class="space-y-4">
+    <!-- ==================== 0. 自动同步状态提示横幅（等待联网 / 最近失败） ==================== -->
+    <div
+      v-if="cloudSyncStore.isWaitingForNetwork"
+      class="rounded-[20px] p-4 bg-amber-50/90 dark:bg-amber-500/10 border border-amber-200/90 dark:border-amber-400/25 shadow-sm flex items-start justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-wifi-off-line text-lg text-amber-600 dark:text-amber-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-amber-900 dark:text-amber-200">
+            等待联网
+          </div>
+          <div class="text-xs text-amber-800/90 dark:text-amber-200/85 leading-relaxed">
+            当前处于离线状态，网络恢复后将自动同步（等待联网不计为同步失败）
+          </div>
+          <div class="text-[11px] text-amber-800/75 dark:text-amber-300/75">
+            上次成功时间：{{ formattedLastSuccessTime }}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-else-if="cloudSyncStore.lastFailureAt > 0"
+      class="rounded-[20px] p-4 bg-rose-50/90 dark:bg-rose-500/10 border border-rose-200/90 dark:border-rose-400/25 shadow-sm space-y-2.5"
+    >
+      <div class="flex items-start justify-between gap-3 flex-wrap">
+        <div class="flex items-start gap-2.5 min-w-0 flex-1">
+          <i class="ri-error-warning-fill text-lg text-rose-600 dark:text-rose-300 mt-0.5 flex-shrink-0"></i>
+          <div class="min-w-0 space-y-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-sm font-extrabold text-rose-900 dark:text-rose-200">
+                同步失败 · {{ cloudSyncStore.lastFailureTitle || '同步异常' }}
+              </span>
+              <span
+                v-if="cloudSyncStore.consecutiveFailures > 1"
+                class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-500/25 dark:text-rose-200"
+              >
+                连续失败 {{ cloudSyncStore.consecutiveFailures }} 次
+              </span>
+            </div>
+            <div class="text-xs text-rose-800/90 dark:text-rose-200/90 leading-relaxed break-words">
+              原因：{{ cloudSyncStore.lastFailureReason || '同步请求未完成' }}
+            </div>
+            <div class="text-[11px] text-rose-700/80 dark:text-rose-300/80 flex items-center gap-3 flex-wrap">
+              <span>失败时间：{{ formatConflictTime(cloudSyncStore.lastFailureAt) }}</span>
+              <span>上次成功时间：{{ formattedLastSuccessTime }}</span>
+            </div>
+          </div>
+        </div>
+        <s-btn
+          variant="primary"
+          :disabled="cloudSyncStore.syncing || cloudSyncStore.previewing"
+          @click="handleRetrySync"
+        >
+          <i
+            class="mr-1"
+            :class="cloudSyncStore.syncing ? 'ri-loader-4-line animate-spin' : 'ri-refresh-line'"
+          ></i>
+          {{ cloudSyncStore.syncing ? '正在同步中...' : '立即重试' }}
+        </s-btn>
+      </div>
+    </div>
+
     <!-- ==================== 1. 主推小白入口：一键专属同步口令 ==================== -->
     <div
       v-if="showCommonSections"
@@ -19,13 +82,9 @@
           </div>
           <span
             class="px-2.5 py-1 rounded-full text-[11px] font-bold flex-shrink-0"
-            :class="
-              cloudSyncStore.isQuickSyncConfigured
-                ? 'bg-emerald-400/25 text-emerald-50 border border-emerald-200/40'
-                : 'bg-white/15 text-white/90 border border-white/25'
-            "
+            :class="quickSyncStatusPillClass"
           >
-            {{ cloudSyncStore.isQuickSyncConfigured ? '同步已开启' : '未开启' }}
+            {{ quickSyncStatusPillText }}
           </span>
         </div>
 
@@ -1049,8 +1108,33 @@ const nowTick = ref(Date.now());
 let tickTimer: number | null = null;
 
 const relativeLastSyncLabel = computed(() => {
-  if (!cloudSyncStore.lastSyncAt) return '尚未同步';
-  return `上次成功同步：${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}`;
+  if (!cloudSyncStore.lastSyncAt) return '上次成功时间：尚未同步';
+  return `上次成功时间：${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}`;
+});
+
+const formattedLastSuccessTime = computed(() => {
+  if (!cloudSyncStore.lastSyncAt) return '尚未成功同步';
+  return `${formatConflictTime(cloudSyncStore.lastSyncAt)}（${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}）`;
+});
+
+const quickSyncStatusPillClass = computed(() => {
+  if (cloudSyncStore.isWaitingForNetwork) {
+    return 'bg-amber-400/30 text-amber-50 border border-amber-200/50';
+  }
+  if (!cloudSyncStore.syncing && cloudSyncStore.lastFailureAt > 0) {
+    return 'bg-rose-400/30 text-rose-50 border border-rose-200/50';
+  }
+  if (cloudSyncStore.isQuickSyncConfigured) {
+    return 'bg-emerald-400/25 text-emerald-50 border border-emerald-200/40';
+  }
+  return 'bg-white/15 text-white/90 border border-white/25';
+});
+
+const quickSyncStatusPillText = computed(() => {
+  if (cloudSyncStore.syncing) return '正在同步中...';
+  if (cloudSyncStore.isWaitingForNetwork) return '等待联网';
+  if (cloudSyncStore.lastFailureAt > 0) return '同步失败';
+  return cloudSyncStore.isQuickSyncConfigured ? '同步已开启' : '未开启';
 });
 
 const totalPreviewDiffCount = computed(() => {
@@ -1200,6 +1284,15 @@ const handleSyncNow = async () => {
   }
   if (res.ok) message.success(res.message);
   else if (res.conflict) message.warning(res.message);
+  else if (res.waitingForNetwork || res.busy) message.info(res.message);
+  else message.error(res.message);
+};
+
+const handleRetrySync = async () => {
+  const res = await cloudSyncStore.syncNow(false);
+  if (res.ok) message.success(res.message);
+  else if (res.conflict) message.warning(res.message);
+  else if (res.waitingForNetwork || res.busy) message.info(res.message);
   else message.error(res.message);
 };
 

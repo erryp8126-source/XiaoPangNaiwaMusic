@@ -61,10 +61,22 @@
         <!-- 轻量云同步新鲜度胶囊，点击直达云同步 -->
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80 dark:bg-sky-500/10 dark:text-sky-300 dark:border-sky-400/25 hover:opacity-85 transition-opacity"
+          class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-semibold border hover:opacity-85 transition-opacity"
+          :class="headerSyncPillClass"
           @click="jumpToSection('common', 'settings-sync')"
         >
-          <i class="ri-cloud-line text-xs"></i>
+          <i
+            class="text-xs"
+            :class="
+              cloudSyncStore.syncing
+                ? 'ri-loader-4-line animate-spin'
+                : cloudSyncStore.isWaitingForNetwork
+                  ? 'ri-wifi-off-line'
+                  : cloudSyncStore.lastFailureAt > 0
+                    ? 'ri-error-warning-fill'
+                    : 'ri-cloud-line'
+            "
+          ></i>
           <span>{{ headerSyncStatusText }}</span>
         </button>
       </div>
@@ -90,6 +102,82 @@
       <div class="w-full mx-auto pb-40 pt-4 page-padding">
         <!-- 1. 常用设置（默认直接展示：版本公告条 + 外观/省电、音质/缓存/播放偏好/蓝牙/桌面歌词、云同步） -->
         <div v-if="activeTier === 'common'" class="space-y-6 animate-fade-in">
+          <!-- 自动同步异常 / 等待联网状态横幅 -->
+          <div
+            v-if="cloudSyncStore.isWaitingForNetwork || cloudSyncStore.lastFailureAt > 0"
+            class="px-4 py-3 rounded-[20px] border shadow-[0_2px_12px_rgba(15,23,42,0.05)] flex items-center justify-between gap-3 flex-wrap"
+            :class="
+              cloudSyncStore.isWaitingForNetwork
+                ? 'bg-amber-50/90 border-amber-200/90 dark:bg-amber-500/10 dark:border-amber-400/25'
+                : 'bg-rose-50/90 border-rose-200/90 dark:bg-rose-500/10 dark:border-rose-400/25'
+            "
+          >
+            <div class="flex items-start gap-2.5 min-w-0 flex-1">
+              <i
+                class="text-lg mt-0.5 flex-shrink-0"
+                :class="
+                  cloudSyncStore.isWaitingForNetwork
+                    ? 'ri-wifi-off-line text-amber-600 dark:text-amber-300'
+                    : 'ri-error-warning-fill text-rose-600 dark:text-rose-300'
+                "
+              ></i>
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span
+                    class="text-xs font-extrabold"
+                    :class="
+                      cloudSyncStore.isWaitingForNetwork
+                        ? 'text-amber-800 dark:text-amber-200'
+                        : 'text-rose-800 dark:text-rose-200'
+                    "
+                  >
+                    {{
+                      cloudSyncStore.isWaitingForNetwork
+                        ? '等待联网 · 网络恢复后将自动继续云同步'
+                        : `同步失败（${cloudSyncStore.lastFailureTitle || '同步异常'}）`
+                    }}
+                  </span>
+                  <span
+                    v-if="!cloudSyncStore.isWaitingForNetwork && cloudSyncStore.consecutiveFailures > 1"
+                    class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-200"
+                  >
+                    连续失败 {{ cloudSyncStore.consecutiveFailures }} 次
+                  </span>
+                </div>
+                <div
+                  v-if="!cloudSyncStore.isWaitingForNetwork && cloudSyncStore.lastFailureReason"
+                  class="text-xs text-rose-700/90 dark:text-rose-300/90 break-words"
+                >
+                  原因：{{ cloudSyncStore.lastFailureReason }}
+                </div>
+                <div class="text-[11px] text-slate-600 dark:text-zinc-400">
+                  上次成功时间：{{ formattedLastSuccessTime }}
+                  <span v-if="!cloudSyncStore.isWaitingForNetwork && cloudSyncStore.lastFailureAt">
+                    · 最近失败：{{ formatSyncDateTime(cloudSyncStore.lastFailureAt) }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 flex-shrink-0">
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-full text-xs font-bold bg-white dark:bg-[#1C1C22] border border-slate-200/80 dark:border-white/[0.1] text-slate-700 dark:text-zinc-200 hover:opacity-85"
+                @click="jumpToSection('common', 'settings-sync')"
+              >
+                查看详情
+              </button>
+              <button
+                v-if="!cloudSyncStore.isWaitingForNetwork"
+                type="button"
+                :disabled="cloudSyncStore.syncing"
+                class="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white active:scale-95 transition-all"
+                @click="handleRetryCloudSync"
+              >
+                {{ cloudSyncStore.syncing ? '正在同步中...' : '立即重试' }}
+              </button>
+            </div>
+          </div>
+
           <!-- 版本与更新公告快捷入口 -->
           <div
             class="px-4 py-3 rounded-[20px] bg-white dark:bg-[#131316] border border-slate-200/90 dark:border-white/[0.08] shadow-[0_2px_12px_rgba(15,23,42,0.05)] flex items-center justify-between gap-3 flex-wrap"
@@ -253,12 +341,51 @@ const scrollbarRef = ref<any>(null);
 const nowTick = ref(Date.now());
 let syncTickTimer: number | null = null;
 
+const formatSyncDateTime = (ts: number): string => {
+  if (!ts) return '尚未同步';
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const formattedLastSuccessTime = computed(() => {
+  if (!cloudSyncStore.lastSyncAt) return '尚未成功同步';
+  return `${formatSyncDateTime(cloudSyncStore.lastSyncAt)}（${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}）`;
+});
+
+const headerSyncPillClass = computed(() => {
+  if (cloudSyncStore.isWaitingForNetwork) {
+    return 'bg-amber-50 text-amber-700 border-amber-200/80 dark:bg-amber-500/10 dark:text-amber-300 dark:border-amber-400/25';
+  }
+  if (!cloudSyncStore.syncing && cloudSyncStore.lastFailureAt > 0) {
+    return 'bg-rose-50 text-rose-700 border-rose-200/80 dark:bg-rose-500/10 dark:text-rose-300 dark:border-rose-400/25';
+  }
+  return 'bg-sky-50 text-sky-700 border-sky-200/80 dark:bg-sky-500/10 dark:text-sky-300 dark:border-sky-400/25';
+});
+
 const headerSyncStatusText = computed(() => {
+  if (cloudSyncStore.syncing) {
+    return '正在同步中...';
+  }
+  if (cloudSyncStore.isWaitingForNetwork) {
+    return '等待联网';
+  }
+  if (cloudSyncStore.lastFailureAt > 0) {
+    return `同步失败 · ${cloudSyncStore.lastFailureTitle || '点击重试'}`;
+  }
   if (!cloudSyncStore.lastSyncAt) {
     return '云同步：尚未同步';
   }
-  return `上次同步：${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}`;
+  return `上次成功时间：${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}`;
 });
+
+const handleRetryCloudSync = async () => {
+  const res = await cloudSyncStore.syncNow(false);
+  if (res.ok) message.success(res.message);
+  else if (res.conflict) message.warning(res.message);
+  else if (res.waitingForNetwork || res.busy) message.info(res.message);
+  else message.error(res.message);
+};
 
 const currentAnchorPills = computed(() => {
   if (activeTier.value === 'common') {
