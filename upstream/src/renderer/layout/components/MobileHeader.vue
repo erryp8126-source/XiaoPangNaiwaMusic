@@ -44,7 +44,13 @@
         <span
           v-if="syncAlertBadge"
           class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#1c1c22]"
-          :class="syncAlertBadge === 'offline' ? 'bg-amber-500' : 'bg-rose-500'"
+          :class="
+            syncAlertBadge === 'pending'
+              ? 'bg-violet-500'
+              : syncAlertBadge === 'offline'
+                ? 'bg-amber-500'
+                : 'bg-rose-500'
+          "
         ></span>
       </button>
     </div>
@@ -66,13 +72,17 @@ const { t } = useI18n();
 const settingsStore = useSettingsStore();
 const cloudSyncStore = useCloudSyncStore();
 
-const syncAlertBadge = computed<'offline' | 'failure' | null>(() => {
+const syncAlertBadge = computed<'pending' | 'offline' | 'failure' | null>(() => {
+  if (cloudSyncStore.hasPendingRemoteDeletion) return 'pending';
   if (cloudSyncStore.isWaitingForNetwork) return 'offline';
   if (cloudSyncStore.lastFailureAt > 0) return 'failure';
   return null;
 });
 
 const settingsButtonTitle = computed(() => {
+  if (syncAlertBadge.value === 'pending') {
+    return '设置 · 云同步有批量删除待确认';
+  }
   if (syncAlertBadge.value === 'offline') {
     return '设置 · 云同步等待联网';
   }

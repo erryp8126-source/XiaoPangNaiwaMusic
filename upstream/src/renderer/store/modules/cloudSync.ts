@@ -21,15 +21,18 @@ import {
 } from '@/utils/cloudSyncSecrets';
 import {
   type CloudSyncSnapshot,
+  computeSyncApplyDiff,
   computeSyncConflictDiff,
   computeSyncMergePreview,
   computeSyncSnapshotDigest,
   detectSyncConflict,
+  formatSyncChangeSummary,
   type LocalBackupReason,
   type LocalSyncBackupRecord,
   pruneBackupSnapshots,
   resolvePreferencesUpdatedAt,
   smartMergeCloudSnapshots,
+  type SyncApplyDiff,
   type SyncConflictDiffPreview,
   type SyncCustomPlaylist,
   type SyncMergePreview
@@ -45,6 +48,8 @@ import {
 } from '@/utils/syncCrypto';
 import {
   filterItemTimestampsToSnapshot,
+  getMaxTombstoneTimestamp,
+  type KeptItemDescriptor,
   syncTombstoneStore,
   type SyncItemTimestamps,
   type SyncTombstones
@@ -128,6 +133,19 @@ export interface PendingSyncConflict {
   diffPreview: SyncConflictDiffPreview;
 }
 
+export interface PendingRemoteDeletion {
+  provider: SyncProvider;
+  strategy?: ConflictResolutionStrategy;
+  localSnapshot: CloudSyncSnapshot;
+  remoteSnapshot: CloudSyncSnapshot;
+  targetSnapshot: CloudSyncSnapshot;
+  remoteUpdatedAt: number;
+  diff: SyncApplyDiff;
+  modalOpen: boolean;
+  remoteDeviceName: string;
+  maxRemoteTombstoneTs: number;
+}
+
 export interface CloudSyncResult {
   ok: boolean;
   message: string;
@@ -135,6 +153,7 @@ export interface CloudSyncResult {
   busy?: boolean;
   waitingForNetwork?: boolean;
   previewPending?: boolean;
+  pendingDeletionConfirm?: boolean;
   needsPassphrase?: boolean;
   needsEmptyCloudConfirm?: boolean;
   errorInfo?: ClassifiedSyncError;
@@ -142,6 +161,15 @@ export interface CloudSyncResult {
   songsCount?: number;
   favoritesCount?: number;
   totalSeconds?: number;
+  addedCount?: number;
+  deletedCount?: number;
+  changeSummary?: string;
+  undoBackupId?: string;
+  historyTrimmed?: {
+    originalCount: number;
+    keptCount: number;
+    droppedCount: number;
+  };
 }
 
 export interface PendingSyncPreview {
@@ -470,6 +498,20 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const localBackups = ref<LocalSyncBackupRecord[]>(loadLocalBackups());
   const pendingConflict = ref<PendingSyncConflict | null>(null);
   const pendingSyncPreview = ref<PendingSyncPreview | null>(null);
+  const pendingRemoteDeletion = ref<PendingRemoteDeletion | null>(null);
+  const hasPendingRemoteDeletion = computed(() => Boolean(pendingRemoteDeletion.value));
+  const lastDeletionUndo = ref<{
+    backupId: string;
+    deletedCount: number;
+    summary: string;
+    createdAt: number;
+  } | null>(null);
+  const lastHistoryTrimNotice = ref<{
+    originalCount: number;
+    keptCount: number;
+    droppedCount: number;
+    at: number;
+  } | null>(null);
   const syncing = ref(false);
   const previewing = ref(false);
   const testing = ref(false);
@@ -561,7 +603,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const recordLocalBackupSnapshot = async (
     reason: LocalBackupReason,
     existingSnapshot?: CloudSyncSnapshot
-  ) => {
+  ): Promise<string | null> => {
     try {
       const snap = existingSnapshot ? structuredCloneCompat(existingSnapshot) : await buildLocalSnapshot(150);
       // 精简历史列表长度，确保 5 份本地回滚快照轻巧不撑爆 localStorage
@@ -581,8 +623,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       const next = pruneBackupSnapshots([record, ...localBackups.value], MAX_LOCAL_BACKUP_SNAPSHOTS);
       localBackups.value = next;
       persistLocalBackups(next);
+      return record.id;
     } catch {
       // ignore backup failure, never block sync
+      return null;
     }
   };
 
@@ -923,12 +967,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   type SyncDecision =
     | { status: 'conflict' }
+    | { status: 'pending-deletion-confirm'; diff: SyncApplyDiff }
     | {
         status: 'use-remote-done';
         counts: { songsCount: number; favoritesCount: number; totalSeconds: number };
         revision: number;
         remoteUpdatedAt: number;
         localDigest: string;
+        applyDiff: SyncApplyDiff;
+        backupId: string | null;
       }
     | {
         status: 'upload';
@@ -936,8 +983,34 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         snapshotToApply?: CloudSyncSnapshot;
         localSnapshotBefore?: CloudSyncSnapshot;
         backupReason?: LocalBackupReason;
+        backupId?: string | null;
+        applyDiff: SyncApplyDiff;
         counts: { songsCount: number; favoritesCount: number; totalSeconds: number };
       };
+
+  const finalizeApplyOutcomes = (
+    applyDiff: SyncApplyDiff,
+    backupId: string | null | undefined,
+    recordUndoOnDelete = true
+  ): { changeSummary: string; addedCount: number; deletedCount: number; undoBackupId?: string } => {
+    const changeSummary = formatSyncChangeSummary(applyDiff);
+    let undoBackupId: string | undefined;
+    if (recordUndoOnDelete && applyDiff.totalDeleted > 0 && backupId) {
+      lastDeletionUndo.value = {
+        backupId,
+        deletedCount: applyDiff.totalDeleted,
+        summary: changeSummary,
+        createdAt: Date.now()
+      };
+      undoBackupId = backupId;
+    }
+    return {
+      changeSummary,
+      addedCount: applyDiff.totalAdded,
+      deletedCount: applyDiff.totalDeleted,
+      undoBackupId
+    };
+  };
 
   /**
    * 统一执行版本冲突检测与合并决策（三端协议共用）
@@ -948,7 +1021,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     remoteUpdatedAt: number,
     silent: boolean,
     strategy?: ConflictResolutionStrategy,
-    options: { deferApply?: boolean } = {}
+    options: { deferApply?: boolean; bypassDeletionConfirm?: boolean } = {}
   ): Promise<SyncDecision> => {
     const localSnapshot = await buildLocalSnapshot();
 
@@ -979,7 +1052,23 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     if (strategy === 'use-remote' && remoteSnapshot) {
-      await recordLocalBackupSnapshot('before-use-remote', localSnapshot);
+      const applyDiff = computeSyncApplyDiff(localSnapshot, remoteSnapshot);
+      if (!options.bypassDeletionConfirm && applyDiff.requiresConfirmation) {
+        pendingRemoteDeletion.value = {
+          provider,
+          strategy: 'use-remote',
+          localSnapshot,
+          remoteSnapshot,
+          targetSnapshot: remoteSnapshot,
+          remoteUpdatedAt,
+          diff: applyDiff,
+          modalOpen: !silent,
+          remoteDeviceName: remoteSnapshot.deviceName || '其他设备',
+          maxRemoteTombstoneTs: getMaxTombstoneTimestamp(remoteSnapshot.tombstones)
+        };
+        return { status: 'pending-deletion-confirm', diff: applyDiff };
+      }
+      const backupId = await recordLocalBackupSnapshot('before-use-remote', localSnapshot);
       const counts = await applyRemoteSnapshot(remoteSnapshot, 'replace');
       const alignedLocal = await buildLocalSnapshot();
       return {
@@ -987,13 +1076,16 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         counts,
         revision: Math.max(Number(remoteSnapshot.revision) || 0, 1),
         remoteUpdatedAt: remoteUpdatedAt || remoteSnapshot.clientUpdatedAt || remoteSnapshot.updatedAt || Date.now(),
-        localDigest: computeSyncSnapshotDigest(alignedLocal)
+        localDigest: computeSyncSnapshotDigest(alignedLocal),
+        applyDiff,
+        backupId
       };
     }
 
     if (strategy === 'overwrite-remote') {
+      let backupId: string | null = null;
       if (!options.deferApply) {
-        await recordLocalBackupSnapshot('before-overwrite', localSnapshot);
+        backupId = await recordLocalBackupSnapshot('before-overwrite', localSnapshot);
       }
       const now = Date.now();
       const nextRev = Math.max(localSnapshot.revision, Number(remoteSnapshot?.revision) || 0) + 1;
@@ -1003,6 +1095,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         clientUpdatedAt: now,
         updatedAt: now
       };
+      const applyDiff = computeSyncApplyDiff(localSnapshot, snapshotToUpload);
       const counts = {
         songsCount: localSnapshot.playHistory?.musicHistory?.length || 0,
         favoritesCount: localSnapshot.favoriteList?.length || 0,
@@ -1013,12 +1106,30 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         snapshotToUpload,
         localSnapshotBefore: localSnapshot,
         backupReason: 'before-overwrite',
+        backupId,
+        applyDiff,
         counts
       };
     }
 
     // 默认或用户选择「智能合并（推荐）」：同步前先保留一份本地回滚快照，再按 ID 去重并集 + 较新配置保留
     const mergedSnapshot = smartMergeCloudSnapshots(localSnapshot, remoteSnapshot);
+    const applyDiff = computeSyncApplyDiff(localSnapshot, mergedSnapshot);
+    if (remoteSnapshot && !options.bypassDeletionConfirm && applyDiff.requiresConfirmation) {
+      pendingRemoteDeletion.value = {
+        provider,
+        strategy: strategy || 'smart-merge',
+        localSnapshot,
+        remoteSnapshot,
+        targetSnapshot: mergedSnapshot,
+        remoteUpdatedAt,
+        diff: applyDiff,
+        modalOpen: !silent,
+        remoteDeviceName: remoteSnapshot.deviceName || '其他设备',
+        maxRemoteTombstoneTs: getMaxTombstoneTimestamp(remoteSnapshot.tombstones)
+      };
+      return { status: 'pending-deletion-confirm', diff: applyDiff };
+    }
     if (options.deferApply) {
       return {
         status: 'upload',
@@ -1026,6 +1137,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         snapshotToApply: mergedSnapshot,
         localSnapshotBefore: localSnapshot,
         backupReason: remoteSnapshot ? 'before-merge' : undefined,
+        applyDiff,
         counts: {
           songsCount: mergedSnapshot.playHistory?.musicHistory?.length || 0,
           favoritesCount: mergedSnapshot.favoriteList?.length || 0,
@@ -1033,11 +1145,12 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         }
       };
     }
+    let backupId: string | null = null;
     if (remoteSnapshot) {
-      await recordLocalBackupSnapshot('before-merge', localSnapshot);
+      backupId = await recordLocalBackupSnapshot('before-merge', localSnapshot);
     }
     const counts = await applyRemoteSnapshot(mergedSnapshot, 'replace');
-    return { status: 'upload', snapshotToUpload: mergedSnapshot, counts };
+    return { status: 'upload', snapshotToUpload: mergedSnapshot, applyDiff, backupId, counts };
   };
 
   // ==================== 方案 1：专属同步口令（Supabase 端到端加密云同步） ====================
@@ -1146,7 +1259,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const syncQuickCode = async (
     silent = false,
-    strategy?: ConflictResolutionStrategy
+    strategy?: ConflictResolutionStrategy,
+    syncOptions: { bypassDeletionConfirm?: boolean } = {}
   ): Promise<CloudSyncResult> => {
     if (!hasQuickSyncEndpoint.value) {
       return {
@@ -1174,6 +1288,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       decision: Extract<SyncDecision, { status: 'upload' }>;
       remoteSnapshot: CloudSyncSnapshot | null;
       snapshotToUpload: CloudSyncSnapshot;
+      historyTrimmed?: {
+        originalCount: number;
+        keptCount: number;
+        droppedCount: number;
+      };
     }
 
     return executeQuickSyncWithOptimisticRetry<CloudSyncSnapshot, QuickCommitMeta, CloudSyncResult>({
@@ -1252,7 +1371,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           remoteUpdatedAt,
           silent,
           attemptStrategy,
-          { deferApply: true }
+          { deferApply: true, bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
         );
 
         if (decision.status === 'conflict') {
@@ -1267,8 +1386,21 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           };
         }
 
+        if (decision.status === 'pending-deletion-confirm') {
+          return {
+            action: 'stop',
+            result: {
+              ok: false,
+              pendingDeletionConfirm: true,
+              syncCode: normalizedCode,
+              message: '检测到来自其他设备的删除操作，待确认后继续同步'
+            }
+          };
+        }
+
         if (decision.status === 'use-remote-done') {
-          const msg = `已以云端版本为准恢复（历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+          const outcome = finalizeApplyOutcomes(decision.applyDiff, decision.backupId);
+          const msg = `已以云端版本为准恢复（${outcome.changeSummary} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
           saveMeta(msg, '同步口令云', {
             revision: decision.revision,
             remoteUpdatedAt: decision.remoteUpdatedAt,
@@ -1280,12 +1412,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
               ok: true,
               message: msg,
               syncCode: normalizedCode,
-              ...decision.counts
+              ...decision.counts,
+              ...outcome
             }
           };
         }
 
         let snapshotToUpload: CloudSyncSnapshot = decision.snapshotToUpload;
+        const originalHistoryCount = snapshotToUpload.playHistory?.musicHistory?.length || 0;
+        let historyTrimmed: QuickCommitMeta['historyTrimmed'];
         let encryptedEnvelope = await encryptSyncPayload(
           JSON.stringify(snapshotToUpload),
           normalizedCode
@@ -1295,6 +1430,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             break;
           }
           if (snapshotToUpload.playHistory?.musicHistory) {
+            const keptCount = Math.min(limit, snapshotToUpload.playHistory.musicHistory.length);
+            if (originalHistoryCount > keptCount) {
+              historyTrimmed = {
+                originalCount: originalHistoryCount,
+                keptCount,
+                droppedCount: originalHistoryCount - keptCount
+              };
+            }
             snapshotToUpload = {
               ...snapshotToUpload,
               playHistory: {
@@ -1312,7 +1455,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return {
           action: 'upload',
           encryptedEnvelope,
-          commitMeta: { decision, remoteSnapshot, snapshotToUpload }
+          commitMeta: { decision, remoteSnapshot, snapshotToUpload, historyTrimmed }
         };
       },
       putBlob: async (payload) => {
@@ -1328,14 +1471,22 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           body: putRes.body
         };
       },
-      onCommitSuccess: async (putBody, { decision, remoteSnapshot, snapshotToUpload }) => {
+      onCommitSuccess: async (
+        putBody,
+        { decision, remoteSnapshot, snapshotToUpload, historyTrimmed }
+      ) => {
+        let backupId: string | null = decision.backupId ?? null;
         if (decision.backupReason && decision.localSnapshotBefore) {
-          await recordLocalBackupSnapshot(decision.backupReason, decision.localSnapshotBefore);
+          backupId = await recordLocalBackupSnapshot(
+            decision.backupReason,
+            decision.localSnapshotBefore
+          );
         }
         const finalCounts = decision.snapshotToApply
           ? await applyRemoteSnapshot(decision.snapshotToApply, 'replace')
           : decision.counts;
 
+        const outcome = finalizeApplyOutcomes(decision.applyDiff, backupId);
         const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
         const uploadedRemoteAt =
           Number(putBody?.updated_at) || snapshotToUpload.clientUpdatedAt || Date.now();
@@ -1345,7 +1496,16 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             : remoteSnapshot
               ? '云端智能合并成功'
               : '已安全备份到云端';
-        const msg = `${actionTip}（v${snapshotToUpload.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
+        const trimNote = historyTrimmed
+          ? `；云端历史已精简为最近 ${historyTrimmed.keptCount} 首（原 ${historyTrimmed.originalCount} 首）`
+          : '';
+        if (historyTrimmed) {
+          lastHistoryTrimNotice.value = {
+            ...historyTrimmed,
+            at: Date.now()
+          };
+        }
+        const msg = `${actionTip}（v${snapshotToUpload.revision} · ${outcome.changeSummary} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首${trimNote}）`;
         saveMeta(msg, '同步口令云', {
           revision: snapshotToUpload.revision,
           remoteUpdatedAt: uploadedRemoteAt,
@@ -1355,7 +1515,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           ok: true,
           message: msg,
           syncCode: normalizedCode,
-          ...finalCounts
+          ...finalCounts,
+          ...outcome,
+          ...(historyTrimmed ? { historyTrimmed } : {})
         };
       },
       onHttpError: (statusCode, rawBody) =>
@@ -1477,6 +1639,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     lastRemoteUpdatedAt.value = 0;
     lastSyncedLocalDigest.value = '';
     pendingConflict.value = null;
+    pendingRemoteDeletion.value = null;
     applyFailureEvent({ type: 'success' });
     saveConfig();
   };
@@ -1537,7 +1700,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const syncWebdav = async (
     silent = false,
-    strategy?: ConflictResolutionStrategy
+    strategy?: ConflictResolutionStrategy,
+    syncOptions: { bypassDeletionConfirm?: boolean } = {}
   ): Promise<CloudSyncResult> => {
     const w = config.value.webdav;
     if (!isWebdavConfigured.value) {
@@ -1609,7 +1773,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       remoteSnapshot,
       remoteUpdatedAt,
       silent,
-      strategy
+      strategy,
+      { bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
     );
 
     if (decision.status === 'conflict') {
@@ -1620,14 +1785,23 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       };
     }
 
+    if (decision.status === 'pending-deletion-confirm') {
+      return {
+        ok: false,
+        pendingDeletionConfirm: true,
+        message: '检测到来自其他设备的删除操作，待确认后继续同步'
+      };
+    }
+
     if (decision.status === 'use-remote-done') {
-      const msg = `已以 WebDAV 云端版本为准恢复（历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+      const outcome = finalizeApplyOutcomes(decision.applyDiff, decision.backupId);
+      const msg = `已以 WebDAV 云端版本为准恢复（${outcome.changeSummary} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
       saveMeta(msg, 'WebDAV', {
         revision: decision.revision,
         remoteUpdatedAt: decision.remoteUpdatedAt,
         localDigest: decision.localDigest
       });
-      return { ok: true, message: msg, ...decision.counts };
+      return { ok: true, message: msg, ...decision.counts, ...outcome };
     }
 
     const snapshotToUpload = decision.snapshotToUpload;
@@ -1650,19 +1824,20 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       });
     }
 
+    const outcome = finalizeApplyOutcomes(decision.applyDiff, decision.backupId);
     const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
     const uploadedLastMod = Date.parse(putRes.headers['last-modified'] || '');
     const uploadedRemoteAt =
       (Number.isFinite(uploadedLastMod) ? uploadedLastMod : 0) ||
       snapshotToUpload.clientUpdatedAt ||
       Date.now();
-    const msg = `WebDAV 同步完成（v${snapshotToUpload.revision} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+    const msg = `WebDAV 同步完成（v${snapshotToUpload.revision} · ${outcome.changeSummary} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
     saveMeta(msg, 'WebDAV', {
       revision: snapshotToUpload.revision,
       remoteUpdatedAt: uploadedRemoteAt,
       localDigest: syncedLocalDigest
     });
-    return { ok: true, message: msg, ...decision.counts };
+    return { ok: true, message: msg, ...decision.counts, ...outcome };
   };
 
   // ==================== 极客方案 B：GitHub 私有 Gist ====================
@@ -1707,7 +1882,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const syncGithubGist = async (
     silent = false,
-    strategy?: ConflictResolutionStrategy
+    strategy?: ConflictResolutionStrategy,
+    syncOptions: { bypassDeletionConfirm?: boolean } = {}
   ): Promise<CloudSyncResult> => {
     if (!isGithubConfigured.value) {
       return { ok: false, message: '请先填写 GitHub Token' };
@@ -1806,7 +1982,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       remoteSnapshot,
       remoteUpdatedAt,
       silent,
-      strategy
+      strategy,
+      { bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
     );
 
     if (decision.status === 'conflict') {
@@ -1817,18 +1994,27 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       };
     }
 
+    if (decision.status === 'pending-deletion-confirm') {
+      return {
+        ok: false,
+        pendingDeletionConfirm: true,
+        message: '检测到来自其他设备的删除操作，待确认后继续同步'
+      };
+    }
+
     if (decision.status === 'use-remote-done') {
       if (gistId && config.value.github.gistId !== gistId) {
         config.value.github.gistId = gistId;
         saveConfig();
       }
-      const msg = `已以 GitHub 云端版本为准恢复（历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+      const outcome = finalizeApplyOutcomes(decision.applyDiff, decision.backupId);
+      const msg = `已以 GitHub 云端版本为准恢复（${outcome.changeSummary} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
       saveMeta(msg, 'GitHub Gist', {
         revision: decision.revision,
         remoteUpdatedAt: decision.remoteUpdatedAt,
         localDigest: decision.localDigest
       });
-      return { ok: true, message: msg, ...decision.counts };
+      return { ok: true, message: msg, ...decision.counts, ...outcome };
     }
 
     const snapshotToUpload = decision.snapshotToUpload;
@@ -1893,19 +2079,20 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       saveConfig();
     }
 
+    const outcome = finalizeApplyOutcomes(decision.applyDiff, decision.backupId);
     const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
     const uploadedGistTs = Date.parse(updatedGistResp?.updated_at || '');
     const uploadedRemoteAt =
       (Number.isFinite(uploadedGistTs) ? uploadedGistTs : 0) ||
       snapshotToUpload.clientUpdatedAt ||
       Date.now();
-    const msg = `GitHub 私有云同步完成（v${snapshotToUpload.revision} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+    const msg = `GitHub 私有云同步完成（v${snapshotToUpload.revision} · ${outcome.changeSummary} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
     saveMeta(msg, 'GitHub Gist', {
       revision: snapshotToUpload.revision,
       remoteUpdatedAt: uploadedRemoteAt,
       localDigest: syncedLocalDigest
     });
-    return { ok: true, message: msg, ...decision.counts };
+    return { ok: true, message: msg, ...decision.counts, ...outcome };
   };
 
   // ==================== 统一同步入口 & 同步前预览 ====================
@@ -2317,7 +2504,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const syncNow = async (
     silent = false,
-    strategy?: ConflictResolutionStrategy
+    strategy?: ConflictResolutionStrategy,
+    syncOptions: { bypassDeletionConfirm?: boolean } = {}
   ): Promise<CloudSyncResult> => {
     if (syncing.value) {
       applyFailureEvent({ type: 'busy' });
@@ -2335,9 +2523,13 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     try {
       let res: CloudSyncResult;
       try {
-        if (config.value.provider === 'quick') res = await syncQuickCode(silent, strategy);
-        else if (config.value.provider === 'github') res = await syncGithubGist(silent, strategy);
-        else res = await syncWebdav(silent, strategy);
+        if (config.value.provider === 'quick') {
+          res = await syncQuickCode(silent, strategy, syncOptions);
+        } else if (config.value.provider === 'github') {
+          res = await syncGithubGist(silent, strategy, syncOptions);
+        } else {
+          res = await syncWebdav(silent, strategy, syncOptions);
+        }
       } catch (err: any) {
         const rawErr = redactSyncSecrets(err?.message || err || '同步异常', getActiveSecretsList());
         if (!silent) {
@@ -2358,10 +2550,17 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
       if (res.ok) {
         applyFailureEvent({ type: 'success' });
+        if (silent && res.historyTrimmed && registeredCloudSyncToastSink) {
+          registeredCloudSyncToastSink(
+            `播放历史因云端 480KB 体积上限已精简为最近 ${res.historyTrimmed.keptCount} 首（本机保留全部 ${res.historyTrimmed.originalCount} 首）`,
+            'ri-information-line',
+            5000
+          );
+        }
         return res;
       }
 
-      if (res.conflict || res.busy) {
+      if (res.conflict || res.busy || res.pendingDeletionConfirm) {
         return res;
       }
 
@@ -2415,6 +2614,122 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const dismissPendingConflict = () => {
     pendingConflict.value = null;
+  };
+
+  const openPendingRemoteDeletionModal = () => {
+    if (pendingRemoteDeletion.value) {
+      pendingRemoteDeletion.value = {
+        ...pendingRemoteDeletion.value,
+        modalOpen: true
+      };
+    }
+  };
+
+  const closePendingRemoteDeletionModal = () => {
+    if (pendingRemoteDeletion.value) {
+      pendingRemoteDeletion.value = {
+        ...pendingRemoteDeletion.value,
+        modalOpen: false
+      };
+    }
+  };
+
+  const dismissHistoryTrimNotice = () => {
+    lastHistoryTrimNotice.value = null;
+  };
+
+  const dismissDeletionUndo = () => {
+    lastDeletionUndo.value = null;
+  };
+
+  const resolvePendingRemoteDeletion = async (
+    choice: 'keep' | 'approve'
+  ): Promise<CloudSyncResult> => {
+    const pending = pendingRemoteDeletion.value;
+    if (!pending) {
+      return { ok: false, message: '当前没有待处理的云端删除确认' };
+    }
+    if (pending.provider !== config.value.provider) {
+      config.value.provider = pending.provider;
+      saveConfig();
+    }
+
+    if (choice === 'keep') {
+      const descriptors: KeptItemDescriptor[] = [];
+      const keptPlaylistIds = new Set<string>();
+      for (const cat of pending.diff.categories) {
+        for (const item of cat.deletedItems) {
+          if (item.category === 'playlistTracks') {
+            descriptors.push({
+              category: 'playlistTracks',
+              id: item.id,
+              playlistId: item.playlistId
+            });
+            if (item.playlistId) keptPlaylistIds.add(item.playlistId);
+          } else if (item.category === 'playHistory') {
+            descriptors.push({
+              category: 'playHistory',
+              id: item.id,
+              historyKind: item.historyKind
+            });
+          } else {
+            descriptors.push({
+              category: item.category,
+              id: item.id
+            });
+            if (item.category === 'customPlaylists') keptPlaylistIds.add(item.id);
+          }
+        }
+      }
+      const now = Date.now();
+      const keepTs = Math.max(now, pending.maxRemoteTombstoneTs + 1);
+      syncTombstoneStore.markKeptItems(descriptors, now, pending.maxRemoteTombstoneTs);
+
+      if (keptPlaylistIds.size > 0) {
+        const localPlaylists = loadLocalCustomPlaylists();
+        let mutated = false;
+        const nextPlaylists = localPlaylists.map((pl) => {
+          if (keptPlaylistIds.has(String(pl.id))) {
+            mutated = true;
+            return { ...pl, updatedAt: Math.max(Number(pl.updatedAt) || 0, keepTs) };
+          }
+          return pl;
+        });
+        if (mutated) {
+          saveLocalCustomPlaylists(nextPlaylists);
+        }
+      }
+
+      pendingRemoteDeletion.value = null;
+      const syncRes = await syncNow(false, 'smart-merge');
+      if (syncRes.ok) {
+        return {
+          ...syncRes,
+          message: `已保留这些本机项目并同步回其他设备（${syncRes.changeSummary || '已更新'}）`
+        };
+      }
+      return syncRes;
+    }
+
+    // 同意删除
+    pendingRemoteDeletion.value = null;
+    return syncNow(false, pending.strategy || 'smart-merge', { bypassDeletionConfirm: true });
+  };
+
+  const undoLastApprovedDeletion = async (): Promise<CloudSyncResult> => {
+    const undo = lastDeletionUndo.value;
+    if (!undo?.backupId) {
+      return { ok: false, message: '暂无可撤销的删除记录' };
+    }
+    const res = await rollbackToBackup(undo.backupId);
+    if (res.ok) {
+      lastDeletionUndo.value = null;
+      return {
+        ...res,
+        message: `已撤销删除并恢复先前本地快照（共涉及 ${undo.deletedCount} 项），下次同步将继续保留`
+      };
+    }
+    return res;
   };
 
   const testConnection = async (): Promise<CloudSyncResult> => {
@@ -2574,6 +2889,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     localBackups,
     pendingConflict,
     pendingSyncPreview,
+    pendingRemoteDeletion,
+    hasPendingRemoteDeletion,
+    lastDeletionUndo,
+    lastHistoryTrimNotice,
     syncing,
     previewing,
     testing,
@@ -2605,6 +2924,12 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     syncNow,
     resolvePendingConflict,
     dismissPendingConflict,
+    openPendingRemoteDeletionModal,
+    closePendingRemoteDeletionModal,
+    resolvePendingRemoteDeletion,
+    undoLastApprovedDeletion,
+    dismissHistoryTrimNotice,
+    dismissDeletionUndo,
     exportBackupJsonString,
     exportEncryptedBackupJsonString,
     importBackupJsonString,

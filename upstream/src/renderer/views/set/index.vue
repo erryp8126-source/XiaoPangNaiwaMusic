@@ -70,11 +70,13 @@
             :class="
               cloudSyncStore.syncing
                 ? 'ri-loader-4-line animate-spin'
-                : cloudSyncStore.isWaitingForNetwork
-                  ? 'ri-wifi-off-line'
-                  : cloudSyncStore.lastFailureAt > 0
-                    ? 'ri-error-warning-fill'
-                    : 'ri-cloud-line'
+                : cloudSyncStore.hasPendingRemoteDeletion
+                  ? 'ri-shield-check-line'
+                  : cloudSyncStore.isWaitingForNetwork
+                    ? 'ri-wifi-off-line'
+                    : cloudSyncStore.lastFailureAt > 0
+                      ? 'ri-error-warning-fill'
+                      : 'ri-cloud-line'
             "
           ></i>
           <span>{{ headerSyncStatusText }}</span>
@@ -102,6 +104,31 @@
       <div class="w-full mx-auto pb-40 pt-4 page-padding">
         <!-- 1. 常用设置（默认直接展示：版本公告条 + 外观/省电、音质/缓存/播放偏好/蓝牙/桌面歌词、云同步） -->
         <div v-if="activeTier === 'common'" class="space-y-6 animate-fade-in">
+          <!-- 云端待确认批量删除横幅（点击直达确认弹窗） -->
+          <div
+            v-if="cloudSyncStore.pendingRemoteDeletion"
+            class="px-4 py-3 rounded-[20px] border border-violet-200/90 bg-violet-50/90 dark:bg-violet-500/10 dark:border-violet-400/25 shadow-[0_2px_12px_rgba(15,23,42,0.05)] flex items-center justify-between gap-3 flex-wrap"
+          >
+            <div class="flex items-start gap-2.5 min-w-0 flex-1">
+              <i class="ri-shield-check-line text-lg text-violet-600 dark:text-violet-300 mt-0.5 flex-shrink-0"></i>
+              <div class="min-w-0 space-y-0.5">
+                <div class="text-xs font-extrabold text-violet-900 dark:text-violet-200">
+                  待确认 · 其他设备请求删除 {{ cloudSyncStore.pendingRemoteDeletion.diff.totalDeleted }} 项本地数据
+                </div>
+                <div class="text-[11px] text-violet-800/85 dark:text-violet-300/85">
+                  后台同步已暂停，确认保留或同意删除后才会继续同步
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-violet-600 hover:bg-violet-500 text-white active:scale-95 transition-all"
+              @click="openPendingDeletionFromHeader"
+            >
+              查看并确认
+            </button>
+          </div>
+
           <!-- 自动同步异常 / 等待联网状态横幅 -->
           <div
             v-if="cloudSyncStore.isWaitingForNetwork || cloudSyncStore.lastFailureAt > 0"
@@ -354,6 +381,9 @@ const formattedLastSuccessTime = computed(() => {
 });
 
 const headerSyncPillClass = computed(() => {
+  if (cloudSyncStore.hasPendingRemoteDeletion) {
+    return 'bg-violet-50 text-violet-700 border-violet-200/80 dark:bg-violet-500/10 dark:text-violet-300 dark:border-violet-400/25';
+  }
   if (cloudSyncStore.isWaitingForNetwork) {
     return 'bg-amber-50 text-amber-700 border-amber-200/80 dark:bg-amber-500/10 dark:text-amber-300 dark:border-amber-400/25';
   }
@@ -367,6 +397,9 @@ const headerSyncStatusText = computed(() => {
   if (cloudSyncStore.syncing) {
     return '正在同步中...';
   }
+  if (cloudSyncStore.hasPendingRemoteDeletion) {
+    return '待确认 · 云端删除';
+  }
   if (cloudSyncStore.isWaitingForNetwork) {
     return '等待联网';
   }
@@ -378,6 +411,11 @@ const headerSyncStatusText = computed(() => {
   }
   return `上次成功时间：${formatRelativeSyncTime(cloudSyncStore.lastSyncAt, nowTick.value)}`;
 });
+
+const openPendingDeletionFromHeader = () => {
+  jumpToSection('common', 'settings-sync');
+  cloudSyncStore.openPendingRemoteDeletionModal();
+};
 
 const handleRetryCloudSync = async () => {
   const res = await cloudSyncStore.syncNow(false);

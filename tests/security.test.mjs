@@ -6800,3 +6800,148 @@ test("U2 classifies all 8 error categories with next-step hints, redacts all sec
   assert.match(syncTabSrc, /查看原始错误信息/);
   assert.match(syncTabSrc, /下一步操作/);
 });
+
+test("U4 enforces remote deletion thresholds, keep-to-cloud immunity, approve+undo persistence, and history trim notice", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mergeModUrl = pathToFileURL(
+    path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts"),
+  ).href;
+  const tombModUrl = pathToFileURL(
+    path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts"),
+  ).href;
+  const mergeMod = await import(mergeModUrl);
+  const tombMod = await import(tombModUrl);
+
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+  const mobileHeaderSrc = read("upstream/src/renderer/layout/components/MobileHeader.vue");
+  const searchBarSrc = read("upstream/src/renderer/layout/components/SearchBar.vue");
+  const setIndexSrc = read("upstream/src/renderer/views/set/index.vue");
+
+  // 1. Threshold boundary checks (>10 OR >=3 && >20%)
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(10, 100), false);
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(11, 100), true);
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(2, 5), false, "40% but < 3 items");
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(3, 14), true, "3/14 = 21.4% > 20% and >= 3");
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(3, 15), false, "3/15 = 20.0% is not > 20%");
+  assert.equal(mergeMod.exceedsRemoteDeletionThreshold(4, 15), true, "4/15 = 26.7% > 20%");
+
+  // 2. Local deletion & upload never triggers remote deletion confirmation
+  const makeLocalStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+    };
+  };
+  const tombStoreLocal = tombMod.createSyncTombstoneStore(makeLocalStorage());
+  tombStoreLocal.recordFavoriteDelete(1, 5000);
+  const localAfterUserDel = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 2,
+    clientUpdatedAt: 5000,
+    updatedAt: 5000,
+    deviceName: "A",
+    favoriteList: [2, 3],
+    tombstones: tombStoreLocal.getState(5000).tombstones,
+    itemTimestamps: tombStoreLocal.getState(5000).itemTimestamps,
+  };
+  const remoteOld = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 1,
+    clientUpdatedAt: 1000,
+    updatedAt: 1000,
+    deviceName: "B",
+    favoriteList: [1, 2, 3],
+  };
+  const mergedAfterLocalDel = mergeMod.smartMergeCloudSnapshots(localAfterUserDel, remoteOld, 5100);
+  const diffLocalDel = mergeMod.computeSyncApplyDiff(localAfterUserDel, mergedAfterLocalDel);
+  assert.equal(diffLocalDel.requiresConfirmation, false);
+  assert.equal(diffLocalDel.totalDeleted, 0);
+
+  // 3. Per-category remote deletion (>20% with >=3 songs, even if playlists unchanged)
+  const tombStoreRemote = tombMod.createSyncTombstoneStore(makeLocalStorage());
+  [101, 102, 103].forEach((id) => tombStoreRemote.recordFavoriteDelete(id, 8000));
+  const localIntact = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 2,
+    clientUpdatedAt: 2000,
+    updatedAt: 2000,
+    deviceName: "Phone-A",
+    favoriteList: [101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+    customPlaylists: [{ id: "pl1", name: "My List", tracks: [{ id: 101, name: "Song A" }], updatedAt: 2000 }],
+    playHistory: { musicHistory: [{ id: 101, name: "Song A", ar: [{ name: "Artist A" }] }] },
+    itemTimestamps: { favorites: { "101": 1000, "102": 1000, "103": 1000 } },
+  };
+  const remoteWithBatchDelete = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 3,
+    clientUpdatedAt: 8000,
+    updatedAt: 8000,
+    deviceName: "Phone-B",
+    favoriteList: [104, 105, 106, 107, 108, 109, 110],
+    customPlaylists: [{ id: "pl1", name: "My List", tracks: [{ id: 101, name: "Song A" }], updatedAt: 2000 }],
+    tombstones: tombStoreRemote.getState(8000).tombstones,
+  };
+  const mergedRemoteDel = mergeMod.smartMergeCloudSnapshots(localIntact, remoteWithBatchDelete, 8100);
+  const applyDiff = mergeMod.computeSyncApplyDiff(localIntact, mergedRemoteDel);
+  assert.equal(applyDiff.requiresConfirmation, true);
+  assert.equal(applyDiff.triggeredCategories.length, 1);
+  assert.equal(applyDiff.triggeredCategories[0].key, "favorites");
+  assert.equal(applyDiff.triggeredCategories[0].deletedCount, 3);
+  assert.equal(applyDiff.triggeredCategories[0].modalTitle, "要删除这些收藏吗？");
+  assert.equal(applyDiff.triggeredCategories[0].keepButtonLabel, "保留这些歌");
+  assert.equal(applyDiff.triggeredCategories[0].deletedItems[0].label, "Song A - Artist A");
+  assert.match(mergeMod.formatSyncChangeSummary(applyDiff), /新增 \d+ · 删除 3/);
+
+  // 4. Choosing KEEP bumps kept item timestamps above remote tombstones so future syncs retain & never re-prompt
+  const tombLocalKeep = tombMod.createSyncTombstoneStore(makeLocalStorage());
+  tombLocalKeep.markKeptItems(
+    applyDiff.categories.flatMap((c) => c.deletedItems),
+    8200,
+    tombMod.getMaxTombstoneTimestamp(remoteWithBatchDelete.tombstones),
+  );
+  const localAfterKeep = {
+    ...localIntact,
+    tombstones: tombLocalKeep.getState(8200).tombstones,
+    itemTimestamps: tombLocalKeep.getState(8200).itemTimestamps,
+  };
+  const mergedAfterKeep = mergeMod.smartMergeCloudSnapshots(localAfterKeep, remoteWithBatchDelete, 8300);
+  assert.equal(mergedAfterKeep.favoriteList.includes(101), true);
+  assert.equal(mergedAfterKeep.favoriteList.includes(102), true);
+  assert.equal(mergedAfterKeep.favoriteList.includes(103), true);
+  const diffAfterKeep = mergeMod.computeSyncApplyDiff(localAfterKeep, mergedAfterKeep);
+  assert.equal(diffAfterKeep.requiresConfirmation, false);
+  assert.equal(diffAfterKeep.totalDeleted, 0);
+
+  // 5. Undo via rollback snapshot (markRestoredSnapshot) survives the next sync against remote tombstones
+  const tombAfterApproveAndUndo = tombMod.createSyncTombstoneStore(makeLocalStorage());
+  tombAfterApproveAndUndo.replaceState(mergedRemoteDel.tombstones, mergedRemoteDel.itemTimestamps, 8400);
+  tombAfterApproveAndUndo.markRestoredSnapshot(localIntact, "replace", 8500);
+  const localAfterUndo = {
+    ...localIntact,
+    tombstones: tombAfterApproveAndUndo.getState(8500).tombstones,
+    itemTimestamps: tombAfterApproveAndUndo.getState(8500).itemTimestamps,
+  };
+  const mergedAfterUndo = mergeMod.smartMergeCloudSnapshots(localAfterUndo, remoteWithBatchDelete, 8600);
+  assert.equal(mergedAfterUndo.favoriteList.includes(101), true);
+  assert.equal(mergedAfterUndo.favoriteList.includes(102), true);
+  assert.equal(mergedAfterUndo.favoriteList.includes(103), true);
+
+  // 6. Store & UI wiring checks (silent pending badge, modal close keeps pending, keep focus, undo & trim notice)
+  assert.match(cloudSyncSrc, /pendingRemoteDeletion/);
+  assert.match(cloudSyncSrc, /closePendingRemoteDeletionModal/);
+  assert.match(cloudSyncSrc, /resolvePendingRemoteDeletion/);
+  assert.match(cloudSyncSrc, /undoLastApprovedDeletion/);
+  assert.match(cloudSyncSrc, /lastHistoryTrimNotice/);
+  assert.match(cloudSyncSrc, /historyTrimmed/);
+  assert.match(syncTabSrc, /同意删除/);
+  assert.match(syncTabSrc, /keepDeletionBtnRef/);
+  assert.match(syncTabSrc, /展开全部/);
+  assert.match(syncTabSrc, /撤销删除/);
+  assert.match(syncTabSrc, /lastHistoryTrimNotice/);
+  assert.match(mobileHeaderSrc, /hasPendingRemoteDeletion/);
+  assert.match(searchBarSrc, /待确认/);
+  assert.match(setIndexSrc, /openPendingDeletionFromHeader/);
+});

@@ -1,5 +1,69 @@
 <template>
   <div class="space-y-4">
+    <!-- ==================== -1. 待确认批量删除横幅 / 撤销删除 / 历史精简提示 ==================== -->
+    <div
+      v-if="cloudSyncStore.pendingRemoteDeletion"
+      class="rounded-[20px] p-4 bg-violet-50/90 dark:bg-violet-500/10 border border-violet-200/90 dark:border-violet-400/25 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-shield-check-line text-lg text-violet-600 dark:text-violet-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-violet-900 dark:text-violet-200">
+            待确认 · {{ cloudSyncStore.pendingRemoteDeletion.remoteDeviceName }} 请求删除 {{ cloudSyncStore.pendingRemoteDeletion.diff.totalDeleted }} 项数据
+          </div>
+          <div class="text-xs text-violet-800/85 dark:text-violet-200/85 leading-relaxed">
+            为防止误删，同步已暂停应用删除；点击「查看并处理」决定保留或同意删除。
+          </div>
+        </div>
+      </div>
+      <s-btn variant="primary" @click="cloudSyncStore.openPendingRemoteDeletionModal()">
+        查看并处理
+      </s-btn>
+    </div>
+
+    <div
+      v-if="cloudSyncStore.lastDeletionUndo"
+      class="rounded-[20px] p-3.5 bg-emerald-50/90 dark:bg-emerald-500/10 border border-emerald-200/90 dark:border-emerald-400/25 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-center gap-2 min-w-0 flex-1 text-xs text-emerald-900 dark:text-emerald-200">
+        <i class="ri-checkbox-circle-line text-base text-emerald-600 dark:text-emerald-300 flex-shrink-0"></i>
+        <span>
+          已同意删除 {{ cloudSyncStore.lastDeletionUndo.deletedCount }} 项同步数据（{{ cloudSyncStore.lastDeletionUndo.summary }}），如有误删可立即撤销
+        </span>
+      </div>
+      <div class="flex items-center gap-2 flex-shrink-0">
+        <s-btn :disabled="cloudSyncStore.syncing" @click="handleUndoApprovedDeletion">
+          撤销删除
+        </s-btn>
+        <button
+          type="button"
+          class="text-xs text-emerald-700/80 dark:text-emerald-300/80 hover:opacity-80"
+          @click="cloudSyncStore.dismissDeletionUndo()"
+        >
+          忽略
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="cloudSyncStore.lastHistoryTrimNotice"
+      class="rounded-[20px] p-3.5 bg-sky-50/90 dark:bg-sky-500/10 border border-sky-200/90 dark:border-sky-400/25 shadow-sm flex items-start justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2 min-w-0 flex-1 text-xs text-sky-900 dark:text-sky-200 leading-relaxed">
+        <i class="ri-information-line text-base text-sky-600 dark:text-sky-300 mt-0.5 flex-shrink-0"></i>
+        <span>
+          播放历史因超出云端 480KB 单条体积上限，已精简上传最近 {{ cloudSyncStore.lastHistoryTrimNotice.keptCount }} 首（原 {{ cloudSyncStore.lastHistoryTrimNotice.originalCount }} 首，约 {{ cloudSyncStore.lastHistoryTrimNotice.droppedCount }} 首较早记录未上传云端）；本机完整历史已保留。
+        </span>
+      </div>
+      <button
+        type="button"
+        class="text-xs text-sky-700 dark:text-sky-300 font-semibold hover:opacity-80 flex-shrink-0"
+        @click="cloudSyncStore.dismissHistoryTrimNotice()"
+      >
+        知道了
+      </button>
+    </div>
+
     <!-- ==================== 0. 自动同步状态提示横幅（等待联网 / 最近失败） ==================== -->
     <div
       v-if="cloudSyncStore.isWaitingForNetwork"
@@ -1104,12 +1168,106 @@
         </div>
       </div>
     </n-modal>
+
+    <!-- ==================== 6.5 云端批量删除二次确认弹窗 ==================== -->
+    <n-modal
+      v-if="cloudSyncStore.pendingRemoteDeletion"
+      :show="Boolean(cloudSyncStore.pendingRemoteDeletion.modalOpen)"
+      preset="card"
+      :z-index="12000"
+      :bordered="false"
+      :mask-closable="true"
+      class="max-w-[460px] w-[92vw] rounded-3xl"
+      :title="primaryDeletionModalTitle"
+      @close="cloudSyncStore.closePendingRemoteDeletionModal"
+      @update:show="(val: boolean) => { if (!val) cloudSyncStore.closePendingRemoteDeletionModal(); }"
+    >
+      <div class="space-y-3.5">
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          以下删除来自其他设备（<span class="font-bold text-slate-800 dark:text-zinc-100">{{
+            cloudSyncStore.pendingRemoteDeletion.remoteDeviceName
+          }}</span>），继续同步将从本机移除
+          <span class="font-extrabold text-rose-600 dark:text-rose-400">
+            {{ cloudSyncStore.pendingRemoteDeletion.diff.totalDeleted }}
+          </span>
+          项现有数据：
+        </p>
+
+        <div class="space-y-2.5 max-h-60 overflow-y-auto pr-0.5">
+          <div
+            v-for="cat in pendingDeletionVisibleCategories"
+            :key="cat.key"
+            class="rounded-2xl p-3 bg-slate-50 dark:bg-[#1C1C22] border border-slate-200/80 dark:border-white/[0.08] space-y-1.5"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs font-extrabold text-slate-800 dark:text-zinc-100">
+              <span>{{ cat.label }}（将删除 {{ cat.deletedCount }} 项）</span>
+              <span
+                v-if="cat.exceedsThreshold"
+                class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300"
+              >
+                需确认
+              </span>
+            </div>
+            <div class="space-y-1">
+              <div
+                v-for="(item, idx) in expandedDeletionCategories[cat.key]
+                  ? cat.deletedItems
+                  : cat.deletedItems.slice(0, 3)"
+                :key="`${cat.key}_${item.id}_${idx}`"
+                class="text-xs text-slate-700 dark:text-zinc-200 truncate px-2 py-1 rounded-lg bg-white dark:bg-[#131316]"
+              >
+                <span>{{ item.label }}</span>
+                <span v-if="item.sublabel" class="text-[10px] text-slate-400 ml-1.5">
+                  {{ item.sublabel }}
+                </span>
+              </div>
+            </div>
+            <button
+              v-if="cat.deletedItems.length > 3"
+              type="button"
+              class="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:opacity-80"
+              @click="expandedDeletionCategories[cat.key] = !expandedDeletionCategories[cat.key]"
+            >
+              {{
+                expandedDeletionCategories[cat.key]
+                  ? '收起部分'
+                  : `展开全部（共 ${cat.deletedItems.length} 项）`
+              }}
+            </button>
+          </div>
+        </div>
+
+        <p class="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed bg-sky-50/70 dark:bg-sky-500/10 border border-sky-200/70 dark:border-sky-400/20 rounded-xl px-3 py-2">
+          选择「{{ primaryKeepButtonLabel }}」后，这些条目会保留并在同步时写回云端，同步回其他设备，不会在之后再次询问或被旧删除记录清掉；关闭弹窗则保持「待确认」。
+        </p>
+
+        <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
+          <button
+            type="button"
+            :disabled="cloudSyncStore.syncing"
+            class="px-3.5 py-2 rounded-full text-xs font-bold border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-50"
+            @click="handleResolveDeletion('approve')"
+          >
+            同意删除
+          </button>
+          <button
+            ref="keepDeletionBtnRef"
+            type="button"
+            :disabled="cloudSyncStore.syncing"
+            class="px-4 py-2 rounded-full text-xs font-extrabold bg-blue-600 hover:bg-blue-500 focus:outline-none focus:ring-2 focus:ring-amber-400 focus:ring-offset-1 text-white shadow-sm disabled:opacity-50"
+            @click="handleResolveDeletion('keep')"
+          >
+            {{ primaryKeepButtonLabel }}
+          </button>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { useDialog, useMessage } from 'naive-ui';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 
 import {
@@ -1169,7 +1327,40 @@ const showPreviewDiff = ref(false);
 const showFailureRawDetail = ref(false);
 const showActionRawDetail = ref(false);
 const latestActionError = ref<ClassifiedSyncError | null>(null);
+const keepDeletionBtnRef = ref<HTMLButtonElement | null>(null);
+const expandedDeletionCategories = ref<Record<string, boolean>>({});
 const nowTick = ref(Date.now());
+
+const pendingDeletionVisibleCategories = computed(() => {
+  const diff = cloudSyncStore.pendingRemoteDeletion?.diff;
+  if (!diff) return [];
+  const triggered = diff.triggeredCategories;
+  return triggered.length > 0 ? triggered : diff.categories.filter((c) => c.deletedCount > 0);
+});
+
+const primaryDeletionModalTitle = computed(() => {
+  const first = cloudSyncStore.pendingRemoteDeletion?.diff.triggeredCategories[0];
+  return first?.modalTitle || '要删除这些同步项目吗？';
+});
+
+const primaryKeepButtonLabel = computed(() => {
+  const triggered = cloudSyncStore.pendingRemoteDeletion?.diff.triggeredCategories || [];
+  if (triggered.length === 1) return triggered[0].keepButtonLabel;
+  if (triggered.length > 1) return '保留这些内容';
+  return '保留这些歌';
+});
+
+watch(
+  () => cloudSyncStore.pendingRemoteDeletion?.modalOpen,
+  (open) => {
+    if (open) {
+      expandedDeletionCategories.value = {};
+      void nextTick(() => {
+        keepDeletionBtnRef.value?.focus();
+      });
+    }
+  }
+);
 let tickTimer: number | null = null;
 
 const relativeLastSyncLabel = computed(() => {
@@ -1197,6 +1388,7 @@ const quickSyncStatusPillClass = computed(() => {
 
 const quickSyncStatusPillText = computed(() => {
   if (cloudSyncStore.syncing) return '正在同步中...';
+  if (cloudSyncStore.hasPendingRemoteDeletion) return '待确认';
   if (cloudSyncStore.isWaitingForNetwork) return '等待联网';
   if (cloudSyncStore.lastFailureAt > 0) return '同步失败';
   return cloudSyncStore.isQuickSyncConfigured ? '同步已开启' : '未开启';
@@ -1399,7 +1591,7 @@ const handleSyncNow = async () => {
   selectedPreviewStrategy.value = 'smart-merge';
   showPreviewDiff.value = false;
   const res = await cloudSyncStore.prepareSyncPreview();
-  if (res.previewPending) {
+  if (res.previewPending || res.pendingDeletionConfirm) {
     return;
   }
   if (res.ok) {
@@ -1412,6 +1604,7 @@ const handleSyncNow = async () => {
 
 const handleRetrySync = async () => {
   const res = await cloudSyncStore.syncNow(false);
+  if (res.pendingDeletionConfirm) return;
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
@@ -1422,13 +1615,36 @@ const handleRetrySync = async () => {
 
 const handleConfirmPreviewSync = async () => {
   const res = await cloudSyncStore.confirmPendingSyncPreview(selectedPreviewStrategy.value);
+  if (res.pendingDeletionConfirm) return;
   if (res.ok) message.success(res.message);
   else if (res.conflict) message.warning(res.message);
-  else message.error(res.message);
+  else if (res.waitingForNetwork || res.busy) message.info(res.message);
+  else message.error(formatActionFeedback(res));
 };
 
 const handleResolveConflict = async (strategy: ConflictResolutionStrategy) => {
   const res = await cloudSyncStore.resolvePendingConflict(strategy);
+  if (res.pendingDeletionConfirm) return;
+  if (res.ok) message.success(res.message);
+  else message.error(formatActionFeedback(res));
+};
+
+const handleResolveDeletion = async (choice: 'keep' | 'approve') => {
+  const res = await cloudSyncStore.resolvePendingRemoteDeletion(choice);
+  if (res.ok) {
+    latestActionError.value = null;
+    message.success(res.message);
+  } else if (res.conflict) {
+    message.warning(res.message);
+  } else if (res.waitingForNetwork || res.busy) {
+    message.info(res.message);
+  } else {
+    message.error(formatActionFeedback(res));
+  }
+};
+
+const handleUndoApprovedDeletion = async () => {
+  const res = await cloudSyncStore.undoLastApprovedDeletion();
   if (res.ok) message.success(res.message);
   else message.error(res.message);
 };

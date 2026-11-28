@@ -1328,3 +1328,304 @@ export function computeSyncMergePreview(
     }
   };
 }
+
+export type SyncApplyCategoryKey =
+  | 'favorites'
+  | 'dislikes'
+  | 'customPlaylists'
+  | 'playlistTracks'
+  | 'playHistory';
+
+export interface SyncApplyDeletionItem {
+  category: SyncApplyCategoryKey;
+  id: string;
+  label: string;
+  sublabel?: string;
+  playlistId?: string;
+  historyKind?: HistoryBucketKey;
+}
+
+export interface SyncApplyCategoryDiff {
+  key: SyncApplyCategoryKey;
+  label: string;
+  modalTitle: string;
+  keepButtonLabel: string;
+  localExistingCount: number;
+  addedCount: number;
+  deletedCount: number;
+  deletedItems: SyncApplyDeletionItem[];
+  exceedsThreshold: boolean;
+}
+
+export interface SyncApplyDiff {
+  categories: SyncApplyCategoryDiff[];
+  triggeredCategories: SyncApplyCategoryDiff[];
+  requiresConfirmation: boolean;
+  totalAdded: number;
+  totalDeleted: number;
+}
+
+/**
+ * 判断某分类的删除规模是否达到“应用前确认”阈值：
+ * - 超过 10 条，或
+ * - 超过本机现有条目 20% 且至少 3 条
+ */
+export function exceedsRemoteDeletionThreshold(
+  deletedCount: number,
+  localExistingCount: number
+): boolean {
+  if (!Number.isFinite(deletedCount) || deletedCount <= 0) return false;
+  if (deletedCount > 10) return true;
+  return (
+    deletedCount >= 3 &&
+    localExistingCount > 0 &&
+    deletedCount * 5 > localExistingCount
+  );
+}
+
+/**
+ * 对比“应用目标快照后本机将发生变化”：
+ * - 仅将本机原本存在但目标快照（来自云端/其他设备合并或覆盖）中将消失的条目计为删除；
+ * - 用户在本机主动删除并上传时，本机快照已经不含这些条目，因此 deletedCount === 0，不会弹窗。
+ */
+export function computeSyncApplyDiff(
+  local: Partial<CloudSyncSnapshot> | null | undefined,
+  target: Partial<CloudSyncSnapshot> | null | undefined
+): SyncApplyDiff {
+  const songLookup = buildSongTitleLookup(local, target);
+  const formatSongIdLabel = (id: string, fallbackPrefix: string) => {
+    const info = songLookup.get(id);
+    if (!info) return `${fallbackPrefix} #${id}`;
+    return info.artist ? `${info.name} - ${info.artist}` : info.name;
+  };
+  const categories: SyncApplyCategoryDiff[] = [];
+
+  // 1. 收藏
+  const localFavIds = Array.from(
+    new Set((local?.favoriteList || []).map((id) => String(id).trim()).filter(Boolean))
+  );
+  const targetFavIds = Array.from(
+    new Set((target?.favoriteList || []).map((id) => String(id).trim()).filter(Boolean))
+  );
+  const localFavSet = new Set(localFavIds);
+  const targetFavSet = new Set(targetFavIds);
+  const favDeleted: SyncApplyDeletionItem[] = [];
+  for (const id of localFavIds) {
+    if (!targetFavSet.has(id)) {
+      favDeleted.push({
+        category: 'favorites',
+        id,
+        label: formatSongIdLabel(id, '收藏歌曲')
+      });
+    }
+  }
+  let favAdded = 0;
+  for (const id of targetFavIds) {
+    if (!localFavSet.has(id)) favAdded++;
+  }
+  categories.push({
+    key: 'favorites',
+    label: '收藏',
+    modalTitle: '要删除这些收藏吗？',
+    keepButtonLabel: '保留这些歌',
+    localExistingCount: localFavIds.length,
+    addedCount: favAdded,
+    deletedCount: favDeleted.length,
+    deletedItems: favDeleted,
+    exceedsThreshold: exceedsRemoteDeletionThreshold(favDeleted.length, localFavIds.length)
+  });
+
+  // 2. 不喜欢列表
+  const localDisIds = Array.from(
+    new Set((local?.dislikeList || []).map((id) => String(id).trim()).filter(Boolean))
+  );
+  const targetDisIds = Array.from(
+    new Set((target?.dislikeList || []).map((id) => String(id).trim()).filter(Boolean))
+  );
+  const localDisSet = new Set(localDisIds);
+  const targetDisSet = new Set(targetDisIds);
+  const disDeleted: SyncApplyDeletionItem[] = [];
+  for (const id of localDisIds) {
+    if (!targetDisSet.has(id)) {
+      disDeleted.push({
+        category: 'dislikes',
+        id,
+        label: formatSongIdLabel(id, '已屏蔽歌曲')
+      });
+    }
+  }
+  let disAdded = 0;
+  for (const id of targetDisIds) {
+    if (!localDisSet.has(id)) disAdded++;
+  }
+  categories.push({
+    key: 'dislikes',
+    label: '不喜欢列表',
+    modalTitle: '要删除这些不喜欢记录吗？',
+    keepButtonLabel: '保留这些记录',
+    localExistingCount: localDisIds.length,
+    addedCount: disAdded,
+    deletedCount: disDeleted.length,
+    deletedItems: disDeleted,
+    exceedsThreshold: exceedsRemoteDeletionThreshold(disDeleted.length, localDisIds.length)
+  });
+
+  // 3. 自建歌单 & 4. 同名歌单内歌曲
+  const localPlMap = new Map<string, SyncCustomPlaylist>();
+  for (const pl of local?.customPlaylists || []) {
+    if (!pl || pl.id === undefined || pl.id === null) continue;
+    localPlMap.set(String(pl.id), pl);
+  }
+  const targetPlMap = new Map<string, SyncCustomPlaylist>();
+  for (const pl of target?.customPlaylists || []) {
+    if (!pl || pl.id === undefined || pl.id === null) continue;
+    targetPlMap.set(String(pl.id), pl);
+  }
+
+  const plDeleted: SyncApplyDeletionItem[] = [];
+  for (const [id, pl] of localPlMap.entries()) {
+    if (!targetPlMap.has(id)) {
+      const trackCount = Array.isArray(pl.tracks) ? pl.tracks.length : 0;
+      plDeleted.push({
+        category: 'customPlaylists',
+        id,
+        label: String(pl.name || '未命名歌单'),
+        sublabel: `${trackCount} 首曲目`
+      });
+    }
+  }
+  let plAdded = 0;
+  for (const id of targetPlMap.keys()) {
+    if (!localPlMap.has(id)) plAdded++;
+  }
+  categories.push({
+    key: 'customPlaylists',
+    label: '自建歌单',
+    modalTitle: '要删除这些歌单吗？',
+    keepButtonLabel: '保留这些歌单',
+    localExistingCount: localPlMap.size,
+    addedCount: plAdded,
+    deletedCount: plDeleted.length,
+    deletedItems: plDeleted,
+    exceedsThreshold: exceedsRemoteDeletionThreshold(plDeleted.length, localPlMap.size)
+  });
+
+  let localTrackTotal = 0;
+  let trackAdded = 0;
+  const trackDeleted: SyncApplyDeletionItem[] = [];
+  for (const [plId, localPl] of localPlMap.entries()) {
+    const localTrackMap = new Map<string, any>();
+    for (const tr of localPl.tracks || []) {
+      const tid = tr?.id !== undefined && tr?.id !== null ? String(tr.id).trim() : '';
+      if (tid && !localTrackMap.has(tid)) localTrackMap.set(tid, tr);
+    }
+    localTrackTotal += localTrackMap.size;
+    const targetPl = targetPlMap.get(plId);
+    if (!targetPl) {
+      // 整个歌单被删除时已计入 customPlaylists，不再重复双计歌单内曲目
+      continue;
+    }
+    const targetTrackSet = new Set<string>();
+    for (const tr of targetPl.tracks || []) {
+      const tid = tr?.id !== undefined && tr?.id !== null ? String(tr.id).trim() : '';
+      if (tid) targetTrackSet.add(tid);
+    }
+    for (const [tid, tr] of localTrackMap.entries()) {
+      if (!targetTrackSet.has(tid)) {
+        const rawName = String(tr?.name || '').trim();
+        trackDeleted.push({
+          category: 'playlistTracks',
+          id: tid,
+          playlistId: plId,
+          label: rawName || formatSongIdLabel(tid, '歌曲'),
+          sublabel: `来自歌单「${String(localPl.name || '未命名歌单')}」`
+        });
+      }
+    }
+    for (const tid of targetTrackSet) {
+      if (!localTrackMap.has(tid)) trackAdded++;
+    }
+  }
+  for (const [plId, targetPl] of targetPlMap.entries()) {
+    if (localPlMap.has(plId)) continue;
+    const seen = new Set<string>();
+    for (const tr of targetPl.tracks || []) {
+      const tid = tr?.id !== undefined && tr?.id !== null ? String(tr.id).trim() : '';
+      if (tid) seen.add(tid);
+    }
+    trackAdded += seen.size;
+  }
+  categories.push({
+    key: 'playlistTracks',
+    label: '歌单歌曲',
+    modalTitle: '要删除这些歌单歌曲吗？',
+    keepButtonLabel: '保留这些歌',
+    localExistingCount: localTrackTotal,
+    addedCount: trackAdded,
+    deletedCount: trackDeleted.length,
+    deletedItems: trackDeleted,
+    exceedsThreshold: exceedsRemoteDeletionThreshold(trackDeleted.length, localTrackTotal)
+  });
+
+  // 5. 播放历史（合并 5 个分桶）
+  let localHistTotal = 0;
+  let histAdded = 0;
+  const histDeleted: SyncApplyDeletionItem[] = [];
+  for (const bucket of MERGE_HISTORY_BUCKETS) {
+    const localMap = new Map<string, any>();
+    for (const item of local?.playHistory?.[bucket] || []) {
+      const id = item?.id !== undefined && item?.id !== null ? String(item.id).trim() : '';
+      if (id && !localMap.has(id)) localMap.set(id, item);
+    }
+    localHistTotal += localMap.size;
+    const targetSet = new Set<string>();
+    for (const item of target?.playHistory?.[bucket] || []) {
+      const id = item?.id !== undefined && item?.id !== null ? String(item.id).trim() : '';
+      if (id) targetSet.add(id);
+    }
+    for (const [id, item] of localMap.entries()) {
+      if (!targetSet.has(id)) {
+        const artist = formatSongArtistLabel(item);
+        const title = String(item?.name || '').trim();
+        histDeleted.push({
+          category: 'playHistory',
+          id,
+          historyKind: bucket,
+          label: title ? (artist ? `${title} - ${artist}` : title) : formatSongIdLabel(id, '播放记录')
+        });
+      }
+    }
+    for (const id of targetSet) {
+      if (!localMap.has(id)) histAdded++;
+    }
+  }
+  categories.push({
+    key: 'playHistory',
+    label: '播放历史',
+    modalTitle: '要删除这些播放历史吗？',
+    keepButtonLabel: '保留这些播放记录',
+    localExistingCount: localHistTotal,
+    addedCount: histAdded,
+    deletedCount: histDeleted.length,
+    deletedItems: histDeleted,
+    exceedsThreshold: exceedsRemoteDeletionThreshold(histDeleted.length, localHistTotal)
+  });
+
+  const triggeredCategories = categories.filter((c) => c.exceedsThreshold);
+  const totalAdded = categories.reduce((sum, c) => sum + c.addedCount, 0);
+  const totalDeleted = categories.reduce((sum, c) => sum + c.deletedCount, 0);
+
+  return {
+    categories,
+    triggeredCategories,
+    requiresConfirmation: triggeredCategories.length > 0,
+    totalAdded,
+    totalDeleted
+  };
+}
+
+export function formatSyncChangeSummary(
+  diff: Pick<SyncApplyDiff, 'totalAdded' | 'totalDeleted'>
+): string {
+  return `新增 ${diff.totalAdded} · 删除 ${diff.totalDeleted}`;
+}

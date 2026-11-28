@@ -154,7 +154,13 @@
           <div class="menu-row" @click="selectItem('set')">
             <i class="ri-settings-3-line" /><span>{{ t('comp.searchBar.set') }}</span>
             <span
-              v-if="cloudSyncStore.isWaitingForNetwork"
+              v-if="cloudSyncStore.hasPendingRemoteDeletion"
+              class="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+            >
+              待确认
+            </span>
+            <span
+              v-else-if="cloudSyncStore.isWaitingForNetwork"
               class="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
             >
               等待联网
