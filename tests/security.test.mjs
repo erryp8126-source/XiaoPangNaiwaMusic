@@ -6723,3 +6723,80 @@ test("U1 auto-sync failures record timestamp/reason, toast once on 3rd strike, d
   assert.match(cloudSyncSrc, /applyFailureEvent\(\{\s*type:\s*['"]offline['"]/);
   assert.match(cloudSyncSrc, /waitingForNetwork/);
 });
+
+test("U2 classifies all 8 error categories with next-step hints, redacts all secrets, and gates manual empty-cloud upload", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const errModUrl = pathToFileURL(
+    path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncErrors.ts"),
+  ).href;
+  const errMod = await import(errModUrl);
+
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  const samples = [
+    ["network", { statusCode: 0, rawMessage: "ETIMEDOUT to server", provider: "quick" }],
+    ["auth", { statusCode: 401, rawMessage: "Unauthorized", provider: "webdav" }],
+    ["decrypt", { errorCode: "decrypt", rawMessage: "OperationError decrypt failed", provider: "quick" }],
+    ["unsupported_url", { statusCode: 403, rawMessage: "Blocked non-allowlisted host", provider: "webdav", isNativeEnv: true }],
+    ["rate_limit", { statusCode: 429, rawMessage: "rate_limit_exceeded", provider: "quick" }],
+    ["conflict", { errorCode: "conflict", statusCode: 409, rawMessage: "conflict", provider: "quick" }],
+    ["payload_too_large", { statusCode: 413, rawMessage: "payload_too_large 524288", provider: "quick" }],
+    ["unknown", { rawMessage: "weird cosmic ray error", provider: "github" }],
+  ];
+
+  const seenCategories = new Set();
+  for (const [expectedCat, input] of samples) {
+    const c = errMod.classifyCloudSyncError(input);
+    seenCategories.add(c.category);
+    assert.equal(c.category, expectedCat);
+    assert.ok(c.title.trim().length > 0, `${expectedCat} should have title`);
+    assert.ok(c.reason.trim().length > 0, `${expectedCat} should have reason`);
+    assert.ok(c.actionHint.trim().length > 0, `${expectedCat} should have actionHint`);
+    assert.ok(c.rawDetail.trim().length > 0, `${expectedCat} should have rawDetail`);
+  }
+  assert.equal(seenCategories.size, 8);
+
+  // Web browser WebDAV CORS classifies as unsupported_url with PWA hint
+  const webCors = errMod.classifyCloudSyncError({
+    rawMessage: "TypeError: Failed to fetch",
+    provider: "webdav",
+    isNativeEnv: false,
+  });
+  assert.equal(webCors.category, "unsupported_url");
+  assert.match(webCors.actionHint, /跨域|一键口令云同步/);
+
+  // Secret redaction removes sync codes, WebDAV passwords/Basic auth, GitHub PATs, Supabase keys, URL userinfo
+  const dirty = [
+    "syncCode=NAIWA-7392-K8M4",
+    "Authorization: Bearer ghp_1234567890abcdefghij",
+    "Authorization: Basic dXNlcjpzZWNyZXQ=",
+    "https://alice:SuperSecretPass99@dav.jianguoyun.com/dav/?apikey=sb_publishable_abcdef123456",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiJ9.sig123456",
+    '{"password":"MyCustomSecretPass"}',
+  ].join(" | ");
+  const clean = errMod.redactSyncSecrets(dirty, ["MyCustomSecretPass", "NAIWA-7392-K8M4"]);
+  for (const needle of [
+    "NAIWA-7392-K8M4",
+    "ghp_1234567890abcdefghij",
+    "dXNlcjpzZWNyZXQ=",
+    "SuperSecretPass99",
+    "sb_publishable_abcdef123456",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "MyCustomSecretPass",
+  ]) {
+    assert.equal(clean.includes(needle), false, `Redacted string leaked ${needle}`);
+  }
+
+  // No raw error object logging without redaction in cloudSync.ts / CloudSyncTab.vue
+  assert.doesNotMatch(cloudSyncSrc, /console\.(error|warn|log)\([^)]*\berr\b\s*\)/);
+  assert.doesNotMatch(syncTabSrc, /console\.(error|warn|log)\([^)]*\berr\b\s*\)/);
+
+  // Manual restore empty-cloud confirmation gate & collapsible raw error UI
+  assert.match(cloudSyncSrc, /needsEmptyCloudConfirm/);
+  assert.match(cloudSyncSrc, /云端没有这个口令的数据，请检查是否输错/);
+  assert.match(syncTabSrc, /needsEmptyCloudConfirm/);
+  assert.match(syncTabSrc, /查看原始错误信息/);
+  assert.match(syncTabSrc, /下一步操作/);
+});

@@ -136,6 +136,7 @@ export interface CloudSyncResult {
   waitingForNetwork?: boolean;
   previewPending?: boolean;
   needsPassphrase?: boolean;
+  needsEmptyCloudConfirm?: boolean;
   errorInfo?: ClassifiedSyncError;
   syncCode?: string;
   songsCount?: number;
@@ -1054,6 +1055,45 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     return headers;
   };
 
+  const buildClassifiedFailureResult = (input: {
+    statusCode?: number;
+    errorCode?: string;
+    rawMessage?: unknown;
+    provider?: SyncProvider;
+    fallbackMessage?: string;
+    extraSecrets?: Array<string | undefined | null>;
+  }): CloudSyncResult => {
+    const secrets = [...(input.extraSecrets || []), ...getActiveSecretsList()];
+    const safeRaw = redactSyncSecrets(input.rawMessage ?? input.fallbackMessage ?? '', secrets);
+    const errorInfo = classifyCloudSyncError({
+      statusCode: input.statusCode,
+      errorCode: input.errorCode,
+      rawMessage: safeRaw,
+      provider: input.provider || config.value.provider,
+      isNativeEnv: isAndroid(),
+      activeSecrets: secrets
+    });
+    const baseMsg = input.fallbackMessage
+      ? redactSyncSecrets(input.fallbackMessage, secrets)
+      : `${errorInfo.title}：${errorInfo.reason}`;
+    return {
+      ok: false,
+      message: baseMsg,
+      errorInfo
+    };
+  };
+
+  const extractBodyErrorText = (body: any): string => {
+    if (!body) return '';
+    if (typeof body === 'string') return body;
+    if (typeof body === 'object') {
+      const msg = body.message || body.error_description || body.hint || body.error || '';
+      const code = body.code || body.error || '';
+      return [code, msg].filter(Boolean).join(' ') || JSON.stringify(body);
+    }
+    return String(body);
+  };
+
   const testQuickSyncConnection = async (): Promise<CloudSyncResult> => {
     if (!hasQuickSyncEndpoint.value) {
       return {
@@ -1074,14 +1114,31 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return { ok: true, message: '云同步服务器连接正常！' };
       }
       if (resp.statusCode === 401 || resp.statusCode === 403) {
-        return { ok: false, message: 'Supabase Key 校验失败（401/403），请确认填写了 anon/publishable key' };
+        return buildClassifiedFailureResult({
+          statusCode: resp.statusCode,
+          rawMessage: extractBodyErrorText(resp.body),
+          provider: 'quick',
+          fallbackMessage: 'Supabase Key 校验失败（401/403），请确认填写了 anon/publishable key'
+        });
       }
       if (resp.statusCode === 404) {
-        return { ok: false, message: '未找到同步接口，请确认已在 Supabase SQL Editor 中执行了 schema.sql' };
+        return buildClassifiedFailureResult({
+          statusCode: 404,
+          rawMessage: extractBodyErrorText(resp.body) || 'HTTP 404 RPC ping_sync missing',
+          provider: 'quick',
+          fallbackMessage: '未找到同步接口，请确认已在 Supabase SQL Editor 中执行了 schema.sql'
+        });
       }
-      return { ok: false, message: `云端连接异常（HTTP ${resp.statusCode}）` };
+      return buildClassifiedFailureResult({
+        statusCode: resp.statusCode,
+        rawMessage: extractBodyErrorText(resp.body) || `HTTP ${resp.statusCode}`,
+        provider: 'quick'
+      });
     } catch (err: any) {
-      return { ok: false, message: `连接云同步服务失败：${err?.message || '网络异常'}` };
+      return buildClassifiedFailureResult({
+        rawMessage: err?.message || err || '网络异常',
+        provider: 'quick'
+      });
     } finally {
       testing.value = false;
     }
@@ -1131,10 +1188,26 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         });
 
         if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
+          const bodyErr = extractBodyErrorText(getRes.body);
           if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-            return { ok: false, result: { ok: false, message: '云同步鉴权失败，请检查 Supabase Key 配置' } };
+            return {
+              ok: false,
+              result: buildClassifiedFailureResult({
+                statusCode: getRes.statusCode,
+                rawMessage: bodyErr || `HTTP ${getRes.statusCode}`,
+                provider: 'quick'
+              })
+            };
           }
-          return { ok: false, result: { ok: false, message: `读取云端记录失败（HTTP ${getRes.statusCode}）` } };
+          return {
+            ok: false,
+            result: buildClassifiedFailureResult({
+              statusCode: getRes.statusCode,
+              errorCode: parseJsonBody(getRes.body)?.error,
+              rawMessage: bodyErr || `读取云端记录失败（HTTP ${getRes.statusCode}）`,
+              provider: 'quick'
+            })
+          };
         }
 
         const getBody = parseJsonBody(getRes.body);
@@ -1149,10 +1222,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           } catch (err: any) {
             return {
               ok: false,
-              result: {
-                ok: false,
-                message: `云端数据解密失败：${err?.message || '请确认同步口令是否完整准确'}`
-              }
+              result: buildClassifiedFailureResult({
+                errorCode: 'decrypt',
+                rawMessage: err?.message || '解密失败',
+                provider: 'quick'
+              })
             };
           }
         }
@@ -1284,30 +1358,103 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           ...finalCounts
         };
       },
-      onHttpError: (statusCode) => ({
-        ok: false,
-        message: `上传云端失败（HTTP ${statusCode}）`
-      }),
-      onRejectedError: (errorCode) => ({
-        ok: false,
-        message: `云端写入被拒绝（${errorCode || '未知错误'}）`
-      }),
-      onConflictExhausted: (retries) => ({
-        ok: false,
-        message: `检测到多台设备同时写入冲突（已自动重试 ${retries} 次仍未成功），请稍后点击「立即同步」重试`
-      })
+      onHttpError: (statusCode, rawBody) =>
+        buildClassifiedFailureResult({
+          statusCode,
+          rawMessage: extractBodyErrorText(rawBody) || `HTTP ${statusCode}`,
+          provider: 'quick'
+        }),
+      onRejectedError: (errorCode) =>
+        buildClassifiedFailureResult({
+          errorCode,
+          rawMessage: `云端写入被拒绝（${errorCode || '未知错误'}）`,
+          provider: 'quick'
+        }),
+      onConflictExhausted: (retries) =>
+        buildClassifiedFailureResult({
+          errorCode: 'conflict',
+          statusCode: 409,
+          rawMessage: `检测到多台设备同时写入冲突（已自动重试 ${retries} 次仍未成功）`,
+          provider: 'quick',
+          fallbackMessage: `同步冲突：检测到多台设备同时写入（已自动重试 ${retries} 次仍未成功），请稍后再试`
+        })
     });
   };
 
   /**
    * 面向普通用户的一键开启/恢复同步口令入口
+   * - 手动输入已有口令时（isManualRestore && !confirmCreateNew）先探测云端是否存在该口令记录，
+   *   避免输错口令后静默当作新账号上传覆盖本地认知。
    */
-  const enableQuickSyncWithCode = async (rawCode?: string): Promise<CloudSyncResult> => {
-    const code = rawCode?.trim() ? normalizeSyncCode(rawCode) : generateFriendlySyncCode();
+  const enableQuickSyncWithCode = async (
+    rawCode?: string,
+    options?: { isManualRestore?: boolean; confirmCreateNew?: boolean }
+  ): Promise<CloudSyncResult> => {
+    const hasManualInput = Boolean(rawCode?.trim());
+    const code = hasManualInput ? normalizeSyncCode(rawCode!) : generateFriendlySyncCode();
     const check = validateSyncCode(code);
     if (!check.valid) {
       return { ok: false, message: check.reason || '同步口令至少需要 10 位字符' };
     }
+
+    if (options?.isManualRestore && !options?.confirmCreateNew) {
+      if (!hasQuickSyncEndpoint.value) {
+        return buildClassifiedFailureResult({
+          errorCode: 'unsupported_url',
+          rawMessage: '同步口令服务尚未初始化，请先完成 Supabase URL 与 Key 配置',
+          provider: 'quick',
+          extraSecrets: [code]
+        });
+      }
+      if (isOfflineRightNow()) {
+        return buildClassifiedFailureResult({
+          errorCode: 'network',
+          rawMessage: '当前处于离线状态，无法验证云端是否存在该口令数据',
+          provider: 'quick',
+          extraSecrets: [code]
+        });
+      }
+      testing.value = true;
+      try {
+        const candidateSyncId = await deriveSyncId(code);
+        const probeRes = await nativeAwareRequest({
+          url: `${effectiveSupabaseUrl.value}/rest/v1/rpc/get_sync_blob`,
+          method: 'POST',
+          headers: getSupabaseHeaders(),
+          body: JSON.stringify({ p_sync_id: candidateSyncId }),
+          timeout: 20000
+        });
+        if (probeRes.statusCode < 200 || probeRes.statusCode >= 300) {
+          return buildClassifiedFailureResult({
+            statusCode: probeRes.statusCode,
+            rawMessage: extractBodyErrorText(probeRes.body) || `HTTP ${probeRes.statusCode}`,
+            provider: 'quick',
+            extraSecrets: [code]
+          });
+        }
+        const probeBody = parseJsonBody(probeRes.body);
+        const hasRemoteData = Boolean(
+          probeBody?.found && typeof probeBody.payload === 'string' && probeBody.payload.trim()
+        );
+        if (!hasRemoteData) {
+          return {
+            ok: false,
+            needsEmptyCloudConfirm: true,
+            syncCode: code,
+            message: '云端没有这个口令的数据，请检查是否输错'
+          };
+        }
+      } catch (err: any) {
+        return buildClassifiedFailureResult({
+          rawMessage: err?.message || err || '网络异常',
+          provider: 'quick',
+          extraSecrets: [code]
+        });
+      } finally {
+        testing.value = false;
+      }
+    }
+
     const codeChanged = config.value.quick.syncCode !== code;
     config.value.provider = 'quick';
     config.value.quick.syncCode = code;
@@ -1367,22 +1514,22 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return { ok: true, message: 'WebDAV 连接成功！账号密码验证通过' };
       }
       if (resp.statusCode === 401 || resp.statusCode === 403) {
-        return {
-          ok: false,
-          message: '认证失败（401/403），请确认填写的是「应用密码」而非网页登录密码'
-        };
+        return buildClassifiedFailureResult({
+          statusCode: resp.statusCode,
+          rawMessage: extractBodyErrorText(resp.body) || `HTTP ${resp.statusCode}`,
+          provider: 'webdav'
+        });
       }
-      return { ok: false, message: `连接返回状态码 ${resp.statusCode}，请检查服务器地址` };
+      return buildClassifiedFailureResult({
+        statusCode: resp.statusCode,
+        rawMessage: extractBodyErrorText(resp.body) || `HTTP ${resp.statusCode}`,
+        provider: 'webdav'
+      });
     } catch (err: any) {
-      const errMsg = String(err?.message || err || '');
-      if (!isAndroid() && /Failed to fetch|NetworkError|CORS|Load failed/i.test(errMsg)) {
-        return {
-          ok: false,
-          message:
-            '网页版受浏览器跨域限制无法直连此 WebDAV，建议使用顶部的「一键同步口令」或在手机客户端内使用'
-        };
-      }
-      return { ok: false, message: `连接失败：${errMsg || '网络异常'}` };
+      return buildClassifiedFailureResult({
+        rawMessage: err?.message || err || '网络异常',
+        provider: 'webdav'
+      });
     } finally {
       testing.value = false;
     }
@@ -1411,7 +1558,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           timeout: 12000
         });
         if (mkRes.statusCode === 401 || mkRes.statusCode === 403) {
-          return { ok: false, message: 'WebDAV 认证失败（401/403），请检查账号与应用密码' };
+          return buildClassifiedFailureResult({
+            statusCode: mkRes.statusCode,
+            rawMessage: extractBodyErrorText(mkRes.body) || `MKCOL HTTP ${mkRes.statusCode}`,
+            provider: 'webdav'
+          });
         }
       }
     }
@@ -1433,9 +1584,17 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         remoteSnapshot = parsed as CloudSyncSnapshot;
       }
     } else if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-      return { ok: false, message: 'WebDAV 认证失败（401/403），请检查账号与应用密码' };
+      return buildClassifiedFailureResult({
+        statusCode: getRes.statusCode,
+        rawMessage: extractBodyErrorText(getRes.body) || `GET HTTP ${getRes.statusCode}`,
+        provider: 'webdav'
+      });
     } else if (getRes.statusCode !== 404) {
-      return { ok: false, message: `读取云端文件失败（HTTP ${getRes.statusCode}）` };
+      return buildClassifiedFailureResult({
+        statusCode: getRes.statusCode,
+        rawMessage: extractBodyErrorText(getRes.body) || `GET HTTP ${getRes.statusCode}`,
+        provider: 'webdav'
+      });
     }
 
     const parsedLastMod = Date.parse(getRes.headers['last-modified'] || '');
@@ -1484,7 +1643,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     });
 
     if (![200, 201, 204].includes(putRes.statusCode)) {
-      return { ok: false, message: `上传到 WebDAV 失败（HTTP ${putRes.statusCode}）` };
+      return buildClassifiedFailureResult({
+        statusCode: putRes.statusCode,
+        rawMessage: extractBodyErrorText(putRes.body) || `PUT HTTP ${putRes.statusCode}`,
+        provider: 'webdav'
+      });
     }
 
     const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
@@ -1527,12 +1690,16 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         const login = user?.login || 'GitHub 用户';
         return { ok: true, message: `GitHub 连接成功！当前账号：@${login}` };
       }
-      if (resp.statusCode === 401) {
-        return { ok: false, message: 'Token 无效或已过期（401），请重新生成' };
-      }
-      return { ok: false, message: `GitHub 验证失败（HTTP ${resp.statusCode}）` };
+      return buildClassifiedFailureResult({
+        statusCode: resp.statusCode,
+        rawMessage: extractBodyErrorText(resp.body) || `HTTP ${resp.statusCode}`,
+        provider: 'github'
+      });
     } catch (err: any) {
-      return { ok: false, message: `连接 GitHub 失败：${err?.message || '网络异常'}` };
+      return buildClassifiedFailureResult({
+        rawMessage: err?.message || err || '网络异常',
+        provider: 'github'
+      });
     } finally {
       testing.value = false;
     }
@@ -1559,11 +1726,19 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       if (res.statusCode === 200) {
         gistObj = parseJsonBody(res.body);
       } else if (res.statusCode === 401 || res.statusCode === 403) {
-        return { ok: false, message: 'GitHub Token 认证失败或缺少 gist 权限' };
+        return buildClassifiedFailureResult({
+          statusCode: res.statusCode,
+          rawMessage: extractBodyErrorText(res.body) || `GET Gist HTTP ${res.statusCode}`,
+          provider: 'github'
+        });
       } else if (res.statusCode === 404) {
         gistId = '';
       } else {
-        return { ok: false, message: `读取 Gist 失败（HTTP ${res.statusCode}）` };
+        return buildClassifiedFailureResult({
+          statusCode: res.statusCode,
+          rawMessage: extractBodyErrorText(res.body) || `GET Gist HTTP ${res.statusCode}`,
+          provider: 'github'
+        });
       }
     }
 
@@ -1575,7 +1750,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         timeout: 20000
       });
       if (listRes.statusCode === 401 || listRes.statusCode === 403) {
-        return { ok: false, message: 'GitHub Token 认证失败或缺少 gist 权限' };
+        return buildClassifiedFailureResult({
+          statusCode: listRes.statusCode,
+          rawMessage: extractBodyErrorText(listRes.body) || `List Gist HTTP ${listRes.statusCode}`,
+          provider: 'github'
+        });
       }
       if (listRes.statusCode === 200) {
         const list = parseJsonBody(listRes.body);
@@ -1672,7 +1851,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         timeout: 25000
       });
       if (patchRes.statusCode !== 200) {
-        return { ok: false, message: `更新 GitHub Gist 失败（HTTP ${patchRes.statusCode}）` };
+        return buildClassifiedFailureResult({
+          statusCode: patchRes.statusCode,
+          rawMessage: extractBodyErrorText(patchRes.body) || `PATCH Gist HTTP ${patchRes.statusCode}`,
+          provider: 'github'
+        });
       }
       updatedGistResp = parseJsonBody(patchRes.body);
     } else {
@@ -1693,7 +1876,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         timeout: 25000
       });
       if (createRes.statusCode !== 201 && createRes.statusCode !== 200) {
-        return { ok: false, message: `创建私有 Gist 失败（HTTP ${createRes.statusCode}）` };
+        return buildClassifiedFailureResult({
+          statusCode: createRes.statusCode,
+          rawMessage: extractBodyErrorText(createRes.body) || `POST Gist HTTP ${createRes.statusCode}`,
+          provider: 'github'
+        });
       }
       updatedGistResp = parseJsonBody(createRes.body);
       if (updatedGistResp?.id) {
@@ -1726,6 +1913,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   interface RemoteSnapshotReadResult {
     ok: boolean;
     message?: string;
+    errorInfo?: ClassifiedSyncError;
     remoteSnapshot: CloudSyncSnapshot | null;
     remoteUpdatedAt: number;
   }
@@ -1736,8 +1924,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (provider === 'quick') {
       if (!hasQuickSyncEndpoint.value) {
         return {
-          ok: false,
-          message: '同步口令服务尚未初始化，请先完成 Supabase 配置或使用离线迁移 / WebDAV',
+          ...buildClassifiedFailureResult({
+            errorCode: 'unsupported_url',
+            rawMessage: '同步口令服务尚未初始化，请先完成 Supabase 配置或使用离线迁移 / WebDAV',
+            provider: 'quick'
+          }),
           remoteSnapshot: null,
           remoteUpdatedAt: 0
         };
@@ -1745,8 +1936,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       const check = validateSyncCode(config.value.quick.syncCode);
       if (!check.valid) {
         return {
-          ok: false,
-          message: check.reason || '同步口令格式不正确',
+          ...buildClassifiedFailureResult({
+            errorCode: 'auth',
+            rawMessage: check.reason || '同步口令格式不正确',
+            provider: 'quick'
+          }),
           remoteSnapshot: null,
           remoteUpdatedAt: 0
         };
@@ -1765,10 +1959,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       });
 
       if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
-        if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-          return { ok: false, message: '云同步鉴权失败，请检查 Supabase Key 配置', remoteSnapshot: null, remoteUpdatedAt: 0 };
-        }
-        return { ok: false, message: `读取云端记录失败（HTTP ${getRes.statusCode}）`, remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: getRes.statusCode,
+            rawMessage: extractBodyErrorText(getRes.body) || `读取云端记录失败（HTTP ${getRes.statusCode}）`,
+            provider: 'quick'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       }
 
       const getBody = parseJsonBody(getRes.body);
@@ -1782,8 +1981,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           }
         } catch (err: any) {
           return {
-            ok: false,
-            message: `云端数据解密失败：${err?.message || '请确认同步口令是否完整准确'}`,
+            ...buildClassifiedFailureResult({
+              errorCode: 'decrypt',
+              rawMessage: err?.message || '云端数据解密失败',
+              provider: 'quick'
+            }),
             remoteSnapshot: null,
             remoteUpdatedAt: 0
           };
@@ -1799,7 +2001,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     if (provider === 'webdav') {
       if (!isWebdavConfigured.value) {
-        return { ok: false, message: '请先填写完整的 WebDAV 配置', remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            errorCode: 'auth',
+            rawMessage: '请先填写完整的 WebDAV 配置',
+            provider: 'webdav'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       }
       const authHeaders = getWebdavAuthHeaders();
       const { fileUrl } = normalizeWebdavUrls(config.value.webdav);
@@ -1819,9 +2029,25 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           remoteSnapshot = parsed as CloudSyncSnapshot;
         }
       } else if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-        return { ok: false, message: 'WebDAV 认证失败（401/403），请检查账号与应用密码', remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: getRes.statusCode,
+            rawMessage: extractBodyErrorText(getRes.body) || `WebDAV GET HTTP ${getRes.statusCode}`,
+            provider: 'webdav'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       } else if (getRes.statusCode !== 404) {
-        return { ok: false, message: `读取云端文件失败（HTTP ${getRes.statusCode}）`, remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: getRes.statusCode,
+            rawMessage: extractBodyErrorText(getRes.body) || `读取云端文件失败（HTTP ${getRes.statusCode}）`,
+            provider: 'webdav'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       }
       const parsedLastMod = Date.parse(getRes.headers['last-modified'] || '');
       const remoteUpdatedAt =
@@ -1834,7 +2060,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     // GitHub Gist 只读拉取
     if (!isGithubConfigured.value) {
-      return { ok: false, message: '请先填写 GitHub Token', remoteSnapshot: null, remoteUpdatedAt: 0 };
+      return {
+        ...buildClassifiedFailureResult({
+          errorCode: 'auth',
+          rawMessage: '请先填写 GitHub Token',
+          provider: 'github'
+        }),
+        remoteSnapshot: null,
+        remoteUpdatedAt: 0
+      };
     }
     const headers = getGithubHeaders();
     let gistId = config.value.github.gistId.trim();
@@ -1849,11 +2083,27 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       if (res.statusCode === 200) {
         gistObj = parseJsonBody(res.body);
       } else if (res.statusCode === 401 || res.statusCode === 403) {
-        return { ok: false, message: 'GitHub Token 认证失败或缺少 gist 权限', remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: res.statusCode,
+            rawMessage: extractBodyErrorText(res.body) || `GET Gist HTTP ${res.statusCode}`,
+            provider: 'github'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       } else if (res.statusCode === 404) {
         gistId = '';
       } else {
-        return { ok: false, message: `读取 Gist 失败（HTTP ${res.statusCode}）`, remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: res.statusCode,
+            rawMessage: extractBodyErrorText(res.body) || `读取 Gist 失败（HTTP ${res.statusCode}）`,
+            provider: 'github'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       }
     }
     if (!gistObj) {
@@ -1864,7 +2114,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         timeout: 20000
       });
       if (listRes.statusCode === 401 || listRes.statusCode === 403) {
-        return { ok: false, message: 'GitHub Token 认证失败或缺少 gist 权限', remoteSnapshot: null, remoteUpdatedAt: 0 };
+        return {
+          ...buildClassifiedFailureResult({
+            statusCode: listRes.statusCode,
+            rawMessage: extractBodyErrorText(listRes.body) || `List Gist HTTP ${listRes.statusCode}`,
+            provider: 'github'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
       }
       if (listRes.statusCode === 200) {
         const list = parseJsonBody(listRes.body);
@@ -1934,12 +2192,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           applyFailureEvent({ type: 'offline' });
           return { ok: false, waitingForNetwork: true, message: '等待联网 · 网络恢复后将自动同步' };
         }
-        const classified = classifyCloudSyncError({
-          rawMessage: remoteRes.message || '读取云端状态失败',
-          provider: config.value.provider,
-          isNativeEnv: isAndroid(),
-          activeSecrets: getActiveSecretsList()
-        });
+        const classified =
+          remoteRes.errorInfo ||
+          classifyCloudSyncError({
+            rawMessage: remoteRes.message || '读取云端状态失败',
+            provider: config.value.provider,
+            isNativeEnv: isAndroid(),
+            activeSecrets: getActiveSecretsList()
+          });
         applyFailureEvent({ type: 'failure', error: classified, silent: false });
         return {
           ok: false,

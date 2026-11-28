@@ -43,9 +43,28 @@
             <div class="text-xs text-rose-800/90 dark:text-rose-200/90 leading-relaxed break-words">
               原因：{{ cloudSyncStore.lastFailureReason || '同步请求未完成' }}
             </div>
+            <div
+              v-if="cloudSyncStore.lastFailureActionHint"
+              class="text-xs text-rose-900 dark:text-rose-100 font-semibold leading-relaxed break-words"
+            >
+              下一步操作：{{ cloudSyncStore.lastFailureActionHint }}
+            </div>
             <div class="text-[11px] text-rose-700/80 dark:text-rose-300/80 flex items-center gap-3 flex-wrap">
               <span>失败时间：{{ formatConflictTime(cloudSyncStore.lastFailureAt) }}</span>
               <span>上次成功时间：{{ formattedLastSuccessTime }}</span>
+            </div>
+            <div v-if="cloudSyncStore.lastFailureRaw" class="pt-0.5">
+              <button
+                type="button"
+                class="text-[11px] font-semibold text-rose-700 dark:text-rose-300 underline decoration-dotted hover:opacity-80"
+                @click="showFailureRawDetail = !showFailureRawDetail"
+              >
+                {{ showFailureRawDetail ? '收起原始错误信息' : '查看原始错误信息' }}
+              </button>
+              <pre
+                v-if="showFailureRawDetail"
+                class="mt-1.5 p-2 rounded-xl bg-white/80 dark:bg-black/30 border border-rose-200/70 dark:border-rose-400/20 text-[10px] font-mono text-rose-800 dark:text-rose-200 whitespace-pre-wrap break-all"
+              >{{ cloudSyncStore.lastFailureRaw }}</pre>
             </div>
           </div>
         </div>
@@ -60,6 +79,47 @@
           ></i>
           {{ cloudSyncStore.syncing ? '正在同步中...' : '立即重试' }}
         </s-btn>
+      </div>
+    </div>
+
+    <!-- 单次操作详细诊断提示（如连接测试失败、口令校验/解密失败） -->
+    <div
+      v-if="
+        latestActionError &&
+        (cloudSyncStore.lastFailureAt === 0 || latestActionError.rawDetail !== cloudSyncStore.lastFailureRaw)
+      "
+      class="rounded-[20px] p-4 bg-rose-50/85 dark:bg-rose-500/10 border border-rose-200/90 dark:border-rose-400/25 shadow-sm space-y-1.5"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-extrabold text-rose-900 dark:text-rose-200">
+          操作未完成 · {{ latestActionError.title }}
+        </span>
+        <button
+          type="button"
+          class="text-[11px] text-rose-600 dark:text-rose-300 hover:opacity-80"
+          @click="latestActionError = null"
+        >
+          关闭
+        </button>
+      </div>
+      <div class="text-xs text-rose-800/90 dark:text-rose-200/90">
+        原因：{{ latestActionError.reason }}
+      </div>
+      <div class="text-xs text-rose-900 dark:text-rose-100 font-semibold">
+        下一步操作：{{ latestActionError.actionHint }}
+      </div>
+      <div v-if="latestActionError.rawDetail">
+        <button
+          type="button"
+          class="text-[11px] font-semibold text-rose-700 dark:text-rose-300 underline decoration-dotted"
+          @click="showActionRawDetail = !showActionRawDetail"
+        >
+          {{ showActionRawDetail ? '收起原始错误信息' : '查看原始错误信息' }}
+        </button>
+        <pre
+          v-if="showActionRawDetail"
+          class="mt-1.5 p-2 rounded-xl bg-white/80 dark:bg-black/30 border border-rose-200/70 dark:border-rose-400/20 text-[10px] font-mono text-rose-800 dark:text-rose-200 whitespace-pre-wrap break-all"
+        >{{ latestActionError.rawDetail }}</pre>
       </div>
     </div>
 
@@ -1048,11 +1108,12 @@
 </template>
 
 <script setup lang="ts">
-import { useMessage } from 'naive-ui';
+import { useDialog, useMessage } from 'naive-ui';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 
 import {
+  type ClassifiedSyncError,
   type ConflictResolutionStrategy,
   type SyncProvider,
   useCloudSyncStore
@@ -1081,6 +1142,7 @@ const props = withDefaults(
 const showCommonSections = computed(() => props.mode !== 'advanced');
 const showAdvancedSections = computed(() => props.mode !== 'common');
 
+const dialog = useDialog();
 const message = useMessage();
 const router = useRouter();
 const cloudSyncStore = useCloudSyncStore();
@@ -1104,6 +1166,9 @@ const pastedJson = ref('');
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const selectedPreviewStrategy = ref<ConflictResolutionStrategy>('smart-merge');
 const showPreviewDiff = ref(false);
+const showFailureRawDetail = ref(false);
+const showActionRawDetail = ref(false);
+const latestActionError = ref<ClassifiedSyncError | null>(null);
 const nowTick = ref(Date.now());
 let tickTimer: number | null = null;
 
@@ -1191,6 +1256,24 @@ const openCustomSupabasePanel = () => {
   activeAdvancedTab.value = 'supabase';
 };
 
+const formatActionFeedback = (res: {
+  ok: boolean;
+  message: string;
+  errorInfo?: ClassifiedSyncError;
+}) => {
+  if (res.ok) {
+    latestActionError.value = null;
+    showActionRawDetail.value = false;
+    return res.message;
+  }
+  latestActionError.value = res.errorInfo || null;
+  showActionRawDetail.value = false;
+  if (res.errorInfo) {
+    return `${res.errorInfo.title}：${res.errorInfo.reason}。${res.errorInfo.actionHint}`;
+  }
+  return res.message;
+};
+
 const handleOneTapGenerate = async () => {
   if (!cloudSyncStore.hasQuickSyncEndpoint) {
     message.warning('尚未配置免费云节点，请先在下方「极客进阶 → 自建口令节点」填入 Supabase 地址');
@@ -1199,6 +1282,7 @@ const handleOneTapGenerate = async () => {
   }
   const res = await cloudSyncStore.enableQuickSyncWithCode();
   if (res.ok) {
+    latestActionError.value = null;
     showSyncCode.value = true;
     message.success(`同步口令 ${res.syncCode} 已生成并同步成功！请复制保存好`, {
       duration: 5000
@@ -1207,7 +1291,7 @@ const handleOneTapGenerate = async () => {
     showSyncCode.value = true;
     message.warning(res.message);
   } else {
-    message.error(res.message);
+    message.error(formatActionFeedback(res));
   }
 };
 
@@ -1217,9 +1301,41 @@ const handleRestoreByCode = async () => {
     openCustomSupabasePanel();
     return;
   }
-  const res = await cloudSyncStore.enableQuickSyncWithCode(inputSyncCode.value);
+  const rawInput = inputSyncCode.value;
+  const res = await cloudSyncStore.enableQuickSyncWithCode(rawInput, {
+    isManualRestore: true
+  });
+  if (res.needsEmptyCloudConfirm) {
+    dialog.warning({
+      title: '云端没有这个口令的数据',
+      content:
+        '云端没有这个口令的数据，请检查是否输错。确认后才会将当前设备数据作为新口令上传到云端；如不确定请点击「返回检查」。',
+      positiveText: '确认作为新账号上传',
+      negativeText: '返回检查',
+      onPositiveClick: async () => {
+        const confirmed = await cloudSyncStore.enableQuickSyncWithCode(rawInput, {
+          isManualRestore: true,
+          confirmCreateNew: true
+        });
+        if (confirmed.ok) {
+          inputSyncCode.value = '';
+          latestActionError.value = null;
+          showSyncCode.value = true;
+          message.success(confirmed.message);
+        } else if (confirmed.conflict) {
+          inputSyncCode.value = '';
+          showSyncCode.value = true;
+          message.warning(confirmed.message);
+        } else {
+          message.error(formatActionFeedback(confirmed));
+        }
+      }
+    });
+    return;
+  }
   if (res.ok) {
     inputSyncCode.value = '';
+    latestActionError.value = null;
     showSyncCode.value = true;
     message.success(res.message);
   } else if (res.conflict) {
@@ -1227,7 +1343,7 @@ const handleRestoreByCode = async () => {
     showSyncCode.value = true;
     message.warning(res.message);
   } else {
-    message.error(res.message);
+    message.error(formatActionFeedback(res));
   }
 };
 
@@ -1265,8 +1381,12 @@ const handleSaveAndTest = async (provider: SyncProvider) => {
     config.provider = prevProvider;
     cloudSyncStore.saveConfig();
   }
-  if (res.ok) message.success(res.message);
-  else message.error(res.message);
+  if (res.ok) {
+    latestActionError.value = null;
+    message.success(res.message);
+  } else {
+    message.error(formatActionFeedback(res));
+  }
 };
 
 const handleSaveAndSync = async (provider: SyncProvider) => {
@@ -1282,18 +1402,22 @@ const handleSyncNow = async () => {
   if (res.previewPending) {
     return;
   }
-  if (res.ok) message.success(res.message);
-  else if (res.conflict) message.warning(res.message);
+  if (res.ok) {
+    latestActionError.value = null;
+    message.success(res.message);
+  } else if (res.conflict) message.warning(res.message);
   else if (res.waitingForNetwork || res.busy) message.info(res.message);
-  else message.error(res.message);
+  else message.error(formatActionFeedback(res));
 };
 
 const handleRetrySync = async () => {
   const res = await cloudSyncStore.syncNow(false);
-  if (res.ok) message.success(res.message);
-  else if (res.conflict) message.warning(res.message);
+  if (res.ok) {
+    latestActionError.value = null;
+    message.success(res.message);
+  } else if (res.conflict) message.warning(res.message);
   else if (res.waitingForNetwork || res.busy) message.info(res.message);
-  else message.error(res.message);
+  else message.error(formatActionFeedback(res));
 };
 
 const handleConfirmPreviewSync = async () => {
