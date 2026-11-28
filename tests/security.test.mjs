@@ -7061,3 +7061,28 @@ test("Item 7 repro/fix: LX sandbox blocks Worker/SharedWorker/WebTransport globa
     assert.match(src, /lxScriptSandbox/i, `${label} Worker CSP rule must match lxScriptSandbox worker assets`);
   }
 });
+
+test("Item 8 repro/fix: deploy-pages depends on security-tests and netlify-cli is pinned to explicit version", () => {
+  const workflow = fs.readFileSync(
+    path.join(repoRoot, ".github/workflows/build-dual-platform.yml"),
+    "utf8",
+  );
+  const deployPagesMatch = workflow.match(/^\s*deploy-pages:\r?\n([\s\S]*?)^\s*deploy-verify-netlify:/m);
+  assert.ok(deployPagesMatch, "deploy-pages job must exist before deploy-verify-netlify");
+  const deployPagesBlock = deployPagesMatch[1];
+  const needsMatch = deployPagesBlock.match(/^\s*needs:\s*(.+)$/m);
+  assert.ok(needsMatch, "deploy-pages must define needs");
+  assert.match(needsMatch[1], /\bsecurity-tests\b/, "deploy-pages needs must include security-tests");
+  assert.match(needsMatch[1], /\bbuild-pwa\b/, "deploy-pages needs must include build-pwa");
+
+  assert.doesNotMatch(
+    workflow,
+    /npx\s+--yes\s+netlify-cli(?=\s|$)/,
+    "netlify-cli invocation must not be unpinned",
+  );
+  assert.match(
+    workflow,
+    /npx\s+--yes\s+netlify-cli@\d+\.\d+\.\d+\s+deploy\b/,
+    "netlify-cli must be pinned to an explicit semver version",
+  );
+});

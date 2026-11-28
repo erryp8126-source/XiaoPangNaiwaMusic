@@ -217,7 +217,7 @@ jobs:
   deploy-pages:
     name: Deploy Safari PWA to GitHub Pages
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
-    needs: [build-pwa]
+    needs: [security-tests, build-pwa]
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -254,7 +254,7 @@ jobs:
             echo "Building and deploying Netlify production site + functions..."
             npm ci --no-audit --no-fund
             (cd upstream && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts --legacy-peer-deps && npx vite build --outDir ../dist-pwa --emptyOutDir)
-            npx --yes netlify-cli deploy --prod --dir=dist-pwa --functions=netlify/functions --site="$NETLIFY_SITE_ID" --auth="$NETLIFY_AUTH_TOKEN" --message="ci: ${GITHUB_SHA::7}" --json > /tmp/netlify-deploy.json
+            npx --yes netlify-cli@27.20.1 deploy --prod --dir=dist-pwa --functions=netlify/functions --site="$NETLIFY_SITE_ID" --auth="$NETLIFY_AUTH_TOKEN" --message="ci: ${GITHUB_SHA::7}" --json > /tmp/netlify-deploy.json
             if [ -n "$NETLIFY_HEALTH_URL" ]; then
               echo "RESOLVED_NETLIFY_HEALTH_URL=$NETLIFY_HEALTH_URL" >> "$GITHUB_ENV"
             else
