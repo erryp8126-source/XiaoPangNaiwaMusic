@@ -94,11 +94,65 @@ object SafeHttpGuard {
         }
     }
 
+    fun isExactAllowedHost(host: String, exactHosts: Set<String>): Boolean {
+        val clean = host.lowercase().trim().trimEnd('.')
+        if (clean.isEmpty() || exactHosts.isEmpty()) return false
+        return exactHosts.any { candidate ->
+            val cleanCandidate = candidate.lowercase().trim().trimEnd('.')
+            cleanCandidate.isNotEmpty() && clean == cleanCandidate
+        }
+    }
+
     fun isBlockedDomain(
         host: String,
         blockedSuffixes: Set<String> = CUSTOM_LX_BLOCKED_DOMAINS
     ): Boolean {
         return isAllowedDomain(host, blockedSuffixes)
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        val clean = host.trim().removePrefix("[").removeSuffix("]")
+        if (clean.contains(':')) return true
+        val ipv4Pattern = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+        return ipv4Pattern.matches(clean)
+    }
+
+    private val SYNC_LOCAL_BLOCKED_DOMAINS: Set<String> = setOf("localhost", "local", "internal")
+
+    /**
+     * 从用户配置并保存的云同步地址中提取安全的 HTTPS 主机名：
+     * 仅接受 HTTPS、禁止 localhost/.local/.internal、若为 IP 字面量则必须为公网/FakeIP 地址
+     */
+    fun extractRegistrableSyncHost(rawUrl: String): String? {
+        val parsed = validatePublicHttpUrlSyntax(rawUrl, requireHttps = true) ?: return null
+        val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return null
+        if (host.isEmpty()) return null
+        if (isBlockedDomain(host, SYNC_LOCAL_BLOCKED_DOMAINS)) return null
+        if (isIpLiteral(host)) {
+            val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull() ?: return null
+            if (addresses.isEmpty() || addresses.any { !isPublicAddress(it) }) return null
+        }
+        return host
+    }
+
+    fun validateSyncUrlSyntax(rawUrl: String, allowedSyncHosts: Set<String>): URI? {
+        if (allowedSyncHosts.isEmpty()) return null
+        val parsed = validatePublicHttpUrlSyntax(rawUrl, requireHttps = true) ?: return null
+        val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return null
+        if (host.isEmpty() || isBlockedDomain(host, SYNC_LOCAL_BLOCKED_DOMAINS)) return null
+        if (!isExactAllowedHost(host, allowedSyncHosts)) return null
+        return parsed
+    }
+
+    fun validateSyncUrlAndResolve(
+        rawUrl: String,
+        allowedSyncHosts: Set<String>,
+        dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+    ): Boolean {
+        val parsed = validateSyncUrlSyntax(rawUrl, allowedSyncHosts) ?: return false
+        val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return false
+        val resolved = runCatching { dnsResolver(host) }.getOrNull() ?: return false
+        return resolved.isNotEmpty() && resolved.all { isPublicAddress(it) }
     }
 
     private fun isPublicIpv4Bytes(bytes: ByteArray): Boolean {
@@ -281,6 +335,26 @@ object SafeHttpGuard {
         }
     }
 
+    fun createSyncSafeDns(
+        allowedSyncHosts: Set<String>,
+        dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+    ): Dns {
+        return object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if (isBlockedDomain(hostname, SYNC_LOCAL_BLOCKED_DOMAINS) ||
+                    !isExactAllowedHost(hostname, allowedSyncHosts)
+                ) {
+                    throw UnknownHostException("Blocked non-allowlisted sync host: $hostname")
+                }
+                val resolved = dnsResolver(hostname)
+                if (resolved.isEmpty() || resolved.any { !isPublicAddress(it) }) {
+                    throw UnknownHostException("Blocked non-public resolved IP for sync host: $hostname")
+                }
+                return resolved
+            }
+        }
+    }
+
     fun createCustomLxSafeDns(
         blockedSuffixes: Set<String> = CUSTOM_LX_BLOCKED_DOMAINS
     ): Dns {
@@ -335,6 +409,30 @@ object SafeHttpGuard {
     }
 
     /**
+     * 用于用户保存的自建 HTTPS 云同步主机：仅放行已登记主机（精确匹配 + HTTPS），
+     * 每一跳强制公网 IP 与 DNS 校验；跨主机重定向剥离 Authorization / Cookie / apikey。
+     */
+    fun executeSyncWithSafeRedirects(
+        client: OkHttpClient,
+        initialRequest: Request,
+        allowedSyncHosts: Set<String>,
+        maxRedirects: Int = MAX_REDIRECTS,
+        dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+    ): Response {
+        return executeRedirectsInternal(
+            client = client,
+            initialRequest = initialRequest,
+            allowedSuffixes = null,
+            blockedSuffixes = null,
+            maxRedirects = maxRedirects,
+            requireHttps = true,
+            onHopResponse = null,
+            exactSyncHosts = allowedSyncHosts,
+            syncDnsResolver = dnsResolver
+        )
+    }
+
+    /**
      * 用于已解灰音频流 CDN HEAD 可达性探测：不限制第三方 CDN 域名后缀，
      * 但每一跳严格要求 http/https 协议与全量公网 IP（防内网/回环/元数据 SSRF）。
      */
@@ -350,9 +448,16 @@ object SafeHttpGuard {
         targetUrl: String,
         allowedSuffixes: Set<String>?,
         blockedSuffixes: Set<String>?,
-        requireHttps: Boolean
+        requireHttps: Boolean,
+        exactSyncHosts: Set<String>? = null,
+        syncDnsResolver: ((String) -> List<InetAddress>)? = null
     ): Boolean {
         return when {
+            exactSyncHosts != null -> validateSyncUrlAndResolve(
+                targetUrl,
+                exactSyncHosts,
+                syncDnsResolver ?: { InetAddress.getAllByName(it).toList() }
+            )
             allowedSuffixes != null -> validateUrlAndResolve(targetUrl, allowedSuffixes, requireHttps)
             blockedSuffixes != null -> validateCustomLxUrlAndResolve(targetUrl, blockedSuffixes)
             else -> validatePublicHttpUrlAndResolve(targetUrl, requireHttps)
@@ -366,13 +471,15 @@ object SafeHttpGuard {
         blockedSuffixes: Set<String>?,
         maxRedirects: Int,
         requireHttps: Boolean,
-        onHopResponse: ((Response) -> Unit)?
+        onHopResponse: ((Response) -> Unit)?,
+        exactSyncHosts: Set<String>? = null,
+        syncDnsResolver: ((String) -> List<InetAddress>)? = null
     ): Response {
         var currentReq = initialRequest
         var hop = 0
         while (true) {
             val targetUrl = currentReq.url.toString()
-            if (!isUrlAllowedForRedirect(targetUrl, allowedSuffixes, blockedSuffixes, requireHttps)) {
+            if (!isUrlAllowedForRedirect(targetUrl, allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver)) {
                 throw SecurityException("Blocked unsafe or non-allowlisted URL: ${currentReq.url.host}")
             }
 
@@ -391,7 +498,7 @@ object SafeHttpGuard {
 
             val nextUrl = currentReq.url.resolve(location)
                 ?: throw SecurityException("Malformed redirect target")
-            if (!isUrlAllowedForRedirect(nextUrl.toString(), allowedSuffixes, blockedSuffixes, requireHttps)) {
+            if (!isUrlAllowedForRedirect(nextUrl.toString(), allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver)) {
                 throw SecurityException("Blocked redirect to unsafe or non-allowlisted host: ${nextUrl.host}")
             }
 
@@ -402,6 +509,7 @@ object SafeHttpGuard {
             if (!sameOrigin) {
                 nextBuilder.removeHeader("Authorization")
                 nextBuilder.removeHeader("Cookie")
+                nextBuilder.removeHeader("apikey")
             }
             if ((code == 301 || code == 302) &&
                 currentReq.method != "GET" &&

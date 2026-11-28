@@ -460,6 +460,8 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
                 self.handleUnblockMusic(callbackId: callbackId, payload: payload)
             case "http-request":
                 self.handleHttpRequest(callbackId: callbackId, payload: payload)
+            case "set-sync-hosts":
+                self.handleSetSyncHosts(callbackId: callbackId, payload: payload)
             case "scan-local-music":
                 let folderPath = payload["folderPath"] as? String
                 let res = self.storageManager.scanWithStats(folderPath: folderPath)
@@ -651,6 +653,19 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
+    private func handleSetSyncHosts(callbackId: String, payload: [String: Any]) {
+        var validHosts = Set<String>()
+        if let rawUrls = payload["urls"] as? [String] {
+            for rawUrl in rawUrls {
+                if let host = SafeHttpGuard.extractRegistrableSyncHost(rawUrl) {
+                    validHosts.insert(host)
+                }
+            }
+        }
+        prefs.setSavedSyncHosts(validHosts)
+        callbackDispatcher(callbackId, true, jsonString(["hosts": Array(validHosts).sorted()]))
+    }
+
     private func handleHttpRequest(callbackId: String, payload: [String: Any]) {
         guard let url = payload["url"] as? String, !url.isEmpty else {
             callbackDispatcher(callbackId, false, jsonString(["error": "Missing URL"]))
@@ -660,6 +675,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         let timeout = (payload["timeout"] as? Double) ?? 15000
         let requestScope = (payload["scope"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isCustomLx = (requestScope == "lx")
+        let isSyncRequest = (requestScope == "sync")
         var headers = [String: String]()
         if let rawH = payload["headers"] as? [String: Any] {
             for (k, v) in rawH where !(v is NSNull) {
@@ -690,7 +706,8 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             body: bodyStr,
             form: formMap,
             timeoutMs: timeout,
-            isCustomLx: isCustomLx
+            isCustomLx: isCustomLx,
+            isSyncRequest: isSyncRequest
         )
         callbackDispatcher(callbackId, true, jsonString(resp))
     }

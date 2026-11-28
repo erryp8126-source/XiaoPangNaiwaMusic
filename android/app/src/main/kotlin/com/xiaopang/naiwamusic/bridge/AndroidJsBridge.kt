@@ -142,6 +142,7 @@ class AndroidJsBridge(
                 when (action) {
                     "unblock-music" -> handleUnblockMusic(callbackId, payload)
                     "http-request" -> handleHttpRequest(callbackId, payload)
+                    "set-sync-hosts" -> handleSetSyncHosts(callbackId, payload)
                     "scan-local-music" -> handleScanLocalMusic(callbackId, payload)
                     "parse-local-music-metadata" -> handleParseLocalMetadata(callbackId, payload)
                     "download-music" -> {
@@ -281,12 +282,26 @@ class AndroidJsBridge(
         }
     }
 
+    private fun handleSetSyncHosts(callbackId: String, payload: JsonObject) {
+        val validHosts = LinkedHashSet<String>()
+        payload.getAsJsonArray("urls")?.forEach { el ->
+            val rawUrl = el?.takeIf { !it.isJsonNull }?.asString ?: return@forEach
+            val host = com.xiaopang.naiwamusic.server.SafeHttpGuard.extractRegistrableSyncHost(rawUrl)
+            if (!host.isNullOrEmpty()) {
+                validHosts.add(host)
+            }
+        }
+        app.prefs.setSavedSyncHosts(validHosts)
+        callbackDispatcher(callbackId, true, gson.toJson(mapOf("hosts" to validHosts.toList())))
+    }
+
     private fun handleHttpRequest(callbackId: String, payload: JsonObject) {
         val url = payload.get("url")?.takeIf { !it.isJsonNull }?.asString ?: throw IllegalArgumentException("Missing URL")
         val method = payload.get("method")?.takeIf { !it.isJsonNull }?.asString ?: "GET"
         val timeout = payload.get("timeout")?.takeIf { !it.isJsonNull }?.asLong ?: 15000L
         val requestScope = payload.get("scope")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase()
         val isCustomLx = requestScope == "lx"
+        val isSyncRequest = requestScope == "sync"
         val headers = LinkedHashMap<String, String>()
         payload.getAsJsonObject("headers")?.entrySet()?.forEach { (k, v) ->
             if (!v.isJsonNull) headers[k] = v.asString
@@ -302,7 +317,16 @@ class AndroidJsBridge(
             }
         }
 
-        val resp = app.unblockEngine.proxyHttpRequest(url, method, headers, body, form, timeout, isCustomLx)
+        val resp = app.unblockEngine.proxyHttpRequest(
+            url,
+            method,
+            headers,
+            body,
+            form,
+            timeout,
+            isCustomLx = isCustomLx,
+            isSyncRequest = isSyncRequest
+        )
         callbackDispatcher(callbackId, true, gson.toJson(resp))
     }
 

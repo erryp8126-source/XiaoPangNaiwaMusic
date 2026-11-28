@@ -29,6 +29,13 @@ class MusicUnblockEngine internal constructor(
 ) {
     constructor() : this(null)
 
+    @Volatile
+    private var syncHostsProvider: () -> Set<String> = { emptySet() }
+
+    fun setSyncHostsProvider(provider: () -> Set<String>) {
+        syncHostsProvider = provider
+    }
+
     companion object {
         private const val TAG = "MusicUnblockEngine"
         private const val DEFAULT_UA =
@@ -1007,17 +1014,23 @@ class MusicUnblockEngine internal constructor(
         body: String? = null,
         form: Map<String, String>? = null,
         timeoutMs: Long = 15000,
-        isCustomLx: Boolean = false
+        isCustomLx: Boolean = false,
+        isSyncRequest: Boolean = false
     ): JsonObject {
-        val allowed = if (isCustomLx) {
-            SafeHttpGuard.validateCustomLxUrlAndResolve(url)
-        } else {
-            SafeHttpGuard.validateUrlAndResolve(url, SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
+        val savedSyncHosts = syncHostsProvider()
+        val lxBlockedDomains = SafeHttpGuard.CUSTOM_LX_BLOCKED_DOMAINS + savedSyncHosts
+        val allowed = when {
+            isCustomLx -> SafeHttpGuard.validateCustomLxUrlAndResolve(url, lxBlockedDomains)
+            isSyncRequest -> SafeHttpGuard.validateSyncUrlAndResolve(url, savedSyncHosts)
+            else -> SafeHttpGuard.validateUrlAndResolve(url, SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
         }
         if (!allowed) {
             throw SecurityException(
-                if (isCustomLx) "Blocked unsafe or restricted LX proxy URL"
-                else "Blocked non-allowlisted or unsafe proxy URL"
+                when {
+                    isCustomLx -> "Blocked unsafe or restricted LX proxy URL"
+                    isSyncRequest -> "Blocked non-allowlisted or non-HTTPS sync URL"
+                    else -> "Blocked non-allowlisted or unsafe proxy URL"
+                }
             )
         }
         val safeTimeoutMs = clampProxyTimeoutMs(timeoutMs)
@@ -1028,8 +1041,11 @@ class MusicUnblockEngine internal constructor(
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(
-                if (isCustomLx) SafeHttpGuard.createCustomLxSafeDns()
-                else SafeHttpGuard.createSafeDns(SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
+                when {
+                    isCustomLx -> SafeHttpGuard.createCustomLxSafeDns(lxBlockedDomains)
+                    isSyncRequest -> SafeHttpGuard.createSyncSafeDns(savedSyncHosts)
+                    else -> SafeHttpGuard.createSafeDns(SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
+                }
             )
             .build()
 
@@ -1064,10 +1080,10 @@ class MusicUnblockEngine internal constructor(
             reqBuilder.method(upperMethod, reqBody)
         }
 
-        val respBlock = if (isCustomLx) {
-            SafeHttpGuard.executeCustomLxWithSafeRedirects(customClient, reqBuilder.build())
-        } else {
-            SafeHttpGuard.executeWithSafeRedirects(
+        val respBlock = when {
+            isCustomLx -> SafeHttpGuard.executeCustomLxWithSafeRedirects(customClient, reqBuilder.build(), lxBlockedDomains)
+            isSyncRequest -> SafeHttpGuard.executeSyncWithSafeRedirects(customClient, reqBuilder.build(), savedSyncHosts)
+            else -> SafeHttpGuard.executeWithSafeRedirects(
                 customClient,
                 reqBuilder.build(),
                 SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS

@@ -19,6 +19,29 @@ final class AppPrefs {
         static let customMusicApiUrl = "alger_custom_music_api_url"
         static let anonymousToken = "alger_anonymous_token"
         static let deviceId = "alger_device_id"
+        static let savedSyncHosts = "alger_saved_sync_hosts"
+    }
+
+    private static let maxSavedSyncHosts = 6
+
+    func getSavedSyncHosts() -> Set<String> {
+        let arr = defaults.stringArray(forKey: Keys.savedSyncHosts) ?? []
+        return Set(arr.compactMap { raw in
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return clean.isEmpty ? nil : clean
+        })
+    }
+
+    func setSavedSyncHosts(_ hosts: Set<String>) {
+        let cleaned = Array(Set(hosts.compactMap { raw in
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return clean.isEmpty ? nil : clean
+        })).sorted().prefix(Self.maxSavedSyncHosts)
+        defaults.set(Array(cleaned), forKey: Keys.savedSyncHosts)
     }
 
     var anonymousToken: String {

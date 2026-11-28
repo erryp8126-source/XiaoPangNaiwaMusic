@@ -279,10 +279,14 @@ final class MusicUnblockEngine {
         }.map { $0.item }
     }
 
+    var syncHostsProvider: (() -> Set<String>)?
+
     private let redirectDelegate: SafeRedirectSessionDelegate
     private let session: URLSession
     private let customLxRedirectDelegate: SafeRedirectSessionDelegate
     private let customLxSession: URLSession
+    private let syncRedirectDelegate: SafeRedirectSessionDelegate
+    private let syncSession: URLSession
     private let mediaProbeRedirectDelegate: SafeRedirectSessionDelegate
     private let mediaProbeSession: URLSession
 
@@ -303,6 +307,12 @@ final class MusicUnblockEngine {
         let probeDel = SafeRedirectSessionDelegate(allowedSuffixes: nil)
         self.mediaProbeRedirectDelegate = probeDel
         self.mediaProbeSession = URLSession(configuration: cfg, delegate: probeDel, delegateQueue: nil)
+        let syncDel = SafeRedirectSessionDelegate(
+            allowedSuffixes: nil,
+            requireHttps: true
+        )
+        self.syncRedirectDelegate = syncDel
+        self.syncSession = URLSession(configuration: cfg, delegate: syncDel, delegateQueue: nil)
     }
 
     func unblock(
@@ -673,22 +683,39 @@ final class MusicUnblockEngine {
         body: String? = nil,
         form: [String: String]? = nil,
         timeoutMs: Double = 15000,
-        isCustomLx: Bool = false
+        isCustomLx: Bool = false,
+        isSyncRequest: Bool = false
     ) -> [String: Any] {
         guard let nsUrl = URL(string: url) else {
             return ["statusCode": 403, "headers": [:], "body": "Blocked non-allowlisted or unsafe URL", "finalUrl": url]
         }
-        let isAllowed = isCustomLx
-            ? SafeHttpGuard.validateCustomLxUrlAndResolve(nsUrl)
-            : Self.isSafePublicHttpUrl(nsUrl)
+        let savedSyncHosts = syncHostsProvider?() ?? []
+        let lxBlocked = SafeHttpGuard.customLxBlockedDomains.union(savedSyncHosts)
+        let isAllowed: Bool
+        if isCustomLx {
+            isAllowed = SafeHttpGuard.validateCustomLxUrlAndResolve(nsUrl, blockedSuffixes: lxBlocked)
+        } else if isSyncRequest {
+            isAllowed = SafeHttpGuard.validateSyncUrlAndResolve(nsUrl, allowedSyncHosts: savedSyncHosts)
+        } else {
+            isAllowed = Self.isSafePublicHttpUrl(nsUrl)
+        }
         guard isAllowed else {
             return [
                 "statusCode": 403,
                 "headers": [:],
-                "body": isCustomLx ? "Blocked unsafe or restricted LX URL" : "Blocked non-allowlisted or unsafe URL",
+                "body": isCustomLx
+                    ? "Blocked unsafe or restricted LX URL"
+                    : isSyncRequest
+                        ? "Blocked non-allowlisted or non-HTTPS sync URL"
+                        : "Blocked non-allowlisted or unsafe URL",
                 "finalUrl": url
             ]
         }
+
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = max(3.0, timeoutMs / 1000.0)
+        cfg.timeoutIntervalForResource = max(5.0, timeoutMs / 1000.0 + 2.0)
+        cfg.httpShouldSetCookies = false
 
         var req = URLRequest(url: nsUrl, timeoutInterval: max(3.0, timeoutMs / 1000.0))
         let upper = method.uppercased()
@@ -725,7 +752,27 @@ final class MusicUnblockEngine {
         var httpResp: HTTPURLResponse?
         var finalUrl = url
 
-        let targetSession = isCustomLx ? customLxSession : session
+        let targetSession: URLSession
+        if isCustomLx {
+            let lxDel = SafeRedirectSessionDelegate(
+                allowedSuffixes: nil,
+                dynamicBlockedSuffixesProvider: { [weak self] in
+                    SafeHttpGuard.customLxBlockedDomains.union(self?.syncHostsProvider?() ?? [])
+                }
+            )
+            targetSession = URLSession(configuration: cfg, delegate: lxDel, delegateQueue: nil)
+        } else if isSyncRequest {
+            let syncDel = SafeRedirectSessionDelegate(
+                allowedSuffixes: nil,
+                requireHttps: true,
+                dynamicSyncHostsProvider: { [weak self] in
+                    self?.syncHostsProvider?() ?? []
+                }
+            )
+            targetSession = URLSession(configuration: cfg, delegate: syncDel, delegateQueue: nil)
+        } else {
+            targetSession = session
+        }
         let task = targetSession.dataTask(with: req) { data, response, _ in
             respData = data
             httpResp = response as? HTTPURLResponse
@@ -734,6 +781,9 @@ final class MusicUnblockEngine {
         }
         task.resume()
         _ = sem.wait(timeout: .now() + max(5.0, timeoutMs / 1000.0 + 2.0))
+        if isCustomLx || isSyncRequest {
+            targetSession.finishTasksAndInvalidate()
+        }
 
         let rawText = respData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         var respHeaders = [String: String]()

@@ -52,7 +52,9 @@ class NaiwaApp : Application() {
         CrashLogManager.install(this)
         prefs = AppPrefs(this)
         ncmClient = NeteaseApiClient(prefs)
-        unblockEngine = MusicUnblockEngine()
+        unblockEngine = MusicUnblockEngine().apply {
+            setSyncHostsProvider { prefs.getSavedSyncHosts() }
+        }
 
         startEmbeddedServer()
 

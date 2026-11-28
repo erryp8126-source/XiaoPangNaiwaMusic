@@ -150,4 +150,146 @@ class SafeHttpGuardTest {
         assertFalse(SafeHttpGuard.validateUrlAndResolve("http://ssl.ptlogin2.qq.com/ptqrlogin", SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS, requireHttps = true))
         assertTrue(SafeHttpGuard.validateUrlSyntax("https://ssl.ptlogin2.qq.com/ptqrlogin", SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS, requireHttps = true) != null)
     }
+
+    @Test
+    fun item6AllowsPersistedHttpsSyncHostsBlocksUnregisteredAndStripsCrossHostAuth() {
+        val publicIp = listOf(InetAddress.getByName("93.184.216.34"))
+        val privateIp = listOf(InetAddress.getByName("192.168.1.25"))
+        val publicResolver: (String) -> List<InetAddress> = { publicIp }
+        val privateResolver: (String) -> List<InetAddress> = { privateIp }
+
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("https://sync.my-nas.example/dav/file.json") == "sync.my-nas.example")
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("https://my-supabase.example:8443/rest/v1/rpc/ping_sync") == "my-supabase.example")
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("http://sync.my-nas.example/dav/") == null)
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("https://127.0.0.1/dav/") == null)
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("https://192.168.1.10/dav/") == null)
+        assertTrue(SafeHttpGuard.extractRegistrableSyncHost("https://nas.local/dav/") == null)
+
+        val savedHosts = setOf("sync.my-nas.example", "my-supabase.example")
+        assertTrue(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "https://sync.my-nas.example/dav/file.json",
+                savedHosts,
+                publicResolver
+            )
+        )
+        assertFalse(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "https://unlisted.public.example/dav/file.json",
+                savedHosts,
+                publicResolver
+            )
+        )
+        assertFalse(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "https://sub.sync.my-nas.example/dav/file.json",
+                savedHosts,
+                publicResolver
+            )
+        )
+        assertFalse(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "http://sync.my-nas.example/dav/file.json",
+                savedHosts,
+                publicResolver
+            )
+        )
+        assertFalse(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "https://sync.my-nas.example/dav/file.json",
+                savedHosts,
+                privateResolver
+            )
+        )
+        assertFalse(
+            SafeHttpGuard.validateSyncUrlAndResolve(
+                "https://sync.my-nas.example/dav/file.json",
+                emptySet(),
+                publicResolver
+            )
+        )
+        // Other proxy requests whitelist is NOT widened
+        assertFalse(
+            SafeHttpGuard.validateUrlSyntax(
+                "https://sync.my-nas.example/dav/file.json",
+                SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
+            ) != null
+        )
+
+        // Cross-host redirect between two persisted HTTPS hosts strips Authorization / Cookie / apikey
+        val seenRequests = mutableListOf<okhttp3.Request>()
+        val mockClient = okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seenRequests.add(req)
+                if (req.url.host == "sync.my-nas.example") {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://my-supabase.example/redirected")
+                        .body(okhttp3.ResponseBody.create(null, ""))
+                        .build()
+                } else {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(okhttp3.ResponseBody.create(null, """{"ok":true}"""))
+                        .build()
+                }
+            }
+            .build()
+
+        val initialReq = okhttp3.Request.Builder()
+            .url("https://sync.my-nas.example/dav/file.json")
+            .header("Authorization", "Basic dXNlcjpwYXNz")
+            .header("Cookie", "sid=secret")
+            .header("apikey", "sb_publishable_secret")
+            .build()
+        SafeHttpGuard.executeSyncWithSafeRedirects(
+            mockClient,
+            initialReq,
+            savedHosts,
+            dnsResolver = publicResolver
+        ).use { resp ->
+            assertTrue(resp.code == 200)
+        }
+        assertTrue(seenRequests.size == 2)
+        assertTrue(seenRequests[1].header("Authorization") == null)
+        assertTrue(seenRequests[1].header("Cookie") == null)
+        assertTrue(seenRequests[1].header("apikey") == null)
+
+        // Redirect to unlisted host is blocked
+        val evilRedirectClient = okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "https://evil.example/steal")
+                    .body(okhttp3.ResponseBody.create(null, ""))
+                    .build()
+            }
+            .build()
+        var blockedUnlistedRedirect = false
+        try {
+            SafeHttpGuard.executeSyncWithSafeRedirects(
+                evilRedirectClient,
+                initialReq,
+                savedHosts,
+                dnsResolver = publicResolver
+            ).close()
+        } catch (_: SecurityException) {
+            blockedUnlistedRedirect = true
+        }
+        assertTrue("Expected redirect to unlisted host to be blocked", blockedUnlistedRedirect)
+    }
 }

@@ -6945,3 +6945,46 @@ test("U4 enforces remote deletion thresholds, keep-to-cloud immunity, approve+un
   assert.match(searchBarSrc, /待确认/);
   assert.match(setIndexSrc, /openPendingDeletionFromHeader/);
 });
+
+test("Item 6 repro/fix: native persisted HTTPS sync hosts allow self-hosted WebDAV/Supabase on Android & iOS without widening default allowlist", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const androidGuard = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/SafeHttpGuard.kt");
+  const androidEngine = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
+  const androidBridge = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/bridge/AndroidJsBridge.kt");
+  const androidPrefs = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/config/AppPrefs.kt");
+  const androidApp = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/NaiwaApp.kt");
+
+  const iosGuard = read("ios/XiaoPangNaiwaMusic/Server/SafeHttpGuard.swift");
+  const iosEngine = read("ios/XiaoPangNaiwaMusic/Server/MusicUnblockEngine.swift");
+  const iosBridge = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  const iosPrefs = read("ios/XiaoPangNaiwaMusic/Config/AppPrefs.swift");
+  const iosApp = read("ios/XiaoPangNaiwaMusic/AppDelegate.swift");
+
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+
+  assert.match(androidPrefs, /getSavedSyncHosts/);
+  assert.match(androidGuard, /fun extractRegistrableSyncHost\(/);
+  assert.match(androidGuard, /fun validateSyncUrlAndResolve\(/);
+  assert.match(androidGuard, /fun executeSyncWithSafeRedirects\(/);
+  assert.match(androidGuard, /removeHeader\("apikey"\)/);
+  assert.match(androidEngine, /isSyncRequest:\s*Boolean\s*=\s*false/);
+  assert.match(androidEngine, /setSyncHostsProvider/);
+  assert.match(androidBridge, /"set-sync-hosts"/);
+  assert.match(androidBridge, /val isSyncRequest = requestScope == "sync"/);
+  assert.match(androidApp, /setSyncHostsProvider/);
+
+  assert.match(iosPrefs, /getSavedSyncHosts/);
+  assert.match(iosGuard, /static func extractRegistrableSyncHost\(/);
+  assert.match(iosGuard, /static func validateSyncUrlAndResolve\(/);
+  assert.match(iosGuard, /forHTTPHeaderField:\s*"apikey"/);
+  assert.match(iosEngine, /isSyncRequest:\s*Bool\s*=\s*false/);
+  assert.match(iosEngine, /syncHostsProvider/);
+  assert.match(iosBridge, /"set-sync-hosts"/);
+  assert.match(iosBridge, /let isSyncRequest = \(requestScope == "sync"\)/);
+  assert.match(iosApp, /syncHostsProvider/);
+
+  assert.match(cloudSyncSrc, /set-sync-hosts/);
+  assert.match(cloudSyncSrc, /syncNativeAllowedHosts/);
+  assert.match(cloudSyncSrc, /scope:\s*'sync'/);
+  assert.doesNotMatch(cloudSyncSrc, /scope:\s*['"]lx['"]/);
+});

@@ -26,6 +26,9 @@ class AppPrefs(context: Context) {
         const val DEFAULT_AUTO_RESUME_ON_BLUETOOTH_CONNECT: Boolean = false
         private const val KEY_AUTO_RESUME_ON_BLUETOOTH_CONNECT = "auto_resume_on_bluetooth_connect"
 
+        private const val KEY_SAVED_SYNC_HOSTS = "saved_sync_hosts"
+        private const val MAX_SAVED_SYNC_HOSTS = 6
+
         fun normalizeAudioCacheMaxMb(value: Int): Int {
             return if (value in AUDIO_CACHE_MAX_MB_OPTIONS) value else DEFAULT_AUDIO_CACHE_MAX_MB
         }
@@ -109,4 +112,20 @@ class AppPrefs(context: Context) {
             val normalized = normalizeAudioCacheMaxMb(value)
             prefs.edit().putInt(KEY_AUDIO_CACHE_MAX_MB, normalized).apply()
         }
+
+    fun getSavedSyncHosts(): Set<String> {
+        val raw = prefs.getStringSet(KEY_SAVED_SYNC_HOSTS, emptySet()) ?: emptySet()
+        return raw.mapNotNull { host ->
+            val clean = host.trim().lowercase().trimEnd('.')
+            clean.takeIf { it.isNotEmpty() }
+        }.toSet()
+    }
+
+    fun setSavedSyncHosts(hosts: Set<String>) {
+        val cleaned = hosts.mapNotNull { host ->
+            val clean = host.trim().lowercase().trimEnd('.')
+            clean.takeIf { it.isNotEmpty() }
+        }.distinct().take(MAX_SAVED_SYNC_HOSTS).toHashSet()
+        prefs.edit().putStringSet(KEY_SAVED_SYNC_HOSTS, cleaned).apply()
+    }
 }

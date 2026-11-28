@@ -376,7 +376,8 @@ async function nativeAwareRequest(options: {
         method,
         headers,
         body: options.body,
-        timeout
+        timeout,
+        scope: 'sync'
       },
       timeout + 5000
     );
@@ -686,6 +687,48 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     return 'WebDAV';
   });
 
+  const collectConfiguredSyncUrls = (): string[] => {
+    const candidates = [
+      config.value.quick.customSupabaseUrl,
+      BUILTIN_QUICK_SYNC_CONFIG.supabaseUrl,
+      config.value.webdav.serverUrl
+    ];
+    if (config.value.provider === 'github' || Boolean(config.value.github.token.trim())) {
+      candidates.push('https://api.github.com', 'https://gist.githubusercontent.com');
+    }
+    return Array.from(
+      new Set(
+        candidates
+          .map((u) => String(u || '').trim())
+          .filter((u) => /^https:\/\//i.test(u))
+      )
+    );
+  };
+
+  let lastRegisteredHostsSig = '';
+  let syncHostsPromise: Promise<void> | null = null;
+  const syncNativeAllowedHosts = async (force = false): Promise<void> => {
+    if (!isAndroid()) return;
+    const urls = collectConfiguredSyncUrls();
+    const sig = urls.join('|');
+    if (!force && sig === lastRegisteredHostsSig && syncHostsPromise) {
+      return syncHostsPromise;
+    }
+    if (!force && sig === lastRegisteredHostsSig) {
+      return;
+    }
+    lastRegisteredHostsSig = sig;
+    syncHostsPromise = invokeAndroidAsync('set-sync-hosts', { urls }, 5000)
+      .then(() => undefined)
+      .catch(() => {
+        lastRegisteredHostsSig = '';
+      });
+    return syncHostsPromise;
+  };
+
+  // 启动/升级后自动把本地已保存的云同步地址同步登记到原生白名单，无需用户重新填写或保存
+  void syncNativeAllowedHosts();
+
   const saveConfig = (next?: CloudSyncConfig) => {
     if (next) {
       config.value = {
@@ -704,6 +747,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
       }
     });
+    void syncNativeAllowedHosts();
   };
 
   const saveMeta = (
@@ -1214,6 +1258,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         message: '尚未配置同步口令云服务地址（请在下方折叠栏填入 Supabase URL 和公开 Key）'
       };
     }
+    await syncNativeAllowedHosts();
     testing.value = true;
     try {
       const resp = await nativeAwareRequest({
@@ -1576,6 +1621,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           extraSecrets: [code]
         });
       }
+      await syncNativeAllowedHosts();
       testing.value = true;
       try {
         const candidateSyncId = await deriveSyncId(code);
@@ -1658,6 +1704,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!w.serverUrl.trim() || !w.username.trim() || !w.password.trim()) {
       return { ok: false, message: '请先填写 WebDAV 服务器地址、账号和应用密码' };
     }
+    await syncNativeAllowedHosts();
     testing.value = true;
     try {
       const { base } = normalizeWebdavUrls(w);
@@ -1852,6 +1899,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!config.value.github.token.trim()) {
       return { ok: false, message: '请先填写 GitHub Personal Access Token（勾选 gist 权限）' };
     }
+    await syncNativeAllowedHosts();
     testing.value = true;
     try {
       const resp = await nativeAwareRequest({
@@ -2373,6 +2421,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     previewing.value = true;
     try {
+      await syncNativeAllowedHosts();
       const remoteRes = await fetchRemoteSnapshotReadOnly();
       if (!remoteRes.ok) {
         if (isOfflineRightNow()) {
@@ -2521,6 +2570,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     syncing.value = true;
     try {
+      await syncNativeAllowedHosts();
       let res: CloudSyncResult;
       try {
         if (config.value.provider === 'quick') {

@@ -81,6 +81,65 @@ enum SafeHttpGuard {
         }
     }
 
+    static func isExactAllowedHost(_ host: String, exactHosts: Set<String>) -> Bool {
+        let clean = host.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !clean.isEmpty, !exactHosts.isEmpty else { return false }
+        return exactHosts.contains { candidate in
+            let cleanCandidate = candidate.lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return !cleanCandidate.isEmpty && clean == cleanCandidate
+        }
+    }
+
+    private static let syncLocalBlockedDomains: Set<String> = ["localhost", "local", "internal"]
+
+    private static func checkPublicIpLiteralIfApplicable(_ host: String) -> Bool {
+        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        var addr4 = in_addr()
+        if clean.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) {
+            let v4Bytes = withUnsafeBytes(of: &addr4) { Array($0) }
+            return v4Bytes.count == 4 && isPublicIPv4(v4Bytes[0], v4Bytes[1], v4Bytes[2], v4Bytes[3])
+        }
+        var addr6 = in6_addr()
+        if clean.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+            let v6Bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            return isPublicIPv6(v6Bytes)
+        }
+        return true
+    }
+
+    static func extractRegistrableSyncHost(_ rawUrl: String) -> String? {
+        guard let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.lowercased() == "https",
+              let rawHost = url.host else {
+            return nil
+        }
+        let host = rawHost.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty else { return nil }
+        guard !isBlockedDomain(host, blockedSuffixes: syncLocalBlockedDomains) else { return nil }
+        guard checkPublicIpLiteralIfApplicable(host) else { return nil }
+        return host
+    }
+
+    static func validateSyncUrlAndResolve(_ url: URL, allowedSyncHosts: Set<String>) -> Bool {
+        guard !allowedSyncHosts.isEmpty else { return false }
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty else {
+            return false
+        }
+        guard !isBlockedDomain(host, blockedSuffixes: syncLocalBlockedDomains) else { return false }
+        guard isExactAllowedHost(host, exactHosts: allowedSyncHosts) else { return false }
+        return validateResolvedUrl(url, allowedSuffixes: nil, blockedSuffixes: syncLocalBlockedDomains, requireHttps: true)
+    }
+
     static func isBlockedDomain(_ host: String, blockedSuffixes: Set<String> = customLxBlockedDomains) -> Bool {
         return isAllowedDomain(host, allowedSuffixes: blockedSuffixes)
     }
@@ -250,6 +309,8 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
 
     private let allowedSuffixes: Set<String>?
     private let blockedSuffixes: Set<String>?
+    private let dynamicSyncHostsProvider: (() -> Set<String>)?
+    private let dynamicBlockedSuffixesProvider: (() -> Set<String>)?
     private let maxRedirects: Int
     private let requireHttps: Bool
     private let onHopResponse: ((HTTPURLResponse) -> Void)?
@@ -261,12 +322,16 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
         blockedSuffixes: Set<String>? = nil,
         maxRedirects: Int = SafeHttpGuard.maxRedirects,
         requireHttps: Bool = false,
+        dynamicSyncHostsProvider: (() -> Set<String>)? = nil,
+        dynamicBlockedSuffixesProvider: (() -> Set<String>)? = nil,
         onHopResponse: ((HTTPURLResponse) -> Void)? = nil
     ) {
         self.allowedSuffixes = allowedSuffixes
         self.blockedSuffixes = blockedSuffixes
         self.maxRedirects = maxRedirects
         self.requireHttps = requireHttps
+        self.dynamicSyncHostsProvider = dynamicSyncHostsProvider
+        self.dynamicBlockedSuffixesProvider = dynamicBlockedSuffixesProvider
         self.onHopResponse = onHopResponse
         super.init()
     }
@@ -297,7 +362,13 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
         }
 
         let isAllowed: Bool
-        if let allowedSuffixes = allowedSuffixes {
+        if let dynamicSyncHostsProvider = dynamicSyncHostsProvider {
+            let syncHosts = dynamicSyncHostsProvider()
+            isAllowed = SafeHttpGuard.validateSyncUrlAndResolve(nextUrl, allowedSyncHosts: syncHosts)
+        } else if let dynamicBlockedSuffixesProvider = dynamicBlockedSuffixesProvider {
+            let blocked = dynamicBlockedSuffixesProvider()
+            isAllowed = SafeHttpGuard.validateCustomLxUrlAndResolve(nextUrl, blockedSuffixes: blocked)
+        } else if let allowedSuffixes = allowedSuffixes {
             isAllowed = SafeHttpGuard.validateUrlAndResolve(
                 nextUrl,
                 allowedSuffixes: allowedSuffixes,
@@ -324,6 +395,7 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
             if prevHost != nextHost || prevScheme != nextScheme || prevUrl.port != nextUrl.port {
                 sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
                 sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+                sanitized.setValue(nil, forHTTPHeaderField: "apikey")
             }
         }
         completionHandler(sanitized)
