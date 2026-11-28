@@ -6463,3 +6463,161 @@ test("Item 3 repro/fix: fresh device preferences (updatedAt=0) receive cloud set
   assert.match(cloudSrc, /updatedAt:\s*settingsStore\.preferencesUpdatedAt/);
   assert.match(cloudSrc, /settingsStore\.applySyncedPreferences\(/);
 });
+
+test("Item 5 repro/fix: put_sync_blob atomic CAS schema, conflict retry up to 3x, and legacy 2-arg fallback", async () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const schemaSql = read("sync-server/supabase/schema.sql");
+
+  // 1. SQL schema drops old 2-arg signature before creating 3-arg function, and re-grants execute
+  const dropIdx = schemaSql.search(/drop\s+function\s+if\s+exists\s+public\.put_sync_blob\s*\(\s*text\s*,\s*text\s*\)/i);
+  const createIdx = schemaSql.search(/create\s+or\s+replace\s+function\s+public\.put_sync_blob\s*\(/i);
+  assert.ok(dropIdx >= 0, "schema.sql must drop old 2-param put_sync_blob signature to avoid overload ambiguity");
+  assert.ok(createIdx > dropIdx, "drop function must appear before create or replace function");
+
+  assert.match(
+    schemaSql,
+    /create\s+or\s+replace\s+function\s+public\.put_sync_blob\s*\(\s*p_sync_id\s+text,\s*p_payload\s+text,\s*p_expected_updated_at\s+bigint\s+default\s+null/i
+  );
+  // Distinguishes p_expected_updated_at is null (legacy), = 0 (expected absent), and > 0 (expected match)
+  assert.match(schemaSql, /p_expected_updated_at\s+is\s+null/i);
+  assert.match(schemaSql, /p_expected_updated_at\s*=\s*0/i);
+  assert.match(schemaSql, /on\s+conflict\s*\(\s*sync_id\s*\)\s*do\s+nothing/i);
+  assert.match(schemaSql, /where\s+sync_id\s*=\s*p_sync_id\s+and\s+updated_at\s*=\s*p_expected_updated_at/i);
+  assert.match(schemaSql, /'error',\s*'conflict'/i);
+  assert.match(
+    schemaSql,
+    /grant\s+execute\s+on\s+function\s+public\.put_sync_blob\s*\(\s*text\s*,\s*text\s*,\s*bigint\s*\)\s+to\s+anon,\s*authenticated/i
+  );
+
+  // Rate limits remain untouched and no quotas/TTL/cleanup added to sync_blobs
+  assert.match(schemaSql, /check_sync_rate_limit\('get:ip:' \|\| v_client_ip,\s*60,\s*30\)/);
+  assert.match(schemaSql, /check_sync_rate_limit\('get:id:' \|\| p_sync_id,\s*60,\s*20\)/);
+  assert.match(schemaSql, /check_sync_rate_limit\('put:ip:' \|\| v_client_ip,\s*60,\s*20\)/);
+  assert.match(schemaSql, /check_sync_rate_limit\('put:id:' \|\| p_sync_id,\s*60,\s*12\)/);
+  assert.match(schemaSql, /octet_length\(p_payload\)\s*>\s*524288/);
+  assert.doesNotMatch(schemaSql, /delete\s+from\s+public\.sync_blobs/i);
+
+  // 2. Runtime tests for quickSyncTransport: CAS retries, max-3 cap, 0-expectation on create, and 2-arg fallback
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+
+  // Simulate two devices competing: server starts at ts=1000, another device writes at ts=1100 and ts=1200 during first 2 tries
+  let serverDb = { found: true, payload: "v1000", updated_at: 1000 };
+  const putPayloads = [];
+  let putAttemptIdx = 0;
+  let committedPayload = null;
+
+  const conflictRecoverRes = await transportMod.executeQuickSyncWithOptimisticRetry({
+    syncId: "a".repeat(64),
+    retryDelayMs: 0,
+    fetchRemote: async () => ({
+      ok: true,
+      found: serverDb.found,
+      remoteSnapshot: { raw: serverDb.payload },
+      serverUpdatedAt: serverDb.updated_at,
+    }),
+    prepareAttempt: async ({ remoteSnapshot, serverUpdatedAt, retryAttempt }) => ({
+      action: "upload",
+      encryptedEnvelope: `merged(${remoteSnapshot.raw})+local#try${retryAttempt}@${serverUpdatedAt}`,
+      commitMeta: { mergedFrom: remoteSnapshot.raw, retryAttempt },
+    }),
+    putBlob: async (payload) => {
+      putPayloads.push(payload);
+      putAttemptIdx += 1;
+      if (putAttemptIdx <= 2) {
+        serverDb = {
+          found: true,
+          payload: `remote_raced_${putAttemptIdx}`,
+          updated_at: 1000 + putAttemptIdx * 100,
+        };
+        return {
+          statusCode: 200,
+          body: { ok: false, error: "conflict", current_updated_at: serverDb.updated_at },
+        };
+      }
+      assert.equal(payload.p_expected_updated_at, 1200);
+      serverDb = { found: true, payload: payload.p_payload, updated_at: 1300 };
+      return { statusCode: 200, body: { ok: true, updated_at: 1300 } };
+    },
+    onCommitSuccess: async (putBody, meta) => {
+      committedPayload = meta;
+      return { ok: true, updatedAt: putBody.updated_at, meta };
+    },
+    onHttpError: (status) => ({ ok: false, status }),
+    onRejectedError: (error) => ({ ok: false, error }),
+    onConflictExhausted: (retries) => ({ ok: false, exhausted: retries }),
+  });
+
+  assert.equal(conflictRecoverRes.ok, true);
+  assert.equal(putPayloads.length, 3);
+  assert.equal(putPayloads[0].p_expected_updated_at, 1000);
+  assert.equal(putPayloads[1].p_expected_updated_at, 1100);
+  assert.equal(putPayloads[2].p_expected_updated_at, 1200);
+  assert.equal(committedPayload.mergedFrom, "remote_raced_2");
+
+  // Always-conflicting server stops after MAX_OPTIMISTIC_CONFLICT_RETRIES (3 retries = 4 attempts total)
+  let alwaysConflictCount = 0;
+  let committedOnFailure = false;
+  const exhaustedRes = await transportMod.executeQuickSyncWithOptimisticRetry({
+    syncId: "b".repeat(64),
+    retryDelayMs: 0,
+    fetchRemote: async () => ({
+      ok: true,
+      found: true,
+      remoteSnapshot: { raw: "r" },
+      serverUpdatedAt: 2000,
+    }),
+    prepareAttempt: async () => ({ action: "upload", encryptedEnvelope: "enc", commitMeta: {} }),
+    putBlob: async () => {
+      alwaysConflictCount += 1;
+      return { statusCode: 200, body: { ok: false, error: "conflict", current_updated_at: 2001 } };
+    },
+    onCommitSuccess: async () => {
+      committedOnFailure = true;
+      return { ok: true };
+    },
+    onHttpError: (status) => ({ ok: false, status }),
+    onRejectedError: (error) => ({ ok: false, error }),
+    onConflictExhausted: (retries) => ({ ok: false, exhausted: retries }),
+  });
+  assert.equal(exhaustedRes.ok, false);
+  assert.equal(exhaustedRes.exhausted, 3);
+  assert.equal(alwaysConflictCount, 4, "Should try 1 initial attempt + 3 conflict retries = 4 total");
+  assert.equal(committedOnFailure, false);
+
+  // Initial upload when cloud has no record (found=false) sends p_expected_updated_at=0, and old 2-arg schema falls back cleanly on PGRST202
+  const legacyCalls = [];
+  const legacyFallbackRes = await transportMod.executeQuickSyncWithOptimisticRetry({
+    syncId: "c".repeat(64),
+    retryDelayMs: 0,
+    fetchRemote: async () => ({
+      ok: true,
+      found: false,
+      remoteSnapshot: null,
+      serverUpdatedAt: 0,
+    }),
+    prepareAttempt: async () => ({ action: "upload", encryptedEnvelope: "enc-first", commitMeta: {} }),
+    putBlob: async (payload) => {
+      legacyCalls.push(payload);
+      if ("p_expected_updated_at" in payload) {
+        return {
+          statusCode: 404,
+          body: {
+            code: "PGRST202",
+            message: "Could not find the function public.put_sync_blob(p_expected_updated_at, p_payload, p_sync_id) in the schema cache",
+          },
+        };
+      }
+      return { statusCode: 200, body: { ok: true, updated_at: 5000 } };
+    },
+    onCommitSuccess: async (putBody) => ({ ok: true, updatedAt: putBody.updated_at }),
+    onHttpError: (status) => ({ ok: false, status }),
+    onRejectedError: (error) => ({ ok: false, error }),
+    onConflictExhausted: (retries) => ({ ok: false, exhausted: retries }),
+  });
+  assert.equal(legacyFallbackRes.ok, true);
+  assert.equal(legacyCalls.length, 2);
+  assert.equal(legacyCalls[0].p_expected_updated_at, 0);
+  assert.equal("p_expected_updated_at" in legacyCalls[1], false);
+});

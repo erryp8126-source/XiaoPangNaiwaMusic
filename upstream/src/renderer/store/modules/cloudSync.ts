@@ -48,6 +48,7 @@ import {
   type SyncItemTimestamps,
   type SyncTombstones
 } from '@/utils/syncTombstones';
+import { executeQuickSyncWithOptimisticRetry } from '@/utils/quickSyncTransport';
 
 export type { CloudSyncSnapshot };
 export type SyncProvider = 'quick' | 'webdav' | 'github';
@@ -828,6 +829,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     | {
         status: 'upload';
         snapshotToUpload: CloudSyncSnapshot;
+        snapshotToApply?: CloudSyncSnapshot;
+        localSnapshotBefore?: CloudSyncSnapshot;
+        backupReason?: LocalBackupReason;
         counts: { songsCount: number; favoritesCount: number; totalSeconds: number };
       };
 
@@ -839,7 +843,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     remoteSnapshot: CloudSyncSnapshot | null,
     remoteUpdatedAt: number,
     silent: boolean,
-    strategy?: ConflictResolutionStrategy
+    strategy?: ConflictResolutionStrategy,
+    options: { deferApply?: boolean } = {}
   ): Promise<SyncDecision> => {
     const localSnapshot = await buildLocalSnapshot();
 
@@ -883,7 +888,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     if (strategy === 'overwrite-remote') {
-      await recordLocalBackupSnapshot('before-overwrite', localSnapshot);
+      if (!options.deferApply) {
+        await recordLocalBackupSnapshot('before-overwrite', localSnapshot);
+      }
       const now = Date.now();
       const nextRev = Math.max(localSnapshot.revision, Number(remoteSnapshot?.revision) || 0) + 1;
       const snapshotToUpload: CloudSyncSnapshot = {
@@ -897,14 +904,34 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         favoritesCount: localSnapshot.favoriteList?.length || 0,
         totalSeconds: localSnapshot.listeningStats?.totalSeconds || 0
       };
-      return { status: 'upload', snapshotToUpload, counts };
+      return {
+        status: 'upload',
+        snapshotToUpload,
+        localSnapshotBefore: localSnapshot,
+        backupReason: 'before-overwrite',
+        counts
+      };
     }
 
     // 默认或用户选择「智能合并（推荐）」：同步前先保留一份本地回滚快照，再按 ID 去重并集 + 较新配置保留
+    const mergedSnapshot = smartMergeCloudSnapshots(localSnapshot, remoteSnapshot);
+    if (options.deferApply) {
+      return {
+        status: 'upload',
+        snapshotToUpload: mergedSnapshot,
+        snapshotToApply: mergedSnapshot,
+        localSnapshotBefore: localSnapshot,
+        backupReason: remoteSnapshot ? 'before-merge' : undefined,
+        counts: {
+          songsCount: mergedSnapshot.playHistory?.musicHistory?.length || 0,
+          favoritesCount: mergedSnapshot.favoriteList?.length || 0,
+          totalSeconds: mergedSnapshot.listeningStats?.totalSeconds || 0
+        }
+      };
+    }
     if (remoteSnapshot) {
       await recordLocalBackupSnapshot('before-merge', localSnapshot);
     }
-    const mergedSnapshot = smartMergeCloudSnapshots(localSnapshot, remoteSnapshot);
     const counts = await applyRemoteSnapshot(mergedSnapshot, 'replace');
     return { status: 'upload', snapshotToUpload: mergedSnapshot, counts };
   };
@@ -983,145 +1010,190 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const headers = getSupabaseHeaders();
     const baseUrl = effectiveSupabaseUrl.value;
 
-    // 1. 拉取远端密文与服务端 updated_at
-    const getRes = await nativeAwareRequest({
-      url: `${baseUrl}/rest/v1/rpc/get_sync_blob`,
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ p_sync_id: syncId }),
-      timeout: 20000
-    });
-
-    if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
-      if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-        return { ok: false, message: '云同步鉴权失败，请检查 Supabase Key 配置' };
-      }
-      return { ok: false, message: `读取云端记录失败（HTTP ${getRes.statusCode}）` };
+    interface QuickCommitMeta {
+      decision: Extract<SyncDecision, { status: 'upload' }>;
+      remoteSnapshot: CloudSyncSnapshot | null;
+      snapshotToUpload: CloudSyncSnapshot;
     }
 
-    const getBody = parseJsonBody(getRes.body);
-    let remoteSnapshot: CloudSyncSnapshot | null = null;
+    return executeQuickSyncWithOptimisticRetry<CloudSyncSnapshot, QuickCommitMeta, CloudSyncResult>({
+      syncId,
+      fetchRemote: async () => {
+        const getRes = await nativeAwareRequest({
+          url: `${baseUrl}/rest/v1/rpc/get_sync_blob`,
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ p_sync_id: syncId }),
+          timeout: 20000
+        });
 
-    if (getBody?.found && typeof getBody.payload === 'string' && getBody.payload.trim()) {
-      try {
-        const plainJson = await decryptSyncPayload(getBody.payload, normalizedCode);
-        const parsed = JSON.parse(plainJson);
-        if (parsed && typeof parsed === 'object') {
-          remoteSnapshot = parsed as CloudSyncSnapshot;
-        }
-      } catch (err: any) {
-        return {
-          ok: false,
-          message: `云端数据解密失败：${err?.message || '请确认同步口令是否完整准确'}`
-        };
-      }
-    }
-
-    const remoteUpdatedAt =
-      Number(getBody?.updated_at) ||
-      Number(remoteSnapshot?.clientUpdatedAt) ||
-      Number(remoteSnapshot?.updatedAt) ||
-      0;
-
-    // 2. 冲突检测与合并决策（多端并发更新时弹出三选一）
-    const decision = await evaluateAndPrepareSyncWrite(
-      'quick',
-      remoteSnapshot,
-      remoteUpdatedAt,
-      silent,
-      strategy
-    );
-
-    if (decision.status === 'conflict') {
-      return {
-        ok: false,
-        conflict: true,
-        syncCode: normalizedCode,
-        message: '检测到云端与本机存在并发修改，请在弹窗中选择合并策略'
-      };
-    }
-
-    if (decision.status === 'use-remote-done') {
-      const msg = `已以云端版本为准恢复（历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
-      saveMeta(msg, '同步口令云', {
-        revision: decision.revision,
-        remoteUpdatedAt: decision.remoteUpdatedAt,
-        localDigest: decision.localDigest
-      });
-      return {
-        ok: true,
-        message: msg,
-        syncCode: normalizedCode,
-        ...decision.counts
-      };
-    }
-
-    // 3. 端到端加密并回传最新快照（如超 480KB 自动按条数精简历史以适配 512KB 上限，保持 revision 不变）
-    let snapshotToUpload: CloudSyncSnapshot = decision.snapshotToUpload;
-    let encryptedEnvelope = await encryptSyncPayload(
-      JSON.stringify(snapshotToUpload),
-      normalizedCode
-    );
-    for (const limit of [260, 120]) {
-      if (new TextEncoder().encode(encryptedEnvelope).length <= QUICK_MAX_PAYLOAD_BYTES) {
-        break;
-      }
-      if (snapshotToUpload.playHistory?.musicHistory) {
-        snapshotToUpload = {
-          ...snapshotToUpload,
-          playHistory: {
-            ...snapshotToUpload.playHistory,
-            musicHistory: snapshotToUpload.playHistory.musicHistory.slice(0, limit)
+        if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
+          if (getRes.statusCode === 401 || getRes.statusCode === 403) {
+            return { ok: false, result: { ok: false, message: '云同步鉴权失败，请检查 Supabase Key 配置' } };
           }
+          return { ok: false, result: { ok: false, message: `读取云端记录失败（HTTP ${getRes.statusCode}）` } };
+        }
+
+        const getBody = parseJsonBody(getRes.body);
+        let remoteSnapshot: CloudSyncSnapshot | null = null;
+        if (getBody?.found && typeof getBody.payload === 'string' && getBody.payload.trim()) {
+          try {
+            const plainJson = await decryptSyncPayload(getBody.payload, normalizedCode);
+            const parsed = JSON.parse(plainJson);
+            if (parsed && typeof parsed === 'object') {
+              remoteSnapshot = parsed as CloudSyncSnapshot;
+            }
+          } catch (err: any) {
+            return {
+              ok: false,
+              result: {
+                ok: false,
+                message: `云端数据解密失败：${err?.message || '请确认同步口令是否完整准确'}`
+              }
+            };
+          }
+        }
+
+        return {
+          ok: true,
+          found: Boolean(getBody?.found),
+          remoteSnapshot,
+          serverUpdatedAt: Number(getBody?.updated_at) || 0
         };
-        encryptedEnvelope = await encryptSyncPayload(
+      },
+      prepareAttempt: async ({ remoteSnapshot, serverUpdatedAt, retryAttempt }) => {
+        const remoteUpdatedAt =
+          serverUpdatedAt ||
+          Number(remoteSnapshot?.clientUpdatedAt) ||
+          Number(remoteSnapshot?.updatedAt) ||
+          0;
+        const attemptStrategy = retryAttempt > 0 && !strategy ? 'smart-merge' : strategy;
+
+        const decision = await evaluateAndPrepareSyncWrite(
+          'quick',
+          remoteSnapshot,
+          remoteUpdatedAt,
+          silent,
+          attemptStrategy,
+          { deferApply: true }
+        );
+
+        if (decision.status === 'conflict') {
+          return {
+            action: 'stop',
+            result: {
+              ok: false,
+              conflict: true,
+              syncCode: normalizedCode,
+              message: '检测到云端与本机存在并发修改，请在弹窗中选择合并策略'
+            }
+          };
+        }
+
+        if (decision.status === 'use-remote-done') {
+          const msg = `已以云端版本为准恢复（历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
+          saveMeta(msg, '同步口令云', {
+            revision: decision.revision,
+            remoteUpdatedAt: decision.remoteUpdatedAt,
+            localDigest: decision.localDigest
+          });
+          return {
+            action: 'stop',
+            result: {
+              ok: true,
+              message: msg,
+              syncCode: normalizedCode,
+              ...decision.counts
+            }
+          };
+        }
+
+        let snapshotToUpload: CloudSyncSnapshot = decision.snapshotToUpload;
+        let encryptedEnvelope = await encryptSyncPayload(
           JSON.stringify(snapshotToUpload),
           normalizedCode
         );
-      }
-    }
+        for (const limit of [260, 120]) {
+          if (new TextEncoder().encode(encryptedEnvelope).length <= QUICK_MAX_PAYLOAD_BYTES) {
+            break;
+          }
+          if (snapshotToUpload.playHistory?.musicHistory) {
+            snapshotToUpload = {
+              ...snapshotToUpload,
+              playHistory: {
+                ...snapshotToUpload.playHistory,
+                musicHistory: snapshotToUpload.playHistory.musicHistory.slice(0, limit)
+              }
+            };
+            encryptedEnvelope = await encryptSyncPayload(
+              JSON.stringify(snapshotToUpload),
+              normalizedCode
+            );
+          }
+        }
 
-    const putRes = await nativeAwareRequest({
-      url: `${baseUrl}/rest/v1/rpc/put_sync_blob`,
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        p_sync_id: syncId,
-        p_payload: encryptedEnvelope
+        return {
+          action: 'upload',
+          encryptedEnvelope,
+          commitMeta: { decision, remoteSnapshot, snapshotToUpload }
+        };
+      },
+      putBlob: async (payload) => {
+        const putRes = await nativeAwareRequest({
+          url: `${baseUrl}/rest/v1/rpc/put_sync_blob`,
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          timeout: 25000
+        });
+        return {
+          statusCode: putRes.statusCode,
+          body: putRes.body
+        };
+      },
+      onCommitSuccess: async (putBody, { decision, remoteSnapshot, snapshotToUpload }) => {
+        if (decision.backupReason && decision.localSnapshotBefore) {
+          await recordLocalBackupSnapshot(decision.backupReason, decision.localSnapshotBefore);
+        }
+        const finalCounts = decision.snapshotToApply
+          ? await applyRemoteSnapshot(decision.snapshotToApply, 'replace')
+          : decision.counts;
+
+        const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
+        const uploadedRemoteAt =
+          Number(putBody?.updated_at) || snapshotToUpload.clientUpdatedAt || Date.now();
+        const actionTip =
+          strategy === 'overwrite-remote'
+            ? '已以本机版本覆盖云端'
+            : remoteSnapshot
+              ? '云端智能合并成功'
+              : '已安全备份到云端';
+        const msg = `${actionTip}（v${snapshotToUpload.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
+        saveMeta(msg, '同步口令云', {
+          revision: snapshotToUpload.revision,
+          remoteUpdatedAt: uploadedRemoteAt,
+          localDigest: syncedLocalDigest
+        });
+        return {
+          ok: true,
+          message: msg,
+          syncCode: normalizedCode,
+          ...finalCounts
+        };
+      },
+      onHttpError: (statusCode) => ({
+        ok: false,
+        message: `上传云端失败（HTTP ${statusCode}）`
       }),
-      timeout: 25000
+      onRejectedError: (errorCode) => ({
+        ok: false,
+        message: `云端写入被拒绝（${errorCode || '未知错误'}）`
+      }),
+      onConflictExhausted: (retries) => ({
+        ok: false,
+        message: `检测到多台设备同时写入冲突（已自动重试 ${retries} 次仍未成功），请稍后点击「立即同步」重试`
+      })
     });
-
-    if (putRes.statusCode < 200 || putRes.statusCode >= 300) {
-      return { ok: false, message: `上传云端失败（HTTP ${putRes.statusCode}）` };
-    }
-
-    const putBody = parseJsonBody(putRes.body);
-    if (putBody && putBody.ok === false) {
-      return { ok: false, message: `云端写入被拒绝（${putBody.error || '未知错误'}）` };
-    }
-
-    const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
-    const uploadedRemoteAt =
-      Number(putBody?.updated_at) || snapshotToUpload.clientUpdatedAt || Date.now();
-    const actionTip =
-      strategy === 'overwrite-remote'
-        ? '已以本机版本覆盖云端'
-        : remoteSnapshot
-          ? '云端智能合并成功'
-          : '已安全备份到云端';
-    const msg = `${actionTip}（v${snapshotToUpload.revision} · 历史 ${decision.counts.songsCount} 首 · 喜欢 ${decision.counts.favoritesCount} 首）`;
-    saveMeta(msg, '同步口令云', {
-      revision: snapshotToUpload.revision,
-      remoteUpdatedAt: uploadedRemoteAt,
-      localDigest: syncedLocalDigest
-    });
-    return {
-      ok: true,
-      message: msg,
-      syncCode: normalizedCode,
-      ...decision.counts
-    };
   };
 
   /**

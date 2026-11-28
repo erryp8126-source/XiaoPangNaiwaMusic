@@ -155,7 +155,13 @@ begin
 end;
 $fn$;
 
-create or replace function public.put_sync_blob(p_sync_id text, p_payload text)
+drop function if exists public.put_sync_blob(text, text);
+
+create or replace function public.put_sync_blob(
+  p_sync_id text,
+  p_payload text,
+  p_expected_updated_at bigint default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -163,6 +169,8 @@ set search_path = public
 as $fn$
 declare
   v_now bigint := (extract(epoch from now()) * 1000)::bigint;
+  v_written_at bigint;
+  v_current_at bigint;
   v_client_ip text;
 begin
   v_client_ip := public.extract_sync_client_ip();
@@ -184,16 +192,74 @@ begin
     return jsonb_build_object('ok', false, 'error', 'payload_too_large');
   end if;
 
-  insert into public.sync_blobs (sync_id, payload, updated_at)
-  values (p_sync_id, p_payload, v_now)
-  on conflict (sync_id)
-  do update set
-    payload = excluded.payload,
-    updated_at = excluded.updated_at;
+  -- 1. 旧版客户端未传 p_expected_updated_at（NULL）：保持兼容原直接覆盖行为
+  if p_expected_updated_at is null then
+    insert into public.sync_blobs (sync_id, payload, updated_at)
+    values (p_sync_id, p_payload, v_now)
+    on conflict (sync_id)
+    do update set
+      payload = excluded.payload,
+      updated_at = greatest(public.sync_blobs.updated_at + 1, excluded.updated_at)
+    returning updated_at into v_written_at;
+
+    return jsonb_build_object(
+      'ok', true,
+      'updated_at', v_written_at
+    );
+  end if;
+
+  if p_expected_updated_at < 0 then
+    return jsonb_build_object('ok', false, 'error', 'invalid_expected_updated_at');
+  end if;
+
+  -- 2. 期望云端尚无记录（0）：仅当记录不存在时原子插入，否则返回 conflict
+  if p_expected_updated_at = 0 then
+    insert into public.sync_blobs (sync_id, payload, updated_at)
+    values (p_sync_id, p_payload, v_now)
+    on conflict (sync_id) do nothing
+    returning updated_at into v_written_at;
+
+    if v_written_at is null then
+      select updated_at into v_current_at
+      from public.sync_blobs
+      where sync_id = p_sync_id
+      limit 1;
+      return jsonb_build_object(
+        'ok', false,
+        'error', 'conflict',
+        'current_updated_at', v_current_at
+      );
+    end if;
+
+    return jsonb_build_object(
+      'ok', true,
+      'updated_at', v_written_at
+    );
+  end if;
+
+  -- 3. 期望已有记录匹配 p_expected_updated_at：原子 CAS 更新，不匹配返回 conflict
+  update public.sync_blobs
+  set payload = p_payload,
+      updated_at = greatest(public.sync_blobs.updated_at + 1, v_now)
+  where sync_id = p_sync_id
+    and updated_at = p_expected_updated_at
+  returning updated_at into v_written_at;
+
+  if v_written_at is null then
+    select updated_at into v_current_at
+    from public.sync_blobs
+    where sync_id = p_sync_id
+    limit 1;
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'conflict',
+      'current_updated_at', v_current_at
+    );
+  end if;
 
   return jsonb_build_object(
     'ok', true,
-    'updated_at', v_now
+    'updated_at', v_written_at
   );
 end;
 $fn$;
@@ -211,5 +277,6 @@ as $fn$
 $fn$;
 
 grant execute on function public.get_sync_blob(text) to anon, authenticated;
-grant execute on function public.put_sync_blob(text, text) to anon, authenticated;
+revoke all on function public.put_sync_blob(text, text, bigint) from public;
+grant execute on function public.put_sync_blob(text, text, bigint) to anon, authenticated;
 grant execute on function public.ping_sync() to anon, authenticated;
