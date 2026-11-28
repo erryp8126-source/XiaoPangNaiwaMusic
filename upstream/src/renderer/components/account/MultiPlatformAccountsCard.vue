@@ -425,6 +425,7 @@ import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { getLoginTypeLabel } from '@/utils/auth';
+import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 defineOptions({
   name: 'MultiPlatformAccountsCard'
@@ -493,6 +494,11 @@ const upsertCustomPlaylist = (id: string, name: string, tracks: SongResult[]) =>
     };
     const nextList = [entry, ...list.filter((item) => item && item.id !== id)];
     localStorage.setItem(CUSTOM_PLAYLISTS_STORAGE_KEY, JSON.stringify(nextList));
+    syncTombstoneStore.recordPlaylistUpsert(
+      id,
+      tracks.map((t) => t?.id).filter((tid): tid is string | number => tid !== undefined && tid !== null),
+      entry.updatedAt
+    );
     emit('playlistImported', { id, name, count: tracks.length });
     return true;
   } catch {

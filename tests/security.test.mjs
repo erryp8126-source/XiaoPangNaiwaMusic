@@ -5991,3 +5991,323 @@ test("Playlist cover placeholder & blank cat normalization: filters solid-gray/e
   const ncmSwift = read("ios/XiaoPangNaiwaMusic/Server/NeteaseApiClient.swift");
   assert.match(ncmSwift, /nonBlankParam\(params,\s*"cat",\s*fallback:\s*"全部"\)/);
 });
+
+test("Item 2 repro/fix: cloud sync deletion tombstones prevent resurrection across all 5 scenarios", async () => {
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+
+  // 1. Single-device delete + sync (favorites, dislikes, customPlaylists, playlistTracks, playHistory)
+  const localAfterDeletes = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 3,
+    clientUpdatedAt: 2000,
+    updatedAt: 2000,
+    deviceId: "dev_a",
+    deviceName: "Device A",
+    favoriteList: [1001],
+    dislikeList: [],
+    customPlaylists: [
+      {
+        id: "pl_1",
+        name: "My List",
+        updatedAt: 2000,
+        tracks: [{ id: 1001, name: "Song 1" }],
+      },
+    ],
+    playHistory: {
+      musicHistory: [{ id: 1001, name: "Song 1", count: 1, lastPlayTime: 1000 }],
+      playlistHistory: [],
+      albumHistory: [],
+      podcastHistory: [],
+      podcastRadioHistory: [],
+    },
+    tombstones: {
+      favorites: { "1002": 2000 },
+      dislikes: { "9001": 2000 },
+      customPlaylists: { pl_2: 2000 },
+      playlistTracks: { pl_1: { "1002": 2000 } },
+      playHistory: { musicHistory: { "1002": 2000 } },
+    },
+    itemTimestamps: {
+      favorites: { "1001": 1000 },
+      customPlaylists: { pl_1: 1000 },
+      playlistTracks: { pl_1: { "1001": 1000 } },
+      playHistory: { musicHistory: { "1001": 1000 } },
+    },
+  };
+
+  const staleRemote = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 3,
+    clientUpdatedAt: 1000,
+    updatedAt: 1000,
+    deviceId: "dev_b",
+    deviceName: "Device B",
+    favoriteList: [1001, 1002],
+    dislikeList: [9001],
+    customPlaylists: [
+      {
+        id: "pl_1",
+        name: "My List",
+        updatedAt: 1000,
+        tracks: [
+          { id: 1001, name: "Song 1" },
+          { id: 1002, name: "Deleted Track" },
+        ],
+      },
+      {
+        id: "pl_2",
+        name: "Deleted Playlist",
+        updatedAt: 1000,
+        tracks: [{ id: 2001, name: "Old Track" }],
+      },
+    ],
+    playHistory: {
+      musicHistory: [
+        { id: 1001, name: "Song 1", count: 1, lastPlayTime: 1000 },
+        { id: 1002, name: "Deleted History", count: 2, lastPlayTime: 1000 },
+      ],
+      playlistHistory: [],
+      albumHistory: [],
+      podcastHistory: [],
+      podcastRadioHistory: [],
+    },
+  };
+
+  // Deletion tombstones must change snapshot digest
+  const withoutTombstones = { ...localAfterDeletes };
+  delete withoutTombstones.tombstones;
+  assert.notEqual(
+    mergeMod.computeSyncSnapshotDigest(localAfterDeletes),
+    mergeMod.computeSyncSnapshotDigest(withoutTombstones),
+    "computeSyncSnapshotDigest must include tombstones"
+  );
+
+  // Merge must NOT resurrect deleted favorite, dislike, playlist, playlist track, or history song
+  const mergedSingle = mergeMod.smartMergeCloudSnapshots(localAfterDeletes, staleRemote, 2500);
+  assert.deepEqual(mergedSingle.favoriteList, [1001]);
+  assert.deepEqual(mergedSingle.dislikeList, []);
+  assert.equal(mergedSingle.customPlaylists.length, 1);
+  assert.equal(mergedSingle.customPlaylists[0].id, "pl_1");
+  assert.deepEqual(
+    mergedSingle.customPlaylists[0].tracks.map((t) => t.id),
+    [1001]
+  );
+  assert.deepEqual(
+    mergedSingle.playHistory.musicHistory.map((s) => s.id),
+    [1001]
+  );
+  assert.equal(mergedSingle.tombstones?.favorites?.["1002"], 2000);
+  assert.equal(mergedSingle.tombstones?.dislikes?.["9001"], 2000);
+  assert.equal(mergedSingle.tombstones?.customPlaylists?.pl_2, 2000);
+  assert.equal(mergedSingle.tombstones?.playlistTracks?.pl_1?.["1002"], 2000);
+  assert.equal(mergedSingle.tombstones?.playHistory?.musicHistory?.["1002"], 2000);
+
+  // 2. Two devices: Device A synced deletions, Device B (unchanged, still holding old items) syncs
+  const deviceBUnchanged = {
+    ...staleRemote,
+    deviceId: "dev_b",
+    deviceName: "Device B",
+    clientUpdatedAt: 2200,
+    updatedAt: 2200,
+    itemTimestamps: {
+      favorites: { "1001": 1000, "1002": 1000 },
+      dislikes: { "9001": 1000 },
+      customPlaylists: { pl_1: 1000, pl_2: 1000 },
+      playlistTracks: { pl_1: { "1001": 1000, "1002": 1000 } },
+      playHistory: { musicHistory: { "1001": 1000, "1002": 1000 } },
+    },
+  };
+  const mergedTwoDevices = mergeMod.smartMergeCloudSnapshots(deviceBUnchanged, mergedSingle, 2600);
+  assert.deepEqual(mergedTwoDevices.favoriteList, [1001]);
+  assert.deepEqual(mergedTwoDevices.dislikeList, []);
+  assert.deepEqual(
+    mergedTwoDevices.customPlaylists.map((p) => p.id),
+    ["pl_1"]
+  );
+  assert.deepEqual(
+    mergedTwoDevices.customPlaylists[0].tracks.map((t) => t.id),
+    [1001]
+  );
+  assert.deepEqual(
+    mergedTwoDevices.playHistory.musicHistory.map((s) => s.id),
+    [1001]
+  );
+
+  // 3. Delete then re-add: newer re-add timestamp beats earlier tombstone
+  const deviceBReadded = {
+    ...deviceBUnchanged,
+    favoriteList: [1001, 1002],
+    playHistory: {
+      ...deviceBUnchanged.playHistory,
+      musicHistory: [
+        { id: 1002, name: "Readded Song", count: 3, lastPlayTime: 3000 },
+        { id: 1001, name: "Song 1", count: 1, lastPlayTime: 1000 },
+      ],
+    },
+    itemTimestamps: {
+      ...deviceBUnchanged.itemTimestamps,
+      favorites: { "1001": 1000, "1002": 3000 },
+      playHistory: { musicHistory: { "1001": 1000, "1002": 3000 } },
+    },
+  };
+  const mergedReadd = mergeMod.smartMergeCloudSnapshots(deviceBReadded, mergedSingle, 3100);
+  assert.deepEqual(mergedReadd.favoriteList.map(String).sort(), ["1001", "1002"]);
+  assert.equal(mergedReadd.tombstones?.favorites?.["1002"], undefined);
+  assert.deepEqual(
+    mergedReadd.playHistory.musicHistory.map((s) => String(s.id)).sort(),
+    ["1001", "1002"]
+  );
+  assert.equal(mergedReadd.tombstones?.playHistory?.musicHistory?.["1002"], undefined);
+
+  // 4. Truncation (no tombstone) must NOT delete items on other devices
+  const truncatedLocal = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 4,
+    clientUpdatedAt: 4000,
+    updatedAt: 4000,
+    deviceId: "dev_a",
+    deviceName: "Device A",
+    favoriteList: [1001],
+    playHistory: {
+      musicHistory: [{ id: 1001, name: "Recent", count: 1, lastPlayTime: 4000 }],
+    },
+  };
+  const deviceBWithOlderHistory = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 4,
+    clientUpdatedAt: 3500,
+    updatedAt: 3500,
+    deviceId: "dev_b",
+    deviceName: "Device B",
+    favoriteList: [1001],
+    playHistory: {
+      musicHistory: [
+        { id: 1001, name: "Recent", count: 1, lastPlayTime: 3500 },
+        { id: 8888, name: "Truncated Older Song", count: 5, lastPlayTime: 500 },
+      ],
+    },
+  };
+  const mergedTruncated = mergeMod.smartMergeCloudSnapshots(deviceBWithOlderHistory, truncatedLocal, 4100);
+  assert.equal(
+    mergedTruncated.playHistory.musicHistory.some((s) => s.id === 8888),
+    true,
+    "Items omitted from remote due to size truncation without tombstones must survive"
+  );
+
+  // 5. syncTombstoneStore rollback / backup import then sync & silent auto-sync scenarios
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const tombMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts")).href
+  );
+
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, String(v)),
+  };
+  const tsStore = tombMod.createSyncTombstoneStore(mockStorage);
+
+  // Record delete at t=2000, then rollback from backup at t=3500
+  tsStore.recordFavoriteAdd(1001, 1000);
+  tsStore.recordFavoriteAdd(1002, 1000);
+  tsStore.recordFavoriteDelete(1002, 2000);
+  tsStore.recordHistoryAdd("musicHistory", 1002, 1000);
+  tsStore.recordHistoryDelete("musicHistory", 1002, 2000);
+  assert.equal(tsStore.getState(2100).tombstones.favorites["1002"], 2000);
+
+  const backupBeforeDelete = {
+    favoriteList: [1001, 1002],
+    dislikeList: [],
+    customPlaylists: [{ id: "pl_1", name: "My List", updatedAt: 1000, tracks: [{ id: 1002, name: "T" }] }],
+    playHistory: {
+      musicHistory: [{ id: 1002, name: "Restored", count: 1, lastPlayTime: 1000 }],
+    },
+  };
+  tsStore.markRestoredSnapshot(backupBeforeDelete, "replace", 3500);
+  const afterRollbackState = tsStore.getState(3500);
+  assert.equal(afterRollbackState.tombstones.favorites?.["1002"], undefined);
+  assert.ok(afterRollbackState.itemTimestamps.favorites["1002"] > 2000);
+
+  const localPostRollback = {
+    ...localAfterDeletes,
+    favoriteList: [1001, 1002],
+    customPlaylists: backupBeforeDelete.customPlaylists,
+    playHistory: backupBeforeDelete.playHistory,
+    tombstones: afterRollbackState.tombstones,
+    itemTimestamps: afterRollbackState.itemTimestamps,
+  };
+  const remoteWithOldTombstone = {
+    ...localAfterDeletes, // has tombstone deletedAt=2000 for fav 1002, track 1002, history 1002
+    clientUpdatedAt: 2500,
+    updatedAt: 2500,
+  };
+  const mergedAfterRollback = mergeMod.smartMergeCloudSnapshots(
+    localPostRollback,
+    remoteWithOldTombstone,
+    3600
+  );
+  assert.equal(mergedAfterRollback.favoriteList.includes(1002), true, "Rolled-back favorite must survive next sync");
+  assert.equal(
+    mergedAfterRollback.customPlaylists[0].tracks.some((t) => t.id === 1002),
+    true,
+    "Rolled-back playlist track must survive next sync"
+  );
+  assert.equal(
+    mergedAfterRollback.playHistory.musicHistory.some((s) => s.id === 1002),
+    true,
+    "Rolled-back history item must survive next sync"
+  );
+
+  // Silent auto-sync behavior: when remote deleted an item and local concurrently added another item,
+  // detectSyncConflict detects conflict, and silent mode merges directly respecting tombstones
+  const silentConflictCheck = mergeMod.detectSyncConflict({
+    localSnapshot: {
+      ...deviceBUnchanged,
+      favoriteList: [1001, 1002, 5005],
+      itemTimestamps: { favorites: { "1001": 1000, "1002": 1000, "5005": 2400 } },
+    },
+    remoteSnapshot: mergedSingle, // deleted 1002 at t=2000
+    remoteUpdatedAt: 2500,
+    lastRemoteUpdatedAt: 1000,
+    lastSyncedRevision: 2,
+    lastSyncedLocalDigest: mergeMod.computeSyncSnapshotDigest(staleRemote),
+    currentDeviceId: "dev_b",
+  });
+  assert.equal(silentConflictCheck.hasConflict, true);
+  // Silent sync executes smartMergeCloudSnapshots directly without prompt:
+  const silentMerged = mergeMod.smartMergeCloudSnapshots(
+    {
+      ...deviceBUnchanged,
+      favoriteList: [1001, 1002, 5005],
+      itemTimestamps: { favorites: { "1001": 1000, "1002": 1000, "5005": 2400 } },
+    },
+    mergedSingle,
+    2700
+  );
+  assert.deepEqual(silentMerged.favoriteList.map(String).sort(), ["1001", "5005"]);
+
+  // 90-day expiry pruning check
+  const expiredTs = 1000;
+  const freshTs = 1000 + tombMod.TOMBSTONE_RETENTION_MS;
+  const pruned = tombMod.pruneSyncTombstones(
+    { favorites: { "old": expiredTs, "fresh": freshTs } },
+    freshTs + 1000
+  );
+  assert.equal(pruned.favorites?.["old"], undefined);
+  assert.equal(pruned.favorites?.["fresh"], freshTs);
+
+  // Store wiring invariants
+  const favSrc = read("upstream/src/renderer/store/modules/favorite.ts");
+  assert.match(favSrc, /syncTombstoneStore\.recordFavoriteDelete/);
+  assert.match(favSrc, /syncTombstoneStore\.recordFavoriteAdd/);
+  assert.match(favSrc, /syncTombstoneStore\.recordDislikeDelete/);
+  const histSrc = read("upstream/src/renderer/store/modules/playHistory.ts");
+  assert.match(histSrc, /syncTombstoneStore\.recordHistoryDelete/);
+  assert.match(histSrc, /syncTombstoneStore\.recordHistoryClear/);
+  const cloudSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  assert.match(cloudSrc, /restoreFromBackup:\s*true/);
+  assert.match(cloudSrc, /syncTombstoneStore\.markRestoredSnapshot/);
+  assert.match(cloudSrc, /syncTombstoneStore\.replaceState/);
+});

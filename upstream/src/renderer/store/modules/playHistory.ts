@@ -3,6 +3,7 @@ import { ref } from 'vue';
 
 import type { SongResult } from '@/types/music';
 import type { DjProgram } from '@/types/podcast';
+import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 // ==================== 类型定义 ====================
 
@@ -91,6 +92,9 @@ export const usePlayHistoryStore = defineStore(
       if (musicHistory.value.length > MAX_HISTORY_SIZE) {
         musicHistory.value.pop();
       }
+      if (music?.id !== undefined && music?.id !== null) {
+        syncTombstoneStore.recordHistoryAdd('musicHistory', music.id, now);
+      }
     };
 
     const delMusic = (music: SongResult): void => {
@@ -98,11 +102,15 @@ export const usePlayHistoryStore = defineStore(
       if (index !== -1) {
         musicHistory.value.splice(index, 1);
       }
+      if (music?.id !== undefined && music?.id !== null) {
+        syncTombstoneStore.recordHistoryDelete('musicHistory', music.id);
+      }
     };
 
     // ==================== 播客节目记录 ====================
 
     const addPodcast = (program: DjProgram): void => {
+      const now = Date.now();
       const index = podcastHistory.value.findIndex((item) => item.id === program.id);
       if (index !== -1) {
         podcastHistory.value.unshift(podcastHistory.value.splice(index, 1)[0]);
@@ -112,12 +120,18 @@ export const usePlayHistoryStore = defineStore(
       if (podcastHistory.value.length > MAX_HISTORY_SIZE) {
         podcastHistory.value.pop();
       }
+      if (program?.id !== undefined && program?.id !== null) {
+        syncTombstoneStore.recordHistoryAdd('podcastHistory', program.id, now);
+      }
     };
 
     const delPodcast = (program: DjProgram): void => {
       const index = podcastHistory.value.findIndex((item) => item.id === program.id);
       if (index !== -1) {
         podcastHistory.value.splice(index, 1);
+      }
+      if (program?.id !== undefined && program?.id !== null) {
+        syncTombstoneStore.recordHistoryDelete('podcastHistory', program.id);
       }
     };
 
@@ -136,12 +150,18 @@ export const usePlayHistoryStore = defineStore(
       if (playlistHistory.value.length > MAX_HISTORY_SIZE) {
         playlistHistory.value.pop();
       }
+      if (playlist?.id !== undefined && playlist?.id !== null) {
+        syncTombstoneStore.recordHistoryAdd('playlistHistory', playlist.id, now);
+      }
     };
 
     const delPlaylist = (playlist: PlaylistHistoryItem): void => {
       const index = playlistHistory.value.findIndex((item) => item.id === playlist.id);
       if (index !== -1) {
         playlistHistory.value.splice(index, 1);
+      }
+      if (playlist?.id !== undefined && playlist?.id !== null) {
+        syncTombstoneStore.recordHistoryDelete('playlistHistory', playlist.id);
       }
     };
 
@@ -160,12 +180,18 @@ export const usePlayHistoryStore = defineStore(
       if (albumHistory.value.length > MAX_HISTORY_SIZE) {
         albumHistory.value.pop();
       }
+      if (album?.id !== undefined && album?.id !== null) {
+        syncTombstoneStore.recordHistoryAdd('albumHistory', album.id, now);
+      }
     };
 
     const delAlbum = (album: AlbumHistoryItem): void => {
       const index = albumHistory.value.findIndex((item) => item.id === album.id);
       if (index !== -1) {
         albumHistory.value.splice(index, 1);
+      }
+      if (album?.id !== undefined && album?.id !== null) {
+        syncTombstoneStore.recordHistoryDelete('albumHistory', album.id);
       }
     };
 
@@ -185,6 +211,9 @@ export const usePlayHistoryStore = defineStore(
       if (podcastRadioHistory.value.length > MAX_HISTORY_SIZE) {
         podcastRadioHistory.value.pop();
       }
+      if (radio?.id !== undefined && radio?.id !== null) {
+        syncTombstoneStore.recordHistoryAdd('podcastRadioHistory', radio.id, now);
+      }
     };
 
     const delPodcastRadio = (radio: PodcastRadioHistoryItem): void => {
@@ -192,27 +221,40 @@ export const usePlayHistoryStore = defineStore(
       if (index !== -1) {
         podcastRadioHistory.value.splice(index, 1);
       }
+      if (radio?.id !== undefined && radio?.id !== null) {
+        syncTombstoneStore.recordHistoryDelete('podcastRadioHistory', radio.id);
+      }
     };
 
     // ==================== 清空操作 ====================
 
     const clearMusicHistory = (): void => {
+      const ids = musicHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      if (ids.length > 0) syncTombstoneStore.recordHistoryClear('musicHistory', ids);
       musicHistory.value = [];
     };
 
     const clearPodcastHistory = (): void => {
+      const ids = podcastHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      if (ids.length > 0) syncTombstoneStore.recordHistoryClear('podcastHistory', ids);
       podcastHistory.value = [];
     };
 
     const clearPlaylistHistory = (): void => {
+      const ids = playlistHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      if (ids.length > 0) syncTombstoneStore.recordHistoryClear('playlistHistory', ids);
       playlistHistory.value = [];
     };
 
     const clearAlbumHistory = (): void => {
+      const ids = albumHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      if (ids.length > 0) syncTombstoneStore.recordHistoryClear('albumHistory', ids);
       albumHistory.value = [];
     };
 
     const clearPodcastRadioHistory = (): void => {
+      const ids = podcastRadioHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      if (ids.length > 0) syncTombstoneStore.recordHistoryClear('podcastRadioHistory', ids);
       podcastRadioHistory.value = [];
     };
 

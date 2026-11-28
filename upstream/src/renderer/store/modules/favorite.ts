@@ -4,6 +4,7 @@ import { ref } from 'vue';
 import { getLikedList, likeSong } from '@/api/music';
 import { hasPermission } from '@/utils/auth';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
+import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 /**
  * 收藏管理 Store
@@ -30,6 +31,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
     if (!isAlreadyInList) {
       favoriteList.value.push(id);
       setLocalStorageItem('favoriteList', favoriteList.value);
+      syncTombstoneStore.recordFavoriteAdd(id);
 
       // 只有在有真实登录权限时才调用API
       if (typeof id === 'number') {
@@ -51,8 +53,12 @@ export const useFavoriteStore = defineStore('favorite', () => {
    * 从收藏列表移除
    */
   const removeFromFavorite = async (id: number | string) => {
+    const removedIds: Array<number | string> = [id];
     // 对于B站视频，需要根据bvid和cid来匹配
     if (typeof id === 'string' && id.includes('--')) {
+      for (const existingId of favoriteList.value) {
+        if (isBilibiliIdMatch(existingId, id)) removedIds.push(existingId);
+      }
       favoriteList.value = favoriteList.value.filter(
         (existingId) => !isBilibiliIdMatch(existingId, id)
       );
@@ -74,6 +80,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
       }
     }
     setLocalStorageItem('favoriteList', favoriteList.value);
+    syncTombstoneStore.recordFavoriteDelete(removedIds);
   };
 
   /**
@@ -83,6 +90,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
     if (!dislikeList.value.includes(id)) {
       dislikeList.value.push(id);
       setLocalStorageItem('dislikeList', dislikeList.value);
+      syncTombstoneStore.recordDislikeAdd(id);
     }
   };
 
@@ -92,6 +100,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const removeFromDislikeList = (id: number | string) => {
     dislikeList.value = dislikeList.value.filter((existingId) => existingId !== id);
     setLocalStorageItem('dislikeList', dislikeList.value);
+    syncTombstoneStore.recordDislikeDelete(id);
   };
 
   /**
@@ -192,8 +201,14 @@ export const useFavoriteStore = defineStore('favorite', () => {
       if (!favoriteList.value.some(isMatch)) {
         favoriteList.value.push(normalizedId);
       }
+      syncTombstoneStore.recordFavoriteAdd(normalizedId);
     } else {
+      const removedIds: Array<number | string> = [id, normalizedId];
+      for (const existingId of favoriteList.value) {
+        if (isMatch(existingId)) removedIds.push(existingId);
+      }
       favoriteList.value = favoriteList.value.filter((existingId) => !isMatch(existingId));
+      syncTombstoneStore.recordFavoriteDelete(removedIds);
     }
     setLocalStorageItem('favoriteList', favoriteList.value);
   };

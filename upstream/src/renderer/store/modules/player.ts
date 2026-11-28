@@ -142,6 +142,8 @@ export const usePlayerStore = defineStore('player', () => {
     addToNextPlay: playlist.addToNextPlay,
     reorderPlayList: playlist.reorderPlayList,
     saveCustomPlaylist: playlist.saveCustomPlaylist,
+    deleteCustomPlaylist: playlist.deleteCustomPlaylist,
+    removeTrackFromCustomPlaylist: playlist.removeTrackFromCustomPlaylist,
     saveCurrentQueueAsCustomPlaylist: playlist.saveCurrentQueueAsCustomPlaylist,
     removeFromPlayList: playlist.removeFromPlayList,
     clearPlayAll: playlist.clearPlayAll,

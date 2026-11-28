@@ -40,6 +40,12 @@ import {
   normalizeSyncCode,
   validateSyncCode
 } from '@/utils/syncCrypto';
+import {
+  filterItemTimestampsToSnapshot,
+  syncTombstoneStore,
+  type SyncItemTimestamps,
+  type SyncTombstones
+} from '@/utils/syncTombstones';
 
 export type { CloudSyncSnapshot };
 export type SyncProvider = 'quick' | 'webdav' | 'github';
@@ -635,6 +641,44 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       snapshot.listeningStats = structuredCloneCompat(listeningStatsStore.stats);
     }
 
+    const tombState = syncTombstoneStore.getState(now);
+    const snapshotTombstones: SyncTombstones = {};
+    if (config.value.syncFavorites) {
+      if (tombState.tombstones.favorites && Object.keys(tombState.tombstones.favorites).length > 0) {
+        snapshotTombstones.favorites = tombState.tombstones.favorites;
+      }
+      if (tombState.tombstones.dislikes && Object.keys(tombState.tombstones.dislikes).length > 0) {
+        snapshotTombstones.dislikes = tombState.tombstones.dislikes;
+      }
+    }
+    if (
+      tombState.tombstones.customPlaylists &&
+      Object.keys(tombState.tombstones.customPlaylists).length > 0
+    ) {
+      snapshotTombstones.customPlaylists = tombState.tombstones.customPlaylists;
+    }
+    if (
+      tombState.tombstones.playlistTracks &&
+      Object.keys(tombState.tombstones.playlistTracks).length > 0
+    ) {
+      snapshotTombstones.playlistTracks = tombState.tombstones.playlistTracks;
+    }
+    if (
+      config.value.syncHistory &&
+      tombState.tombstones.playHistory &&
+      Object.keys(tombState.tombstones.playHistory).length > 0
+    ) {
+      snapshotTombstones.playHistory = tombState.tombstones.playHistory;
+    }
+    if (Object.keys(snapshotTombstones).length > 0) {
+      snapshot.tombstones = snapshotTombstones;
+    }
+
+    const filteredTimestamps = filterItemTimestampsToSnapshot(tombState.itemTimestamps, snapshot);
+    if (Object.keys(filteredTimestamps).length > 0) {
+      snapshot.itemTimestamps = filteredTimestamps;
+    }
+
     return snapshot;
   };
 
@@ -643,7 +687,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
    */
   const applyRemoteSnapshot = async (
     remote: Partial<CloudSyncSnapshot> | null,
-    mode: 'merge' | 'replace' = 'merge'
+    mode: 'merge' | 'replace' = 'merge',
+    options: { restoreFromBackup?: boolean } = {}
   ): Promise<{ songsCount: number; favoritesCount: number; totalSeconds: number }> => {
     const playHistoryStore = usePlayHistoryStore();
     const favoriteStore = useFavoriteStore();
@@ -673,6 +718,89 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         if (Object.keys(nextPrefs).length > 0) {
           settingsStore.setSetData(nextPrefs);
         }
+      }
+
+      if (options.restoreFromBackup) {
+        syncTombstoneStore.markRestoredSnapshot(remote, mode);
+      } else {
+        const curState = syncTombstoneStore.getState();
+        const nextTombstones: SyncTombstones = {
+          ...(config.value.syncFavorites
+            ? {
+                ...(remote.tombstones?.favorites ? { favorites: remote.tombstones.favorites } : {}),
+                ...(remote.tombstones?.dislikes ? { dislikes: remote.tombstones.dislikes } : {})
+              }
+            : {
+                ...(curState.tombstones.favorites ? { favorites: curState.tombstones.favorites } : {}),
+                ...(curState.tombstones.dislikes ? { dislikes: curState.tombstones.dislikes } : {})
+              }),
+          ...(Array.isArray(remote.customPlaylists)
+            ? {
+                ...(remote.tombstones?.customPlaylists
+                  ? { customPlaylists: remote.tombstones.customPlaylists }
+                  : {}),
+                ...(remote.tombstones?.playlistTracks
+                  ? { playlistTracks: remote.tombstones.playlistTracks }
+                  : {})
+              }
+            : {
+                ...(curState.tombstones.customPlaylists
+                  ? { customPlaylists: curState.tombstones.customPlaylists }
+                  : {}),
+                ...(curState.tombstones.playlistTracks
+                  ? { playlistTracks: curState.tombstones.playlistTracks }
+                  : {})
+              }),
+          ...(config.value.syncHistory
+            ? remote.tombstones?.playHistory
+              ? { playHistory: remote.tombstones.playHistory }
+              : {}
+            : curState.tombstones.playHistory
+              ? { playHistory: curState.tombstones.playHistory }
+              : {})
+        };
+        const nextItemTs: SyncItemTimestamps = {
+          ...(config.value.syncFavorites
+            ? {
+                ...(remote.itemTimestamps?.favorites
+                  ? { favorites: remote.itemTimestamps.favorites }
+                  : {}),
+                ...(remote.itemTimestamps?.dislikes ? { dislikes: remote.itemTimestamps.dislikes } : {})
+              }
+            : {
+                ...(curState.itemTimestamps.favorites
+                  ? { favorites: curState.itemTimestamps.favorites }
+                  : {}),
+                ...(curState.itemTimestamps.dislikes
+                  ? { dislikes: curState.itemTimestamps.dislikes }
+                  : {})
+              }),
+          ...(Array.isArray(remote.customPlaylists)
+            ? {
+                ...(remote.itemTimestamps?.customPlaylists
+                  ? { customPlaylists: remote.itemTimestamps.customPlaylists }
+                  : {}),
+                ...(remote.itemTimestamps?.playlistTracks
+                  ? { playlistTracks: remote.itemTimestamps.playlistTracks }
+                  : {})
+              }
+            : {
+                ...(curState.itemTimestamps.customPlaylists
+                  ? { customPlaylists: curState.itemTimestamps.customPlaylists }
+                  : {}),
+                ...(curState.itemTimestamps.playlistTracks
+                  ? { playlistTracks: curState.itemTimestamps.playlistTracks }
+                  : {})
+              }),
+          ...(config.value.syncHistory
+            ? remote.itemTimestamps?.playHistory
+              ? { playHistory: remote.itemTimestamps.playHistory }
+              : {}
+            : curState.itemTimestamps.playHistory
+              ? { playHistory: curState.itemTimestamps.playHistory }
+              : {})
+        };
+        syncTombstoneStore.replaceState(nextTombstones, nextItemTs);
       }
     }
 
@@ -1860,7 +1988,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
       // 导入前自动保留本机快照支持一键回滚
       await recordLocalBackupSnapshot('before-import');
-      const counts = await applyRemoteSnapshot(parsed as CloudSyncSnapshot, mode);
+      const counts = await applyRemoteSnapshot(parsed as CloudSyncSnapshot, mode, {
+        restoreFromBackup: true
+      });
       const modeLabel = mode === 'replace' ? '覆盖恢复' : '智能合并';
       const msg = `${encryptedStr ? '加密备份' : ''}${modeLabel}成功（历史 ${counts.songsCount} 首 · 喜欢 ${counts.favoritesCount} 首）`;
       saveMeta(msg, encryptedStr ? '加密备份' : '本地备份');
@@ -1879,7 +2009,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       return { ok: false, message: '未找到对应的本地快照' };
     }
     await recordLocalBackupSnapshot('before-rollback');
-    const counts = await applyRemoteSnapshot(target.snapshot, 'replace');
+    const counts = await applyRemoteSnapshot(target.snapshot, 'replace', {
+      restoreFromBackup: true
+    });
     const msg = `已回滚至本地快照（历史 ${counts.songsCount} 首 · 喜欢 ${counts.favoritesCount} 首）`;
     saveMeta(msg, '本地快照回滚');
     return { ok: true, message: msg, ...counts };

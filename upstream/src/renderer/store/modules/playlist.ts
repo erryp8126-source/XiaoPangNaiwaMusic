@@ -21,6 +21,7 @@ import {
 } from '@/utils/playbackFeedback';
 import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
 import { syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
+import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 import { useIntelligenceModeStore } from './intelligenceMode';
 import { useOfflineAvailabilityStore } from './offlineAvailability';
@@ -502,10 +503,63 @@ export const usePlaylistStore = defineStore(
       existing.unshift(entry);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(existing.slice(0, 100)));
+        syncTombstoneStore.recordPlaylistUpsert(
+          id,
+          entry.tracks.map((t) => t?.id).filter((tid): tid is string | number => tid !== undefined && tid !== null),
+          entry.updatedAt
+        );
       } catch {
         return { ok: false, count: 0 };
       }
       return { ok: true, count: entry.tracks.length, id };
+    };
+
+    const deleteCustomPlaylist = (playlistId: string | number): boolean => {
+      const STORAGE_KEY = 'xiaopang_custom_playlists_v1';
+      const targetId = String(playlistId || '').trim();
+      if (!targetId) return false;
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(list)) {
+          const next = list.filter((p: any) => String(p?.id || '') !== targetId);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        }
+        syncTombstoneStore.recordPlaylistDelete(targetId);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const removeTrackFromCustomPlaylist = (
+      playlistId: string | number,
+      trackId: string | number
+    ): boolean => {
+      const STORAGE_KEY = 'xiaopang_custom_playlists_v1';
+      const targetPlId = String(playlistId || '').trim();
+      const targetTrackId = String(trackId || '').trim();
+      if (!targetPlId || !targetTrackId) return false;
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        if (!Array.isArray(list)) return false;
+        const now = Date.now();
+        const next = list.map((p: any) => {
+          if (String(p?.id || '') !== targetPlId) return p;
+          const tracks = Array.isArray(p.tracks) ? p.tracks : [];
+          return {
+            ...p,
+            updatedAt: now,
+            tracks: tracks.filter((t: any) => String(t?.id ?? '') !== targetTrackId)
+          };
+        });
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        syncTombstoneStore.recordPlaylistTrackDelete(targetPlId, targetTrackId, now);
+        return true;
+      } catch {
+        return false;
+      }
     };
 
     /**
@@ -1079,6 +1133,8 @@ export const usePlaylistStore = defineStore(
       addToNextPlay,
       reorderPlayList,
       saveCustomPlaylist,
+      deleteCustomPlaylist,
+      removeTrackFromCustomPlaylist,
       saveCurrentQueueAsCustomPlaylist,
       removeFromPlayList,
       clearPlayAll,

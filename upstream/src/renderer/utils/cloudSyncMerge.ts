@@ -1,9 +1,29 @@
 /**
  * 云同步版本冲突检测与智能合并纯算法模块（零 DOM / 零 Store 依赖，可直接单测）
  * - 支持 revision（单调递增版本）与 clientUpdatedAt
- * - 收藏列表 / 自建歌单 / 播放历史按歌曲 ID 去重并集，避免两台设备同时新增数据互相覆盖丢失
+ * - 收藏列表 / 不喜欢列表 / 自建歌单（及歌单内曲目）/ 播放历史采用 LWW 删除墓碑（deletedAt），
+ *   避免单设备删除后在多端合并时“复活”，同时保留“删除后重新添加”和“回滚/备份恢复”条目
+ * - 墓碑保留期限：默认 90 天（TOMBSTONE_RETENTION_MS），合并与构建快照时自动清理过期记录；
+ *   注意：未升级旧版客户端写回时可能丢失可选墓碑字段并带回旧条目，升级全部设备后即可彻底生效
  * - 配置项按较新修改时间戳保留最新一侧
  */
+
+import type {
+  HistoryBucketKey,
+  SyncItemTimestamps,
+  SyncPlayHistoryTombstones,
+  SyncTombstones
+} from './syncTombstones';
+
+export const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+const MERGE_HISTORY_BUCKETS: readonly HistoryBucketKey[] = [
+  'musicHistory',
+  'playlistHistory',
+  'albumHistory',
+  'podcastHistory',
+  'podcastRadioHistory'
+] as const;
 
 export interface SyncListeningSongStat {
   id: string;
@@ -54,6 +74,8 @@ export interface CloudSyncSnapshot {
   customPlaylists?: SyncCustomPlaylist[];
   listeningStats?: SyncListeningStatsData;
   preferences?: SyncPreferencesBlock;
+  tombstones?: SyncTombstones;
+  itemTimestamps?: SyncItemTimestamps;
 }
 
 export interface ConflictDetectionInput {
@@ -75,32 +97,108 @@ export interface ConflictDetectionResult {
   reason: string;
 }
 
-function dedupeIdList(
-  primary: Array<number | string> = [],
-  secondary: Array<number | string> = []
-): Array<number | string> {
+function isTombstoneExpired(ts: number, nowMs: number): boolean {
+  if (!Number.isFinite(ts) || ts <= 0) return true;
+  if (nowMs > TOMBSTONE_RETENTION_MS && nowMs - ts > TOMBSTONE_RETENTION_MS) {
+    return true;
+  }
+  return false;
+}
+
+function mergeIdListWithTombstones(params: {
+  primary: Array<number | string>;
+  secondary: Array<number | string>;
+  primaryAdded?: Record<string, number>;
+  secondaryAdded?: Record<string, number>;
+  primaryDeleted?: Record<string, number>;
+  secondaryDeleted?: Record<string, number>;
+  nowMs: number;
+}): {
+  items: Array<number | string>;
+  added: Record<string, number>;
+  deleted: Record<string, number>;
+} {
+  const {
+    primary = [],
+    secondary = [],
+    primaryAdded = {},
+    secondaryAdded = {},
+    primaryDeleted = {},
+    secondaryDeleted = {},
+    nowMs
+  } = params;
+
   const seen = new Set<string>();
   const out: Array<number | string> = [];
+  const nextAdded: Record<string, number> = {};
+  const nextDeleted: Record<string, number> = {};
+
   for (const list of [primary, secondary]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
       if (item === null || item === undefined || item === '') continue;
       const key = String(item);
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const addedAt = Math.max(Number(primaryAdded[key]) || 0, Number(secondaryAdded[key]) || 0);
+      const deletedAt = Math.max(Number(primaryDeleted[key]) || 0, Number(secondaryDeleted[key]) || 0);
+
+      if (deletedAt > 0 && deletedAt > addedAt) {
+        if (!isTombstoneExpired(deletedAt, nowMs)) {
+          nextDeleted[key] = deletedAt;
+        }
+        continue;
+      }
+
+      out.push(item);
+      if (addedAt > 0) {
+        nextAdded[key] = addedAt;
       }
     }
   }
-  return out;
+
+  for (const delMap of [primaryDeleted, secondaryDeleted]) {
+    for (const [key, rawTs] of Object.entries(delMap || {})) {
+      if (seen.has(key)) continue;
+      const ts = Number(rawTs) || 0;
+      if (!isTombstoneExpired(ts, nowMs)) {
+        nextDeleted[key] = Math.max(nextDeleted[key] || 0, ts);
+      }
+    }
+  }
+
+  return { items: out, added: nextAdded, deleted: nextDeleted };
 }
 
-function mergeItemListById<T extends Record<string, any>>(
-  localList: T[] = [],
-  remoteList: T[] = [],
-  maxItems = 500
-): T[] {
-  const map = new Map<string, { item: T; order: number }>();
+function mergeItemListByIdWithTombstones<T extends Record<string, any>>(params: {
+  localList: T[];
+  remoteList: T[];
+  maxItems?: number;
+  localAdded?: Record<string, number>;
+  remoteAdded?: Record<string, number>;
+  localDeleted?: Record<string, number>;
+  remoteDeleted?: Record<string, number>;
+  nowMs?: number;
+  fallbackItemTsField?: 'lastPlayTime' | 'addedAt';
+}): {
+  items: T[];
+  added: Record<string, number>;
+  deleted: Record<string, number>;
+} {
+  const {
+    localList = [],
+    remoteList = [],
+    maxItems = 500,
+    localAdded = {},
+    remoteAdded = {},
+    localDeleted = {},
+    remoteDeleted = {},
+    nowMs = Date.now(),
+    fallbackItemTsField = 'lastPlayTime'
+  } = params;
+
+  const map = new Map<string, { item: T; order: number; itemTs: number }>();
 
   const ingest = (list: T[], baseOrder: number) => {
     if (!Array.isArray(list)) return;
@@ -108,8 +206,9 @@ function mergeItemListById<T extends Record<string, any>>(
       if (!raw || raw.id === undefined || raw.id === null) return;
       const key = String(raw.id);
       const prev = map.get(key);
+      const rawFieldTs = Number(raw[fallbackItemTsField]) || 0;
       if (!prev) {
-        map.set(key, { item: { ...raw }, order: baseOrder + idx });
+        map.set(key, { item: { ...raw }, order: baseOrder + idx, itemTs: rawFieldTs });
       } else {
         const mergedCount = Math.max(Number(prev.item.count) || 0, Number(raw.count) || 0);
         const prevTime = Number(prev.item.lastPlayTime) || 0;
@@ -117,15 +216,20 @@ function mergeItemListById<T extends Record<string, any>>(
         const mergedTime = Math.max(prevTime, nextTime);
         const newer = nextTime > prevTime ? raw : prev.item;
         const older = nextTime > prevTime ? prev.item : raw;
+        const mergedAddedAt = Math.max(Number(prev.item.addedAt) || 0, Number(raw.addedAt) || 0);
         map.set(key, {
           item: {
             ...older,
             ...newer,
             ...(newer.picUrl ? {} : older.picUrl ? { picUrl: older.picUrl } : {}),
-            count: mergedCount || 1,
-            ...(mergedTime > 0 ? { lastPlayTime: mergedTime } : {})
+            ...(mergedCount > 0 || prev.item.count !== undefined || raw.count !== undefined
+              ? { count: mergedCount || 1 }
+              : {}),
+            ...(mergedTime > 0 ? { lastPlayTime: mergedTime } : {}),
+            ...(mergedAddedAt > 0 ? { addedAt: mergedAddedAt } : {})
           },
-          order: Math.min(prev.order, baseOrder + idx)
+          order: Math.min(prev.order, baseOrder + idx),
+          itemTs: Math.max(prev.itemTs, rawFieldTs)
         });
       }
     });
@@ -134,24 +238,89 @@ function mergeItemListById<T extends Record<string, any>>(
   ingest(localList, 0);
   ingest(remoteList, 100000);
 
-  return Array.from(map.values())
+  const nextAdded: Record<string, number> = {};
+  const nextDeleted: Record<string, number> = {};
+  const surviving: Array<{ item: T; order: number; key: string; addedAt: number }> = [];
+
+  for (const [key, entry] of map.entries()) {
+    const addedAt = Math.max(
+      Number(localAdded[key]) || 0,
+      Number(remoteAdded[key]) || 0,
+      entry.itemTs
+    );
+    const deletedAt = Math.max(Number(localDeleted[key]) || 0, Number(remoteDeleted[key]) || 0);
+    if (deletedAt > 0 && deletedAt > addedAt) {
+      if (!isTombstoneExpired(deletedAt, nowMs)) {
+        nextDeleted[key] = deletedAt;
+      }
+      continue;
+    }
+    surviving.push({ item: entry.item, order: entry.order, key, addedAt });
+  }
+
+  for (const delMap of [localDeleted, remoteDeleted]) {
+    for (const [key, rawTs] of Object.entries(delMap || {})) {
+      if (map.has(key)) continue;
+      const ts = Number(rawTs) || 0;
+      if (!isTombstoneExpired(ts, nowMs)) {
+        nextDeleted[key] = Math.max(nextDeleted[key] || 0, ts);
+      }
+    }
+  }
+
+  const sliced = surviving
     .sort((a, b) => {
       const ta = Number(a.item.lastPlayTime) || 0;
       const tb = Number(b.item.lastPlayTime) || 0;
       if (ta !== tb) return tb - ta;
       return a.order - b.order;
     })
-    .slice(0, maxItems)
-    .map((entry) => entry.item);
+    .slice(0, maxItems);
+
+  // 注意：超过 maxItems 被截断的条目只保留在前 N 之外，绝不为其生成删除墓碑
+  const items = sliced.map((entry) => {
+    if (entry.addedAt > 0) {
+      nextAdded[entry.key] = entry.addedAt;
+    }
+    return entry.item;
+  });
+
+  return { items, added: nextAdded, deleted: nextDeleted };
 }
 
-/**
- * 合并双方自建歌单：按歌单 ID 合并，同名/同 ID 歌单内曲目按歌曲 ID 去重并集
- */
-export function mergeCustomPlaylists(
-  localPlaylists: SyncCustomPlaylist[] = [],
-  remotePlaylists: SyncCustomPlaylist[] = []
-): SyncCustomPlaylist[] {
+function mergeCustomPlaylistsWithTombstones(params: {
+  localPlaylists: SyncCustomPlaylist[];
+  remotePlaylists: SyncCustomPlaylist[];
+  localAddedPlaylists?: Record<string, number>;
+  remoteAddedPlaylists?: Record<string, number>;
+  localDeletedPlaylists?: Record<string, number>;
+  remoteDeletedPlaylists?: Record<string, number>;
+  localAddedTracks?: Record<string, Record<string, number>>;
+  remoteAddedTracks?: Record<string, Record<string, number>>;
+  localDeletedTracks?: Record<string, Record<string, number>>;
+  remoteDeletedTracks?: Record<string, Record<string, number>>;
+  nowMs?: number;
+}): {
+  playlists: SyncCustomPlaylist[];
+  addedPlaylists: Record<string, number>;
+  deletedPlaylists: Record<string, number>;
+  addedTracks: Record<string, Record<string, number>>;
+  deletedTracks: Record<string, Record<string, number>>;
+} {
+  const {
+    localPlaylists = [],
+    remotePlaylists = [],
+    localAddedPlaylists = {},
+    remoteAddedPlaylists = {},
+    localDeletedPlaylists = {},
+    remoteDeletedPlaylists = {},
+    localAddedTracks = {},
+    remoteAddedTracks = {},
+    localDeletedTracks = {},
+    remoteDeletedTracks = {},
+    nowMs = Date.now()
+  } = params;
+
   const map = new Map<string, SyncCustomPlaylist>();
 
   const ingest = (list: SyncCustomPlaylist[]) => {
@@ -163,30 +332,129 @@ export function mergeCustomPlaylists(
       if (!existing) {
         map.set(key, {
           ...pl,
-          tracks: mergeItemListById(Array.isArray(pl.tracks) ? pl.tracks : [], [], 1000)
+          tracks: Array.isArray(pl.tracks) ? pl.tracks : []
         });
       } else {
         const existingTs = Number(existing.updatedAt) || 0;
         const incomingTs = Number(pl.updatedAt) || 0;
         const newerMeta = incomingTs > existingTs ? pl : existing;
-        const mergedTracks = mergeItemListById(
-          Array.isArray(existing.tracks) ? existing.tracks : [],
-          Array.isArray(pl.tracks) ? pl.tracks : [],
-          1000
-        );
         map.set(key, {
           ...existing,
           ...newerMeta,
-          tracks: mergedTracks,
-          updatedAt: Math.max(existingTs, incomingTs) || Date.now()
-        });
+          tracks: existing.tracks,
+          _secondaryTracks: Array.isArray(pl.tracks) ? pl.tracks : [],
+          updatedAt: Math.max(existingTs, incomingTs) || nowMs
+        } as any);
       }
     }
   };
 
   ingest(localPlaylists);
   ingest(remotePlaylists);
-  return Array.from(map.values());
+
+  const playlists: SyncCustomPlaylist[] = [];
+  const nextAddedPlaylists: Record<string, number> = {};
+  const nextDeletedPlaylists: Record<string, number> = {};
+  const nextAddedTracks: Record<string, Record<string, number>> = {};
+  const nextDeletedTracks: Record<string, Record<string, number>> = {};
+
+  for (const [key, rawPl] of map.entries()) {
+    const secondaryTracks = Array.isArray((rawPl as any)._secondaryTracks)
+      ? ((rawPl as any)._secondaryTracks as any[])
+      : [];
+    const { _secondaryTracks, ...cleanPl } = rawPl as any;
+
+    const plAddedAt = Math.max(
+      Number(localAddedPlaylists[key]) || 0,
+      Number(remoteAddedPlaylists[key]) || 0,
+      Number(cleanPl.updatedAt) || 0
+    );
+    const plDeletedAt = Math.max(
+      Number(localDeletedPlaylists[key]) || 0,
+      Number(remoteDeletedPlaylists[key]) || 0
+    );
+
+    if (plDeletedAt > 0 && plDeletedAt > plAddedAt) {
+      if (!isTombstoneExpired(plDeletedAt, nowMs)) {
+        nextDeletedPlaylists[key] = plDeletedAt;
+      }
+      continue;
+    }
+
+    const trackMerge = mergeItemListByIdWithTombstones({
+      localList: Array.isArray(cleanPl.tracks) ? cleanPl.tracks : [],
+      remoteList: secondaryTracks,
+      maxItems: 1000,
+      localAdded: localAddedTracks[key],
+      remoteAdded: remoteAddedTracks[key],
+      localDeleted: localDeletedTracks[key],
+      remoteDeleted: remoteDeletedTracks[key],
+      nowMs,
+      fallbackItemTsField: 'addedAt'
+    });
+
+    playlists.push({
+      ...cleanPl,
+      tracks: trackMerge.items,
+      updatedAt: Number(cleanPl.updatedAt) || plAddedAt || nowMs
+    });
+    if (plAddedAt > 0) {
+      nextAddedPlaylists[key] = plAddedAt;
+    }
+    if (Object.keys(trackMerge.added).length > 0) {
+      nextAddedTracks[key] = trackMerge.added;
+    }
+    if (Object.keys(trackMerge.deleted).length > 0) {
+      nextDeletedTracks[key] = trackMerge.deleted;
+    }
+  }
+
+  for (const delMap of [localDeletedPlaylists, remoteDeletedPlaylists]) {
+    for (const [key, rawTs] of Object.entries(delMap || {})) {
+      if (map.has(key)) continue;
+      const ts = Number(rawTs) || 0;
+      if (!isTombstoneExpired(ts, nowMs)) {
+        nextDeletedPlaylists[key] = Math.max(nextDeletedPlaylists[key] || 0, ts);
+      }
+    }
+  }
+
+  return {
+    playlists,
+    addedPlaylists: nextAddedPlaylists,
+    deletedPlaylists: nextDeletedPlaylists,
+    addedTracks: nextAddedTracks,
+    deletedTracks: nextDeletedTracks
+  };
+}
+
+/**
+ * 合并双方自建歌单：按歌单 ID 合并，支持歌单级及歌单内曲目级删除墓碑（向后兼容 2 参调用）
+ */
+export function mergeCustomPlaylists(
+  localPlaylists: SyncCustomPlaylist[] = [],
+  remotePlaylists: SyncCustomPlaylist[] = [],
+  options?: {
+    localTombstones?: SyncTombstones;
+    remoteTombstones?: SyncTombstones;
+    localItemTimestamps?: SyncItemTimestamps;
+    remoteItemTimestamps?: SyncItemTimestamps;
+    nowMs?: number;
+  }
+): SyncCustomPlaylist[] {
+  return mergeCustomPlaylistsWithTombstones({
+    localPlaylists,
+    remotePlaylists,
+    localAddedPlaylists: options?.localItemTimestamps?.customPlaylists,
+    remoteAddedPlaylists: options?.remoteItemTimestamps?.customPlaylists,
+    localDeletedPlaylists: options?.localTombstones?.customPlaylists,
+    remoteDeletedPlaylists: options?.remoteTombstones?.customPlaylists,
+    localAddedTracks: options?.localItemTimestamps?.playlistTracks,
+    remoteAddedTracks: options?.remoteItemTimestamps?.playlistTracks,
+    localDeletedTracks: options?.localTombstones?.playlistTracks,
+    remoteDeletedTracks: options?.remoteTombstones?.playlistTracks,
+    nowMs: options?.nowMs ?? Date.now()
+  }).playlists;
 }
 
 /**
@@ -240,6 +508,34 @@ export function mergeListeningStatsSnapshots(
   return { totalSeconds, dailySeconds, hourlySeconds, songs, artists };
 }
 
+function canonicalizeTsMapForDigest(m?: Record<string, number> | null): Array<[string, number]> {
+  if (!m || typeof m !== 'object') return [];
+  return Object.entries(m)
+    .map(([k, v]) => [String(k), Number(v) || 0] as [string, number])
+    .filter(([k, ts]) => Boolean(k) && ts > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+function canonicalizeTombstonesForDigest(t?: SyncTombstones | null) {
+  const favorites = canonicalizeTsMapForDigest(t?.favorites);
+  const dislikes = canonicalizeTsMapForDigest(t?.dislikes);
+  const customPlaylists = canonicalizeTsMapForDigest(t?.customPlaylists);
+  const playlistTracks = t?.playlistTracks
+    ? Object.entries(t.playlistTracks)
+        .map(([plId, tm]) => [String(plId), canonicalizeTsMapForDigest(tm)] as const)
+        .filter(([, entries]) => entries.length > 0)
+        .sort(([a], [b]) => a.localeCompare(b))
+    : [];
+  const playHistory: Record<string, Array<[string, number]>> = {};
+  for (const bucket of MERGE_HISTORY_BUCKETS) {
+    const entries = canonicalizeTsMapForDigest(t?.playHistory?.[bucket]);
+    if (entries.length > 0) {
+      playHistory[bucket] = entries;
+    }
+  }
+  return { favorites, dislikes, customPlaylists, playlistTracks, playHistory };
+}
+
 /**
  * 计算快照核心数据指纹（忽略 revision/updatedAt 等易变元信息），用于判断本地是否有未同步改动
  */
@@ -264,15 +560,32 @@ export function computeSyncSnapshotDigest(snapshot: Partial<CloudSyncSnapshot> |
         .sort(([k1], [k2]) => k1.localeCompare(k2))
     : [];
   const statsTotal = Number(snapshot.listeningStats?.totalSeconds) || 0;
-  return JSON.stringify({ favs, dislikes, musicHist, playlists, prefEntries, statsTotal });
+  const tombstones = canonicalizeTombstonesForDigest(snapshot.tombstones);
+  return JSON.stringify({ favs, dislikes, musicHist, playlists, prefEntries, statsTotal, tombstones });
+}
+
+function hasAnyTombstoneEntries(t?: SyncTombstones | null): boolean {
+  if (!t || typeof t !== 'object') return false;
+  if (Object.keys(t.favorites || {}).length > 0) return true;
+  if (Object.keys(t.dislikes || {}).length > 0) return true;
+  if (Object.keys(t.customPlaylists || {}).length > 0) return true;
+  if (t.playlistTracks && Object.values(t.playlistTracks).some((m) => m && Object.keys(m).length > 0)) {
+    return true;
+  }
+  if (t.playHistory && MERGE_HISTORY_BUCKETS.some((b) => Object.keys(t.playHistory?.[b] || {}).length > 0)) {
+    return true;
+  }
+  return false;
 }
 
 function hasMeaningfulData(snapshot: Partial<CloudSyncSnapshot> | null | undefined): boolean {
   if (!snapshot) return false;
   if ((snapshot.favoriteList?.length || 0) > 0) return true;
+  if ((snapshot.dislikeList?.length || 0) > 0) return true;
   if ((snapshot.playHistory?.musicHistory?.length || 0) > 0) return true;
   if ((snapshot.customPlaylists?.length || 0) > 0) return true;
   if ((snapshot.listeningStats?.totalSeconds || 0) > 0) return true;
+  if (hasAnyTombstoneEntries(snapshot.tombstones)) return true;
   return false;
 }
 
@@ -345,9 +658,9 @@ export function detectSyncConflict(input: ConflictDetectionInput): ConflictDetec
 
 /**
  * 智能合并本地与云端快照：
- * - favoriteList / dislikeList：按歌曲 ID 去重并集
- * - customPlaylists：按歌单 ID 与歌曲 ID 去重并集
- * - playHistory：按条目 ID 去重并集，保留更高播放次数与更新时间戳
+ * - favoriteList / dislikeList：LWW 删除墓碑与新增时间戳合并（删除后重加、回滚恢复可存活）
+ * - customPlaylists：歌单级与歌单内曲目级均支持删除墓碑合并
+ * - playHistory：各分类按条目 ID + LWW 墓碑合并，容量截断条目不产生墓碑
  * - listeningStats：幂等最大值合并
  * - preferences：比较修改时间戳，保留较新修改时间的一侧配置
  * - revision：单调递增 max(local.revision, remote.revision) + 1
@@ -368,33 +681,146 @@ export function smartMergeCloudSnapshots(
 
   const nextRevision = Math.max(Number(local.revision) || 0, Number(remote.revision) || 0) + 1;
 
+  const musicMerge = mergeItemListByIdWithTombstones({
+    localList: local.playHistory?.musicHistory || [],
+    remoteList: remote.playHistory?.musicHistory || [],
+    maxItems: 500,
+    localAdded: local.itemTimestamps?.playHistory?.musicHistory,
+    remoteAdded: remote.itemTimestamps?.playHistory?.musicHistory,
+    localDeleted: local.tombstones?.playHistory?.musicHistory,
+    remoteDeleted: remote.tombstones?.playHistory?.musicHistory,
+    nowMs
+  });
+  const playlistHistMerge = mergeItemListByIdWithTombstones({
+    localList: local.playHistory?.playlistHistory || [],
+    remoteList: remote.playHistory?.playlistHistory || [],
+    maxItems: 200,
+    localAdded: local.itemTimestamps?.playHistory?.playlistHistory,
+    remoteAdded: remote.itemTimestamps?.playHistory?.playlistHistory,
+    localDeleted: local.tombstones?.playHistory?.playlistHistory,
+    remoteDeleted: remote.tombstones?.playHistory?.playlistHistory,
+    nowMs
+  });
+  const albumHistMerge = mergeItemListByIdWithTombstones({
+    localList: local.playHistory?.albumHistory || [],
+    remoteList: remote.playHistory?.albumHistory || [],
+    maxItems: 200,
+    localAdded: local.itemTimestamps?.playHistory?.albumHistory,
+    remoteAdded: remote.itemTimestamps?.playHistory?.albumHistory,
+    localDeleted: local.tombstones?.playHistory?.albumHistory,
+    remoteDeleted: remote.tombstones?.playHistory?.albumHistory,
+    nowMs
+  });
+  const podcastHistMerge = mergeItemListByIdWithTombstones({
+    localList: local.playHistory?.podcastHistory || [],
+    remoteList: remote.playHistory?.podcastHistory || [],
+    maxItems: 200,
+    localAdded: local.itemTimestamps?.playHistory?.podcastHistory,
+    remoteAdded: remote.itemTimestamps?.playHistory?.podcastHistory,
+    localDeleted: local.tombstones?.playHistory?.podcastHistory,
+    remoteDeleted: remote.tombstones?.playHistory?.podcastHistory,
+    nowMs
+  });
+  const podcastRadioHistMerge = mergeItemListByIdWithTombstones({
+    localList: local.playHistory?.podcastRadioHistory || [],
+    remoteList: remote.playHistory?.podcastRadioHistory || [],
+    maxItems: 200,
+    localAdded: local.itemTimestamps?.playHistory?.podcastRadioHistory,
+    remoteAdded: remote.itemTimestamps?.playHistory?.podcastRadioHistory,
+    localDeleted: local.tombstones?.playHistory?.podcastRadioHistory,
+    remoteDeleted: remote.tombstones?.playHistory?.podcastRadioHistory,
+    nowMs
+  });
+
   const mergedHistory = {
-    musicHistory: mergeItemListById(
-      local.playHistory?.musicHistory || [],
-      remote.playHistory?.musicHistory || [],
-      500
-    ),
-    playlistHistory: mergeItemListById(
-      local.playHistory?.playlistHistory || [],
-      remote.playHistory?.playlistHistory || [],
-      200
-    ),
-    albumHistory: mergeItemListById(
-      local.playHistory?.albumHistory || [],
-      remote.playHistory?.albumHistory || [],
-      200
-    ),
-    podcastHistory: mergeItemListById(
-      local.playHistory?.podcastHistory || [],
-      remote.playHistory?.podcastHistory || [],
-      200
-    ),
-    podcastRadioHistory: mergeItemListById(
-      local.playHistory?.podcastRadioHistory || [],
-      remote.playHistory?.podcastRadioHistory || [],
-      200
-    )
+    musicHistory: musicMerge.items,
+    playlistHistory: playlistHistMerge.items,
+    albumHistory: albumHistMerge.items,
+    podcastHistory: podcastHistMerge.items,
+    podcastRadioHistory: podcastRadioHistMerge.items
   };
+
+  const favMerge = mergeIdListWithTombstones({
+    primary: local.favoriteList || [],
+    secondary: remote.favoriteList || [],
+    primaryAdded: local.itemTimestamps?.favorites,
+    secondaryAdded: remote.itemTimestamps?.favorites,
+    primaryDeleted: local.tombstones?.favorites,
+    secondaryDeleted: remote.tombstones?.favorites,
+    nowMs
+  });
+
+  const dislikeMerge = mergeIdListWithTombstones({
+    primary: local.dislikeList || [],
+    secondary: remote.dislikeList || [],
+    primaryAdded: local.itemTimestamps?.dislikes,
+    secondaryAdded: remote.itemTimestamps?.dislikes,
+    primaryDeleted: local.tombstones?.dislikes,
+    secondaryDeleted: remote.tombstones?.dislikes,
+    nowMs
+  });
+
+  const playlistMerge = mergeCustomPlaylistsWithTombstones({
+    localPlaylists: local.customPlaylists || [],
+    remotePlaylists: remote.customPlaylists || [],
+    localAddedPlaylists: local.itemTimestamps?.customPlaylists,
+    remoteAddedPlaylists: remote.itemTimestamps?.customPlaylists,
+    localDeletedPlaylists: local.tombstones?.customPlaylists,
+    remoteDeletedPlaylists: remote.tombstones?.customPlaylists,
+    localAddedTracks: local.itemTimestamps?.playlistTracks,
+    remoteAddedTracks: remote.itemTimestamps?.playlistTracks,
+    localDeletedTracks: local.tombstones?.playlistTracks,
+    remoteDeletedTracks: remote.tombstones?.playlistTracks,
+    nowMs
+  });
+
+  const nextTombstones: SyncTombstones = {};
+  if (Object.keys(favMerge.deleted).length > 0) nextTombstones.favorites = favMerge.deleted;
+  if (Object.keys(dislikeMerge.deleted).length > 0) nextTombstones.dislikes = dislikeMerge.deleted;
+  if (Object.keys(playlistMerge.deletedPlaylists).length > 0) {
+    nextTombstones.customPlaylists = playlistMerge.deletedPlaylists;
+  }
+  if (Object.keys(playlistMerge.deletedTracks).length > 0) {
+    nextTombstones.playlistTracks = playlistMerge.deletedTracks;
+  }
+  const histTombstones: SyncPlayHistoryTombstones = {};
+  if (Object.keys(musicMerge.deleted).length > 0) histTombstones.musicHistory = musicMerge.deleted;
+  if (Object.keys(playlistHistMerge.deleted).length > 0) {
+    histTombstones.playlistHistory = playlistHistMerge.deleted;
+  }
+  if (Object.keys(albumHistMerge.deleted).length > 0) {
+    histTombstones.albumHistory = albumHistMerge.deleted;
+  }
+  if (Object.keys(podcastHistMerge.deleted).length > 0) {
+    histTombstones.podcastHistory = podcastHistMerge.deleted;
+  }
+  if (Object.keys(podcastRadioHistMerge.deleted).length > 0) {
+    histTombstones.podcastRadioHistory = podcastRadioHistMerge.deleted;
+  }
+  if (Object.keys(histTombstones).length > 0) nextTombstones.playHistory = histTombstones;
+
+  const nextItemTimestamps: SyncItemTimestamps = {};
+  if (Object.keys(favMerge.added).length > 0) nextItemTimestamps.favorites = favMerge.added;
+  if (Object.keys(dislikeMerge.added).length > 0) nextItemTimestamps.dislikes = dislikeMerge.added;
+  if (Object.keys(playlistMerge.addedPlaylists).length > 0) {
+    nextItemTimestamps.customPlaylists = playlistMerge.addedPlaylists;
+  }
+  if (Object.keys(playlistMerge.addedTracks).length > 0) {
+    nextItemTimestamps.playlistTracks = playlistMerge.addedTracks;
+  }
+  const histAdded: SyncPlayHistoryTombstones = {};
+  if (Object.keys(musicMerge.added).length > 0) histAdded.musicHistory = musicMerge.added;
+  if (Object.keys(playlistHistMerge.added).length > 0) {
+    histAdded.playlistHistory = playlistHistMerge.added;
+  }
+  if (Object.keys(albumHistMerge.added).length > 0) histAdded.albumHistory = albumHistMerge.added;
+  if (Object.keys(podcastHistMerge.added).length > 0) {
+    histAdded.podcastHistory = podcastHistMerge.added;
+  }
+  if (Object.keys(podcastRadioHistMerge.added).length > 0) {
+    histAdded.podcastRadioHistory = podcastRadioHistMerge.added;
+  }
+  if (Object.keys(histAdded).length > 0) nextItemTimestamps.playHistory = histAdded;
 
   const localPrefTs = Number(local.preferences?.updatedAt) || Number(local.clientUpdatedAt) || Number(local.updatedAt) || 0;
   const remotePrefTs = Number(remote.preferences?.updatedAt) || Number(remote.clientUpdatedAt) || Number(remote.updatedAt) || 0;
@@ -425,11 +851,13 @@ export function smartMergeCloudSnapshots(
     deviceId: local.deviceId,
     deviceName: local.deviceName,
     playHistory: mergedHistory,
-    favoriteList: dedupeIdList(local.favoriteList || [], remote.favoriteList || []),
-    dislikeList: dedupeIdList(local.dislikeList || [], remote.dislikeList || []),
-    customPlaylists: mergeCustomPlaylists(local.customPlaylists || [], remote.customPlaylists || []),
+    favoriteList: favMerge.items,
+    dislikeList: dislikeMerge.items,
+    customPlaylists: playlistMerge.playlists,
     listeningStats: mergeListeningStatsSnapshots(local.listeningStats, remote.listeningStats),
-    ...(mergedPreferences ? { preferences: mergedPreferences } : {})
+    ...(mergedPreferences ? { preferences: mergedPreferences } : {}),
+    ...(hasAnyTombstoneEntries(nextTombstones) ? { tombstones: nextTombstones } : {}),
+    ...(Object.keys(nextItemTimestamps).length > 0 ? { itemTimestamps: nextItemTimestamps } : {})
   };
 }
 
