@@ -1630,3 +1630,335 @@ export function formatSyncChangeSummary(
 ): string {
   return `新增 ${diff.totalAdded} · 删除 ${diff.totalDeleted}`;
 }
+
+function stableValueStringify(val: unknown): string {
+  if (val === undefined) return 'undefined';
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => stableValueStringify(item)).join(',')}]`;
+  }
+  const keys = Object.keys(val as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableValueStringify((val as Record<string, unknown>)[k])}`)
+    .join(',')}}`;
+}
+
+function boostInFlightCategoryMaps(params: {
+  beforeIds: Set<string>;
+  freshIds: Set<string>;
+  beforeAdded?: Record<string, number>;
+  freshAdded?: Record<string, number>;
+  beforeDeleted?: Record<string, number>;
+  freshDeleted?: Record<string, number>;
+  targetAdded?: Record<string, number>;
+  targetDeleted?: Record<string, number>;
+  targetItemTsMap?: Record<string, number>;
+  extraUpdatedIds?: Set<string>;
+  nowMs: number;
+}): {
+  added: Record<string, number>;
+  deleted: Record<string, number>;
+} {
+  const nextAdded: Record<string, number> = { ...(params.freshAdded || {}) };
+  const nextDeleted: Record<string, number> = { ...(params.freshDeleted || {}) };
+  const allKeys = new Set<string>([
+    ...params.beforeIds,
+    ...params.freshIds,
+    ...Object.keys(params.beforeAdded || {}),
+    ...Object.keys(params.freshAdded || {}),
+    ...Object.keys(params.beforeDeleted || {}),
+    ...Object.keys(params.freshDeleted || {})
+  ]);
+
+  for (const key of allKeys) {
+    const bDel = Number(params.beforeDeleted?.[key]) || 0;
+    const fDel = Number(params.freshDeleted?.[key]) || 0;
+    const bAdd = Number(params.beforeAdded?.[key]) || 0;
+    const fAdd = Number(params.freshAdded?.[key]) || 0;
+
+    const deletedInFlight =
+      (fDel > bDel || (params.beforeIds.has(key) && !params.freshIds.has(key))) && fDel > 0;
+    const addedOrMutatedInFlight =
+      params.freshIds.has(key) &&
+      (!params.beforeIds.has(key) || fAdd > bAdd || Boolean(params.extraUpdatedIds?.has(key)));
+
+    if (deletedInFlight && !params.freshIds.has(key)) {
+      const targetAdd = Math.max(
+        Number(params.targetAdded?.[key]) || 0,
+        Number(params.targetItemTsMap?.[key]) || 0
+      );
+      nextDeleted[key] = Math.max(fDel, targetAdd + 1, params.nowMs);
+      delete nextAdded[key];
+    } else if (addedOrMutatedInFlight) {
+      const targetDel = Number(params.targetDeleted?.[key]) || 0;
+      nextAdded[key] = Math.max(fAdd, targetDel + 1, params.nowMs);
+      delete nextDeleted[key];
+    }
+  }
+
+  return { added: nextAdded, deleted: nextDeleted };
+}
+
+export interface PostUploadReconcileInput {
+  localBeforeUpload: CloudSyncSnapshot;
+  uploadedSnapshot: CloudSyncSnapshot;
+  snapshotToApply?: CloudSyncSnapshot | null;
+  freshLocalAfterUpload: CloudSyncSnapshot;
+  nowMs?: number;
+}
+
+export interface PostUploadReconcileResult {
+  hasInFlightLocalChanges: boolean;
+  snapshotToApply: CloudSyncSnapshot | null;
+  syncedLocalDigest: string;
+  postApplyDigest: string;
+}
+
+/**
+ * 上传成功落地本机前的并发改动协调器：
+ * - 不直接用上传前快照 replace 覆盖本机，而是重新读取上传期间的本机最新快照并按 LWW/墓碑规则合并；
+ * - 若上传期间发生本机改动（新增收藏、删除歌曲/历史、播放歌曲、修改偏好设置等），全部保留并保留在未同步差异中，
+ *   不将 `lastSyncedLocalDigest` 推进到包含这些新改动的摘要，确保下次同步会自动上传。
+ */
+export function reconcilePostUploadSnapshot(
+  input: PostUploadReconcileInput
+): PostUploadReconcileResult {
+  const { localBeforeUpload, uploadedSnapshot, snapshotToApply, freshLocalAfterUpload } = input;
+  const nowMs = input.nowMs ?? Date.now();
+
+  const beforeDigest = computeSyncSnapshotDigest(localBeforeUpload);
+  const freshDigest = computeSyncSnapshotDigest(freshLocalAfterUpload);
+
+  const beforePrefData = localBeforeUpload.preferences?.data || {};
+  const freshPrefData = freshLocalAfterUpload.preferences?.data || {};
+  const changedPrefKeys: string[] = [];
+  for (const key of new Set([...Object.keys(beforePrefData), ...Object.keys(freshPrefData)])) {
+    if (stableValueStringify(beforePrefData[key]) !== stableValueStringify(freshPrefData[key])) {
+      changedPrefKeys.push(key);
+    }
+  }
+  const beforePrefTs = resolvePreferencesUpdatedAt(localBeforeUpload);
+  const freshPrefTs = resolvePreferencesUpdatedAt(freshLocalAfterUpload);
+  const prefTsAdvanced = freshPrefTs > beforePrefTs;
+
+  const statsChanged =
+    stableValueStringify(localBeforeUpload.listeningStats || null) !==
+    stableValueStringify(freshLocalAfterUpload.listeningStats || null);
+
+  const hasInFlightLocalChanges =
+    beforeDigest !== freshDigest || changedPrefKeys.length > 0 || prefTsAdvanced || statsChanged;
+
+  if (!snapshotToApply) {
+    return {
+      hasInFlightLocalChanges,
+      snapshotToApply: null,
+      syncedLocalDigest: computeSyncSnapshotDigest(uploadedSnapshot),
+      postApplyDigest: freshDigest
+    };
+  }
+
+  const uploadedBaselineDigest = computeSyncSnapshotDigest(snapshotToApply);
+  if (!hasInFlightLocalChanges) {
+    return {
+      hasInFlightLocalChanges: false,
+      snapshotToApply,
+      syncedLocalDigest: uploadedBaselineDigest,
+      postApplyDigest: uploadedBaselineDigest
+    };
+  }
+
+  const adjustedFresh: CloudSyncSnapshot = JSON.parse(JSON.stringify(freshLocalAfterUpload));
+  adjustedFresh.tombstones = adjustedFresh.tombstones || {};
+  adjustedFresh.itemTimestamps = adjustedFresh.itemTimestamps || {};
+
+  // 1. favorites & dislikes
+  const favBoost = boostInFlightCategoryMaps({
+    beforeIds: new Set((localBeforeUpload.favoriteList || []).map(String)),
+    freshIds: new Set((freshLocalAfterUpload.favoriteList || []).map(String)),
+    beforeAdded: localBeforeUpload.itemTimestamps?.favorites,
+    freshAdded: freshLocalAfterUpload.itemTimestamps?.favorites,
+    beforeDeleted: localBeforeUpload.tombstones?.favorites,
+    freshDeleted: freshLocalAfterUpload.tombstones?.favorites,
+    targetAdded: snapshotToApply.itemTimestamps?.favorites,
+    targetDeleted: snapshotToApply.tombstones?.favorites,
+    nowMs
+  });
+  adjustedFresh.itemTimestamps.favorites = favBoost.added;
+  adjustedFresh.tombstones.favorites = favBoost.deleted;
+
+  const disBoost = boostInFlightCategoryMaps({
+    beforeIds: new Set((localBeforeUpload.dislikeList || []).map(String)),
+    freshIds: new Set((freshLocalAfterUpload.dislikeList || []).map(String)),
+    beforeAdded: localBeforeUpload.itemTimestamps?.dislikes,
+    freshAdded: freshLocalAfterUpload.itemTimestamps?.dislikes,
+    beforeDeleted: localBeforeUpload.tombstones?.dislikes,
+    freshDeleted: freshLocalAfterUpload.tombstones?.dislikes,
+    targetAdded: snapshotToApply.itemTimestamps?.dislikes,
+    targetDeleted: snapshotToApply.tombstones?.dislikes,
+    nowMs
+  });
+  adjustedFresh.itemTimestamps.dislikes = disBoost.added;
+  adjustedFresh.tombstones.dislikes = disBoost.deleted;
+
+  // 2. customPlaylists & playlistTracks
+  const beforePlMap = new Map<string, SyncCustomPlaylist>();
+  for (const pl of localBeforeUpload.customPlaylists || []) {
+    if (pl && pl.id !== undefined && pl.id !== null) beforePlMap.set(String(pl.id), pl);
+  }
+  const freshPlMap = new Map<string, SyncCustomPlaylist>();
+  for (const pl of freshLocalAfterUpload.customPlaylists || []) {
+    if (pl && pl.id !== undefined && pl.id !== null) freshPlMap.set(String(pl.id), pl);
+  }
+  const plMutatedIds = new Set<string>();
+  const targetPlTs: Record<string, number> = {};
+  for (const pl of snapshotToApply.customPlaylists || []) {
+    if (pl && pl.id !== undefined && pl.id !== null) {
+      targetPlTs[String(pl.id)] = Number(pl.updatedAt) || 0;
+    }
+  }
+  for (const [id, fPl] of freshPlMap.entries()) {
+    const bPl = beforePlMap.get(id);
+    if (!bPl || (Number(fPl.updatedAt) || 0) > (Number(bPl.updatedAt) || 0)) {
+      plMutatedIds.add(id);
+    }
+  }
+  const plBoost = boostInFlightCategoryMaps({
+    beforeIds: new Set(beforePlMap.keys()),
+    freshIds: new Set(freshPlMap.keys()),
+    beforeAdded: localBeforeUpload.itemTimestamps?.customPlaylists,
+    freshAdded: freshLocalAfterUpload.itemTimestamps?.customPlaylists,
+    beforeDeleted: localBeforeUpload.tombstones?.customPlaylists,
+    freshDeleted: freshLocalAfterUpload.tombstones?.customPlaylists,
+    targetAdded: snapshotToApply.itemTimestamps?.customPlaylists,
+    targetDeleted: snapshotToApply.tombstones?.customPlaylists,
+    targetItemTsMap: targetPlTs,
+    extraUpdatedIds: plMutatedIds,
+    nowMs
+  });
+  adjustedFresh.itemTimestamps.customPlaylists = plBoost.added;
+  adjustedFresh.tombstones.customPlaylists = plBoost.deleted;
+  for (const pl of adjustedFresh.customPlaylists || []) {
+    const plId = pl?.id !== undefined && pl?.id !== null ? String(pl.id) : '';
+    if (plId && plMutatedIds.has(plId) && plBoost.added[plId]) {
+      pl.updatedAt = Math.max(Number(pl.updatedAt) || 0, plBoost.added[plId]);
+    }
+  }
+
+  adjustedFresh.itemTimestamps.playlistTracks = adjustedFresh.itemTimestamps.playlistTracks || {};
+  adjustedFresh.tombstones.playlistTracks = adjustedFresh.tombstones.playlistTracks || {};
+  const allPlTrackIds = new Set<string>([
+    ...beforePlMap.keys(),
+    ...freshPlMap.keys(),
+    ...Object.keys(freshLocalAfterUpload.tombstones?.playlistTracks || {}),
+    ...Object.keys(snapshotToApply.tombstones?.playlistTracks || {})
+  ]);
+  for (const plId of allPlTrackIds) {
+    const beforeTracks = new Set(
+      (beforePlMap.get(plId)?.tracks || [])
+        .map((t: any) => (t?.id !== undefined && t?.id !== null ? String(t.id) : ''))
+        .filter(Boolean)
+    );
+    const freshTracks = new Set(
+      (freshPlMap.get(plId)?.tracks || [])
+        .map((t: any) => (t?.id !== undefined && t?.id !== null ? String(t.id) : ''))
+        .filter(Boolean)
+    );
+    const targetPlObj = (snapshotToApply.customPlaylists || []).find((p) => String(p.id) === plId);
+    const targetTrackTs: Record<string, number> = {};
+    for (const tr of targetPlObj?.tracks || []) {
+      if (tr?.id !== undefined && tr?.id !== null) {
+        targetTrackTs[String(tr.id)] = Number(tr.addedAt) || 0;
+      }
+    }
+    const trBoost = boostInFlightCategoryMaps({
+      beforeIds: beforeTracks,
+      freshIds: freshTracks,
+      beforeAdded: localBeforeUpload.itemTimestamps?.playlistTracks?.[plId],
+      freshAdded: freshLocalAfterUpload.itemTimestamps?.playlistTracks?.[plId],
+      beforeDeleted: localBeforeUpload.tombstones?.playlistTracks?.[plId],
+      freshDeleted: freshLocalAfterUpload.tombstones?.playlistTracks?.[plId],
+      targetAdded: snapshotToApply.itemTimestamps?.playlistTracks?.[plId],
+      targetDeleted: snapshotToApply.tombstones?.playlistTracks?.[plId],
+      targetItemTsMap: targetTrackTs,
+      nowMs
+    });
+    adjustedFresh.itemTimestamps.playlistTracks[plId] = trBoost.added;
+    adjustedFresh.tombstones.playlistTracks[plId] = trBoost.deleted;
+  }
+
+  // 3. playHistory 5 buckets
+  adjustedFresh.itemTimestamps.playHistory = adjustedFresh.itemTimestamps.playHistory || {};
+  adjustedFresh.tombstones.playHistory = adjustedFresh.tombstones.playHistory || {};
+  for (const bucket of MERGE_HISTORY_BUCKETS) {
+    const bMap = new Map<string, any>();
+    for (const s of localBeforeUpload.playHistory?.[bucket] || []) {
+      if (s?.id !== undefined && s?.id !== null) bMap.set(String(s.id), s);
+    }
+    const fMap = new Map<string, any>();
+    for (const s of freshLocalAfterUpload.playHistory?.[bucket] || []) {
+      if (s?.id !== undefined && s?.id !== null) fMap.set(String(s.id), s);
+    }
+    const mutatedHistIds = new Set<string>();
+    for (const [id, fItem] of fMap.entries()) {
+      const bItem = bMap.get(id);
+      if (
+        !bItem ||
+        (Number(fItem.count) || 0) > (Number(bItem.count) || 0) ||
+        (Number(fItem.lastPlayTime) || 0) > (Number(bItem.lastPlayTime) || 0)
+      ) {
+        mutatedHistIds.add(id);
+      }
+    }
+    const targetHistTs: Record<string, number> = {};
+    for (const s of snapshotToApply.playHistory?.[bucket] || []) {
+      if (s?.id !== undefined && s?.id !== null) {
+        targetHistTs[String(s.id)] = Number(s.lastPlayTime) || 0;
+      }
+    }
+    const histBoost = boostInFlightCategoryMaps({
+      beforeIds: new Set(bMap.keys()),
+      freshIds: new Set(fMap.keys()),
+      beforeAdded: localBeforeUpload.itemTimestamps?.playHistory?.[bucket],
+      freshAdded: freshLocalAfterUpload.itemTimestamps?.playHistory?.[bucket],
+      beforeDeleted: localBeforeUpload.tombstones?.playHistory?.[bucket],
+      freshDeleted: freshLocalAfterUpload.tombstones?.playHistory?.[bucket],
+      targetAdded: snapshotToApply.itemTimestamps?.playHistory?.[bucket],
+      targetDeleted: snapshotToApply.tombstones?.playHistory?.[bucket],
+      targetItemTsMap: targetHistTs,
+      extraUpdatedIds: mutatedHistIds,
+      nowMs
+    });
+    adjustedFresh.itemTimestamps.playHistory[bucket] = histBoost.added;
+    adjustedFresh.tombstones.playHistory[bucket] = histBoost.deleted;
+  }
+
+  const merged = smartMergeCloudSnapshots(adjustedFresh, snapshotToApply, nowMs);
+  merged.revision = snapshotToApply.revision;
+
+  // 4. 偏好设置按上传期间实际改动的字段保留本机最新值，并推进时间戳高于云端已合并设置
+  if (changedPrefKeys.length > 0 || prefTsAdvanced) {
+    const mergedPrefData: Record<string, any> = {
+      ...(snapshotToApply.preferences?.data || {})
+    };
+    for (const key of changedPrefKeys) {
+      if (freshPrefData[key] !== undefined) {
+        mergedPrefData[key] = JSON.parse(JSON.stringify(freshPrefData[key]));
+      } else {
+        delete mergedPrefData[key];
+      }
+    }
+    merged.preferences = {
+      updatedAt: Math.max(freshPrefTs, resolvePreferencesUpdatedAt(snapshotToApply) + 1, nowMs),
+      data: mergedPrefData
+    };
+  } else if (snapshotToApply.preferences) {
+    merged.preferences = JSON.parse(JSON.stringify(snapshotToApply.preferences));
+  }
+
+  return {
+    hasInFlightLocalChanges: true,
+    snapshotToApply: merged,
+    syncedLocalDigest: uploadedBaselineDigest,
+    postApplyDigest: computeSyncSnapshotDigest(merged)
+  };
+}

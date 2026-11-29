@@ -8229,3 +8229,419 @@ test("Review Item 1 repro/fix: crash-safe resumable v3 migration persists pendin
   assert.match(syncTabSrc, /pendingMigrationCode/);
 });
 
+test("Review Item 2 repro/fix: in-flight local edits during putBlob (add fav, delete song, play song, change pref) survive post-upload merge and upload on next sync", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+  const tombMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts")).href
+  );
+  const prefMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncPreferences.ts")).href
+  );
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const cloudSyncSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/store/modules/cloudSync.ts"),
+    "utf8"
+  );
+
+  assert.equal(typeof mergeMod.reconcilePostUploadSnapshot, "function");
+
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+    };
+  };
+
+  // Simulated local client state
+  let localState = {
+    favorites: [101, 102],
+    dislikes: [],
+    history: [
+      { id: 101, name: "Track 101", count: 1, lastPlayTime: 900 },
+      { id: 102, name: "Track 102", count: 2, lastPlayTime: 950 },
+    ],
+    customPlaylists: [],
+    prefs: { musicQuality: "standard", autoPlay: false, crossfadeEnabled: false },
+    tombStore: tombMod.createSyncTombstoneStore(makeStorage()),
+    prefTracker: prefMod.createPreferencesTimestampTracker(makeStorage()),
+    revision: 1,
+    lastSyncedRevision: 1,
+    lastRemoteUpdatedAt: 1000,
+    lastSyncedLocalDigest: "",
+  };
+  localState.tombStore.recordFavoriteAdd(101, 900);
+  localState.tombStore.recordFavoriteAdd(102, 900);
+  localState.tombStore.recordHistoryAdd("musicHistory", 101, 900);
+  localState.tombStore.recordHistoryAdd("musicHistory", 102, 950);
+  localState.prefTracker.applyUpdate({
+    prevData: { musicQuality: "low", autoPlay: false, crossfadeEnabled: false },
+    nextData: localState.prefs,
+    source: "user",
+    nowMs: 900,
+  });
+
+  const buildSnap = (now = 2000) => {
+    const tState = localState.tombStore.getState(now);
+    const snap = {
+      schema: "xiaopang-music-sync-v1",
+      revision: localState.revision,
+      clientUpdatedAt: now,
+      updatedAt: now,
+      deviceId: "dev_A",
+      deviceName: "Device A",
+      favoriteList: [...localState.favorites],
+      dislikeList: [...localState.dislikes],
+      playHistory: {
+        musicHistory: localState.history.map((x) => ({ ...x })),
+        playlistHistory: [],
+        albumHistory: [],
+        podcastHistory: [],
+        podcastRadioHistory: [],
+      },
+      customPlaylists: [...localState.customPlaylists],
+      preferences: {
+        updatedAt: localState.prefTracker.getUpdatedAt(),
+        data: { ...localState.prefs },
+      },
+      tombstones: tState.tombstones,
+    };
+    snap.itemTimestamps = tombMod.filterItemTimestampsToSnapshot(tState.itemTimestamps, snap);
+    return snap;
+  };
+
+  localState.lastSyncedLocalDigest = mergeMod.computeSyncSnapshotDigest(buildSnap(1000));
+
+  // Remote cloud snapshot from Device B (with remote fav 200 & pref autoPlay=true at newer remote clock 5000)
+  let cloudBlob = {
+    updated_at: 1000,
+    snapshot: {
+      schema: "xiaopang-music-sync-v1",
+      revision: 1,
+      clientUpdatedAt: 1000,
+      updatedAt: 1000,
+      deviceId: "dev_B",
+      deviceName: "Device B",
+      favoriteList: [101, 102, 200],
+      playHistory: {
+        musicHistory: [
+          { id: 101, name: "Track 101", count: 1, lastPlayTime: 900 },
+          { id: 102, name: "Track 102", count: 2, lastPlayTime: 950 },
+        ],
+      },
+      preferences: {
+        updatedAt: 1200,
+        data: { musicQuality: "standard", autoPlay: true, crossfadeEnabled: false },
+      },
+      itemTimestamps: {
+        favorites: { "101": 900, "102": 900, "200": 1200 },
+        playHistory: { musicHistory: { "101": 900, "102": 950 } },
+      },
+    },
+  };
+
+  const applyLocalSnap = (snap) => {
+    localState.favorites = [...(snap.favoriteList || [])];
+    localState.history = (snap.playHistory?.musicHistory || []).map((x) => ({ ...x }));
+    if (snap.preferences?.data) {
+      localState.prefTracker.applyUpdate({
+        prevData: localState.prefs,
+        nextData: snap.preferences.data,
+        source: "remote",
+        remoteUpdatedAt: snap.preferences.updatedAt || 0,
+      });
+      localState.prefs = { ...localState.prefs, ...snap.preferences.data };
+    }
+    localState.tombStore.replaceState(snap.tombstones || {}, snap.itemTimestamps || {}, 3000);
+    localState.revision = snap.revision;
+  };
+
+  let inFlightMutated = false;
+  const runSync = async () =>
+    transportMod.executeQuickSyncWithOptimisticRetry({
+      syncId: "sync_in_flight_test",
+      fetchRemote: async () => ({
+        ok: true,
+        found: true,
+        remoteSnapshot: JSON.parse(JSON.stringify(cloudBlob.snapshot)),
+        serverUpdatedAt: cloudBlob.updated_at,
+      }),
+      prepareAttempt: async ({ remoteSnapshot }) => {
+        const localBefore = buildSnap(2000);
+        const merged = mergeMod.smartMergeCloudSnapshots(localBefore, remoteSnapshot, 2000);
+        return {
+          action: "upload",
+          encryptedEnvelope: JSON.stringify(merged),
+          commitMeta: { localBefore, merged },
+        };
+      },
+      putBlob: async (payload) => {
+        if (!inFlightMutated) {
+          inFlightMutated = true;
+          // Inside putBlob callback: mutate all 4 items in-flight!
+          // 1) Add favorite 300
+          localState.favorites.push(300);
+          localState.tombStore.recordFavoriteAdd(300, 2050);
+          // 2) Delete song 102 from favorites & playHistory
+          localState.favorites = localState.favorites.filter((id) => id !== 102);
+          localState.tombStore.recordFavoriteDelete(102, 2050);
+          localState.history = localState.history.filter((s) => s.id !== 102);
+          localState.tombStore.recordHistoryDelete("musicHistory", 102, 2050);
+          // 3) Play song 901
+          localState.history.unshift({ id: 901, name: "In-Flight Played 901", count: 1, lastPlayTime: 2050 });
+          localState.tombStore.recordHistoryAdd("musicHistory", 901, 2050);
+          // 4) Change preference musicQuality -> lossless
+          const nextPrefs = { ...localState.prefs, musicQuality: "lossless" };
+          localState.prefTracker.applyUpdate({
+            prevData: localState.prefs,
+            nextData: nextPrefs,
+            source: "user",
+            nowMs: 2050,
+          });
+          localState.prefs = nextPrefs;
+        }
+        cloudBlob = {
+          updated_at: cloudBlob.updated_at + 100,
+          snapshot: JSON.parse(payload.p_payload),
+        };
+        return { statusCode: 200, body: { ok: true, updated_at: cloudBlob.updated_at } };
+      },
+      onCommitSuccess: async (putBody, { localBefore, merged }) => {
+        const freshLocal = buildSnap(2060);
+        const reconciled = mergeMod.reconcilePostUploadSnapshot({
+          localBeforeUpload: localBefore,
+          uploadedSnapshot: merged,
+          snapshotToApply: merged,
+          freshLocalAfterUpload: freshLocal,
+          nowMs: 2060,
+        });
+        if (reconciled.snapshotToApply) {
+          applyLocalSnap(reconciled.snapshotToApply);
+        }
+        localState.lastSyncedRevision = merged.revision;
+        localState.lastRemoteUpdatedAt = Number(putBody.updated_at);
+        localState.lastSyncedLocalDigest = reconciled.syncedLocalDigest;
+        return { ok: true, hasInFlight: reconciled.hasInFlightLocalChanges };
+      },
+      onHttpError: (s) => ({ ok: false, s }),
+      onRejectedError: (e) => ({ ok: false, e }),
+      onConflictExhausted: (r) => ({ ok: false, r }),
+    });
+
+  // Sync #1: in-flight edits occur during putBlob
+  const sync1 = await runSync();
+  assert.equal(sync1.ok, true);
+  assert.equal(sync1.hasInFlight, true);
+
+  // All 4 in-flight edits MUST survive locally alongside remote's fav 200 and remote's autoPlay=true!
+  assert.equal(localState.favorites.includes(300), true, "In-flight added fav 300 must survive");
+  assert.equal(localState.favorites.includes(102), false, "In-flight deleted fav 102 must stay deleted");
+  assert.equal(localState.favorites.includes(200), true, "Remote fav 200 must also be merged");
+  assert.equal(localState.history.some((s) => s.id === 901), true, "In-flight played song 901 must survive");
+  assert.equal(localState.history.some((s) => s.id === 102), false, "In-flight deleted history 102 must stay deleted");
+  assert.equal(localState.prefs.musicQuality, "lossless", "In-flight pref musicQuality='lossless' must survive");
+  assert.equal(localState.prefs.autoPlay, true, "Remote newer autoPlay=true must still apply");
+
+  // MUST NOT be marked as synced yet so next sync uploads them
+  const digestAfterSync1 = mergeMod.computeSyncSnapshotDigest(buildSnap(2100));
+  assert.notEqual(
+    digestAfterSync1,
+    localState.lastSyncedLocalDigest,
+    "In-flight edits must remain dirty for next sync"
+  );
+
+  // Sync #2: uploads all 4 in-flight edits to cloud and converges cleanly
+  const sync2 = await runSync();
+  assert.equal(sync2.ok, true);
+  assert.equal(cloudBlob.snapshot.favoriteList.includes(300), true);
+  assert.equal(cloudBlob.snapshot.favoriteList.includes(102), false);
+  assert.equal(cloudBlob.snapshot.playHistory.musicHistory.some((s) => s.id === 901), true);
+  assert.equal(cloudBlob.snapshot.playHistory.musicHistory.some((s) => s.id === 102), false);
+  assert.equal(cloudBlob.snapshot.preferences.data.musicQuality, "lossless");
+  const digestAfterSync2 = mergeMod.computeSyncSnapshotDigest(buildSnap(2200));
+  assert.equal(digestAfterSync2, localState.lastSyncedLocalDigest);
+
+  // Also verify overwrite-remote leaves syncedLocalDigest at uploadedSnapshot (not freshLocal) when in-flight edits exist
+  const beforeOw = buildSnap(3000);
+  const afterOw = {
+    ...beforeOw,
+    favoriteList: [...beforeOw.favoriteList, 888],
+    preferences: { updatedAt: 3050, data: { ...beforeOw.preferences.data, crossfadeEnabled: true } },
+  };
+  const owRes = mergeMod.reconcilePostUploadSnapshot({
+    localBeforeUpload: beforeOw,
+    uploadedSnapshot: beforeOw,
+    snapshotToApply: undefined,
+    freshLocalAfterUpload: afterOw,
+    nowMs: 3050,
+  });
+  assert.equal(owRes.hasInFlightLocalChanges, true);
+  assert.equal(owRes.snapshotToApply, null);
+  assert.notEqual(owRes.syncedLocalDigest, mergeMod.computeSyncSnapshotDigest(afterOw));
+
+  // Also verify migration flow preserves all 4 in-flight edits made during putBlob
+  {
+    const {
+      deriveLegacySyncId,
+      deriveSyncId,
+      generateFriendlySyncCode,
+      encryptSyncPayloadV2,
+      encryptSyncPayload,
+      decryptSyncPayload,
+      isMigratedSyncMarker,
+      createMigratedSyncMarker
+    } = syncCryptoMod;
+    const secretsMod = await import(
+      pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncSecrets.ts")).href
+    );
+    const migOldCode = "NAIWA-7392-K8M4P2";
+    const migOldId = await deriveLegacySyncId(migOldCode);
+    let migLocalBefore = null;
+    let migSyncedDigest = "";
+    const migStorage = makeStorage();
+    const migTomb = tombMod.createSyncTombstoneStore(migStorage);
+    const migPrefTracker = prefMod.createPreferencesTimestampTracker(migStorage);
+    migTomb.recordFavoriteAdd(101, 4000);
+    migTomb.recordFavoriteAdd(102, 4000);
+    migTomb.recordHistoryAdd("musicHistory", 101, 4000);
+    migPrefTracker.applyUpdate({
+      prevData: { musicQuality: "low" },
+      nextData: { musicQuality: "standard" },
+      source: "user",
+      nowMs: 4000,
+    });
+    const migState = {
+      favorites: [101, 102],
+      history: [{ id: 101, name: "Track 101", count: 1, lastPlayTime: 4000 }],
+      prefs: { musicQuality: "standard", autoPlay: true },
+    };
+    const buildMigSnap = (now = 4100) => {
+      const ts = migTomb.getState(now);
+      const snap = {
+        schema: "xiaopang-music-sync-v1",
+        revision: 2,
+        clientUpdatedAt: now,
+        updatedAt: now,
+        deviceId: "dev_M",
+        deviceName: "Mig Dev",
+        favoriteList: [...migState.favorites],
+        dislikeList: [],
+        playHistory: { musicHistory: migState.history.map((x) => ({ ...x })) },
+        customPlaylists: [],
+        preferences: { updatedAt: migPrefTracker.getUpdatedAt(), data: { ...migState.prefs } },
+        tombstones: ts.tombstones,
+      };
+      snap.itemTimestamps = tombMod.filterItemTimestampsToSnapshot(ts.itemTimestamps, snap);
+      return snap;
+    };
+
+    const migBlobs = new Map([
+      [
+        migOldId,
+        {
+          payload: await encryptSyncPayloadV2(
+            JSON.stringify({
+              schema: "xiaopang-music-sync-v1",
+              revision: 2,
+              clientUpdatedAt: 4050,
+              updatedAt: 4050,
+              deviceId: "dev_R",
+              deviceName: "Remote",
+              favoriteList: [101, 102, 200],
+              playHistory: { musicHistory: [] },
+              customPlaylists: [],
+            }),
+            migOldCode
+          ),
+          updated_at: 500,
+        },
+      ],
+    ]);
+    let activeCode = migOldCode;
+    let migMutatedDuringPut = false;
+    const migRes = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: migOldId,
+      generateNewCode: () => generateFriendlySyncCode(),
+      deriveNewSyncId: (code) => deriveSyncId(code),
+      loadPendingMigration: () => ({ newCode: "", meta: null }),
+      savePendingMigration: () => true,
+      clearPendingMigration: () => {},
+      decryptOld: (p) => decryptSyncPayload(p, migOldCode),
+      encryptNew: (snap, code) => encryptSyncPayload(JSON.stringify(snap), code),
+      decryptNew: (p, code) => decryptSyncPayload(p, code),
+      buildMigratedSnapshot: (oldSnap) => {
+        migLocalBefore = buildMigSnap(4100);
+        return mergeMod.smartMergeCloudSnapshots(migLocalBefore, oldSnap, 4100);
+      },
+      isMigratedMarker: isMigratedSyncMarker,
+      createMigratedMarker: createMigratedSyncMarker,
+      getBlob: async (id) => {
+        const row = migBlobs.get(id);
+        return row
+          ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at }
+          : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (payload) => {
+        if (!migMutatedDuringPut) {
+          migMutatedDuringPut = true;
+          migState.favorites.push(300);
+          migTomb.recordFavoriteAdd(300, 4150);
+          migState.favorites = migState.favorites.filter((id) => id !== 102);
+          migTomb.recordFavoriteDelete(102, 4150);
+          migState.history.unshift({ id: 901, name: "In-Flight Mig 901", count: 1, lastPlayTime: 4150 });
+          migTomb.recordHistoryAdd("musicHistory", 901, 4150);
+          const nextP = { ...migState.prefs, musicQuality: "lossless" };
+          migPrefTracker.applyUpdate({
+            prevData: migState.prefs,
+            nextData: nextP,
+            source: "user",
+            nowMs: 4150,
+          });
+          migState.prefs = nextP;
+        }
+        const cur = migBlobs.get(payload.p_sync_id);
+        const nextAt = cur ? cur.updated_at + 10 : 900;
+        migBlobs.set(payload.p_sync_id, { payload: payload.p_payload, updated_at: nextAt });
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+      persistSwitchedCode: (newCode) => {
+        activeCode = newCode;
+        return Boolean(secretsMod.SECRET_KEY_QUICK_SYNC_CODE);
+      },
+      applyLocalSnapshot: async (finalSnapshot) => {
+        const fresh = buildMigSnap(4200);
+        const reconciled = mergeMod.reconcilePostUploadSnapshot({
+          localBeforeUpload: migLocalBefore,
+          uploadedSnapshot: finalSnapshot,
+          snapshotToApply: finalSnapshot,
+          freshLocalAfterUpload: fresh,
+          nowMs: 4200,
+        });
+        migState.favorites = [...reconciled.snapshotToApply.favoriteList];
+        migState.history = [...reconciled.snapshotToApply.playHistory.musicHistory];
+        migState.prefs = { ...reconciled.snapshotToApply.preferences.data };
+        migSyncedDigest = reconciled.syncedLocalDigest;
+        return reconciled;
+      },
+    });
+    assert.equal(migRes.ok, true);
+    assert.notEqual(activeCode, migOldCode);
+    assert.equal(migState.favorites.includes(300), true);
+    assert.equal(migState.favorites.includes(102), false);
+    assert.equal(migState.favorites.includes(200), true);
+    assert.equal(migState.history.some((s) => s.id === 901), true);
+    assert.equal(migState.prefs.musicQuality, "lossless");
+    assert.notEqual(migRes.applyResult.postApplyDigest, migSyncedDigest);
+  }
+
+  // Wiring check in cloudSync.ts
+  assert.match(cloudSyncSrc, /reconcilePostUploadSnapshot/);
+  assert.match(cloudSyncSrc, /reconcileAndApplyAfterUpload/);
+});
+
+
