@@ -714,7 +714,7 @@ final class LocalHttpServer {
     }
 
     static let workerSandboxCsp =
-        "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
+        "default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
 
     static func workerCspHeaderFor(path: String, secFetchDest: String? = nil) -> String? {
         let dest = (secFetchDest ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

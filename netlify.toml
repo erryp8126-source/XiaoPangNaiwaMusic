@@ -26,9 +26,9 @@
 [[headers]]
   for = "/assets/*lxScriptSandbox*"
   [headers.values]
-    Content-Security-Policy = "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
+    Content-Security-Policy = "default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
 
 [[headers]]
   for = "/assets/*worker*.js"
   [headers.values]
-    Content-Security-Policy = "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
+    Content-Security-Policy = "default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"

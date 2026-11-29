@@ -820,6 +820,7 @@ final class Batch3VerificationTests: XCTestCase {
             secFetchDest: nil
         )
         XCTAssertNotNil(workerCsp)
+        XCTAssertTrue(workerCsp?.contains("script-src 'self' 'unsafe-eval' blob:") == true)
         XCTAssertTrue(workerCsp?.contains("worker-src 'none'") == true)
         XCTAssertTrue(workerCsp?.contains("connect-src 'none'") == true)
 

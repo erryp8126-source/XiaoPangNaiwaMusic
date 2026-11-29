@@ -629,7 +629,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         internal const val INTERNAL_WEBVIEW_HOST = "appassets.androidplatform.net"
         internal const val WORKER_SANDBOX_CSP =
-            "default-src 'none'; script-src 'self' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
+            "default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'"
         private val EXTERNAL_BROWSER_SCHEMES = setOf("http", "https")
 
         internal fun workerCspHeaderFor(urlPath: String?, secFetchDest: String? = null): String? {

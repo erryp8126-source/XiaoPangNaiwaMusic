@@ -7163,10 +7163,11 @@ test("Item 7 repro/fix: LX sandbox blocks Worker/SharedWorker/WebTransport globa
   const runnerSrc = read("upstream/src/renderer/services/LxMusicSourceRunner.ts");
   assert.match(transportSrc, /sandbox=["']allow-scripts["']|setAttribute\(['"]sandbox['"],\s*['"]allow-scripts['"]\)/);
   assert.match(transportSrc, /Content-Security-Policy/);
+  assert.match(transportSrc, /script-src\s+'unsafe-inline'\s+'unsafe-eval'\s+blob:/);
   assert.match(transportSrc, /worker-src\s+'none'/);
   assert.match(transportSrc, /connect-src\s+'none'/);
+  assert.match(transportSrc, /object-src\s+'none'/);
   assert.match(transportSrc, /blob:/);
-  assert.doesNotMatch(transportSrc, /unsafe-eval/);
   assert.match(transportSrc, /crypto-js\/crypto-js\.js\?raw/);
   assert.match(transportSrc, /jsencrypt\/bin\/jsencrypt\.min\.js\?raw/);
   for (const cryptoFn of [
@@ -7201,8 +7202,10 @@ test("Item 7 repro/fix: LX sandbox blocks Worker/SharedWorker/WebTransport globa
     ["LocalHttpServer.swift", iosServer],
   ]) {
     assert.match(src, /Content-Security-Policy/, `${label} must set Worker Content-Security-Policy`);
+    assert.match(src, /script-src\s+'self'\s+'unsafe-eval'\s+blob:/, `${label} Worker CSP must include script-src 'self' 'unsafe-eval' blob:`);
     assert.match(src, /worker-src\s+'none'/, `${label} Worker CSP must include worker-src 'none'`);
     assert.match(src, /connect-src\s+'none'/, `${label} Worker CSP must include connect-src 'none'`);
+    assert.match(src, /object-src\s+'none'/, `${label} Worker CSP must include object-src 'none'`);
     assert.match(src, /lxScriptSandbox/i, `${label} Worker CSP rule must match lxScriptSandbox worker assets`);
   }
 });

@@ -39,6 +39,9 @@ class MainActivityUrlPolicyTest {
 
     @Test
     fun workerCspHeaderTargetsSandboxWorkersAndWorkerFetchDestWithoutAffectingMainPage() {
+        assertTrue(MainActivity.WORKER_SANDBOX_CSP.contains("script-src 'self' 'unsafe-eval' blob:"))
+        assertTrue(MainActivity.WORKER_SANDBOX_CSP.contains("worker-src 'none'"))
+        assertTrue(MainActivity.WORKER_SANDBOX_CSP.contains("connect-src 'none'"))
         assertTrue(
             MainActivity.workerCspHeaderFor("/assets/www/assets/lxScriptSandbox.worker-a1b2c3.js", null) ==
                 MainActivity.WORKER_SANDBOX_CSP
