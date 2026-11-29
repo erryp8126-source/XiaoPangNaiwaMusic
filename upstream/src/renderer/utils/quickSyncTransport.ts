@@ -872,3 +872,39 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
     };
   }
 }
+
+export function buildMigratedMarkerStopOutcome(params: {
+  pendingMigrationCode?: string | null;
+  rawDetail: string;
+}) {
+  const pendingCode = String(params.pendingMigrationCode || '').trim();
+  if (pendingCode) {
+    return {
+      ok: false as const,
+      migratedOldCode: true as const,
+      syncCode: pendingCode,
+      pendingMigrationCode: pendingCode,
+      message:
+        '检测到本设备保存有待迁移的 80 位新口令，请点击「继续完成升级」校验云端并切换至该新口令',
+      errorInfo: {
+        category: 'auth' as const,
+        title: '检测到待完成的口令升级',
+        reason: '当前旧口令在云端已标记迁移，本端同时保留着待迁移的新口令，可继续完成升级切换。',
+        actionHint: '请点击上方横幅中的「继续完成升级」校验云端并切换至保留的 80 位新口令。',
+        rawDetail: params.rawDetail
+      }
+    };
+  }
+  return {
+    ok: false as const,
+    migratedOldCode: true as const,
+    message: '该旧口令数据已迁移至新口令，已停止使用当前口令上传，请输入迁移后的新口令',
+    errorInfo: {
+      category: 'auth' as const,
+      title: '旧口令已迁移',
+      reason: '当前旧口令在云端的记录已安全迁移至新版高强度口令，本端已停止写入以防止覆盖。',
+      actionHint: '请在主设备复制或扫码获取新的 80 位同步口令，点击「更换/退出」后输入新口令恢复同步。',
+      rawDetail: params.rawDetail
+    }
+  };
+}

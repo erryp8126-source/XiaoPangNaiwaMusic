@@ -61,6 +61,22 @@
         >
           继续完成升级
         </s-btn>
+        <template v-else-if="cloudSyncStore.hasPendingMigration">
+          <s-btn
+            variant="primary"
+            :disabled="cloudSyncStore.syncing"
+            @click="handleRestorePendingCodeDirectly"
+          >
+            用此新口令恢复
+          </s-btn>
+          <button
+            type="button"
+            class="text-xs text-rose-600 dark:text-rose-300 font-semibold hover:opacity-80"
+            @click="showDisconnectClearPendingModal = true"
+          >
+            清除
+          </button>
+        </template>
         <button
           v-else
           type="button"
@@ -81,14 +97,30 @@
         <i class="ri-error-warning-line text-lg text-rose-600 dark:text-rose-300 mt-0.5 flex-shrink-0"></i>
         <div class="min-w-0 space-y-1">
           <div class="text-sm font-extrabold text-rose-900 dark:text-rose-200">
-            旧口令已迁移 · 已停止上传写入
+            {{
+              cloudSyncStore.hasPendingMigration
+                ? '检测到待完成的口令升级 · 已暂停旧口令上传'
+                : '旧口令已迁移 · 已停止上传写入'
+            }}
           </div>
           <div class="text-xs text-rose-800/90 dark:text-rose-200/85 leading-relaxed">
-            云端检测到当前旧口令记录已安全迁移为新的 80 位高强度口令。为防止旧版覆盖，本设备已停止自动与手动上传；请点击右侧按钮退出当前旧口令，并输入或扫码导入迁移后的新口令。
+            {{
+              cloudSyncStore.hasPendingMigration
+                ? '当前设备保存着待迁移的 80 位新口令，已暂停旧口令上传。请先点击右侧「继续完成升级」校验云端并切换至新口令，切勿直接退出。'
+                : '云端检测到当前旧口令记录已安全迁移为新的 80 位高强度口令。为防止旧版覆盖，本设备已停止自动与手动上传；请点击右侧按钮退出当前旧口令，并输入或扫码导入迁移后的新口令。'
+            }}
           </div>
         </div>
       </div>
-      <s-btn variant="primary" @click="handleDisconnectQuickSync">
+      <s-btn
+        v-if="cloudSyncStore.hasPendingMigration"
+        variant="primary"
+        :disabled="cloudSyncStore.syncing"
+        @click="handleResumePendingMigration"
+      >
+        继续完成升级
+      </s-btn>
+      <s-btn v-else variant="primary" @click="handleDisconnectQuickSync">
         退出旧口令并改用新口令
       </s-btn>
     </div>
@@ -1463,6 +1495,51 @@
         </div>
       </div>
     </n-modal>
+
+    <!-- ==================== 8. 退出并清除待迁移新口令二次确认弹窗 ==================== -->
+    <n-modal
+      v-model:show="showDisconnectClearPendingModal"
+      preset="card"
+      :z-index="12000"
+      :bordered="false"
+      :mask-closable="true"
+      class="max-w-[460px] w-[92vw] rounded-3xl"
+      title="二次确认 · 退出并清除待迁移口令"
+    >
+      <div class="space-y-3">
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          本设备当前还保留着待升级的 80 位新口令。如果云端已写入该新口令的数据，清除后将无法再从本设备恢复此口令。确认仍要清除并退出吗？
+        </p>
+
+        <div class="rounded-2xl p-3 bg-sky-50/90 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-400/30 space-y-1.5">
+          <div class="text-[11px] font-bold text-sky-900 dark:text-sky-200">当前待迁移的 80 位新口令：</div>
+          <div class="font-mono text-xs font-extrabold text-sky-950 dark:text-sky-100 break-all select-all">
+            {{ cloudSyncStore.pendingMigrationCode }}
+          </div>
+          <div class="pt-1">
+            <s-btn @click="handleCopySpecificSyncCode(cloudSyncStore.pendingMigrationCode)">
+              <i class="ri-file-copy-line mr-1"></i>先复制保存新口令
+            </s-btn>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
+          <s-btn
+            variant="primary"
+            @click="confirmResumeFromClearModal"
+          >
+            {{ cloudSyncStore.isQuickSyncConfigured ? '返回并继续升级' : '暂不清除，返回保留' }}
+          </s-btn>
+          <button
+            type="button"
+            class="px-4 py-2 rounded-full text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-sm"
+            @click="confirmDisconnectAndClearPending"
+          >
+            确认退出并清除待迁移口令
+          </button>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 
@@ -1522,6 +1599,7 @@ const showSyncCode = ref(true);
 const showSyncQr = ref(false);
 const syncQrDataUrl = ref('');
 const showQrScannerModal = ref(false);
+const showDisconnectClearPendingModal = ref(false);
 const qrScannerStatusText = ref('');
 const qrVideoRef = ref<HTMLVideoElement | null>(null);
 const qrImageInputRef = ref<HTMLInputElement | null>(null);
@@ -2063,9 +2141,46 @@ const handleStartQrScan = async () => {
   }
 };
 
+const handleRestorePendingCodeDirectly = async () => {
+  const code = String(cloudSyncStore.pendingMigrationCode || '').trim();
+  if (!code) return;
+  inputSyncCode.value = code;
+  await handleRestoreByCode();
+};
+
+const confirmResumeFromClearModal = () => {
+  showDisconnectClearPendingModal.value = false;
+  if (cloudSyncStore.isQuickSyncConfigured) {
+    void handleResumePendingMigration();
+  }
+};
+
+const confirmDisconnectAndClearPending = () => {
+  showDisconnectClearPendingModal.value = false;
+  cloudSyncStore.disconnectQuickSync({ clearPendingMigration: true });
+  message.info('已清除待迁移口令并退出当前同步（本机数据已保留）');
+};
+
 const handleDisconnectQuickSync = () => {
-  cloudSyncStore.disconnectQuickSync();
-  message.info('已退出当前同步口令（本机数据已保留）');
+  const pendingCode = String(cloudSyncStore.pendingMigrationCode || '').trim();
+  if (!pendingCode) {
+    cloudSyncStore.disconnectQuickSync();
+    message.info('已退出当前同步口令（本机数据已保留）');
+    return;
+  }
+  dialog.warning({
+    title: '检测到待完成的 80 位新口令升级',
+    content:
+      '当前设备还有未完成切换的新口令，建议优先点击「继续完成升级」，不要直接退出，以免失去新口令。确定仍要继续退出流程吗？',
+    positiveText: '继续完成升级',
+    negativeText: '仍要退出…',
+    onPositiveClick: () => {
+      void handleResumePendingMigration();
+    },
+    onNegativeClick: () => {
+      showDisconnectClearPendingModal.value = true;
+    }
+  });
 };
 
 const applyWebdavPreset = (url: string) => {

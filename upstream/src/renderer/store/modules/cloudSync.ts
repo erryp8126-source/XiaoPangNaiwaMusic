@@ -67,6 +67,7 @@ import {
   type SyncTombstones
 } from '@/utils/syncTombstones';
 import {
+  buildMigratedMarkerStopOutcome,
   executeQuickSyncWithOptimisticRetry,
   runCrashSafeQuickSyncMigration
 } from '@/utils/quickSyncTransport';
@@ -1528,18 +1529,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       'migrated_old_sync_code: legacy record already marked xiaopang-music-sync-migrated-v1',
       secrets
     );
-    return {
-      ok: false,
-      migratedOldCode: true,
-      message: '该旧口令数据已迁移至新口令，已停止使用当前口令上传，请输入迁移后的新口令',
-      errorInfo: {
-        category: 'auth',
-        title: '旧口令已迁移',
-        reason: '当前旧口令在云端的记录已安全迁移至新版高强度口令，本端已停止写入以防止覆盖。',
-        actionHint: '请在主设备复制或扫码获取新的 80 位同步口令，点击「更换/退出」后输入新口令恢复同步。',
-        rawDetail
-      }
-    };
+    return buildMigratedMarkerStopOutcome({
+      pendingMigrationCode: pendingMigrationCode.value,
+      rawDetail
+    });
   };
 
   interface QuickBlobFetchOutcome {
@@ -2429,7 +2422,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
   };
 
-  const disconnectQuickSync = () => {
+  const disconnectQuickSync = (options?: { clearPendingMigration?: boolean }) => {
     config.value.quick.syncCode = '';
     lastSyncedRevision.value = 0;
     lastRemoteUpdatedAt.value = 0;
@@ -2439,14 +2432,17 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     quickSyncMode.value = '';
     needsSecurityMigration.value = false;
     migratedOldCodeDetected.value = false;
-    clearPendingMigrationState({
-      isNativeEnv: isAndroid(),
-      secretStore: nativeSecretStore,
-      removeMetaStorage: () => {
-        localStorage.removeItem(PENDING_MIGRATION_META_KEY);
-      }
-    });
-    pendingMigrationCode.value = '';
+    if (options?.clearPendingMigration === true) {
+      clearPendingMigrationState({
+        isNativeEnv: isAndroid(),
+        secretStore: nativeSecretStore,
+        removeMetaStorage: () => {
+          localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+        }
+      });
+      pendingMigrationCode.value = '';
+      lastMigrationNewCode.value = '';
+    }
     applyFailureEvent({ type: 'success' });
     saveConfig();
   };
@@ -3423,7 +3419,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         });
         if (silent && shouldToast && registeredCloudSyncToastSink) {
           registeredCloudSyncToastSink(
-            '旧同步口令已迁移至新口令，已停止上传；请在设置中更换为新口令',
+            pendingMigrationCode.value
+              ? '检测到待完成的口令升级，请打开云同步页面点击「继续完成升级」'
+              : '旧同步口令已迁移至新口令，已停止上传；请在设置中更换为新口令',
             'ri-error-warning-line',
             5000
           );

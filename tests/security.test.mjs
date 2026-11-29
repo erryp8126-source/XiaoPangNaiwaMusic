@@ -9304,6 +9304,57 @@ test("Review2 Item 1 repro/fix: tryVerifyAlreadyCompletedOnCloud treats 400/500/
   }
 });
 
+test("Review2 Item 2 repro/fix: buildMigratedMarkerStopResult guides resuming when pending code exists, and disconnectQuickSync does not silently clear pending code", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  // 1. Pure helper buildMigratedMarkerStopOutcome must guide resuming upgrade (NOT disconnecting) when pendingMigrationCode exists
+  assert.equal(
+    typeof transportMod.buildMigratedMarkerStopOutcome,
+    "function",
+    "quickSyncTransport.ts must export buildMigratedMarkerStopOutcome"
+  );
+  const pendingCode = "A2B3-C4D5-E6F7-G8H9";
+  const withPending = transportMod.buildMigratedMarkerStopOutcome({
+    pendingMigrationCode: pendingCode,
+    rawDetail: "marker_found",
+  });
+  assert.equal(withPending.ok, false);
+  assert.equal(withPending.migratedOldCode, true);
+  assert.equal(withPending.pendingMigrationCode, pendingCode);
+  assert.match(withPending.message, /继续完成升级/);
+  assert.match(withPending.errorInfo.actionHint, /继续完成升级/);
+  assert.doesNotMatch(withPending.errorInfo.actionHint, /更换\/退出|退出当前/);
+
+  const withoutPending = transportMod.buildMigratedMarkerStopOutcome({
+    pendingMigrationCode: "",
+    rawDetail: "marker_found",
+  });
+  assert.equal(withoutPending.ok, false);
+  assert.equal(withoutPending.migratedOldCode, true);
+  assert.match(withoutPending.errorInfo.actionHint, /更换\/退出/);
+
+  // 2. disconnectQuickSync must NOT silently clear pending migration state without explicit clearPendingMigration flag
+  const discMatch = cloudSyncSrc.match(/const disconnectQuickSync\s*=\s*\(([\s\S]*?)\n  \};/);
+  assert.ok(discMatch, "disconnectQuickSync must exist in cloudSync.ts");
+  assert.match(
+    discMatch[0],
+    /clearPendingMigration\s*===\s*true|options\?\.clearPendingMigration/,
+    "disconnectQuickSync must gate clearing pendingMigrationState behind explicit opt-in confirmation"
+  );
+  assert.match(cloudSyncSrc, /buildMigratedMarkerStopOutcome/);
+
+  // 3. UI must prioritize 继续完成升级 on migrated banner when pending code exists and show secondary confirm with code before clearing on disconnect
+  assert.match(syncTabSrc, /migratedOldCodeDetected[\s\S]*?hasPendingMigration[\s\S]*?handleResumePendingMigration/);
+  assert.match(syncTabSrc, /showDisconnectClearPendingModal/);
+  assert.match(syncTabSrc, /clearPendingMigration:\s*true/);
+});
+
 
 
 
