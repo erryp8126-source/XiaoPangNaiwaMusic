@@ -1766,6 +1766,9 @@ const handleCopySpecificSyncCode = async (rawCode: string) => {
 };
 
 const showMigrationResultFeedback = (res: CloudSyncResult) => {
+  if (res.pendingDeletionConfirm) {
+    return;
+  }
   if (res.ok && res.syncCode) {
     latestActionError.value = null;
     showSyncCode.value = true;
@@ -2152,6 +2155,10 @@ const handleResolveConflict = async (strategy: ConflictResolutionStrategy) => {
 
 const handleResolveDeletion = async (choice: 'keep' | 'approve') => {
   const res = await cloudSyncStore.resolvePendingRemoteDeletion(choice);
+  if (res.migrated && (res.ok || res.syncCode || res.pendingMigrationCode)) {
+    showMigrationResultFeedback(res);
+    return;
+  }
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
@@ -2161,6 +2168,8 @@ const handleResolveDeletion = async (choice: 'keep' | 'approve') => {
     message.warning(res.message);
   } else if (res.waitingForNetwork || res.busy) {
     message.info(res.message);
+  } else if (res.syncCode || res.pendingMigrationCode) {
+    showMigrationResultFeedback(res);
   } else {
     message.error(formatActionFeedback(res));
   }

@@ -178,6 +178,8 @@ export interface LegacyToV3MigrationResult<TSnapshot> {
   migrated?: boolean;
   recoveredFromMarker?: boolean;
   wroteNewBlob?: boolean;
+  hadExistingNewBlob?: boolean;
+  pendingDeletionConfirm?: boolean;
   alreadyMigrated?: boolean;
   serverSchemaOutdated?: boolean;
   verifyFailed?: boolean;
@@ -188,6 +190,16 @@ export interface LegacyToV3MigrationResult<TSnapshot> {
   newUpdatedAt?: number;
   oldMarkerUpdatedAt?: number;
 }
+
+export type BeforeMigrationCloudWriteGate<TSnapshot> = (ctx: {
+  oldSnapshot: TSnapshot;
+  existingNewSnapshot: TSnapshot | null;
+  mergedSnapshot: TSnapshot;
+  oldServerUpdatedAt: number;
+}) =>
+  | Promise<{ allow: true } | { allow: false; pendingDeletionConfirm?: boolean; message?: string }>
+  | { allow: true }
+  | { allow: false; pendingDeletionConfirm?: boolean; message?: string };
 
 /**
  * 将旧版 SHA-256 syncId 记录原子迁移至新版 PBKDF2-600k + HKDF v3 记录：
@@ -208,6 +220,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     oldSnapshot: TSnapshot,
     existingNewSnapshot?: TSnapshot | null
   ) => Promise<TSnapshot> | TSnapshot;
+  beforeCloudWrite?: BeforeMigrationCloudWriteGate<TSnapshot>;
   isMigratedMarker: (rawOrObj: unknown) => boolean;
   createMigratedMarker: () => string;
   getBlob: (syncId: string) => Promise<MigrationBlobFetchResult>;
@@ -369,6 +382,23 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     }
 
     const mergedSnapshot = await params.buildMigratedSnapshot(oldSnapshot, existingNewSnapshot);
+    if (params.beforeCloudWrite) {
+      const gateRes = await params.beforeCloudWrite({
+        oldSnapshot,
+        existingNewSnapshot,
+        mergedSnapshot,
+        oldServerUpdatedAt: oldRes.serverUpdatedAt
+      });
+      if (!gateRes.allow) {
+        return {
+          ok: false,
+          wroteNewBlob,
+          hadExistingNewBlob: Boolean(existingNewSnapshot),
+          pendingDeletionConfirm: Boolean(gateRes.pendingDeletionConfirm),
+          message: gateRes.message || '检测到待确认的远端删除操作，已暂停迁移'
+        };
+      }
+    }
     const encryptedNewEnvelope = await params.encryptNew(mergedSnapshot);
 
     // 步骤 1：严格 3 参 CAS 写入新 v3 记录
@@ -586,6 +616,7 @@ export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
   migrated: boolean;
   recoveredFromMarker?: boolean;
   localApplyFailed?: boolean;
+  pendingDeletionConfirm?: boolean;
   alreadyMigrated?: boolean;
   serverSchemaOutdated?: boolean;
   syncCode?: string;
@@ -619,6 +650,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
     oldSnapshot: TSnapshot,
     existingNewSnapshot?: TSnapshot | null
   ) => Promise<TSnapshot> | TSnapshot;
+  beforeCloudWrite?: BeforeMigrationCloudWriteGate<TSnapshot>;
   isMigratedMarker: (rawOrObj: unknown) => boolean;
   createMigratedMarker: () => string;
   getBlob: (syncId: string) => Promise<MigrationBlobFetchResult>;
@@ -672,6 +704,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
       encryptNew: (snap) => params.encryptNew(snap, newCode),
       decryptNew: (payload) => params.decryptNew(payload, newCode),
       buildMigratedSnapshot: params.buildMigratedSnapshot,
+      beforeCloudWrite: params.beforeCloudWrite,
       isMigratedMarker: params.isMigratedMarker,
       createMigratedMarker: params.createMigratedMarker,
       getBlob: params.getBlob,
@@ -697,6 +730,22 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
         ok: false,
         migrated: false,
         alreadyMigrated: true,
+        message: migRes.message,
+        migRes
+      };
+    }
+    if (migRes.pendingDeletionConfirm) {
+      const hasCloudState = Boolean(migRes.wroteNewBlob || migRes.hadExistingNewBlob);
+      if (!hasCloudState && !canReuseExisting) {
+        params.clearPendingMigration();
+      }
+      return {
+        ok: false,
+        migrated: false,
+        pendingDeletionConfirm: true,
+        ...(hasCloudState || canReuseExisting
+          ? { syncCode: newCode, pendingMigrationCode: newCode }
+          : {}),
         message: migRes.message,
         migRes
       };

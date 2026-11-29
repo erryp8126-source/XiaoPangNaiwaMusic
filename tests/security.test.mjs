@@ -8776,5 +8776,180 @@ test("Review Item 5 repro/fix: deletion modal stays open across silent sync, lis
   assert.match(syncTabSrc, /getCategoriesWithDeletions/);
 });
 
+test("Review Item 4 repro/fix: migration reuses remote deletion confirmation before writing cloud blobs and supports undo", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+  const tombMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts")).href
+  );
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  const legacyCode = "NAIWA-7392-K8M4P2";
+  const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+    };
+  };
+
+  const tombLocal = tombMod.createSyncTombstoneStore(makeStorage());
+  [101, 102, 103, 104, 105, 106, 107, 108, 109, 110].forEach((id) => tombLocal.recordFavoriteAdd(id, 1000));
+  const localIntact = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 2,
+    clientUpdatedAt: 1000,
+    updatedAt: 1000,
+    deviceName: "LocalPhone",
+    favoriteList: [101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+    playHistory: { musicHistory: [] },
+    customPlaylists: [],
+    itemTimestamps: tombLocal.getState(1000).itemTimestamps,
+  };
+
+  const tombRemote = tombMod.createSyncTombstoneStore(makeStorage());
+  [101, 102, 103].forEach((id) => tombRemote.recordFavoriteDelete(id, 2000));
+  const remoteOldWithDeletes = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 3,
+    clientUpdatedAt: 2000,
+    updatedAt: 2000,
+    deviceName: "OtherPhone",
+    favoriteList: [104, 105, 106, 107, 108, 109, 110],
+    playHistory: { musicHistory: [] },
+    customPlaylists: [],
+    tombstones: tombRemote.getState(2000).tombstones,
+  };
+
+  const blobs = new Map([
+    [
+      oldId,
+      {
+        payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(remoteOldWithDeletes), legacyCode),
+        updated_at: 500,
+      },
+    ],
+  ]);
+
+  let putCount = 0;
+  let capturedPendingDiff = null;
+  let pendingCodeStored = "";
+  const runMigrate = async (approvedKeys = null) =>
+    transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => syncCryptoMod.generateFriendlySyncCode(),
+      deriveNewSyncId: (code) => syncCryptoMod.deriveSyncId(code),
+      loadPendingMigration: () => ({ newCode: pendingCodeStored, meta: null }),
+      savePendingMigration: (c) => {
+        pendingCodeStored = c;
+        return true;
+      },
+      clearPendingMigration: () => {
+        pendingCodeStored = "";
+      },
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, code) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), code),
+      decryptNew: (p, code) => syncCryptoMod.decryptSyncPayload(p, code),
+      buildMigratedSnapshot: (oldSnap, existingNewSnap) => {
+        const m1 = mergeMod.smartMergeCloudSnapshots(localIntact, oldSnap, 2100);
+        return existingNewSnap ? mergeMod.smartMergeCloudSnapshots(m1, existingNewSnap, 2100) : m1;
+      },
+      beforeCloudWrite: async ({ mergedSnapshot }) => {
+        const diff = mergeMod.computeSyncApplyDiff(localIntact, mergedSnapshot);
+        const check = mergeMod.evaluateDeletionConfirmation(diff, approvedKeys);
+        if (check.needsConfirmation) {
+          capturedPendingDiff = diff;
+          return { allow: false, pendingDeletionConfirm: true, message: "待确认删除" };
+        }
+        return { allow: true };
+      },
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        const row = blobs.get(id);
+        return row
+          ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at }
+          : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (payload) => {
+        putCount++;
+        const cur = blobs.get(payload.p_sync_id);
+        const nextAt = cur ? cur.updated_at + 10 : 900;
+        blobs.set(payload.p_sync_id, { payload: payload.p_payload, updated_at: nextAt });
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+      persistSwitchedCode: () => true,
+      applyLocalSnapshot: async (snap) => snap,
+    });
+
+  // 1. Unapproved remote batch deletions block migration BEFORE any putBlob call
+  const blockedRes = await runMigrate(null);
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.pendingDeletionConfirm, true, "beforeCloudWrite rejection must surface pendingDeletionConfirm");
+  assert.equal(putCount, 0, "Must perform ZERO cloud writes while deletion confirmation is pending");
+  assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), false);
+  assert.ok(capturedPendingDiff && capturedPendingDiff.totalDeleted === 3);
+
+  // 1b. If oldId gains an extra deleted favorite (104) before approve retry, previously shown keys still block with ZERO writes
+  const approvedKeysInitial = new Set(mergeMod.collectSyncApplyDeletionKeys(capturedPendingDiff));
+  const tombRemotePlusOne = tombMod.createSyncTombstoneStore(makeStorage());
+  [101, 102, 103, 104].forEach((id) => tombRemotePlusOne.recordFavoriteDelete(id, 2050));
+  blobs.set(oldId, {
+    payload: await syncCryptoMod.encryptSyncPayloadV2(
+      JSON.stringify({
+        ...remoteOldWithDeletes,
+        revision: 4,
+        favoriteList: [105, 106, 107, 108, 109, 110],
+        tombstones: tombRemotePlusOne.getState(2050).tombstones,
+      }),
+      legacyCode
+    ),
+    updated_at: 510,
+  });
+  const blockedExpandedRes = await runMigrate(approvedKeysInitial);
+  assert.equal(blockedExpandedRes.ok, false);
+  assert.equal(blockedExpandedRes.pendingDeletionConfirm, true);
+  assert.equal(putCount, 0, "Newly added deletion on re-fetch must block migration again with ZERO writes");
+
+  // 2. Approving updated shown keys completes migration cleanly and produces undoable pre-migration backup snapshot
+  const approvedKeys = new Set(mergeMod.collectSyncApplyDeletionKeys(capturedPendingDiff));
+  const okRes = await runMigrate(approvedKeys);
+  assert.equal(okRes.ok, true);
+  assert.equal(putCount, 2);
+  assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), true);
+
+  // 3. Undo after migration-applied deletion restores all deleted items and survives next sync against v3 cloud
+  const newCode = okRes.syncCode;
+  const newId = await syncCryptoMod.deriveSyncId(newCode);
+  const v3CloudSnap = JSON.parse(await syncCryptoMod.decryptSyncPayload(blobs.get(newId).payload, newCode));
+  const tombAfterMigUndo = tombMod.createSyncTombstoneStore(makeStorage());
+  tombAfterMigUndo.replaceState(v3CloudSnap.tombstones, v3CloudSnap.itemTimestamps, 2200);
+  tombAfterMigUndo.markRestoredSnapshot(localIntact, "replace", 2300);
+  const localAfterUndo = {
+    ...localIntact,
+    tombstones: tombAfterMigUndo.getState(2300).tombstones,
+    itemTimestamps: tombAfterMigUndo.getState(2300).itemTimestamps,
+  };
+  const nextSyncMerged = mergeMod.smartMergeCloudSnapshots(localAfterUndo, v3CloudSnap, 2400);
+  assert.equal(nextSyncMerged.favoriteList.includes(101), true);
+  assert.equal(nextSyncMerged.favoriteList.includes(102), true);
+  assert.equal(nextSyncMerged.favoriteList.includes(103), true);
+
+  // Wiring check in cloudSync.ts and CloudSyncTab.vue
+  assert.match(cloudSyncSrc, /action\?:\s*['"]sync['"]\s*\|\s*['"]migrate['"]/);
+  assert.match(cloudSyncSrc, /beforeCloudWrite:/);
+  assert.match(cloudSyncSrc, /pending\.action\s*===\s*['"]migrate['"]/);
+  assert.match(syncTabSrc, /showMigrationResultFeedback/);
+});
+
+
 
 

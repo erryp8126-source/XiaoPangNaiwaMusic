@@ -150,6 +150,7 @@ export interface PendingSyncConflict {
 
 export interface PendingRemoteDeletion {
   provider: SyncProvider;
+  action?: 'sync' | 'migrate';
   strategy?: ConflictResolutionStrategy;
   localSnapshot: CloudSyncSnapshot;
   remoteSnapshot: CloudSyncSnapshot;
@@ -2089,7 +2090,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
    * 3. 用 CAS 将旧版记录原子覆盖为空的“已迁移”标记；若标记写入结果不明（如断网/异常），自动回查旧标记与新记录解密状态；
    * 4. 云端确认成功后先切换并持久化新口令，再应用本机数据；任何失败路径均保留并向用户返回新口令。
    */
-  const migrateQuickSyncCodeToV3 = async (): Promise<CloudSyncResult> => {
+  const migrateQuickSyncCodeToV3 = async (
+    options?: { approvedDeletionKeys?: ReadonlySet<string> }
+  ): Promise<CloudSyncResult> => {
     if (syncing.value) {
       return { ok: false, busy: true, message: '正在同步中，请稍候后再执行安全升级' };
     }
@@ -2147,6 +2150,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
       interface MigrationLocalApplySummary {
         finalCounts: { songsCount: number; favoritesCount: number; totalSeconds: number };
+        outcome: { changeSummary: string; addedCount: number; deletedCount: number; undoBackupId?: string };
         finalSnapshot: CloudSyncSnapshot;
       }
 
@@ -2204,6 +2208,35 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           return existingNewSnap
             ? smartMergeCloudSnapshots(mergedOld, existingNewSnap)
             : mergedOld;
+        },
+        beforeCloudWrite: async ({ oldSnapshot, mergedSnapshot, oldServerUpdatedAt }) => {
+          const baseLocal = localBeforeMerge || (await buildLocalSnapshot());
+          const applyDiff = computeSyncApplyDiff(baseLocal, mergedSnapshot);
+          const confirmCheck = evaluateDeletionConfirmation(
+            applyDiff,
+            options?.approvedDeletionKeys
+          );
+          if (confirmCheck.needsConfirmation) {
+            pendingRemoteDeletion.value = {
+              provider: 'quick',
+              action: 'migrate',
+              strategy: 'smart-merge',
+              localSnapshot: baseLocal,
+              remoteSnapshot: oldSnapshot,
+              targetSnapshot: mergedSnapshot,
+              remoteUpdatedAt: oldServerUpdatedAt,
+              diff: applyDiff,
+              modalOpen: true,
+              remoteDeviceName: oldSnapshot.deviceName || '其他设备',
+              maxRemoteTombstoneTs: getMaxTombstoneTimestamp(oldSnapshot.tombstones)
+            };
+            return {
+              allow: false,
+              pendingDeletionConfirm: true,
+              message: '检测到旧口令云端记录包含删除操作，待确认后再执行升级迁移'
+            };
+          }
+          return { allow: true };
         },
         encryptNew: async (snap, newCode) => {
           activeNewCode = newCode;
@@ -2288,7 +2321,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             localDigest: syncedLocalDigest
           });
           applyFailureEvent({ type: 'success' });
-          return { finalCounts, finalSnapshot };
+          return { finalCounts, outcome: reconciled.outcome, finalSnapshot };
         }
       });
 
@@ -2296,6 +2329,19 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         if (migRun.alreadyMigrated) {
           lastMigrationNewCode.value = '';
           return buildMigratedMarkerStopResult([oldCode]);
+        }
+        if (migRun.pendingDeletionConfirm) {
+          if (!migRun.syncCode && !migRun.pendingMigrationCode) {
+            lastMigrationNewCode.value = '';
+          }
+          return {
+            ok: false,
+            migrated: false,
+            pendingDeletionConfirm: true,
+            ...(migRun.syncCode ? { syncCode: migRun.syncCode } : {}),
+            ...(migRun.pendingMigrationCode ? { pendingMigrationCode: migRun.pendingMigrationCode } : {}),
+            message: migRun.message || '检测到待确认的远端删除操作，当前未执行迁移'
+          };
         }
         const exposedCode = migRun.syncCode || migRun.pendingMigrationCode || activeNewCode || undefined;
         if (exposedCode) {
@@ -2339,8 +2385,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       const applied = migRun.applyResult!;
       const finalCounts = applied.finalCounts;
       const finalSnapshot = applied.finalSnapshot;
+      const outcome = applied.outcome;
       lastMigrationNewCode.value = '';
-      const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
+      const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · ${outcome.changeSummary} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
       return {
         ok: true,
         migrated: true,
@@ -2348,6 +2395,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         syncCode: migRun.syncCode!,
         message: msg,
         ...finalCounts,
+        ...outcome,
         ...(latestTrimmed ? { historyTrimmed: latestTrimmed } : {})
       };
     } catch (err: any) {
@@ -3536,6 +3584,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       }
 
       pendingRemoteDeletion.value = null;
+      if (pending.action === 'migrate') {
+        return migrateQuickSyncCodeToV3();
+      }
       const syncRes = await syncNow(false, 'smart-merge');
       if (syncRes.ok) {
         return {
@@ -3549,6 +3600,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     // 同意删除：仅允许应用弹窗中已展示并确认的删除项；若重新拉取后出现任何新增删除项则重新要求确认
     const approvedKeys = new Set(collectSyncApplyDeletionKeys(pending.diff));
     pendingRemoteDeletion.value = null;
+    if (pending.action === 'migrate') {
+      const migApproveRes = await migrateQuickSyncCodeToV3({
+        approvedDeletionKeys: approvedKeys
+      });
+      if (migApproveRes.pendingDeletionConfirm) {
+        return {
+          ...migApproveRes,
+          message: '重新拉取后检测到新增删除项，请再次确认'
+        };
+      }
+      return migApproveRes;
+    }
     const approveRes = await syncNow(false, pending.strategy || 'smart-merge', {
       approvedDeletionKeys: approvedKeys
     });
