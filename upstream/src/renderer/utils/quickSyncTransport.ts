@@ -686,6 +686,7 @@ export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
   recoveredFromMarker?: boolean;
   localApplyFailed?: boolean;
   pendingDeletionConfirm?: boolean;
+  needsWebCodeBackupConfirm?: boolean;
   alreadyMigrated?: boolean;
   serverSchemaOutdated?: boolean;
   syncCode?: string;
@@ -708,6 +709,9 @@ export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
 export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(params: {
   oldSyncId: string;
   generateNewCode: () => string;
+  preferredNewCode?: string;
+  requireNewCodeBackupConfirm?: boolean;
+  isNewCodeBackupConfirmed?: (candidateNewCode: string) => boolean;
   deriveNewSyncId: (newCode: string) => Promise<string>;
   loadPendingMigration: () => { newCode: string; meta: CrashSafeMigrationPendingMeta | null };
   savePendingMigration: (newCode: string, meta: CrashSafeMigrationPendingMeta) => boolean;
@@ -740,7 +744,21 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   const canReuseExisting =
     Boolean(existingPending.newCode) &&
     (!existingPending.meta?.oldSyncId || existingPending.meta.oldSyncId === params.oldSyncId);
-  const newCode = canReuseExisting ? existingPending.newCode : params.generateNewCode();
+  const preferred =
+    typeof params.preferredNewCode === 'string' ? params.preferredNewCode.trim() : '';
+  const newCode = canReuseExisting
+    ? existingPending.newCode
+    : preferred || params.generateNewCode();
+  if (params.requireNewCodeBackupConfirm && !params.isNewCodeBackupConfirmed?.(newCode)) {
+    return {
+      ok: false,
+      migrated: false,
+      needsWebCodeBackupConfirm: true,
+      syncCode: newCode,
+      ...(canReuseExisting ? { pendingMigrationCode: newCode } : {}),
+      message: '写云端前请先抄写或复制并确认已保存下方新口令'
+    };
+  }
   const newSyncId =
     canReuseExisting && existingPending.meta?.newSyncId
       ? existingPending.meta.newSyncId

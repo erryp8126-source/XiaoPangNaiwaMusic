@@ -1540,6 +1540,58 @@
         </div>
       </div>
     </n-modal>
+
+    <!-- ==================== 9. 网页版升级迁移前新口令保存确认弹窗 ==================== -->
+    <n-modal
+      v-model:show="showWebMigrationConfirmModal"
+      preset="card"
+      :z-index="12000"
+      :bordered="false"
+      :mask-closable="false"
+      class="max-w-[460px] w-[92vw] rounded-3xl"
+      title="写云端前请先保存 80 位新同步口令"
+    >
+      <div class="space-y-3">
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          网页版浏览器缓存可能被清理，且一旦迁移完成，旧口令记录将被覆盖为空标记。为防止丢失数据，请在写入云端前先复制或抄写保存本次新口令（PBKDF2 60 万轮 + HKDF），并在其他设备改用新口令同步。
+        </p>
+
+        <div class="rounded-2xl p-3 bg-sky-50/90 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-400/30 space-y-2">
+          <div class="text-[11px] font-bold text-sky-900 dark:text-sky-200">本次迁移将使用的 80 位 v3 新口令：</div>
+          <div class="font-mono text-xs font-extrabold text-sky-950 dark:text-sky-100 break-all select-all">
+            {{ webMigrationDraftCode }}
+          </div>
+          <div class="flex items-center gap-2 pt-0.5">
+            <s-btn @click="handleCopySpecificSyncCode(webMigrationDraftCode)">
+              <i class="ri-file-copy-line mr-1"></i>复制新口令
+            </s-btn>
+          </div>
+        </div>
+
+        <label class="flex items-start gap-2 rounded-2xl p-2.5 bg-amber-50/80 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-400/25 cursor-pointer select-none">
+          <input
+            v-model="webMigrationSavedChecked"
+            type="checkbox"
+            class="mt-0.5 accent-amber-500 rounded cursor-pointer"
+          />
+          <span class="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+            我确认已复制或抄写保存上方 80 位新口令，知晓遗失后无法通过旧口令找回。
+          </span>
+        </label>
+
+        <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
+          <s-btn @click="closeWebMigrationConfirmModal">暂不迁移</s-btn>
+          <button
+            type="button"
+            :disabled="!webMigrationSavedChecked || webMigrationSubmitting"
+            class="px-4 py-2 rounded-full text-xs font-bold bg-amber-500 hover:bg-amber-400 text-white shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+            @click="confirmWebMigrationAndStart"
+          >
+            {{ webMigrationSubmitting ? '正在迁移...' : '确认已保存，开始迁移' }}
+          </button>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 
@@ -1600,6 +1652,10 @@ const showSyncQr = ref(false);
 const syncQrDataUrl = ref('');
 const showQrScannerModal = ref(false);
 const showDisconnectClearPendingModal = ref(false);
+const showWebMigrationConfirmModal = ref(false);
+const webMigrationDraftCode = ref('');
+const webMigrationSavedChecked = ref(false);
+const webMigrationSubmitting = ref(false);
 const qrScannerStatusText = ref('');
 const qrVideoRef = ref<HTMLVideoElement | null>(null);
 const qrImageInputRef = ref<HTMLInputElement | null>(null);
@@ -1843,8 +1899,41 @@ const handleCopySpecificSyncCode = async (rawCode: string) => {
   }
 };
 
+const openWebMigrationConfirmModal = (presetCode?: string) => {
+  const code = String(presetCode || cloudSyncStore.prepareWebMigrationCode() || '').trim();
+  if (!code) return;
+  webMigrationDraftCode.value = code;
+  webMigrationSavedChecked.value = false;
+  showWebMigrationConfirmModal.value = true;
+};
+
+const closeWebMigrationConfirmModal = () => {
+  showWebMigrationConfirmModal.value = false;
+  webMigrationSavedChecked.value = false;
+};
+
+const confirmWebMigrationAndStart = async () => {
+  const code = webMigrationDraftCode.value.trim();
+  if (!code || !webMigrationSavedChecked.value || webMigrationSubmitting.value) return;
+  webMigrationSubmitting.value = true;
+  try {
+    showWebMigrationConfirmModal.value = false;
+    const res = await cloudSyncStore.migrateQuickSyncCodeToV3({
+      webNewCodeConfirmed: true,
+      preferredNewCode: code
+    });
+    showMigrationResultFeedback(res);
+  } finally {
+    webMigrationSubmitting.value = false;
+  }
+};
+
 const showMigrationResultFeedback = (res: CloudSyncResult) => {
   if (res.pendingDeletionConfirm) {
+    return;
+  }
+  if (res.needsWebCodeBackupConfirm && res.syncCode) {
+    openWebMigrationConfirmModal(res.syncCode);
     return;
   }
   if (res.ok && res.syncCode) {
@@ -1884,11 +1973,19 @@ const showMigrationResultFeedback = (res: CloudSyncResult) => {
 };
 
 const handleResumePendingMigration = async () => {
+  if (!isNativeShell && cloudSyncStore.pendingMigrationCode) {
+    openWebMigrationConfirmModal(cloudSyncStore.pendingMigrationCode);
+    return;
+  }
   const res = await cloudSyncStore.migrateQuickSyncCodeToV3();
   showMigrationResultFeedback(res);
 };
 
 const handleUpgradeQuickSyncToV3 = () => {
+  if (!isNativeShell) {
+    openWebMigrationConfirmModal();
+    return;
+  }
   dialog.warning({
     title: '升级至 80 位高强度 v3 同步口令',
     content:

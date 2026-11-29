@@ -175,6 +175,7 @@ export interface CloudSyncResult {
   pendingHostConfirm?: boolean;
   needsPassphrase?: boolean;
   needsEmptyCloudConfirm?: boolean;
+  needsWebCodeBackupConfirm?: boolean;
   migratedOldCode?: boolean;
   migrated?: boolean;
   recoveredFromMarker?: boolean;
@@ -567,6 +568,21 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const pendingMigrationCode = ref<string>(initialPendingMigration.newCode || '');
   const hasPendingMigration = computed(() => Boolean(pendingMigrationCode.value));
   const lastMigrationNewCode = ref<string>(initialPendingMigration.newCode || '');
+  const webDraftMigrationCode = ref<string>('');
+  const webConfirmedMigrationCode = ref<string>('');
+  const prepareWebMigrationCode = (): string => {
+    const existingPending = String(pendingMigrationCode.value || '').trim();
+    if (existingPending) {
+      webDraftMigrationCode.value = existingPending;
+      return existingPending;
+    }
+    if (webDraftMigrationCode.value) {
+      return webDraftMigrationCode.value;
+    }
+    const generated = generateFriendlySyncCode();
+    webDraftMigrationCode.value = generated;
+    return generated;
+  };
   const offlineStore = useOfflineAvailabilityStore();
 
   const lastFailureAt = ref<number>(meta.failureState.lastFailureAt || 0);
@@ -2105,7 +2121,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
    * 4. 云端确认成功后先切换并持久化新口令，再应用本机数据；任何失败路径均保留并向用户返回新口令。
    */
   const migrateQuickSyncCodeToV3 = async (
-    options?: { approvedDeletionKeys?: ReadonlySet<string> }
+    options?: {
+      approvedDeletionKeys?: ReadonlySet<string>;
+      webNewCodeConfirmed?: boolean;
+      preferredNewCode?: string;
+    }
   ): Promise<CloudSyncResult> => {
     if (syncing.value) {
       return { ok: false, busy: true, message: '正在同步中，请稍候后再执行安全升级' };
@@ -2141,6 +2161,33 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       };
     }
 
+    const candidateCode =
+      pendingMigrationCode.value ||
+      options?.preferredNewCode?.trim() ||
+      webDraftMigrationCode.value ||
+      generateFriendlySyncCode();
+    const requiresWebBackupConfirm = !isAndroid();
+    const isConfirmedForCandidate =
+      Boolean(options?.webNewCodeConfirmed) ||
+      (Boolean(webConfirmedMigrationCode.value) &&
+        webConfirmedMigrationCode.value === candidateCode);
+    if (requiresWebBackupConfirm && !isConfirmedForCandidate) {
+      webDraftMigrationCode.value = candidateCode;
+      return {
+        ok: false,
+        migrated: false,
+        needsWebCodeBackupConfirm: true,
+        syncCode: candidateCode,
+        ...(pendingMigrationCode.value
+          ? { pendingMigrationCode: pendingMigrationCode.value }
+          : {}),
+        message: '写云端前请先抄写或复制并确认已保存下方新口令'
+      };
+    }
+    if (requiresWebBackupConfirm && isConfirmedForCandidate) {
+      webConfirmedMigrationCode.value = candidateCode;
+    }
+
     syncing.value = true;
     const oldCode = normalizeSyncCode(rawOldCode);
     let activeNewCode = pendingMigrationCode.value || '';
@@ -2174,6 +2221,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       >({
         oldSyncId,
         generateNewCode: () => generateFriendlySyncCode(),
+        preferredNewCode: candidateCode,
+        requireNewCodeBackupConfirm: requiresWebBackupConfirm,
+        isNewCodeBackupConfirmed: (targetCode) =>
+          Boolean(options?.webNewCodeConfirmed && targetCode === candidateCode) ||
+          webConfirmedMigrationCode.value === targetCode,
         deriveNewSyncId: (code) => deriveSyncId(code),
         loadPendingMigration: () =>
           hydratePendingMigrationState({
@@ -2344,6 +2396,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           lastMigrationNewCode.value = '';
           return buildMigratedMarkerStopResult([oldCode]);
         }
+        if (migRun.needsWebCodeBackupConfirm) {
+          return {
+            ok: false,
+            migrated: false,
+            needsWebCodeBackupConfirm: true,
+            ...(migRun.syncCode ? { syncCode: migRun.syncCode } : {}),
+            ...(migRun.pendingMigrationCode
+              ? { pendingMigrationCode: migRun.pendingMigrationCode }
+              : {}),
+            message: migRun.message || '写云端前请先抄写或复制并确认已保存下方新口令'
+          };
+        }
         if (migRun.pendingDeletionConfirm) {
           if (!migRun.syncCode && !migRun.pendingMigrationCode) {
             lastMigrationNewCode.value = '';
@@ -2401,6 +2465,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       const finalSnapshot = applied.finalSnapshot;
       const outcome = applied.outcome;
       lastMigrationNewCode.value = '';
+      webConfirmedMigrationCode.value = '';
+      webDraftMigrationCode.value = '';
       const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · ${outcome.changeSummary} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
       return {
         ok: true,
@@ -2464,6 +2530,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       pendingMigrationCode.value = '';
       lastMigrationNewCode.value = '';
     }
+    webConfirmedMigrationCode.value = '';
+    webDraftMigrationCode.value = '';
     applyFailureEvent({ type: 'success' });
     saveConfig();
   };
@@ -3604,7 +3672,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
       pendingRemoteDeletion.value = null;
       if (pending.action === 'migrate') {
-        return migrateQuickSyncCodeToV3();
+        return migrateQuickSyncCodeToV3({
+          ...(webConfirmedMigrationCode.value
+            ? {
+                webNewCodeConfirmed: true,
+                preferredNewCode: webConfirmedMigrationCode.value
+              }
+            : {})
+        });
       }
       const syncRes = await syncNow(false, 'smart-merge');
       if (syncRes.ok) {
@@ -3621,7 +3696,13 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     pendingRemoteDeletion.value = null;
     if (pending.action === 'migrate') {
       const migApproveRes = await migrateQuickSyncCodeToV3({
-        approvedDeletionKeys: approvedKeys
+        approvedDeletionKeys: approvedKeys,
+        ...(webConfirmedMigrationCode.value
+          ? {
+              webNewCodeConfirmed: true,
+              preferredNewCode: webConfirmedMigrationCode.value
+            }
+          : {})
       });
       if (migApproveRes.pendingDeletionConfirm) {
         return {
@@ -3858,6 +3939,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     testConnection,
     testQuickSyncConnection,
     enableQuickSyncWithCode,
+    prepareWebMigrationCode,
     migrateQuickSyncCodeToV3,
     disconnectQuickSync,
     prepareSyncPreview,

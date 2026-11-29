@@ -9806,6 +9806,113 @@ test("Review2 Item 4 repro/fix: web LX dead-loop guard sets localStorage marker 
   assert.match(musicSourceSettingsSrc, /已停用/);
 });
 
+test("Review2 Item 5 repro/fix: Web migration displays newly generated code and requires user save confirmation before any cloud writes", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
 
+  // 1. Store & UI wiring must enforce Web backup confirmation before cloud write
+  assert.match(cloudSyncSrc, /needsWebCodeBackupConfirm/, "cloudSync.ts must declare/return needsWebCodeBackupConfirm");
+  assert.match(cloudSyncSrc, /webNewCodeConfirmed/, "cloudSync.ts must accept webNewCodeConfirmed option");
+  assert.match(cloudSyncSrc, /prepareWebMigrationCode/, "cloudSync.ts must expose prepareWebMigrationCode");
+  assert.match(syncTabSrc, /showWebMigrationConfirmModal/, "CloudSyncTab.vue must render showWebMigrationConfirmModal");
+  assert.match(syncTabSrc, /webMigrationSavedChecked/, "CloudSyncTab.vue must require explicit saved-code checkbox");
+  assert.match(syncTabSrc, /webMigrationDraftCode/, "CloudSyncTab.vue must display the candidate new code before migration");
 
+  // 2. Behavioral verification via runCrashSafeQuickSyncMigration:
+  // When requireNewCodeBackupConfirm is true and user has NOT confirmed, ZERO getBlob / putBlob / pending mutations occur
+  // and it returns needsWebCodeBackupConfirm + the exact candidate syncCode.
+  let getBlobCalls = 0;
+  let putBlobCalls = 0;
+  let pendingSaved = null;
+  let persistedSwitchedCode = "";
+  const cloudBlobs = new Map();
+  cloudBlobs.set("old-sync-id", {
+    ok: true,
+    found: true,
+    payload: JSON.stringify({ favorites: ["song-1"], rev: 1 }),
+    serverUpdatedAt: 100,
+    statusCode: 200,
+  });
 
+  const baseParams = {
+    oldSyncId: "old-sync-id",
+    generateNewCode: () => "W3B8-K9M2-P4Q7-R5T6-V8X2",
+    preferredNewCode: undefined,
+    deriveNewSyncId: async (code) => `v3-${code}`,
+    loadPendingMigration: () => ({ newCode: pendingSaved?.newCode || "", meta: pendingSaved?.meta || null }),
+    savePendingMigration: (newCode, meta) => {
+      pendingSaved = { newCode, meta };
+      return true;
+    },
+    clearPendingMigration: () => {
+      pendingSaved = null;
+    },
+    decryptOld: async (raw) => raw,
+    encryptNew: async (snap) => JSON.stringify(snap),
+    decryptNew: async (raw) => raw,
+    buildMigratedSnapshot: async (oldSnap) => ({ ...oldSnap, migratedV3: true }),
+    isMigratedMarker: (rawOrObj) => Boolean(rawOrObj && typeof rawOrObj === "string" && rawOrObj.includes("MIGRATED_MARKER")),
+    createMigratedMarker: () => "MIGRATED_MARKER",
+    getBlob: async (syncId) => {
+      getBlobCalls += 1;
+      return cloudBlobs.get(syncId) || { ok: true, found: false, payload: null, serverUpdatedAt: 0, statusCode: 200 };
+    },
+    putBlob: async (payload) => {
+      putBlobCalls += 1;
+      const existing = cloudBlobs.get(payload.p_sync_id);
+      const expected = payload.p_expected_updated_at || 0;
+      const currentTs = existing?.found ? existing.serverUpdatedAt : 0;
+      if (currentTs !== expected) {
+        return { statusCode: 409, body: { error: "conflict" } };
+      }
+      const nextTs = currentTs + 10;
+      cloudBlobs.set(payload.p_sync_id, {
+        ok: true,
+        found: true,
+        payload: payload.p_payload,
+        serverUpdatedAt: nextTs,
+        statusCode: 200,
+      });
+      return { statusCode: 200, body: [{ ok: true, updated_at: nextTs }] };
+    },
+    persistSwitchedCode: (newCode) => {
+      persistedSwitchedCode = newCode;
+      return true;
+    },
+    applyLocalSnapshot: async (snap) => ({ applied: snap }),
+  };
+
+  // Unconfirmed Web attempt must halt BEFORE cloud reads/writes and return candidate code
+  const unconfirmed = await transportMod.runCrashSafeQuickSyncMigration({
+    ...baseParams,
+    requireNewCodeBackupConfirm: true,
+    isNewCodeBackupConfirmed: () => false,
+  });
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.migrated, false);
+  assert.equal(unconfirmed.needsWebCodeBackupConfirm, true, "Unconfirmed Web migration must signal needsWebCodeBackupConfirm");
+  assert.equal(unconfirmed.syncCode, "W3B8-K9M2-P4Q7-R5T6-V8X2");
+  assert.equal(getBlobCalls, 0, "Must not call getBlob before user confirms saving new code");
+  assert.equal(putBlobCalls, 0, "Must not call putBlob before user confirms saving new code");
+  assert.equal(pendingSaved, null, "Cancelling before confirmation must not persist stray pending migration state");
+  assert.equal(persistedSwitchedCode, "");
+
+  // Confirmed Web attempt proceeds using the exact displayed preferredNewCode
+  const confirmed = await transportMod.runCrashSafeQuickSyncMigration({
+    ...baseParams,
+    preferredNewCode: unconfirmed.syncCode,
+    generateNewCode: () => "OTHER-SHOULD-NOT-BE-USED",
+    requireNewCodeBackupConfirm: true,
+    isNewCodeBackupConfirmed: (code) => code === unconfirmed.syncCode,
+  });
+  assert.equal(confirmed.ok, true);
+  assert.equal(confirmed.migrated, true);
+  assert.equal(confirmed.syncCode, "W3B8-K9M2-P4Q7-R5T6-V8X2");
+  assert.equal(persistedSwitchedCode, "W3B8-K9M2-P4Q7-R5T6-V8X2");
+  assert.ok(putBlobCalls >= 2, "Confirmed migration must write new v3 record and old migrated marker");
+});
