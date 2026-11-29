@@ -39,10 +39,14 @@ import {
 } from '@/utils/cloudSyncMerge';
 import { haveSyncablePreferencesChanged, SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
 import {
+  createMigratedSyncMarker,
   decryptSyncPayload,
+  deriveLegacySyncId,
   deriveSyncId,
   encryptSyncPayload,
+  encryptSyncPayloadV2,
   generateFriendlySyncCode,
+  isMigratedSyncMarker,
   normalizeSyncCode,
   validateSyncCode
 } from '@/utils/syncCrypto';
@@ -54,7 +58,10 @@ import {
   type SyncItemTimestamps,
   type SyncTombstones
 } from '@/utils/syncTombstones';
-import { executeQuickSyncWithOptimisticRetry } from '@/utils/quickSyncTransport';
+import {
+  executeLegacyToV3Migration,
+  executeQuickSyncWithOptimisticRetry
+} from '@/utils/quickSyncTransport';
 import {
   type ClassifiedSyncError,
   classifyCloudSyncError,
@@ -157,6 +164,9 @@ export interface CloudSyncResult {
   pendingHostConfirm?: boolean;
   needsPassphrase?: boolean;
   needsEmptyCloudConfirm?: boolean;
+  migratedOldCode?: boolean;
+  migrated?: boolean;
+  serverSchemaOutdated?: boolean;
   errorInfo?: ClassifiedSyncError;
   syncCode?: string;
   songsCount?: number;
@@ -525,6 +535,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncing = ref(false);
   const previewing = ref(false);
   const testing = ref(false);
+  const quickSyncMode = ref<'v3' | 'legacy' | ''>('');
+  const needsSecurityMigration = ref<boolean>(false);
+  const migratedOldCodeDetected = ref<boolean>(false);
   const offlineStore = useOfflineAvailabilityStore();
 
   const lastFailureAt = ref<number>(meta.failureState.lastFailureAt || 0);
@@ -1377,6 +1390,226 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
   };
 
+  const buildMigratedMarkerStopResult = (extraSecrets?: Array<string | undefined | null>): CloudSyncResult => {
+    migratedOldCodeDetected.value = true;
+    needsSecurityMigration.value = false;
+    quickSyncMode.value = '';
+    const secrets = [...(extraSecrets || []), ...getActiveSecretsList()];
+    const rawDetail = redactSyncSecrets(
+      'migrated_old_sync_code: legacy record already marked xiaopang-music-sync-migrated-v1',
+      secrets
+    );
+    return {
+      ok: false,
+      migratedOldCode: true,
+      message: '该旧口令数据已迁移至新口令，已停止使用当前口令上传，请输入迁移后的新口令',
+      errorInfo: {
+        category: 'auth',
+        title: '旧口令已迁移',
+        reason: '当前旧口令在云端的记录已安全迁移至新版高强度口令，本端已停止写入以防止覆盖。',
+        actionHint: '请在主设备复制或扫码获取新的 80 位同步口令，点击「更换/退出」后输入新口令恢复同步。',
+        rawDetail
+      }
+    };
+  };
+
+  interface QuickBlobFetchOutcome {
+    ok: boolean;
+    found: boolean;
+    payload: string | null;
+    serverUpdatedAt: number;
+    statusCode?: number;
+    errorResult?: CloudSyncResult;
+  }
+
+  const fetchQuickBlobBySyncId = async (
+    targetSyncId: string,
+    extraSecrets?: Array<string | undefined | null>
+  ): Promise<QuickBlobFetchOutcome> => {
+    const getRes = await nativeAwareRequest({
+      url: `${effectiveSupabaseUrl.value}/rest/v1/rpc/get_sync_blob`,
+      method: 'POST',
+      headers: getSupabaseHeaders(),
+      body: JSON.stringify({ p_sync_id: targetSyncId }),
+      timeout: 20000
+    });
+    if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
+      const bodyErr = extractBodyErrorText(getRes.body);
+      return {
+        ok: false,
+        found: false,
+        payload: null,
+        serverUpdatedAt: 0,
+        statusCode: getRes.statusCode,
+        errorResult: buildClassifiedFailureResult({
+          statusCode: getRes.statusCode,
+          errorCode: getRes.statusCode === 401 || getRes.statusCode === 403 ? undefined : parseJsonBody(getRes.body)?.error,
+          rawMessage: bodyErr || `读取云端记录失败（HTTP ${getRes.statusCode}）`,
+          provider: 'quick',
+          extraSecrets
+        })
+      };
+    }
+    const getBody = parseJsonBody(getRes.body);
+    return {
+      ok: true,
+      found: Boolean(getBody?.found),
+      payload: typeof getBody?.payload === 'string' ? getBody.payload : null,
+      serverUpdatedAt: Number(getBody?.updated_at) || 0
+    };
+  };
+
+  type QuickBlobLookupResolution =
+    | {
+        ok: true;
+        mode: 'v3' | 'legacy';
+        syncId: string;
+        found: boolean;
+        payload: string | null;
+        serverUpdatedAt: number;
+      }
+    | {
+        ok: false;
+        migratedOldCode?: boolean;
+        result: CloudSyncResult;
+      };
+
+  /**
+   * 双轨查询同步口令云端记录：
+   * 1. 优先查询 v3 (PBKDF2 600k + HKDF) syncId；
+   * 2. 若未命中则回查旧版 legacySyncId (SHA-256)；
+   * 3. 若命中“已迁移”空标记则立即停止（禁止覆盖写入）。
+   */
+  const resolveQuickBlobForCode = async (
+    normalizedCode: string,
+    options?: { preferredSyncId?: string; preferredMode?: 'v3' | 'legacy' }
+  ): Promise<QuickBlobLookupResolution> => {
+    const v3SyncId = await deriveSyncId(normalizedCode);
+
+    if (options?.preferredSyncId && options?.preferredMode === 'legacy') {
+      const directLegacy = await fetchQuickBlobBySyncId(options.preferredSyncId, [normalizedCode]);
+      if (!directLegacy.ok) {
+        return { ok: false, result: directLegacy.errorResult! };
+      }
+      if (directLegacy.found && directLegacy.payload && isMigratedSyncMarker(directLegacy.payload)) {
+        return {
+          ok: false,
+          migratedOldCode: true,
+          result: buildMigratedMarkerStopResult([normalizedCode])
+        };
+      }
+      if (directLegacy.found) {
+        return {
+          ok: true,
+          mode: 'legacy',
+          syncId: options.preferredSyncId,
+          found: true,
+          payload: directLegacy.payload,
+          serverUpdatedAt: directLegacy.serverUpdatedAt
+        };
+      }
+    }
+
+    const v3Res = await fetchQuickBlobBySyncId(v3SyncId, [normalizedCode]);
+    if (!v3Res.ok) {
+      return { ok: false, result: v3Res.errorResult! };
+    }
+    if (v3Res.found) {
+      if (v3Res.payload && isMigratedSyncMarker(v3Res.payload)) {
+        return {
+          ok: false,
+          migratedOldCode: true,
+          result: buildMigratedMarkerStopResult([normalizedCode])
+        };
+      }
+      return {
+        ok: true,
+        mode: 'v3',
+        syncId: v3SyncId,
+        found: true,
+        payload: v3Res.payload,
+        serverUpdatedAt: v3Res.serverUpdatedAt
+      };
+    }
+
+    const legacySyncId = await deriveLegacySyncId(normalizedCode);
+    const legacyRes = await fetchQuickBlobBySyncId(legacySyncId, [normalizedCode]);
+    if (!legacyRes.ok) {
+      return { ok: false, result: legacyRes.errorResult! };
+    }
+    if (legacyRes.found) {
+      if (legacyRes.payload && isMigratedSyncMarker(legacyRes.payload)) {
+        return {
+          ok: false,
+          migratedOldCode: true,
+          result: buildMigratedMarkerStopResult([normalizedCode])
+        };
+      }
+      return {
+        ok: true,
+        mode: 'legacy',
+        syncId: legacySyncId,
+        found: true,
+        payload: legacyRes.payload,
+        serverUpdatedAt: legacyRes.serverUpdatedAt
+      };
+    }
+
+    return {
+      ok: true,
+      mode: 'v3',
+      syncId: v3SyncId,
+      found: false,
+      payload: null,
+      serverUpdatedAt: 0
+    };
+  };
+
+  const encryptSnapshotWithinQuickLimit = async (
+    initialSnapshot: CloudSyncSnapshot,
+    normalizedCode: string,
+    encryptFn: (plainJson: string, rawCode: string) => Promise<string>
+  ): Promise<{
+    snapshotToUpload: CloudSyncSnapshot;
+    encryptedEnvelope: string;
+    historyTrimmed?: {
+      originalCount: number;
+      keptCount: number;
+      droppedCount: number;
+    };
+  }> => {
+    let snapshotToUpload: CloudSyncSnapshot = initialSnapshot;
+    const originalHistoryCount = snapshotToUpload.playHistory?.musicHistory?.length || 0;
+    let historyTrimmed:
+      | { originalCount: number; keptCount: number; droppedCount: number }
+      | undefined;
+    let encryptedEnvelope = await encryptFn(JSON.stringify(snapshotToUpload), normalizedCode);
+    for (const limit of [260, 120]) {
+      if (new TextEncoder().encode(encryptedEnvelope).length <= QUICK_MAX_PAYLOAD_BYTES) {
+        break;
+      }
+      if (snapshotToUpload.playHistory?.musicHistory) {
+        const keptCount = Math.min(limit, snapshotToUpload.playHistory.musicHistory.length);
+        if (originalHistoryCount > keptCount) {
+          historyTrimmed = {
+            originalCount: originalHistoryCount,
+            keptCount,
+            droppedCount: originalHistoryCount - keptCount
+          };
+        }
+        snapshotToUpload = {
+          ...snapshotToUpload,
+          playHistory: {
+            ...snapshotToUpload.playHistory,
+            musicHistory: snapshotToUpload.playHistory.musicHistory.slice(0, limit)
+          }
+        };
+        encryptedEnvelope = await encryptFn(JSON.stringify(snapshotToUpload), normalizedCode);
+      }
+    }
+    return { snapshotToUpload, encryptedEnvelope, historyTrimmed };
+  };
+
   const syncQuickCode = async (
     silent = false,
     strategy?: ConflictResolutionStrategy,
@@ -1400,9 +1633,12 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       saveConfig();
     }
 
-    const syncId = await deriveSyncId(normalizedCode);
+    const initialV3SyncId = await deriveSyncId(normalizedCode);
     const headers = getSupabaseHeaders();
     const baseUrl = effectiveSupabaseUrl.value;
+    let resolvedSyncId = initialV3SyncId;
+    let resolvedMode: 'v3' | 'legacy' = 'v3';
+    let hasResolved = false;
 
     interface QuickCommitMeta {
       decision: Extract<SyncDecision, { status: 'upload' }>;
@@ -1416,44 +1652,27 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     return executeQuickSyncWithOptimisticRetry<CloudSyncSnapshot, QuickCommitMeta, CloudSyncResult>({
-      syncId,
+      syncId: initialV3SyncId,
       fetchRemote: async () => {
-        const getRes = await nativeAwareRequest({
-          url: `${baseUrl}/rest/v1/rpc/get_sync_blob`,
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ p_sync_id: syncId }),
-          timeout: 20000
-        });
-
-        if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
-          const bodyErr = extractBodyErrorText(getRes.body);
-          if (getRes.statusCode === 401 || getRes.statusCode === 403) {
-            return {
-              ok: false,
-              result: buildClassifiedFailureResult({
-                statusCode: getRes.statusCode,
-                rawMessage: bodyErr || `HTTP ${getRes.statusCode}`,
-                provider: 'quick'
-              })
-            };
-          }
-          return {
-            ok: false,
-            result: buildClassifiedFailureResult({
-              statusCode: getRes.statusCode,
-              errorCode: parseJsonBody(getRes.body)?.error,
-              rawMessage: bodyErr || `读取云端记录失败（HTTP ${getRes.statusCode}）`,
-              provider: 'quick'
-            })
-          };
+        const lookup = await resolveQuickBlobForCode(
+          normalizedCode,
+          hasResolved ? { preferredSyncId: resolvedSyncId, preferredMode: resolvedMode } : undefined
+        );
+        if (!lookup.ok) {
+          return { ok: false, result: lookup.result };
         }
 
-        const getBody = parseJsonBody(getRes.body);
+        hasResolved = true;
+        resolvedSyncId = lookup.syncId;
+        resolvedMode = lookup.mode;
+        migratedOldCodeDetected.value = false;
+        quickSyncMode.value = lookup.found ? lookup.mode : 'v3';
+        needsSecurityMigration.value = lookup.found && lookup.mode === 'legacy';
+
         let remoteSnapshot: CloudSyncSnapshot | null = null;
-        if (getBody?.found && typeof getBody.payload === 'string' && getBody.payload.trim()) {
+        if (lookup.found && typeof lookup.payload === 'string' && lookup.payload.trim()) {
           try {
-            const plainJson = await decryptSyncPayload(getBody.payload, normalizedCode);
+            const plainJson = await decryptSyncPayload(lookup.payload, normalizedCode);
             const parsed = JSON.parse(plainJson);
             if (parsed && typeof parsed === 'object') {
               remoteSnapshot = parsed as CloudSyncSnapshot;
@@ -1464,7 +1683,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
               result: buildClassifiedFailureResult({
                 errorCode: 'decrypt',
                 rawMessage: err?.message || '解密失败',
-                provider: 'quick'
+                provider: 'quick',
+                extraSecrets: [normalizedCode]
               })
             };
           }
@@ -1472,9 +1692,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
         return {
           ok: true,
-          found: Boolean(getBody?.found),
+          found: lookup.found,
           remoteSnapshot,
-          serverUpdatedAt: Number(getBody?.updated_at) || 0
+          serverUpdatedAt: lookup.serverUpdatedAt,
+          syncId: lookup.syncId
         };
       },
       prepareAttempt: async ({ remoteSnapshot, serverUpdatedAt, retryAttempt }) => {
@@ -1538,39 +1759,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           };
         }
 
-        let snapshotToUpload: CloudSyncSnapshot = decision.snapshotToUpload;
-        const originalHistoryCount = snapshotToUpload.playHistory?.musicHistory?.length || 0;
-        let historyTrimmed: QuickCommitMeta['historyTrimmed'];
-        let encryptedEnvelope = await encryptSyncPayload(
-          JSON.stringify(snapshotToUpload),
-          normalizedCode
-        );
-        for (const limit of [260, 120]) {
-          if (new TextEncoder().encode(encryptedEnvelope).length <= QUICK_MAX_PAYLOAD_BYTES) {
-            break;
-          }
-          if (snapshotToUpload.playHistory?.musicHistory) {
-            const keptCount = Math.min(limit, snapshotToUpload.playHistory.musicHistory.length);
-            if (originalHistoryCount > keptCount) {
-              historyTrimmed = {
-                originalCount: originalHistoryCount,
-                keptCount,
-                droppedCount: originalHistoryCount - keptCount
-              };
-            }
-            snapshotToUpload = {
-              ...snapshotToUpload,
-              playHistory: {
-                ...snapshotToUpload.playHistory,
-                musicHistory: snapshotToUpload.playHistory.musicHistory.slice(0, limit)
-              }
-            };
-            encryptedEnvelope = await encryptSyncPayload(
-              JSON.stringify(snapshotToUpload),
-              normalizedCode
-            );
-          }
-        }
+        // 迁移前兼容模式写回旧记录必须仍使用 v2 格式
+        const writeEncryptFn =
+          resolvedMode === 'legacy' ? encryptSyncPayloadV2 : encryptSyncPayload;
+        const { snapshotToUpload, encryptedEnvelope, historyTrimmed } =
+          await encryptSnapshotWithinQuickLimit(
+            decision.snapshotToUpload,
+            normalizedCode,
+            writeEncryptFn
+          );
 
         return {
           action: 'upload',
@@ -1667,8 +1864,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   /**
    * 面向普通用户的一键开启/恢复同步口令入口
-   * - 手动输入已有口令时（isManualRestore && !confirmCreateNew）先探测云端是否存在该口令记录，
-   *   避免输错口令后静默当作新账号上传覆盖本地认知。
+   * - 新建/更换口令仅允许系统自动生成的 80 位高强度口令；
+   * - 手动输入只用于恢复已有云端口令（同时探测 v3 与旧版 SHA-256 syncId；若已迁移则立即停止）。
    */
   const enableQuickSyncWithCode = async (
     rawCode?: string,
@@ -1681,7 +1878,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       return { ok: false, message: check.reason || '同步口令至少需要 10 位字符' };
     }
 
-    if (options?.isManualRestore && !options?.confirmCreateNew) {
+    let resolvedInitialMode: 'v3' | 'legacy' = 'v3';
+    if (hasManualInput) {
       if (!hasQuickSyncEndpoint.value) {
         return buildClassifiedFailureResult({
           errorCode: 'unsupported_url',
@@ -1709,27 +1907,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       }
       testing.value = true;
       try {
-        const candidateSyncId = await deriveSyncId(code);
-        const probeRes = await nativeAwareRequest({
-          url: `${effectiveSupabaseUrl.value}/rest/v1/rpc/get_sync_blob`,
-          method: 'POST',
-          headers: getSupabaseHeaders(),
-          body: JSON.stringify({ p_sync_id: candidateSyncId }),
-          timeout: 20000
-        });
-        if (probeRes.statusCode < 200 || probeRes.statusCode >= 300) {
-          return buildClassifiedFailureResult({
-            statusCode: probeRes.statusCode,
-            rawMessage: extractBodyErrorText(probeRes.body) || `HTTP ${probeRes.statusCode}`,
-            provider: 'quick',
-            extraSecrets: [code]
-          });
+        const lookup = await resolveQuickBlobForCode(code);
+        if (!lookup.ok) {
+          return lookup.result;
         }
-        const probeBody = parseJsonBody(probeRes.body);
-        const hasRemoteData = Boolean(
-          probeBody?.found && typeof probeBody.payload === 'string' && probeBody.payload.trim()
-        );
+        const hasRemoteData = Boolean(lookup.found && lookup.payload && lookup.payload.trim());
         if (!hasRemoteData) {
+          if (options?.confirmCreateNew) {
+            return {
+              ok: false,
+              message: '新建云同步仅支持系统自动生成的 80 位高强度口令，请在页面点击「一键生成我的同步口令并开启」'
+            };
+          }
           return {
             ok: false,
             needsEmptyCloudConfirm: true,
@@ -1737,6 +1926,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             message: '云端没有这个口令的数据，请检查是否输错'
           };
         }
+        resolvedInitialMode = lookup.mode;
       } catch (err: any) {
         return buildClassifiedFailureResult({
           rawMessage: err?.message || err || '网络异常',
@@ -1751,6 +1941,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const codeChanged = config.value.quick.syncCode !== code;
     config.value.provider = 'quick';
     config.value.quick.syncCode = code;
+    migratedOldCodeDetected.value = false;
+    quickSyncMode.value = resolvedInitialMode;
+    needsSecurityMigration.value = hasManualInput && resolvedInitialMode === 'legacy';
     saveConfig();
 
     if (codeChanged) {
@@ -1764,6 +1957,182 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     return { ...res, syncCode: code };
   };
 
+  /**
+   * 安全升级迁移（第 1 项）：
+   * 使用自动生成的 80 位新口令创建 v3 记录并回读解密验证通过后，
+   * 以 CAS (p_expected_updated_at) 将旧版记录原子覆盖为空的“已迁移”标记。
+   */
+  const migrateQuickSyncCodeToV3 = async (): Promise<CloudSyncResult> => {
+    if (syncing.value) {
+      return { ok: false, busy: true, message: '正在同步中，请稍候后再执行安全升级' };
+    }
+    if (config.value.provider !== 'quick' || !hasQuickSyncEndpoint.value) {
+      return { ok: false, message: '请先启用一键口令云同步' };
+    }
+    const rawOldCode = config.value.quick.syncCode;
+    const oldCheck = validateSyncCode(rawOldCode);
+    if (!oldCheck.valid) {
+      return { ok: false, message: oldCheck.reason || '当前旧口令无效，无法升级' };
+    }
+    if (isOfflineRightNow()) {
+      applyFailureEvent({ type: 'offline' });
+      return { ok: false, waitingForNetwork: true, message: '等待联网 · 请联网后再升级迁移同步口令' };
+    }
+    const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'quick' });
+    if (!hostCheck.ok) {
+      return {
+        ok: false,
+        pendingHostConfirm: true,
+        message: '已取消放行自建同步服务器，当前未执行迁移'
+      };
+    }
+
+    syncing.value = true;
+    const oldCode = normalizeSyncCode(rawOldCode);
+    const newCode = generateFriendlySyncCode();
+    try {
+      const oldSyncId = await deriveLegacySyncId(oldCode);
+      const newSyncId = await deriveSyncId(newCode);
+      const headers = getSupabaseHeaders();
+      const baseUrl = effectiveSupabaseUrl.value;
+      let localBeforeMerge: CloudSyncSnapshot | null = null;
+      let latestTrimmed:
+        | { originalCount: number; keptCount: number; droppedCount: number }
+        | undefined;
+
+      const migRes = await executeLegacyToV3Migration<CloudSyncSnapshot>({
+        oldSyncId,
+        newSyncId,
+        decryptOld: (payload) => decryptSyncPayload(payload, oldCode),
+        buildMigratedSnapshot: async (oldSnap) => {
+          localBeforeMerge = await buildLocalSnapshot();
+          return smartMergeCloudSnapshots(localBeforeMerge, oldSnap);
+        },
+        encryptNew: async (snap) => {
+          const encRes = await encryptSnapshotWithinQuickLimit(
+            snap,
+            newCode,
+            encryptSyncPayload
+          );
+          latestTrimmed = encRes.historyTrimmed;
+          return encRes.encryptedEnvelope;
+        },
+        decryptNew: (payload) => decryptSyncPayload(payload, newCode),
+        isMigratedMarker: isMigratedSyncMarker,
+        createMigratedMarker: () => createMigratedSyncMarker(),
+        getBlob: async (targetSyncId) => {
+          const res = await fetchQuickBlobBySyncId(targetSyncId, [oldCode, newCode]);
+          return {
+            ok: res.ok,
+            found: res.found,
+            payload: res.payload,
+            serverUpdatedAt: res.serverUpdatedAt,
+            statusCode: res.statusCode,
+            message: res.errorResult?.message
+          };
+        },
+        putBlob: async (payload) => {
+          const putRes = await nativeAwareRequest({
+            url: `${baseUrl}/rest/v1/rpc/put_sync_blob`,
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            timeout: 25000
+          });
+          return { statusCode: putRes.statusCode, body: putRes.body };
+        }
+      });
+
+      if (!migRes.ok) {
+        if (migRes.alreadyMigrated) {
+          return buildMigratedMarkerStopResult([oldCode]);
+        }
+        const rawErr = redactSyncSecrets(
+          migRes.message || '升级迁移失败',
+          [oldCode, newCode, ...getActiveSecretsList()]
+        );
+        const errInfo = classifyCloudSyncError({
+          statusCode: migRes.statusCode,
+          errorCode: migRes.errorCode,
+          rawMessage: rawErr,
+          provider: 'quick',
+          isNativeEnv: isAndroid(),
+          activeSecrets: [oldCode, newCode, ...getActiveSecretsList()]
+        });
+        if (migRes.serverSchemaOutdated) {
+          errInfo.title = '服务端 SQL 需要先升级';
+          errInfo.reason =
+            '当前 Supabase 的 put_sync_blob 尚未支持原子 CAS 比较（p_expected_updated_at），已安全中止升级，旧数据保持原样。';
+          errInfo.actionHint =
+            '请在 Supabase SQL Editor 中执行仓库最新的 sync-server/supabase/schema.sql 后，再点击一键升级。';
+        }
+        return {
+          ok: false,
+          migrated: false,
+          serverSchemaOutdated: Boolean(migRes.serverSchemaOutdated),
+          message: rawErr,
+          errorInfo: errInfo
+        };
+      }
+
+      const finalSnapshot = migRes.mergedSnapshot!;
+      const before = localBeforeMerge || (await buildLocalSnapshot());
+      const backupId = await recordLocalBackupSnapshot('before-merge', before);
+      const finalCounts = await applyRemoteSnapshot(finalSnapshot, 'replace', {
+        backupAlreadyRecorded: Boolean(backupId)
+      });
+
+      config.value.provider = 'quick';
+      config.value.quick.syncCode = newCode;
+      quickSyncMode.value = 'v3';
+      needsSecurityMigration.value = false;
+      migratedOldCodeDetected.value = false;
+      pendingConflict.value = null;
+      pendingRemoteDeletion.value = null;
+      saveConfig();
+
+      if (latestTrimmed) {
+        lastHistoryTrimNotice.value = {
+          ...latestTrimmed,
+          at: Date.now()
+        };
+      }
+
+      const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
+      const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
+      saveMeta(msg, '同步口令云', {
+        revision: finalSnapshot.revision,
+        remoteUpdatedAt: migRes.newUpdatedAt || finalSnapshot.clientUpdatedAt || Date.now(),
+        localDigest: syncedLocalDigest
+      });
+      applyFailureEvent({ type: 'success' });
+
+      return {
+        ok: true,
+        migrated: true,
+        syncCode: newCode,
+        message: msg,
+        ...finalCounts,
+        ...(latestTrimmed ? { historyTrimmed: latestTrimmed } : {})
+      };
+    } catch (err: any) {
+      const rawErr = redactSyncSecrets(err?.message || err || '安全升级异常', [
+        oldCode,
+        newCode,
+        ...getActiveSecretsList()
+      ]);
+      const errInfo = classifyCloudSyncError({
+        rawMessage: rawErr,
+        provider: 'quick',
+        isNativeEnv: isAndroid(),
+        activeSecrets: [oldCode, newCode, ...getActiveSecretsList()]
+      });
+      return { ok: false, message: `安全升级失败：${errInfo.reason}`, errorInfo: errInfo };
+    } finally {
+      syncing.value = false;
+    }
+  };
+
   const disconnectQuickSync = () => {
     config.value.quick.syncCode = '';
     lastSyncedRevision.value = 0;
@@ -1771,6 +2140,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     lastSyncedLocalDigest.value = '';
     pendingConflict.value = null;
     pendingRemoteDeletion.value = null;
+    quickSyncMode.value = '';
+    needsSecurityMigration.value = false;
+    migratedOldCodeDetected.value = false;
     applyFailureEvent({ type: 'success' });
     saveConfig();
   };
@@ -2273,35 +2645,24 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         };
       }
       const normalizedCode = normalizeSyncCode(config.value.quick.syncCode);
-      const syncId = await deriveSyncId(normalizedCode);
-      const headers = getSupabaseHeaders();
-      const baseUrl = effectiveSupabaseUrl.value;
-
-      const getRes = await nativeAwareRequest({
-        url: `${baseUrl}/rest/v1/rpc/get_sync_blob`,
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ p_sync_id: syncId }),
-        timeout: 20000
-      });
-
-      if (getRes.statusCode < 200 || getRes.statusCode >= 300) {
+      const lookup = await resolveQuickBlobForCode(normalizedCode);
+      if (!lookup.ok) {
         return {
-          ...buildClassifiedFailureResult({
-            statusCode: getRes.statusCode,
-            rawMessage: extractBodyErrorText(getRes.body) || `读取云端记录失败（HTTP ${getRes.statusCode}）`,
-            provider: 'quick'
-          }),
+          ok: false,
+          message: lookup.result.message,
+          errorInfo: lookup.result.errorInfo,
           remoteSnapshot: null,
           remoteUpdatedAt: 0
         };
       }
+      migratedOldCodeDetected.value = false;
+      quickSyncMode.value = lookup.found ? lookup.mode : 'v3';
+      needsSecurityMigration.value = lookup.found && lookup.mode === 'legacy';
 
-      const getBody = parseJsonBody(getRes.body);
       let remoteSnapshot: CloudSyncSnapshot | null = null;
-      if (getBody?.found && typeof getBody.payload === 'string' && getBody.payload.trim()) {
+      if (lookup.found && typeof lookup.payload === 'string' && lookup.payload.trim()) {
         try {
-          const plainJson = await decryptSyncPayload(getBody.payload, normalizedCode);
+          const plainJson = await decryptSyncPayload(lookup.payload, normalizedCode);
           const parsed = JSON.parse(plainJson);
           if (parsed && typeof parsed === 'object') {
             remoteSnapshot = parsed as CloudSyncSnapshot;
@@ -2311,7 +2672,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             ...buildClassifiedFailureResult({
               errorCode: 'decrypt',
               rawMessage: err?.message || '云端数据解密失败',
-              provider: 'quick'
+              provider: 'quick',
+              extraSecrets: [normalizedCode]
             }),
             remoteSnapshot: null,
             remoteUpdatedAt: 0
@@ -2319,7 +2681,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         }
       }
       const remoteUpdatedAt =
-        Number(getBody?.updated_at) ||
+        Number(lookup.serverUpdatedAt) ||
         Number(remoteSnapshot?.clientUpdatedAt) ||
         Number(remoteSnapshot?.updatedAt) ||
         0;
@@ -2724,6 +3086,22 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return res;
       }
 
+      if (res.migratedOldCode) {
+        const { shouldToast } = applyFailureEvent({
+          type: 'failure',
+          error: res.errorInfo!,
+          silent
+        });
+        if (silent && shouldToast && registeredCloudSyncToastSink) {
+          registeredCloudSyncToastSink(
+            '旧同步口令已迁移至新口令，已停止上传；请在设置中更换为新口令',
+            'ri-error-warning-line',
+            5000
+          );
+        }
+        return res;
+      }
+
       if (res.conflict || res.busy || res.pendingDeletionConfirm || res.pendingHostConfirm) {
         return res;
       }
@@ -3037,6 +3415,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const runAutoSyncOnLaunch = () => {
     if (!isConfigured.value || !config.value.autoSyncOnLaunch) return;
+    if (migratedOldCodeDetected.value && config.value.provider === 'quick') return;
     window.setTimeout(() => {
       syncNow(true).catch(() => {});
     }, 2800);
@@ -3044,6 +3423,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const scheduleAutoSyncAfterPlay = () => {
     if (!isConfigured.value || !config.value.autoSyncOnPlay) return;
+    if (migratedOldCodeDetected.value && config.value.provider === 'quick') return;
     const now = Date.now();
     const cooldownMs = 45000;
     const delay = Math.max(5000, cooldownMs - (now - lastPlaySyncAt));
@@ -3077,6 +3457,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     syncing,
     previewing,
     testing,
+    quickSyncMode,
+    needsSecurityMigration,
+    migratedOldCodeDetected,
     lastFailureAt,
     lastFailureCategory,
     lastFailureTitle,
@@ -3098,6 +3481,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     testConnection,
     testQuickSyncConnection,
     enableQuickSyncWithCode,
+    migrateQuickSyncCodeToV3,
     disconnectQuickSync,
     prepareSyncPreview,
     confirmPendingSyncPreview,

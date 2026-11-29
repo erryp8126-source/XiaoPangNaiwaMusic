@@ -21,6 +21,51 @@
       </s-btn>
     </div>
 
+    <!-- ==================== -1.2 旧口令已迁移停止上传 / 兼容模式安全升级提示 ==================== -->
+    <div
+      v-if="cloudSyncStore.migratedOldCodeDetected"
+      class="rounded-[20px] p-4 bg-rose-50/95 dark:bg-rose-500/10 border border-rose-200/90 dark:border-rose-400/30 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-error-warning-line text-lg text-rose-600 dark:text-rose-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-rose-900 dark:text-rose-200">
+            旧口令已迁移 · 已停止上传写入
+          </div>
+          <div class="text-xs text-rose-800/90 dark:text-rose-200/85 leading-relaxed">
+            云端检测到当前旧口令记录已安全迁移为新的 80 位高强度口令。为防止旧版覆盖，本设备已停止自动与手动上传；请点击右侧按钮退出当前旧口令，并输入或扫码导入迁移后的新口令。
+          </div>
+        </div>
+      </div>
+      <s-btn variant="primary" @click="handleDisconnectQuickSync">
+        退出旧口令并改用新口令
+      </s-btn>
+    </div>
+
+    <div
+      v-else-if="cloudSyncStore.needsSecurityMigration && cloudSyncStore.isQuickSyncConfigured && config.provider === 'quick'"
+      class="rounded-[20px] p-4 bg-amber-50/95 dark:bg-amber-500/10 border border-amber-200/90 dark:border-amber-400/30 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-shield-flash-line text-lg text-amber-600 dark:text-amber-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-amber-900 dark:text-amber-200">
+            当前仍在使用旧版兼容口令 · 建议升级至 80 位高强度 v3 口令
+          </div>
+          <div class="text-xs text-amber-800/90 dark:text-amber-200/85 leading-relaxed">
+            旧版同步 ID 基于单次 SHA-256（兼容模式下写回仍保持 v2 格式），云端旧记录仍在时旧口令仍存在被穷举风险。点击一键升级将系统随机生成 80 位新口令（PBKDF2 60 万轮 + HKDF），并在回读确认后把旧记录原子覆盖为不含用户数据的“已迁移”空标记。
+          </div>
+        </div>
+      </div>
+      <s-btn
+        variant="primary"
+        :disabled="cloudSyncStore.syncing"
+        @click="handleUpgradeQuickSyncToV3"
+      >
+        一键升级至高强度新口令
+      </s-btn>
+    </div>
+
     <!-- ==================== -1. 待确认批量删除横幅 / 撤销删除 / 历史精简提示 ==================== -->
     <div
       v-if="cloudSyncStore.pendingRemoteDeletion"
@@ -415,7 +460,7 @@
               <input
                 v-model="inputSyncCode"
                 type="text"
-                placeholder="输入同步口令（如 NAIWA-7392-K8M4）"
+                placeholder="输入已有或迁移后的同步口令"
                 class="flex-1 min-w-0 h-10 px-3.5 rounded-xl bg-white/15 border border-white/25 text-white placeholder-white/60 text-xs font-mono tracking-wider focus:outline-none focus:bg-white/20"
                 @keyup.enter="handleRestoreByCode"
               />
@@ -1527,25 +1572,24 @@ const handleRestoreByCode = async () => {
     dialog.warning({
       title: '云端没有这个口令的数据',
       content:
-        '云端没有这个口令的数据，请检查是否输错。确认后才会将当前设备数据作为新口令上传到云端；如不确定请点击「返回检查」。',
-      positiveText: '确认作为新账号上传',
+        '云端没有这个口令的数据，请检查是否输错。出于口令防穷举安全策略，新建云同步仅使用系统随机生成的 80 位高强度口令；如确定要新建同步，请点击下方「自动生成新口令并创建」。',
+      positiveText: '自动生成新口令并创建',
       negativeText: '返回检查',
       onPositiveClick: async () => {
-        const confirmed = await cloudSyncStore.enableQuickSyncWithCode(rawInput, {
-          isManualRestore: true,
-          confirmCreateNew: true
-        });
-        if (confirmed.ok) {
+        const created = await cloudSyncStore.enableQuickSyncWithCode();
+        if (created.ok) {
           inputSyncCode.value = '';
           latestActionError.value = null;
           showSyncCode.value = true;
-          message.success(confirmed.message);
-        } else if (confirmed.conflict) {
+          message.success(`已自动生成新口令 ${created.syncCode} 并创建同步，请妥善保存`, {
+            duration: 5000
+          });
+        } else if (created.conflict) {
           inputSyncCode.value = '';
           showSyncCode.value = true;
-          message.warning(confirmed.message);
+          message.warning(created.message);
         } else {
-          message.error(formatActionFeedback(confirmed));
+          message.error(formatActionFeedback(created));
         }
       }
     });
@@ -1563,6 +1607,40 @@ const handleRestoreByCode = async () => {
   } else {
     message.error(formatActionFeedback(res));
   }
+};
+
+const handleUpgradeQuickSyncToV3 = () => {
+  dialog.warning({
+    title: '升级至 80 位高强度 v3 同步口令',
+    content:
+      '系统将随机生成全新的 80 位同步口令（PBKDF2 60 万轮 + HKDF），先把合并后的全部数据写入新记录并回读解密确认，再用 CAS 把旧记录覆盖为空的“已迁移”标记。升级后其他仍绑定旧口令的设备会停止上传并提示输入新口令，请在新设备改用新口令恢复。',
+    positiveText: '立即生成新口令并迁移',
+    negativeText: '暂不迁移',
+    onPositiveClick: async () => {
+      const res = await cloudSyncStore.migrateQuickSyncCodeToV3();
+      if (res.ok && res.syncCode) {
+        latestActionError.value = null;
+        showSyncCode.value = true;
+        dialog.success({
+          title: '高强度 v3 新口令升级完成',
+          content: `你的新同步口令为：${res.syncCode}\n\n请务必复制或到其他设备重新输入此新口令（旧记录已安全覆盖为“已迁移”空标记）。`,
+          positiveText: '复制新口令',
+          onPositiveClick: async () => {
+            try {
+              await navigator.clipboard.writeText(res.syncCode!);
+              message.success(`已复制新口令 ${res.syncCode}`);
+            } catch {
+              message.info(`新口令：${res.syncCode}`);
+            }
+          }
+        });
+      } else if (res.waitingForNetwork || res.pendingHostConfirm) {
+        message.warning(res.message);
+      } else {
+        message.error(formatActionFeedback(res));
+      }
+    }
+  });
 };
 
 const handleCopySyncCode = async () => {

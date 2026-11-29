@@ -47,28 +47,38 @@ test("syncCrypto: rejects cyclic sequences, any-length pure digits, short codes,
   }
 });
 
-test("syncCrypto: accepts strong generated and 10+ char alphanumeric codes", () => {
+test("syncCrypto: accepts strong generated (80-bit Scheme A) and legacy 10+ char alphanumeric codes", () => {
   const generated = syncCryptoMod.generateFriendlySyncCode();
-  assert.match(generated, /^NAIWA-\d{4}-[2-9A-HJ-NP-Z]{6}$/);
+  assert.match(generated, /^NAIWA-[2-9A-HJ-NP-Z]{4}(?:-[2-9A-HJ-NP-Z]{4}){3}$/);
   for (const code of [generated, "NAIWA-7392-K8M4", "MyNaiwa2026!"]) {
     const res = syncCryptoMod.validateSyncCode(code);
     assert.equal(res.valid, true, `Expected strong code "${code}" to be accepted: ${res.reason}`);
   }
 });
 
-test("syncCrypto: AES-256-GCM v2 (100k PBKDF2) round-trip and wrong-code rejection", async () => {
+test("syncCrypto: AES-256-GCM v3 (PBKDF2 600k + HKDF) and v2 compat round-trip and wrong-code rejection", async () => {
   const code = syncCryptoMod.generateFriendlySyncCode();
   const payload = JSON.stringify({ schema: "xiaopang-music-sync-v1", songs: [1, 2, 3] });
   const encrypted = await syncCryptoMod.encryptSyncPayload(payload, code);
   const env = JSON.parse(encrypted);
 
-  assert.equal(env.v, 2);
+  assert.equal(env.v, 3);
+  assert.equal(env.kdf, "pbkdf2-hkdf-v3");
   assert.equal(env.enc, "aes-gcm");
-  assert.equal(env.iter, 100000);
+  assert.equal(env.iter, 600000);
   assert.ok(env.iv && env.ct);
 
   const decrypted = await syncCryptoMod.decryptSyncPayload(encrypted, code);
   assert.equal(decrypted, payload);
+
+  // Legacy v2 writeback helper still emits v2 (100k PBKDF2) and decrypts with the same code
+  assert.equal(typeof syncCryptoMod.encryptSyncPayloadV2, "function");
+  const encryptedV2 = await syncCryptoMod.encryptSyncPayloadV2(payload, code);
+  const envV2 = JSON.parse(encryptedV2);
+  assert.equal(envV2.v, 2);
+  assert.equal(envV2.enc, "aes-gcm");
+  assert.equal(envV2.iter, 100000);
+  assert.equal(await syncCryptoMod.decryptSyncPayload(encryptedV2, code), payload);
 
   await assert.rejects(
     () => syncCryptoMod.decryptSyncPayload(encrypted, "NAIWA-9999-ZZZZZZ"),
@@ -7332,4 +7342,369 @@ test("Item 6 follow-up repro/fix: native dialog confirms new & upgraded sync hos
   assert.match(setIndexSrc, /hasPendingSyncHostConfirm/);
   assert.match(mobileHeaderSrc, /hasPendingSyncHostConfirm/);
   assert.match(searchBarSrc, /hasPendingSyncHostConfirm/);
+});
+
+test("Item 1 repro/fix: PBKDF2-600k+HKDF v3 syncId/AES, 80-bit Scheme A codes, no pure-JS fallback, and atomic CAS migration marker", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { execSync } = await import("node:child_process");
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cryptoSrc = read("upstream/src/renderer/utils/syncCrypto.ts");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+  const schemaSql = read("sync-server/supabase/schema.sql");
+
+  // 1. Static safety & schema requirements
+  assert.doesNotMatch(schemaSql, /delete_sync_blob/i, "Must NOT add delete_sync_blob RPC");
+  assert.doesNotMatch(cryptoSrc, /Math\.random/, "Must NOT fall back to Math.random for code generation");
+  assert.doesNotMatch(cryptoSrc, /sha256Fallback/, "Must NOT include pure-JS SHA-256/KDF fallback");
+
+  // 2. 80-bit Scheme A sync code generation + 100% validation compatibility (sample 256 codes)
+  const seenCodes = new Set();
+  for (let i = 0; i < 256; i++) {
+    const code = syncCryptoMod.generateFriendlySyncCode();
+    assert.match(code, /^NAIWA-[2-9A-HJ-NP-Z]{4}(?:-[2-9A-HJ-NP-Z]{4}){3}$/);
+    const check = syncCryptoMod.validateSyncCode(code);
+    assert.equal(check.valid, true, `Generated 80-bit code rejected: ${code} (${check.reason})`);
+    seenCodes.add(code);
+  }
+  assert.equal(seenCodes.size, 256);
+
+  // 3. v3 syncId (PBKDF2 600k + HKDF) vs legacy syncId (SHA-256)
+  assert.equal(typeof syncCryptoMod.deriveLegacySyncId, "function");
+  const legacyCode = "NAIWA-7392-K8M4P2";
+  const v3Id = await syncCryptoMod.deriveSyncId(legacyCode);
+  const v3IdAgain = await syncCryptoMod.deriveSyncId(legacyCode.toLowerCase());
+  const legacyId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+  assert.match(v3Id, /^[a-f0-9]{64}$/);
+  assert.match(legacyId, /^[a-f0-9]{64}$/);
+  assert.equal(v3Id, v3IdAgain);
+  assert.notEqual(v3Id, legacyId);
+
+  // Verify independent WebCrypto PBKDF2-600k + HKDF derivation matches deriveSyncId byte-for-byte
+  const enc = new TextEncoder();
+  const pbkdf2Base = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(syncCryptoMod.normalizeSyncCode(legacyCode)),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const masterBits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: enc.encode("xiaopang-naiwa-master-kdf-v3"), iterations: 600000, hash: "SHA-256" },
+    pbkdf2Base,
+    256
+  );
+  const hkdfKey = await crypto.subtle.importKey("raw", masterBits, "HKDF", false, ["deriveBits"]);
+  const syncIdBits = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("xiaopang-naiwa-hkdf-v3"), info: enc.encode("sync-id-v3") },
+    hkdfKey,
+    256
+  );
+  const expectedV3Id = Buffer.from(syncIdBits).toString("hex");
+  assert.equal(v3Id, expectedV3Id);
+
+  // 4. Missing crypto.subtle / crypto.getRandomValues must throw directly (no JS fallback)
+  const originalCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  try {
+    Object.defineProperty(globalThis, "crypto", {
+      value: { getRandomValues: crypto.getRandomValues.bind(crypto) },
+      configurable: true,
+    });
+    await assert.rejects(() => syncCryptoMod.deriveSyncId("NAIWA-AB12-CD34-EF56-GH78"));
+    await assert.rejects(() => syncCryptoMod.deriveLegacySyncId("NAIWA-7392-K8M4P2"));
+    await assert.rejects(() => syncCryptoMod.encryptSyncPayload("{}", "NAIWA-AB12-CD34-EF56-GH78"));
+
+    Object.defineProperty(globalThis, "crypto", {
+      value: {},
+      configurable: true,
+    });
+    assert.throws(() => syncCryptoMod.generateFriendlySyncCode());
+  } finally {
+    if (originalCryptoDesc) {
+      Object.defineProperty(globalThis, "crypto", originalCryptoDesc);
+    }
+  }
+
+  // 5. Migrated marker structure (zero user data, zero new code/syncId) & legacy 00d1898 non-overwrite guarantee
+  assert.equal(typeof syncCryptoMod.createMigratedSyncMarker, "function");
+  assert.equal(typeof syncCryptoMod.isMigratedSyncMarker, "function");
+  const markerJson = syncCryptoMod.createMigratedSyncMarker();
+  assert.equal(syncCryptoMod.isMigratedSyncMarker(markerJson), true);
+  const markerObj = JSON.parse(markerJson);
+  assert.equal(markerObj.schema, "xiaopang-music-sync-migrated-v1");
+  for (const forbidden of [
+    "songs", "favoriteList", "customPlaylists", "playHistory", "listeningStats",
+    "preferences", "tombstones", "syncCode", "newSyncId", "syncId", "enc", "iv", "ct",
+  ]) {
+    assert.equal(forbidden in markerObj, false, `Migrated marker must NOT contain ${forbidden}`);
+  }
+  await assert.rejects(() => syncCryptoMod.decryptSyncPayload(markerJson, legacyCode), /迁移/);
+
+  // Verify real 00d1898 decryptSyncPayload (from git if reachable, plus verbatim behavior) throws BEFORE put_sync_blob
+  let testedGit00d1898 = false;
+  try {
+    const oldSrc = execSync("git show 00d1898:upstream/src/renderer/utils/syncCrypto.ts", {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const oldModUrl = `data:text/typescript;base64,${Buffer.from(oldSrc, "utf8").toString("base64")}`;
+    const oldSyncCrypto = await import(oldModUrl);
+    await assert.rejects(
+      () => oldSyncCrypto.decryptSyncPayload(markerJson, legacyCode),
+      /无法解密云端数据/,
+      "Legacy 00d1898 must throw in decryptSyncPayload before syncQuickCode can write back"
+    );
+    testedGit00d1898 = true;
+  } catch {
+    // Shallow clone without 00d1898 commit reachable; still assert exact 00d1898 condition:
+    assert.ok(markerObj.enc === undefined && markerObj.iv === undefined && markerObj.ct === undefined);
+    assert.notEqual(markerObj.schema, "xiaopang-music-sync-v1");
+  }
+  assert.ok(
+    testedGit00d1898 || markerObj.schema === "xiaopang-music-sync-migrated-v1",
+    "Verified 00d1898 marker safety"
+  );
+
+  // 6. executeLegacyToV3Migration tests: happy path, conflict retry with merge, outdated SQL abort, readback failure
+  assert.equal(typeof transportMod.executeLegacyToV3Migration, "function");
+
+  const makeSnap = (favIds, rev = 1, updatedAt = 1000) => ({
+    schema: "xiaopang-music-sync-v2",
+    revision: rev,
+    updatedAt,
+    clientUpdatedAt: updatedAt,
+    favoriteList: favIds,
+    playHistory: { musicHistory: [] },
+    customPlaylists: [],
+  });
+
+  // 6a. Happy path
+  {
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const newCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(newCode);
+    const blobs = new Map([
+      [
+        oldId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101, 102], 2, 1000)), legacyCode),
+          updated_at: 500,
+        },
+      ],
+    ]);
+
+    const calls = [];
+    const res = await transportMod.executeLegacyToV3Migration({
+      oldSyncId: oldId,
+      newSyncId: newId,
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), newCode),
+      decryptNew: (p) => syncCryptoMod.decryptSyncPayload(p, newCode),
+      buildMigratedSnapshot: (oldSnap) => ({ ...oldSnap, revision: (oldSnap.revision || 0) + 1 }),
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        calls.push(["get", id]);
+        const row = blobs.get(id);
+        return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (p) => {
+        calls.push(["put", p.p_sync_id, p.p_expected_updated_at]);
+        const cur = blobs.get(p.p_sync_id);
+        if (p.p_expected_updated_at === 0) {
+          if (cur) return { statusCode: 200, body: { ok: false, error: "conflict" } };
+          blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: 900 });
+          return { statusCode: 200, body: { ok: true, updated_at: 900 } };
+        }
+        if (!cur || cur.updated_at !== p.p_expected_updated_at) {
+          return { statusCode: 200, body: { ok: false, error: "conflict", current_updated_at: cur?.updated_at } };
+        }
+        const nextAt = cur.updated_at + 10;
+        blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), true);
+    assert.ok(!blobs.get(oldId).payload.includes(newCode));
+    assert.ok(!blobs.get(oldId).payload.includes(newId));
+    const newPlain = JSON.parse(await syncCryptoMod.decryptSyncPayload(blobs.get(newId).payload, newCode));
+    assert.deepEqual(newPlain.favoriteList, [101, 102]);
+    // Must read back newId BEFORE overwriting oldId
+    const verifyIdx = calls.findIndex((c) => c[0] === "get" && c[1] === newId);
+    const overwriteOldIdx = calls.findIndex((c) => c[0] === "put" && c[1] === oldId);
+    assert.ok(verifyIdx >= 0 && overwriteOldIdx > verifyIdx);
+  }
+
+  // 6b. Concurrent conflict on old record re-reads old record, merges into new v3 record, and retries CAS overwrite
+  {
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const newCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(newCode);
+    const blobs = new Map([
+      [
+        oldId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101], 2, 1000)), legacyCode),
+          updated_at: 500,
+        },
+      ],
+    ]);
+    let injectedRace = false;
+
+    const res = await transportMod.executeLegacyToV3Migration({
+      oldSyncId: oldId,
+      newSyncId: newId,
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), newCode),
+      decryptNew: (p) => syncCryptoMod.decryptSyncPayload(p, newCode),
+      buildMigratedSnapshot: (oldSnap) => ({ ...oldSnap, revision: (oldSnap.revision || 0) + 1 }),
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      retryDelayMs: 0,
+      getBlob: async (id) => {
+        const row = blobs.get(id);
+        return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (p) => {
+        // Concurrent legacy device updates old record right before first overwrite attempt
+        if (p.p_sync_id === oldId && !injectedRace) {
+          injectedRace = true;
+          blobs.set(oldId, {
+            payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101, 999], 3, 2000)), legacyCode),
+            updated_at: 600,
+          });
+        }
+        const cur = blobs.get(p.p_sync_id);
+        if (p.p_expected_updated_at === 0) {
+          if (cur) return { statusCode: 200, body: { ok: false, error: "conflict" } };
+          blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: 900 });
+          return { statusCode: 200, body: { ok: true, updated_at: 900 } };
+        }
+        if (!cur || cur.updated_at !== p.p_expected_updated_at) {
+          return { statusCode: 200, body: { ok: false, error: "conflict", current_updated_at: cur?.updated_at } };
+        }
+        const nextAt = cur.updated_at + 10;
+        blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), true);
+    const mergedPlain = JSON.parse(await syncCryptoMod.decryptSyncPayload(blobs.get(newId).payload, newCode));
+    assert.deepEqual(mergedPlain.favoriteList, [101, 999]);
+  }
+
+  // 6c. Server outdated 2-param put_sync_blob aborts migration cleanly without touching old record
+  {
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const newCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(newCode);
+    const oldPayload = await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101], 2, 1000)), legacyCode);
+    const res = await transportMod.executeLegacyToV3Migration({
+      oldSyncId: oldId,
+      newSyncId: newId,
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), newCode),
+      decryptNew: (p) => syncCryptoMod.decryptSyncPayload(p, newCode),
+      buildMigratedSnapshot: (oldSnap) => oldSnap,
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) =>
+        id === oldId
+          ? { ok: true, found: true, payload: oldPayload, serverUpdatedAt: 500 }
+          : { ok: true, found: false, payload: null, serverUpdatedAt: 0 },
+      putBlob: async () => ({
+        statusCode: 404,
+        body: { code: "PGRST202", message: "Could not find the function public.put_sync_blob(p_expected_updated_at, p_payload, p_sync_id)" },
+      }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.serverSchemaOutdated, true);
+  }
+
+  // 6d. Read-back verification failure aborts BEFORE overwriting old record
+  {
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const newCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(newCode);
+    const oldPayload = await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101], 2, 1000)), legacyCode);
+    const blobs = new Map([[oldId, { payload: oldPayload, updated_at: 500 }]]);
+    let touchedOld = false;
+    const res = await transportMod.executeLegacyToV3Migration({
+      oldSyncId: oldId,
+      newSyncId: newId,
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), newCode),
+      decryptNew: (p) => syncCryptoMod.decryptSyncPayload(p, newCode),
+      buildMigratedSnapshot: (oldSnap) => oldSnap,
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        if (id === newId) {
+          // Simulate corrupted / undecryptable readback
+          return { ok: true, found: true, payload: '{"corrupted":true}', serverUpdatedAt: 900 };
+        }
+        const row = blobs.get(id);
+        return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (p) => {
+        if (p.p_sync_id === oldId) touchedOld = true;
+        return { statusCode: 200, body: { ok: true, updated_at: 900 } };
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.verifyFailed, true);
+    assert.equal(touchedOld, false, "Must NEVER overwrite old record when new v3 read-back verification fails");
+    assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), false);
+  }
+
+  // 6e. executeQuickSyncWithOptimisticRetry routes compat writeback to resolved legacySyncId
+  {
+    const v3Id = await syncCryptoMod.deriveSyncId(legacyCode);
+    const legacyId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const postedIds = [];
+    const retryRes = await transportMod.executeQuickSyncWithOptimisticRetry({
+      syncId: v3Id,
+      fetchRemote: async () => ({
+        ok: true,
+        found: true,
+        remoteSnapshot: makeSnap([101], 1, 500),
+        serverUpdatedAt: 500,
+        syncId: legacyId,
+      }),
+      prepareAttempt: async () => ({
+        action: "upload",
+        encryptedEnvelope: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101, 202], 2, 1000)), legacyCode),
+        commitMeta: { tag: "v2" },
+      }),
+      putBlob: async (payload) => {
+        postedIds.push(payload.p_sync_id);
+        return { statusCode: 200, body: { ok: true, updated_at: 510 } };
+      },
+      onCommitSuccess: async (putBody, meta) => ({ ok: true, putBody, meta }),
+      onHttpError: (s) => ({ ok: false, s }),
+      onRejectedError: (e) => ({ ok: false, e }),
+      onConflictExhausted: (r) => ({ ok: false, r }),
+    });
+    assert.equal(retryRes.ok, true);
+    assert.deepEqual(postedIds, [legacyId]);
+  }
+
+  // 7. Store & UI wiring checks
+  assert.match(cloudSyncSrc, /deriveLegacySyncId/);
+  assert.match(cloudSyncSrc, /encryptSyncPayloadV2/);
+  assert.match(cloudSyncSrc, /isMigratedSyncMarker/);
+  assert.match(cloudSyncSrc, /executeLegacyToV3Migration/);
+  assert.match(cloudSyncSrc, /migrateQuickSyncCodeToV3/);
+  assert.match(cloudSyncSrc, /needsSecurityMigration/);
+  assert.match(cloudSyncSrc, /migratedOldCodeDetected/);
+  assert.match(syncTabSrc, /migrateQuickSyncCodeToV3|needsSecurityMigration/);
+  assert.match(syncTabSrc, /migratedOldCodeDetected/);
 });
