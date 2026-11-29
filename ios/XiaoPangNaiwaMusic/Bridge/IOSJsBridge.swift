@@ -683,32 +683,26 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         prefs.setSavedSyncHosts(plan.confirmedHosts)
 
         if plan.pendingHosts.isEmpty {
-            callbackDispatcher(
-                callbackId,
-                true,
-                jsonString([
-                    "ok": true,
-                    "status": "approved",
-                    "confirmedHosts": Array(plan.confirmedHosts).sorted(),
-                    "pendingHosts": [],
-                    "rejectedUrls": plan.rejectedUrls
-                ])
-            )
+            let res: [String: Any] = [
+                "ok": true,
+                "status": "approved",
+                "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                "pendingHosts": [String](),
+                "rejectedUrls": plan.rejectedUrls
+            ]
+            callbackDispatcher(callbackId, true, jsonString(res))
             return
         }
 
         if !interactive {
-            callbackDispatcher(
-                callbackId,
-                true,
-                jsonString([
-                    "ok": false,
-                    "status": "pending_confirmation",
-                    "confirmedHosts": Array(plan.confirmedHosts).sorted(),
-                    "pendingHosts": plan.pendingHosts,
-                    "rejectedUrls": plan.rejectedUrls
-                ])
-            )
+            let res: [String: Any] = [
+                "ok": false,
+                "status": "pending_confirmation",
+                "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                "pendingHosts": plan.pendingHosts,
+                "rejectedUrls": plan.rejectedUrls
+            ]
+            callbackDispatcher(callbackId, true, jsonString(res))
             return
         }
 
@@ -720,29 +714,23 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
                     self.prefs.setSavedSyncHosts(nextHosts)
                     let persisted = self.prefs.getSavedSyncHosts()
                     let allSaved = plan.pendingHosts.allSatisfy { persisted.contains($0) }
-                    self.callbackDispatcher(
-                        callbackId,
-                        true,
-                        self.jsonString([
-                            "ok": allSaved,
-                            "status": allSaved ? "approved" : "pending_confirmation",
-                            "confirmedHosts": Array(persisted).sorted(),
-                            "pendingHosts": plan.pendingHosts.filter { !persisted.contains($0) },
-                            "rejectedUrls": plan.rejectedUrls
-                        ])
-                    )
+                    let res: [String: Any] = [
+                        "ok": allSaved,
+                        "status": allSaved ? "approved" : "pending_confirmation",
+                        "confirmedHosts": Array(persisted).sorted(),
+                        "pendingHosts": plan.pendingHosts.filter { !persisted.contains($0) },
+                        "rejectedUrls": plan.rejectedUrls
+                    ]
+                    self.callbackDispatcher(callbackId, true, self.jsonString(res))
                 } else {
-                    self.callbackDispatcher(
-                        callbackId,
-                        true,
-                        self.jsonString([
-                            "ok": false,
-                            "status": "rejected",
-                            "confirmedHosts": Array(plan.confirmedHosts).sorted(),
-                            "pendingHosts": plan.pendingHosts,
-                            "rejectedUrls": plan.rejectedUrls
-                        ])
-                    )
+                    let res: [String: Any] = [
+                        "ok": false,
+                        "status": "rejected",
+                        "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                        "pendingHosts": plan.pendingHosts,
+                        "rejectedUrls": plan.rejectedUrls
+                    ]
+                    self.callbackDispatcher(callbackId, true, self.jsonString(res))
                 }
             }
         }

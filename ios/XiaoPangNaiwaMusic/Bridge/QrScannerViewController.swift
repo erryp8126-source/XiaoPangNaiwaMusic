@@ -2,11 +2,52 @@ import AVFoundation
 import Foundation
 import UIKit
 
+/// 线程安全的相机采集会话容器（不继承 @MainActor，可在 deinit 与异步队列中安全启停）
+private final class CaptureSessionHolder {
+    private let lock = NSLock()
+    let sessionQueue = DispatchQueue(label: "com.xiaopang.naiwamusic.ios.qrscanner")
+    private var session: AVCaptureSession?
+
+    func setAndStart(_ captureSession: AVCaptureSession) {
+        lock.lock()
+        let prev = session
+        session = captureSession
+        lock.unlock()
+
+        if let prev = prev, prev !== captureSession {
+            sessionQueue.async {
+                if prev.isRunning {
+                    prev.stopRunning()
+                }
+            }
+        }
+        sessionQueue.async {
+            if !captureSession.isRunning {
+                captureSession.startRunning()
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let active = session
+        session = nil
+        lock.unlock()
+
+        if let active = active {
+            sessionQueue.async {
+                if active.isRunning {
+                    active.stopRunning()
+                }
+            }
+        }
+    }
+}
+
 /// 原生相机扫码控制器（仅基于 AVFoundation 本地识别同步口令 QR 码，不访问网络）
 final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let completion: ([String: Any]) -> Void
-    private let sessionQueue = DispatchQueue(label: "com.xiaopang.naiwamusic.ios.qrscanner")
-    private var captureSession: AVCaptureSession?
+    private let sessionHolder = CaptureSessionHolder()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var hasCompleted = false
 
@@ -36,14 +77,14 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stopCaptureSession()
+        sessionHolder.stop()
         if isBeingDismissed && !hasCompleted {
             finish(with: ["canceled": true])
         }
     }
 
     deinit {
-        stopCaptureSession()
+        sessionHolder.stop()
     }
 
     private func setupOverlay() {
@@ -53,7 +94,6 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         cancelBtn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
         cancelBtn.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         cancelBtn.layer.cornerRadius = 18
-        cancelBtn.contentEdgeInsets = UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         cancelBtn.translatesAutoresizingMaskIntoConstraints = false
         cancelBtn.addTarget(self, action: #selector(handleCancelTapped), for: .touchUpInside)
 
@@ -87,6 +127,8 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         NSLayoutConstraint.activate([
             cancelBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
             cancelBtn.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            cancelBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 72),
+            cancelBtn.heightAnchor.constraint(equalToConstant: 36),
 
             titleLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 72),
             titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
@@ -139,14 +181,14 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     }
 
     private func configureCaptureSession() {
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
+        let holder = sessionHolder
+        holder.sessionQueue.async { [weak self] in
             let session = AVCaptureSession()
             guard let videoDevice = AVCaptureDevice.default(for: .video),
                   let videoInput = try? AVCaptureDeviceInput(device: videoDevice),
                   session.canAddInput(videoInput) else {
                 DispatchQueue.main.async {
-                    self.finishAndDismiss(result: [
+                    self?.finishAndDismiss(result: [
                         "canceled": false,
                         "error": "当前设备未检测到可用摄像头，请使用手动输入/粘贴"
                     ])
@@ -158,7 +200,7 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
             let metadataOutput = AVCaptureMetadataOutput()
             guard session.canAddOutput(metadataOutput) else {
                 DispatchQueue.main.async {
-                    self.finishAndDismiss(result: [
+                    self?.finishAndDismiss(result: [
                         "canceled": false,
                         "error": "无法初始化二维码扫描器"
                     ])
@@ -178,41 +220,25 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
                 preview.frame = self.view.bounds
                 self.view.layer.insertSublayer(preview, at: 0)
                 self.previewLayer = preview
-                self.captureSession = session
-                self.sessionQueue.async {
-                    if !session.isRunning {
-                        session.startRunning()
-                    }
-                }
+                self.sessionHolder.setAndStart(session)
             }
         }
     }
 
-    func metadataOutput(
+    nonisolated func metadataOutput(
         _ output: AVCaptureMetadataOutput,
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !hasCompleted else { return }
         for obj in metadataObjects {
             if let readable = obj as? AVMetadataMachineReadableCodeObject,
                readable.type == .qr,
                let value = readable.stringValue,
                !value.isEmpty {
-                finishAndDismiss(result: ["canceled": false, "text": value])
-                return
-            }
-        }
-    }
-
-    private func stopCaptureSession() {
-        let session = captureSession
-        captureSession = nil
-        if let session = session {
-            sessionQueue.async {
-                if session.isRunning {
-                    session.stopRunning()
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishAndDismiss(result: ["canceled": false, "text": value])
                 }
+                return
             }
         }
     }
@@ -220,20 +246,21 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     private func finish(with result: [String: Any]) {
         guard !hasCompleted else { return }
         hasCompleted = true
-        stopCaptureSession()
+        sessionHolder.stop()
         completion(result)
     }
 
     private func finishAndDismiss(result: [String: Any]) {
         guard !hasCompleted else { return }
         hasCompleted = true
-        stopCaptureSession()
+        sessionHolder.stop()
+        let cb = completion
         if presentingViewController != nil {
-            dismiss(animated: true) { [completion] in
-                completion(result)
+            dismiss(animated: true) {
+                cb(result)
             }
         } else {
-            completion(result)
+            cb(result)
         }
     }
 }

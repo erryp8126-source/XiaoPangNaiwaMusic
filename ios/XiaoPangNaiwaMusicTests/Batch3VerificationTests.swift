@@ -859,6 +859,7 @@ final class Batch3VerificationTests: XCTestCase {
     }
 
     /// 验证 17（U3）：IOSJsBridge 对 JS 声明 supportsNativeQrScanner=true 且原生扫码器可初始化
+    @MainActor
     func testIosBridgeDeclaresNativeQrScannerCapabilityAndInstantiatesVc() {
         let prefs = AppPrefs()
         let ncm = NeteaseApiClient(prefs: prefs)
@@ -878,7 +879,7 @@ final class Batch3VerificationTests: XCTestCase {
             onOpenExternalUrl: { _ in },
             onShowToast: { _ in },
             onPickTextFile: { cb in cb(nil) },
-            onPickLocalAudioSources: { cb in cb(["canceled": true, "filePaths": []]) },
+            onPickLocalAudioSources: { cb in cb(["canceled": true, "filePaths": [String]()]) },
             callbackDispatcher: { _, _, _ in }
         )
 
