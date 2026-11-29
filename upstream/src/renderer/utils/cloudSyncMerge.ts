@@ -1775,11 +1775,71 @@ function boostInFlightCategoryMaps(params: {
   return { added: nextAdded, deleted: nextDeleted };
 }
 
+export interface SyncCategoryFlags {
+  syncHistory?: boolean;
+  syncFavorites?: boolean;
+  syncListeningStats?: boolean;
+}
+
+/**
+ * 按本机启用的同步类别过滤快照，确保被关闭类别（历史 / 喜欢 / 听歌时长）的远端或残余字段
+ * 不会污染本地基线指纹或引发无意义的并发冲突弹窗
+ */
+export function filterSnapshotBySyncCategories(
+  snapshot: CloudSyncSnapshot,
+  flags?: SyncCategoryFlags
+): CloudSyncSnapshot {
+  if (!flags) return snapshot;
+  const syncHistory = flags.syncHistory !== false;
+  const syncFavorites = flags.syncFavorites !== false;
+  const syncListeningStats = flags.syncListeningStats !== false;
+  if (syncHistory && syncFavorites && syncListeningStats) {
+    return snapshot;
+  }
+
+  const next: CloudSyncSnapshot = { ...snapshot };
+  if (!syncHistory) {
+    delete next.playHistory;
+  }
+  if (!syncFavorites) {
+    delete next.favoriteList;
+    delete next.dislikeList;
+  }
+  if (!syncListeningStats) {
+    delete next.listeningStats;
+  }
+
+  if (snapshot.tombstones) {
+    const nextTomb: SyncTombstones = { ...snapshot.tombstones };
+    if (!syncHistory) delete nextTomb.playHistory;
+    if (!syncFavorites) {
+      delete nextTomb.favorites;
+      delete nextTomb.dislikes;
+    }
+    if (Object.keys(nextTomb).length > 0) next.tombstones = nextTomb;
+    else delete next.tombstones;
+  }
+
+  if (snapshot.itemTimestamps) {
+    const nextTs: SyncItemTimestamps = { ...snapshot.itemTimestamps };
+    if (!syncHistory) delete nextTs.playHistory;
+    if (!syncFavorites) {
+      delete nextTs.favorites;
+      delete nextTs.dislikes;
+    }
+    if (Object.keys(nextTs).length > 0) next.itemTimestamps = nextTs;
+    else delete next.itemTimestamps;
+  }
+
+  return next;
+}
+
 export interface PostUploadReconcileInput {
   localBeforeUpload: CloudSyncSnapshot;
   uploadedSnapshot: CloudSyncSnapshot;
   snapshotToApply?: CloudSyncSnapshot | null;
   freshLocalAfterUpload: CloudSyncSnapshot;
+  enabledCategories?: SyncCategoryFlags;
   nowMs?: number;
 }
 
@@ -1793,47 +1853,56 @@ export interface PostUploadReconcileResult {
 /**
  * 上传成功落地本机前的并发改动协调器：
  * - 不直接用上传前快照 replace 覆盖本机，而是重新读取上传期间的本机最新快照并按 LWW/墓碑规则合并；
+ * - 按本机启用的同步类别过滤基准摘要，避免关闭类别或历史体积裁剪引起假冲突；
  * - 若上传期间发生本机改动（新增收藏、删除歌曲/历史、播放歌曲、修改偏好设置等），全部保留并保留在未同步差异中，
  *   不将 `lastSyncedLocalDigest` 推进到包含这些新改动的摘要，确保下次同步会自动上传。
  */
 export function reconcilePostUploadSnapshot(
   input: PostUploadReconcileInput
 ): PostUploadReconcileResult {
-  const { localBeforeUpload, uploadedSnapshot, snapshotToApply, freshLocalAfterUpload } = input;
+  const { localBeforeUpload, snapshotToApply, freshLocalAfterUpload, enabledCategories } = input;
   const nowMs = input.nowMs ?? Date.now();
 
-  const beforeDigest = computeSyncSnapshotDigest(localBeforeUpload);
-  const freshDigest = computeSyncSnapshotDigest(freshLocalAfterUpload);
+  const effectiveBefore = filterSnapshotBySyncCategories(localBeforeUpload, enabledCategories);
+  const effectiveFresh = filterSnapshotBySyncCategories(freshLocalAfterUpload, enabledCategories);
 
-  const beforePrefData = localBeforeUpload.preferences?.data || {};
-  const freshPrefData = freshLocalAfterUpload.preferences?.data || {};
+  const beforeDigest = computeSyncSnapshotDigest(effectiveBefore);
+  const freshDigest = computeSyncSnapshotDigest(effectiveFresh);
+
+  const beforePrefData = effectiveBefore.preferences?.data || {};
+  const freshPrefData = effectiveFresh.preferences?.data || {};
   const changedPrefKeys: string[] = [];
   for (const key of new Set([...Object.keys(beforePrefData), ...Object.keys(freshPrefData)])) {
     if (stableValueStringify(beforePrefData[key]) !== stableValueStringify(freshPrefData[key])) {
       changedPrefKeys.push(key);
     }
   }
-  const beforePrefTs = resolvePreferencesUpdatedAt(localBeforeUpload);
-  const freshPrefTs = resolvePreferencesUpdatedAt(freshLocalAfterUpload);
+  const beforePrefTs = resolvePreferencesUpdatedAt(effectiveBefore);
+  const freshPrefTs = resolvePreferencesUpdatedAt(effectiveFresh);
   const prefTsAdvanced = freshPrefTs > beforePrefTs;
 
   const statsChanged =
-    stableValueStringify(localBeforeUpload.listeningStats || null) !==
-    stableValueStringify(freshLocalAfterUpload.listeningStats || null);
+    stableValueStringify(effectiveBefore.listeningStats || null) !==
+    stableValueStringify(effectiveFresh.listeningStats || null);
 
   const hasInFlightLocalChanges =
     beforeDigest !== freshDigest || changedPrefKeys.length > 0 || prefTsAdvanced || statsChanged;
+
+  const filteredBaseline = filterSnapshotBySyncCategories(
+    snapshotToApply || effectiveBefore,
+    enabledCategories
+  );
+  const uploadedBaselineDigest = computeSyncSnapshotDigest(filteredBaseline);
 
   if (!snapshotToApply) {
     return {
       hasInFlightLocalChanges,
       snapshotToApply: null,
-      syncedLocalDigest: computeSyncSnapshotDigest(uploadedSnapshot),
+      syncedLocalDigest: hasInFlightLocalChanges ? beforeDigest : freshDigest,
       postApplyDigest: freshDigest
     };
   }
 
-  const uploadedBaselineDigest = computeSyncSnapshotDigest(snapshotToApply);
   if (!hasInFlightLocalChanges) {
     return {
       hasInFlightLocalChanges: false,
@@ -2035,6 +2104,8 @@ export function reconcilePostUploadSnapshot(
     hasInFlightLocalChanges: true,
     snapshotToApply: merged,
     syncedLocalDigest: uploadedBaselineDigest,
-    postApplyDigest: computeSyncSnapshotDigest(merged)
+    postApplyDigest: computeSyncSnapshotDigest(
+      filterSnapshotBySyncCategories(merged, enabledCategories)
+    )
   };
 }

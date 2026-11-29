@@ -32,6 +32,7 @@ import {
   computeSyncSnapshotDigest,
   detectSyncConflict,
   evaluateDeletionConfirmation,
+  filterSnapshotBySyncCategories,
   formatSyncChangeSummary,
   type LocalBackupReason,
   type LocalSyncBackupRecord,
@@ -1188,16 +1189,25 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     hasInFlightLocalChanges: boolean;
   }> => {
     const freshLocalAfterUpload = await buildLocalSnapshot();
+    const enabledCategories = {
+      syncHistory: config.value.syncHistory,
+      syncFavorites: config.value.syncFavorites,
+      syncListeningStats: config.value.syncListeningStats
+    };
     const reconciled =
       !params.localBeforeUpload && params.snapshotToApply
         ? (() => {
-            const uploadedDigest = computeSyncSnapshotDigest(params.snapshotToApply);
+            const uploadedDigest = computeSyncSnapshotDigest(
+              filterSnapshotBySyncCategories(params.snapshotToApply, enabledCategories)
+            );
             const mergedRecover = smartMergeCloudSnapshots(
               freshLocalAfterUpload,
               params.snapshotToApply
             );
             mergedRecover.revision = params.snapshotToApply.revision;
-            const mergedDigest = computeSyncSnapshotDigest(mergedRecover);
+            const mergedDigest = computeSyncSnapshotDigest(
+              filterSnapshotBySyncCategories(mergedRecover, enabledCategories)
+            );
             return {
               hasInFlightLocalChanges: mergedDigest !== uploadedDigest,
               snapshotToApply: mergedRecover,
@@ -1209,7 +1219,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             localBeforeUpload: params.localBeforeUpload || freshLocalAfterUpload,
             uploadedSnapshot: params.uploadedSnapshot,
             snapshotToApply: params.snapshotToApply ?? null,
-            freshLocalAfterUpload
+            freshLocalAfterUpload,
+            enabledCategories
           });
 
     let backupId: string | null = params.backupId ?? null;
@@ -1222,10 +1233,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         backupId,
         params.recordUndoOnDelete
       );
+      let finalSyncedLocalDigest = reconciled.syncedLocalDigest;
+      if (!reconciled.hasInFlightLocalChanges) {
+        const postApplyLocal = await buildLocalSnapshot();
+        finalSyncedLocalDigest = computeSyncSnapshotDigest(postApplyLocal);
+      }
       return {
         finalCounts: params.fallbackCounts,
         outcome,
-        syncedLocalDigest: reconciled.syncedLocalDigest,
+        syncedLocalDigest: finalSyncedLocalDigest,
         hasInFlightLocalChanges: reconciled.hasInFlightLocalChanges
       };
     }
@@ -1245,10 +1261,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       backupId,
       params.recordUndoOnDelete
     );
+    let finalSyncedLocalDigest = reconciled.syncedLocalDigest;
+    if (!reconciled.hasInFlightLocalChanges) {
+      const postApplyLocal = await buildLocalSnapshot();
+      finalSyncedLocalDigest = computeSyncSnapshotDigest(postApplyLocal);
+    }
     return {
       finalCounts,
       outcome,
-      syncedLocalDigest: reconciled.syncedLocalDigest,
+      syncedLocalDigest: finalSyncedLocalDigest,
       hasInFlightLocalChanges: reconciled.hasInFlightLocalChanges
     };
   };

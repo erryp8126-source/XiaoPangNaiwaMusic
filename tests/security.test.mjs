@@ -9355,6 +9355,222 @@ test("Review2 Item 2 repro/fix: buildMigratedMarkerStopResult guides resuming wh
   assert.match(syncTabSrc, /clearPendingMigration:\s*true/);
 });
 
+test("Review2 Item 3 repro/fix: reconcilePostUploadSnapshot respects enabled sync categories and trimmed history so disabled categories do not cause false conflict dialogs", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+  const tombMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+
+  assert.equal(typeof mergeMod.filterSnapshotBySyncCategories, "function");
+
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+    };
+  };
+
+  // Test each toggle turned off independently: syncHistory=false, syncFavorites=false, syncListeningStats=false
+  for (const disabledKey of ["syncHistory", "syncFavorites", "syncListeningStats"]) {
+    const enabledCategories = {
+      syncHistory: disabledKey !== "syncHistory",
+      syncFavorites: disabledKey !== "syncFavorites",
+      syncListeningStats: disabledKey !== "syncListeningStats",
+    };
+
+    const tomb = tombMod.createSyncTombstoneStore(makeStorage());
+    tomb.recordFavoriteAdd(101, 1000);
+    tomb.recordHistoryAdd("musicHistory", 10, 1000);
+
+    const localState = {
+      favorites: [101],
+      history: [{ id: 10, name: "Local Track 10", count: 1, lastPlayTime: 1000 }],
+      stats: { totalSeconds: 120, dailySeconds: { "2026-11-29": 120 }, hourlySeconds: {}, songs: {}, artists: {} },
+    };
+
+    const buildSnap = (rev = 1) => {
+      const ts = tomb.getState(1500);
+      const snap = {
+        schema: "xiaopang-music-sync-v1",
+        revision: rev,
+        clientUpdatedAt: 1500,
+        updatedAt: 1500,
+        deviceId: "dev_A",
+        deviceName: "Device A",
+        customPlaylists: [],
+        preferences: { updatedAt: 1000, data: { musicQuality: "high" } },
+      };
+      if (enabledCategories.syncHistory) {
+        snap.playHistory = { musicHistory: localState.history.map((x) => ({ ...x })) };
+      }
+      if (enabledCategories.syncFavorites) {
+        snap.favoriteList = [...localState.favorites];
+        snap.dislikeList = [];
+      }
+      if (enabledCategories.syncListeningStats) {
+        snap.listeningStats = { ...localState.stats };
+      }
+      const nextTomb = {};
+      if (enabledCategories.syncFavorites && ts.tombstones.favorites) nextTomb.favorites = ts.tombstones.favorites;
+      if (enabledCategories.syncHistory && ts.tombstones.playHistory) nextTomb.playHistory = ts.tombstones.playHistory;
+      if (Object.keys(nextTomb).length > 0) snap.tombstones = nextTomb;
+      return snap;
+    };
+
+    // Device B (all categories enabled) uploaded remote data across all 3 categories
+    const remoteBefore = {
+      schema: "xiaopang-music-sync-v1",
+      revision: 2,
+      clientUpdatedAt: 1400,
+      updatedAt: 1400,
+      deviceId: "dev_B",
+      deviceName: "Device B",
+      favoriteList: [101, 202],
+      dislikeList: [],
+      playHistory: { musicHistory: [{ id: 20, name: "Remote Track 20", count: 3, lastPlayTime: 1400 }] },
+      customPlaylists: [],
+      listeningStats: { totalSeconds: 900, dailySeconds: { "2026-11-29": 900 }, hourlySeconds: {}, songs: {}, artists: {} },
+      preferences: { updatedAt: 1000, data: { musicQuality: "high" } },
+    };
+
+    const localBefore = buildSnap(1);
+    const merged = mergeMod.smartMergeCloudSnapshots(localBefore, remoteBefore, 1600);
+    const freshAfter = buildSnap(1);
+
+    const reconciled = mergeMod.reconcilePostUploadSnapshot({
+      localBeforeUpload: localBefore,
+      uploadedSnapshot: merged,
+      snapshotToApply: merged,
+      freshLocalAfterUpload: freshAfter,
+      enabledCategories,
+      nowMs: 1600,
+    });
+    assert.equal(reconciled.hasInFlightLocalChanges, false);
+
+    // Simulate applyRemoteSnapshot respecting enabledCategories
+    if (enabledCategories.syncFavorites && reconciled.snapshotToApply.favoriteList) {
+      localState.favorites = [...reconciled.snapshotToApply.favoriteList];
+    }
+    if (enabledCategories.syncHistory && reconciled.snapshotToApply.playHistory?.musicHistory) {
+      localState.history = reconciled.snapshotToApply.playHistory.musicHistory.map((x) => ({ ...x }));
+    }
+    if (enabledCategories.syncListeningStats && reconciled.snapshotToApply.listeningStats) {
+      localState.stats = { ...reconciled.snapshotToApply.listeningStats };
+    }
+
+    const postApplyLocal = buildSnap(merged.revision);
+    const savedLocalDigest = reconciled.hasInFlightLocalChanges
+      ? reconciled.syncedLocalDigest
+      : mergeMod.computeSyncSnapshotDigest(postApplyLocal);
+
+    // Device B pushes a newer revision (rev 4); Device A has made ZERO local edits -> MUST NOT show conflict dialog!
+    const remoteUpdatedByB = {
+      ...remoteBefore,
+      revision: 4,
+      clientUpdatedAt: 2600,
+      updatedAt: 2600,
+      favoriteList: [101, 202, 303],
+      playHistory: { musicHistory: [{ id: 20, name: "Remote Track 20", count: 4, lastPlayTime: 2600 }] },
+      listeningStats: { totalSeconds: 1500, dailySeconds: { "2026-11-29": 1500 }, hourlySeconds: {}, songs: {}, artists: {} },
+    };
+    const conflictCheck = mergeMod.detectSyncConflict({
+      localSnapshot: buildSnap(merged.revision),
+      remoteSnapshot: remoteUpdatedByB,
+      remoteUpdatedAt: 2600,
+      lastRemoteUpdatedAt: 1600,
+      lastSyncedRevision: merged.revision,
+      lastSyncedLocalDigest: savedLocalDigest,
+      currentDeviceId: "dev_A",
+    });
+    assert.equal(
+      conflictCheck.localChanged,
+      false,
+      `[${disabledKey}=false] localChanged must be false when no local edit occurred`
+    );
+    assert.equal(
+      conflictCheck.hasConflict,
+      false,
+      `[${disabledKey}=false] must NOT trigger false conflict modal when Device B updates`
+    );
+  }
+
+  // Case B: History-trimmed upload (300 local songs -> 260 in uploadedSnapshot) under BOTH overwrite-remote and smart-merge,
+  // with and without in-flight edit
+  {
+    const manySongs = Array.from({ length: 300 }, (_, i) => ({
+      id: 1000 + i,
+      name: `Song ${i}`,
+      count: 1,
+      lastPlayTime: 2000 - i,
+    }));
+    const local300 = {
+      schema: "xiaopang-music-sync-v1",
+      revision: 2,
+      clientUpdatedAt: 2000,
+      updatedAt: 2000,
+      deviceId: "dev_A",
+      favoriteList: [101],
+      playHistory: { musicHistory: manySongs },
+      customPlaylists: [],
+      preferences: { updatedAt: 1000, data: { musicQuality: "high" } },
+      listeningStats: { totalSeconds: 300, dailySeconds: {}, hourlySeconds: {}, songs: {}, artists: {} },
+    };
+    const trimmed260 = {
+      ...local300,
+      revision: 3,
+      playHistory: { musicHistory: manySongs.slice(0, 260) },
+    };
+    const local300Fresh = JSON.parse(JSON.stringify(local300));
+    const enabledAll = { syncHistory: true, syncFavorites: true, syncListeningStats: true };
+
+    // 1) overwrite-remote without in-flight edits -> syncedLocalDigest must NOT use trimmed 260 baseline
+    const owNoEdit = mergeMod.reconcilePostUploadSnapshot({
+      localBeforeUpload: local300,
+      uploadedSnapshot: trimmed260,
+      snapshotToApply: undefined,
+      freshLocalAfterUpload: local300Fresh,
+      enabledCategories: enabledAll,
+      nowMs: 2100,
+    });
+    assert.equal(owNoEdit.hasInFlightLocalChanges, false);
+    assert.equal(owNoEdit.syncedLocalDigest, mergeMod.computeSyncSnapshotDigest(local300Fresh));
+
+    // 2) overwrite-remote WITH in-flight favorite + syncListeningStats=false -> still triggers next upload cleanly
+    const inFlightAdded = {
+      ...JSON.parse(JSON.stringify(local300)),
+      favoriteList: [101, 999],
+      listeningStats: undefined,
+    };
+    const owInFlight = mergeMod.reconcilePostUploadSnapshot({
+      localBeforeUpload: local300,
+      uploadedSnapshot: trimmed260,
+      snapshotToApply: undefined,
+      freshLocalAfterUpload: inFlightAdded,
+      enabledCategories: { syncHistory: true, syncFavorites: true, syncListeningStats: false },
+      nowMs: 2100,
+    });
+    assert.equal(owInFlight.hasInFlightLocalChanges, true);
+    assert.notEqual(owInFlight.syncedLocalDigest, mergeMod.computeSyncSnapshotDigest(inFlightAdded));
+    assert.equal(
+      owInFlight.syncedLocalDigest,
+      mergeMod.computeSyncSnapshotDigest(
+        mergeMod.filterSnapshotBySyncCategories(local300, { syncHistory: true, syncFavorites: true, syncListeningStats: false })
+      )
+    );
+  }
+
+  // Wiring checks in cloudSync.ts
+  assert.match(cloudSyncSrc, /buildLocalSnapshot\(\)/);
+  assert.match(cloudSyncSrc, /enabledCategories/);
+  assert.match(cloudSyncSrc, /if\s*\(!reconciled\.hasInFlightLocalChanges\)/);
+});
+
 
 
 
