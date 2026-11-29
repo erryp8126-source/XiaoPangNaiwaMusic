@@ -70,7 +70,7 @@
             :class="
               cloudSyncStore.syncing
                 ? 'ri-loader-4-line animate-spin'
-                : cloudSyncStore.hasPendingRemoteDeletion
+                : cloudSyncStore.hasPendingRemoteDeletion || cloudSyncStore.hasPendingSyncHostConfirm
                   ? 'ri-shield-check-line'
                   : cloudSyncStore.isWaitingForNetwork
                     ? 'ri-wifi-off-line'
@@ -381,7 +381,7 @@ const formattedLastSuccessTime = computed(() => {
 });
 
 const headerSyncPillClass = computed(() => {
-  if (cloudSyncStore.hasPendingRemoteDeletion) {
+  if (cloudSyncStore.hasPendingRemoteDeletion || cloudSyncStore.hasPendingSyncHostConfirm) {
     return 'bg-violet-50 text-violet-700 border-violet-200/80 dark:bg-violet-500/10 dark:text-violet-300 dark:border-violet-400/25';
   }
   if (cloudSyncStore.isWaitingForNetwork) {
@@ -399,6 +399,9 @@ const headerSyncStatusText = computed(() => {
   }
   if (cloudSyncStore.hasPendingRemoteDeletion) {
     return '待确认 · 云端删除';
+  }
+  if (cloudSyncStore.hasPendingSyncHostConfirm) {
+    return '待确认 · 同步服务器';
   }
   if (cloudSyncStore.isWaitingForNetwork) {
     return '等待联网';

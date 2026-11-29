@@ -96,6 +96,89 @@ enum SafeHttpGuard {
 
     private static let syncLocalBlockedDomains: Set<String> = ["localhost", "local", "internal"]
 
+    static let builtinSyncAllowedDomains: Set<String> = [
+        "supabase.co",
+        "github.com",
+        "githubusercontent.com",
+        "jianguoyun.com",
+        "infini-cloud.net",
+        "teracloud.jp"
+    ]
+
+    struct SyncHostRegistrationPlan {
+        let confirmedHosts: Set<String>
+        let pendingHosts: [String]
+        let rejectedUrls: [String]
+    }
+
+    static func isAllowedSyncHost(_ host: String, allowedSyncHosts: Set<String>) -> Bool {
+        let clean = host.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !clean.isEmpty, !isBlockedDomain(clean, blockedSuffixes: syncLocalBlockedDomains) else {
+            return false
+        }
+        return isAllowedDomain(clean, allowedSuffixes: builtinSyncAllowedDomains) ||
+            isExactAllowedHost(clean, exactHosts: allowedSyncHosts)
+    }
+
+    static func planSyncHostRegistration(
+        rawUrls: [String],
+        retainRawUrls: [String]?,
+        existingConfirmedHosts: Set<String>
+    ) -> SyncHostRegistrationPlan {
+        let retainedCustomHosts: Set<String>? = retainRawUrls.map { list in
+            Set(list.compactMap { rawUrl in
+                guard let host = extractRegistrableSyncHost(rawUrl),
+                      !isAllowedDomain(host, allowedSuffixes: builtinSyncAllowedDomains) else {
+                    return nil
+                }
+                return host
+            })
+        }
+
+        var confirmedHosts = Set<String>()
+        for raw in existingConfirmedHosts {
+            let clean = raw.lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !clean.isEmpty,
+                  !isAllowedDomain(clean, allowedSuffixes: builtinSyncAllowedDomains),
+                  extractRegistrableSyncHost("https://\(clean)") != nil else {
+                continue
+            }
+            if let retainedCustomHosts = retainedCustomHosts, !retainedCustomHosts.contains(clean) {
+                continue
+            }
+            confirmedHosts.insert(clean)
+        }
+
+        var pendingHosts = [String]()
+        var seenPending = Set<String>()
+        var rejectedUrls = [String]()
+        for rawUrl in rawUrls {
+            let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let host = extractRegistrableSyncHost(trimmed) else {
+                rejectedUrls.append(trimmed)
+                continue
+            }
+            if isAllowedDomain(host, allowedSuffixes: builtinSyncAllowedDomains) {
+                continue
+            }
+            if !confirmedHosts.contains(host) && !seenPending.contains(host) {
+                seenPending.insert(host)
+                pendingHosts.append(host)
+            }
+        }
+
+        return SyncHostRegistrationPlan(
+            confirmedHosts: confirmedHosts,
+            pendingHosts: pendingHosts,
+            rejectedUrls: rejectedUrls
+        )
+    }
+
     private static func checkPublicIpLiteralIfApplicable(_ host: String) -> Bool {
         let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         var addr4 = in_addr()
@@ -127,7 +210,6 @@ enum SafeHttpGuard {
     }
 
     static func validateSyncUrlAndResolve(_ url: URL, allowedSyncHosts: Set<String>) -> Bool {
-        guard !allowedSyncHosts.isEmpty else { return false }
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,8 +217,7 @@ enum SafeHttpGuard {
               !host.isEmpty else {
             return false
         }
-        guard !isBlockedDomain(host, blockedSuffixes: syncLocalBlockedDomains) else { return false }
-        guard isExactAllowedHost(host, exactHosts: allowedSyncHosts) else { return false }
+        guard isAllowedSyncHost(host, allowedSyncHosts: allowedSyncHosts) else { return false }
         return validateResolvedUrl(url, allowedSuffixes: nil, blockedSuffixes: syncLocalBlockedDomains, requireHttps: true)
     }
 

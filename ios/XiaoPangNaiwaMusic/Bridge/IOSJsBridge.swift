@@ -31,6 +31,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
     private let onPickTextFile: (@escaping ([String: Any]?) -> Void) -> Void
     private let onPickLocalAudioSources: (@escaping ([String: Any]) -> Void) -> Void
     private let onShareOrSaveImage: (String, Data, @escaping ([String: Any]) -> Void) -> Void
+    private let onConfirmSyncHosts: ([String], @escaping (Bool) -> Void) -> Void
     private let onRefreshUserScripts: (() -> Void)?
     private let onAudioCacheSync: (() -> Void)?
     private let callbackDispatcher: (String, Bool, String) -> Void
@@ -52,6 +53,9 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         onShareOrSaveImage: @escaping (String, Data, @escaping ([String: Any]) -> Void) -> Void = { _, _, cb in
             cb(["success": false, "error": "Unsupported"])
         },
+        onConfirmSyncHosts: @escaping ([String], @escaping (Bool) -> Void) -> Void = { _, cb in
+            cb(false)
+        },
         onRefreshUserScripts: (() -> Void)? = nil,
         onAudioCacheSync: (() -> Void)? = nil,
         callbackDispatcher: @escaping (String, Bool, String) -> Void
@@ -68,6 +72,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         self.onPickTextFile = onPickTextFile
         self.onPickLocalAudioSources = onPickLocalAudioSources
         self.onShareOrSaveImage = onShareOrSaveImage
+        self.onConfirmSyncHosts = onConfirmSyncHosts
         self.onRefreshUserScripts = onRefreshUserScripts
         self.onAudioCacheSync = onAudioCacheSync
         self.callbackDispatcher = callbackDispatcher
@@ -654,16 +659,81 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func handleSetSyncHosts(callbackId: String, payload: [String: Any]) {
-        var validHosts = Set<String>()
-        if let rawUrls = payload["urls"] as? [String] {
-            for rawUrl in rawUrls {
-                if let host = SafeHttpGuard.extractRegistrableSyncHost(rawUrl) {
-                    validHosts.insert(host)
+        let urls = (payload["urls"] as? [String]) ?? []
+        let retainUrls = payload["retainUrls"] as? [String]
+        let interactive = (payload["interactive"] as? Bool) ?? false
+
+        let plan = SafeHttpGuard.planSyncHostRegistration(
+            rawUrls: urls,
+            retainRawUrls: retainUrls,
+            existingConfirmedHosts: prefs.getSavedSyncHosts()
+        )
+        prefs.setSavedSyncHosts(plan.confirmedHosts)
+
+        if plan.pendingHosts.isEmpty {
+            callbackDispatcher(
+                callbackId,
+                true,
+                jsonString([
+                    "ok": true,
+                    "status": "approved",
+                    "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                    "pendingHosts": [],
+                    "rejectedUrls": plan.rejectedUrls
+                ])
+            )
+            return
+        }
+
+        if !interactive {
+            callbackDispatcher(
+                callbackId,
+                true,
+                jsonString([
+                    "ok": false,
+                    "status": "pending_confirmation",
+                    "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                    "pendingHosts": plan.pendingHosts,
+                    "rejectedUrls": plan.rejectedUrls
+                ])
+            )
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.onConfirmSyncHosts(plan.pendingHosts) { approved in
+                if approved {
+                    let nextHosts = plan.confirmedHosts.union(plan.pendingHosts)
+                    self.prefs.setSavedSyncHosts(nextHosts)
+                    let persisted = self.prefs.getSavedSyncHosts()
+                    let allSaved = plan.pendingHosts.allSatisfy { persisted.contains($0) }
+                    self.callbackDispatcher(
+                        callbackId,
+                        true,
+                        self.jsonString([
+                            "ok": allSaved,
+                            "status": allSaved ? "approved" : "pending_confirmation",
+                            "confirmedHosts": Array(persisted).sorted(),
+                            "pendingHosts": plan.pendingHosts.filter { !persisted.contains($0) },
+                            "rejectedUrls": plan.rejectedUrls
+                        ])
+                    )
+                } else {
+                    self.callbackDispatcher(
+                        callbackId,
+                        true,
+                        self.jsonString([
+                            "ok": false,
+                            "status": "rejected",
+                            "confirmedHosts": Array(plan.confirmedHosts).sorted(),
+                            "pendingHosts": plan.pendingHosts,
+                            "rejectedUrls": plan.rejectedUrls
+                        ])
+                    )
                 }
             }
         }
-        prefs.setSavedSyncHosts(validHosts)
-        callbackDispatcher(callbackId, true, jsonString(["hosts": Array(validHosts).sorted()]))
     }
 
     private func handleHttpRequest(callbackId: String, payload: [String: Any]) {

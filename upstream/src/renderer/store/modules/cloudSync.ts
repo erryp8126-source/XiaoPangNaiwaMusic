@@ -154,6 +154,7 @@ export interface CloudSyncResult {
   waitingForNetwork?: boolean;
   previewPending?: boolean;
   pendingDeletionConfirm?: boolean;
+  pendingHostConfirm?: boolean;
   needsPassphrase?: boolean;
   needsEmptyCloudConfirm?: boolean;
   errorInfo?: ClassifiedSyncError;
@@ -501,6 +502,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const pendingSyncPreview = ref<PendingSyncPreview | null>(null);
   const pendingRemoteDeletion = ref<PendingRemoteDeletion | null>(null);
   const hasPendingRemoteDeletion = computed(() => Boolean(pendingRemoteDeletion.value));
+  const pendingSyncHostConfirm = ref<{
+    hosts: string[];
+    provider: SyncProvider;
+    detectedAt: number;
+  } | null>(null);
+  const hasPendingSyncHostConfirm = computed(() =>
+    Boolean(pendingSyncHostConfirm.value && pendingSyncHostConfirm.value.hosts.length > 0)
+  );
   const lastDeletionUndo = ref<{
     backupId: string;
     deletedCount: number;
@@ -705,29 +714,77 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     );
   };
 
-  let lastRegisteredHostsSig = '';
-  let syncHostsPromise: Promise<void> | null = null;
-  const syncNativeAllowedHosts = async (force = false): Promise<void> => {
-    if (!isAndroid()) return;
-    const urls = collectConfiguredSyncUrls();
-    const sig = urls.join('|');
-    if (!force && sig === lastRegisteredHostsSig && syncHostsPromise) {
-      return syncHostsPromise;
+  const collectActiveSyncUrls = (providerOverride?: SyncProvider): string[] => {
+    const p = providerOverride || config.value.provider;
+    const candidates: string[] = [];
+    if (p === 'quick') {
+      candidates.push(config.value.quick.customSupabaseUrl, BUILTIN_QUICK_SYNC_CONFIG.supabaseUrl);
+    } else if (p === 'webdav') {
+      candidates.push(config.value.webdav.serverUrl);
+    } else if (p === 'github') {
+      candidates.push('https://api.github.com', 'https://gist.githubusercontent.com');
     }
-    if (!force && sig === lastRegisteredHostsSig) {
-      return;
-    }
-    lastRegisteredHostsSig = sig;
-    syncHostsPromise = invokeAndroidAsync('set-sync-hosts', { urls }, 5000)
-      .then(() => undefined)
-      .catch(() => {
-        lastRegisteredHostsSig = '';
-      });
-    return syncHostsPromise;
+    return Array.from(
+      new Set(
+        candidates
+          .map((u) => String(u || '').trim())
+          .filter((u) => /^https:\/\//i.test(u))
+      )
+    );
   };
 
-  // 启动/升级后自动把本地已保存的云同步地址同步登记到原生白名单，无需用户重新填写或保存
-  void syncNativeAllowedHosts();
+  interface NativeHostRegistrationResult {
+    ok: boolean;
+    status: 'approved' | 'pending_confirmation' | 'rejected';
+    pendingHosts: string[];
+  }
+
+  const syncNativeAllowedHosts = async (options?: {
+    interactive?: boolean;
+    provider?: SyncProvider;
+  }): Promise<NativeHostRegistrationResult> => {
+    if (!isAndroid()) {
+      pendingSyncHostConfirm.value = null;
+      return { ok: true, status: 'approved', pendingHosts: [] };
+    }
+    const interactive = Boolean(options?.interactive);
+    const urls = options?.provider ? collectActiveSyncUrls(options.provider) : collectConfiguredSyncUrls();
+    const retainUrls = collectConfiguredSyncUrls();
+    try {
+      const res = await invokeAndroidAsync<{
+        ok?: boolean;
+        status?: 'approved' | 'pending_confirmation' | 'rejected';
+        pendingHosts?: string[];
+      }>(
+        'set-sync-hosts',
+        { urls, retainUrls, interactive },
+        interactive ? 60000 : 5000
+      );
+      const pending = Array.isArray(res?.pendingHosts)
+        ? res.pendingHosts.map((h) => String(h || '').trim()).filter(Boolean)
+        : [];
+      const status = res?.status || (pending.length === 0 ? 'approved' : 'pending_confirmation');
+      if (status === 'approved' && pending.length === 0) {
+        pendingSyncHostConfirm.value = null;
+        return { ok: true, status: 'approved', pendingHosts: [] };
+      }
+      pendingSyncHostConfirm.value = {
+        hosts: pending,
+        provider: options?.provider || config.value.provider,
+        detectedAt: Date.now()
+      };
+      return {
+        ok: false,
+        status: status === 'rejected' ? 'rejected' : 'pending_confirmation',
+        pendingHosts: pending
+      };
+    } catch {
+      return { ok: true, status: 'approved', pendingHosts: [] };
+    }
+  };
+
+  // 启动/升级后以静默模式探测已保存同步地址；若为新增或升级前旧自定义主机，标记「待确认」而不主动弹窗
+  void syncNativeAllowedHosts({ interactive: false });
 
   const saveConfig = (next?: CloudSyncConfig) => {
     if (next) {
@@ -747,7 +804,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
       }
     });
-    void syncNativeAllowedHosts();
+    void syncNativeAllowedHosts({ interactive: false });
   };
 
   const saveMeta = (
@@ -1269,7 +1326,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         message: '尚未配置同步口令云服务地址（请在下方折叠栏填入 Supabase URL 和公开 Key）'
       };
     }
-    await syncNativeAllowedHosts();
+    const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'quick' });
+    if (!hostCheck.ok) {
+      return {
+        ok: false,
+        pendingHostConfirm: true,
+        message: '已取消放行自建同步服务器，请确认地址可信后再测试连接'
+      };
+    }
     testing.value = true;
     try {
       const resp = await nativeAwareRequest({
@@ -1634,7 +1698,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           extraSecrets: [code]
         });
       }
-      await syncNativeAllowedHosts();
+      const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'quick' });
+      if (!hostCheck.ok) {
+        return {
+          ok: false,
+          pendingHostConfirm: true,
+          syncCode: code,
+          message: '已取消放行自建同步服务器，当前地址保持未授权'
+        };
+      }
       testing.value = true;
       try {
         const candidateSyncId = await deriveSyncId(code);
@@ -1717,7 +1789,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!w.serverUrl.trim() || !w.username.trim() || !w.password.trim()) {
       return { ok: false, message: '请先填写 WebDAV 服务器地址、账号和应用密码' };
     }
-    await syncNativeAllowedHosts();
+    const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'webdav' });
+    if (!hostCheck.ok) {
+      return {
+        ok: false,
+        pendingHostConfirm: true,
+        message: '已取消放行自建 WebDAV 服务器，请确认地址可信后再测试连接'
+      };
+    }
     testing.value = true;
     try {
       const { base } = normalizeWebdavUrls(w);
@@ -1912,7 +1991,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!config.value.github.token.trim()) {
       return { ok: false, message: '请先填写 GitHub Personal Access Token（勾选 gist 权限）' };
     }
-    await syncNativeAllowedHosts();
+    await syncNativeAllowedHosts({ interactive: true, provider: 'github' });
     testing.value = true;
     try {
       const resp = await nativeAwareRequest({
@@ -2434,7 +2513,17 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     previewing.value = true;
     try {
-      await syncNativeAllowedHosts();
+      const hostCheck = await syncNativeAllowedHosts({
+        interactive: true,
+        provider: config.value.provider
+      });
+      if (!hostCheck.ok) {
+        return {
+          ok: false,
+          pendingHostConfirm: true,
+          message: '已取消放行自建同步服务器，当前地址保持未授权'
+        };
+      }
       const remoteRes = await fetchRemoteSnapshotReadOnly();
       if (!remoteRes.ok) {
         if (isOfflineRightNow()) {
@@ -2583,7 +2672,19 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     syncing.value = true;
     try {
-      await syncNativeAllowedHosts();
+      const hostCheck = await syncNativeAllowedHosts({
+        interactive: !silent,
+        provider: config.value.provider
+      });
+      if (!hostCheck.ok) {
+        return {
+          ok: false,
+          pendingHostConfirm: true,
+          message: silent
+            ? '自建同步地址待确认，请打开云同步页面确认后继续同步'
+            : '已取消放行自建同步服务器，当前地址保持未授权'
+        };
+      }
       let res: CloudSyncResult;
       try {
         if (config.value.provider === 'quick') {
@@ -2623,7 +2724,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return res;
       }
 
-      if (res.conflict || res.busy || res.pendingDeletionConfirm) {
+      if (res.conflict || res.busy || res.pendingDeletionConfirm || res.pendingHostConfirm) {
         return res;
       }
 
@@ -2661,6 +2762,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     } finally {
       syncing.value = false;
     }
+  };
+
+  const confirmPendingSyncHost = async (): Promise<CloudSyncResult> => {
+    const res = await syncNativeAllowedHosts({ interactive: true });
+    if (res.ok) {
+      return { ok: true, message: '已确认放行自建同步服务器主机' };
+    }
+    return {
+      ok: false,
+      pendingHostConfirm: true,
+      message: '未放行该自建同步主机，当前地址保持待确认'
+    };
   };
 
   const resolvePendingConflict = async (
@@ -2956,6 +3069,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     pendingSyncPreview,
     pendingRemoteDeletion,
     hasPendingRemoteDeletion,
+    pendingSyncHostConfirm,
+    hasPendingSyncHostConfirm,
+    confirmPendingSyncHost,
     lastDeletionUndo,
     lastHistoryTrimNotice,
     syncing,

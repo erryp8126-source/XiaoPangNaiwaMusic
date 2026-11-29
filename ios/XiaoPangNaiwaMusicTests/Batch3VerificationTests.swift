@@ -835,4 +835,26 @@ final class Batch3VerificationTests: XCTestCase {
         )
         XCTAssertNil(normalScriptCsp)
     }
+
+    /// 验证 16（Item 6 追补）：planSyncHostRegistration 放行内置域并要求新增/升级自定义同步主机确认一次
+    func testPlanSyncHostRegistrationRequiresConfirmForCustomHosts() {
+        let builtinPlan = SafeHttpGuard.planSyncHostRegistration(
+            rawUrls: ["https://pylqgtrhbrbabxrdtkyq.supabase.co", "https://dav.jianguoyun.com/dav/"],
+            retainRawUrls: ["https://pylqgtrhbrbabxrdtkyq.supabase.co", "https://dav.jianguoyun.com/dav/"],
+            existingConfirmedHosts: []
+        )
+        XCTAssertTrue(builtinPlan.pendingHosts.isEmpty)
+        XCTAssertTrue(SafeHttpGuard.isAllowedSyncHost("dav.jianguoyun.com", allowedSyncHosts: []))
+
+        let customPlan = SafeHttpGuard.planSyncHostRegistration(
+            rawUrls: ["https://sync.my-nas.example/dav/"],
+            retainRawUrls: ["https://sync.my-nas.example/dav/", "https://old-confirmed.example/dav/"],
+            existingConfirmedHosts: ["old-confirmed.example", "removed-stale.example"]
+        )
+        XCTAssertEqual(customPlan.pendingHosts, ["sync.my-nas.example"])
+        XCTAssertTrue(customPlan.confirmedHosts.contains("old-confirmed.example"))
+        XCTAssertFalse(customPlan.confirmedHosts.contains("removed-stale.example"))
+        XCTAssertFalse(customPlan.confirmedHosts.contains("sync.my-nas.example"))
+        XCTAssertFalse(SafeHttpGuard.isAllowedSyncHost("sync.my-nas.example", allowedSyncHosts: customPlan.confirmedHosts))
+    }
 }

@@ -1,5 +1,26 @@
 <template>
   <div class="space-y-4">
+    <!-- ==================== -1.5 待确认自建同步主机横幅 ==================== -->
+    <div
+      v-if="cloudSyncStore.hasPendingSyncHostConfirm && cloudSyncStore.pendingSyncHostConfirm"
+      class="rounded-[20px] p-4 bg-violet-50/90 dark:bg-violet-500/10 border border-violet-200/90 dark:border-violet-400/25 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-shield-keyhole-line text-lg text-violet-600 dark:text-violet-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-violet-900 dark:text-violet-200">
+            待确认 · 需要确认自建同步服务器主机
+          </div>
+          <div class="text-xs text-violet-800/85 dark:text-violet-200/85 leading-relaxed break-all">
+            检测到未授权的自定义同步主机：{{ cloudSyncStore.pendingSyncHostConfirm.hosts.join('、') }}。静默同步已跳过弹窗并暂停请求，确认可信后才会放行连接。
+          </div>
+        </div>
+      </div>
+      <s-btn variant="primary" :disabled="cloudSyncStore.syncing" @click="handleConfirmPendingSyncHost">
+        确认并放行
+      </s-btn>
+    </div>
+
     <!-- ==================== -1. 待确认批量删除横幅 / 撤销删除 / 历史精简提示 ==================== -->
     <div
       v-if="cloudSyncStore.pendingRemoteDeletion"
@@ -1388,7 +1409,7 @@ const quickSyncStatusPillClass = computed(() => {
 
 const quickSyncStatusPillText = computed(() => {
   if (cloudSyncStore.syncing) return '正在同步中...';
-  if (cloudSyncStore.hasPendingRemoteDeletion) return '待确认';
+  if (cloudSyncStore.hasPendingRemoteDeletion || cloudSyncStore.hasPendingSyncHostConfirm) return '待确认';
   if (cloudSyncStore.isWaitingForNetwork) return '等待联网';
   if (cloudSyncStore.lastFailureAt > 0) return '同步失败';
   return cloudSyncStore.isQuickSyncConfigured ? '同步已开启' : '未开启';
@@ -1480,7 +1501,7 @@ const handleOneTapGenerate = async () => {
     message.success(`同步口令 ${res.syncCode} 已生成并同步成功！请复制保存好`, {
       duration: 5000
     });
-  } else if (res.conflict) {
+  } else if (res.conflict || res.pendingHostConfirm) {
     showSyncCode.value = true;
     message.warning(res.message);
   } else {
@@ -1498,6 +1519,10 @@ const handleRestoreByCode = async () => {
   const res = await cloudSyncStore.enableQuickSyncWithCode(rawInput, {
     isManualRestore: true
   });
+  if (res.pendingHostConfirm) {
+    message.warning(res.message);
+    return;
+  }
   if (res.needsEmptyCloudConfirm) {
     dialog.warning({
       title: '云端没有这个口令的数据',
@@ -1577,8 +1602,19 @@ const handleSaveAndTest = async (provider: SyncProvider) => {
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
+  } else if (res.pendingHostConfirm) {
+    message.warning(res.message);
   } else {
     message.error(formatActionFeedback(res));
+  }
+};
+
+const handleConfirmPendingSyncHost = async () => {
+  const res = await cloudSyncStore.confirmPendingSyncHost();
+  if (res.ok) {
+    message.success(res.message);
+  } else {
+    message.warning(res.message);
   }
 };
 
@@ -1598,7 +1634,7 @@ const handleSyncNow = async () => {
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
-  } else if (res.conflict) message.warning(res.message);
+  } else if (res.conflict || res.pendingHostConfirm) message.warning(res.message);
   else if (res.waitingForNetwork || res.busy) message.info(res.message);
   else message.error(formatActionFeedback(res));
 };
@@ -1609,7 +1645,7 @@ const handleRetrySync = async () => {
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
-  } else if (res.conflict) message.warning(res.message);
+  } else if (res.conflict || res.pendingHostConfirm) message.warning(res.message);
   else if (res.waitingForNetwork || res.busy) message.info(res.message);
   else message.error(formatActionFeedback(res));
 };

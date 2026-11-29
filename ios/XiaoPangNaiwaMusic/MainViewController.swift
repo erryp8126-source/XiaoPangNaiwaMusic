@@ -90,6 +90,9 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             onShareOrSaveImage: { [weak self] filename, pngData, cb in
                 self?.presentShareSheetForImage(filename: filename, data: pngData, completion: cb)
             },
+            onConfirmSyncHosts: { [weak self] hosts, cb in
+                self?.presentSyncHostConfirmDialog(hosts: hosts, completion: cb)
+            },
             onRefreshUserScripts: { [weak self] in
                 self?.refreshInjectedUserScripts()
             },
@@ -427,6 +430,30 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         }
         present(activityVC, animated: true)
+    }
+
+    private func presentSyncHostConfirmDialog(hosts: [String], completion: @escaping (Bool) -> Void) {
+        guard !hosts.isEmpty else {
+            completion(false)
+            return
+        }
+        let hostLines = hosts.map { "• \($0)" }.joined(separator: "\n")
+        let alert = UIAlertController(
+            title: "确认允许自建同步服务器",
+            message: "即将允许应用通过 HTTPS 连接以下自建同步服务器主机：\n\n\(hostLines)\n\n请确认上述地址为您本人所有或完全可信。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "拒绝", style: .cancel) { _ in
+            completion(false)
+        })
+        alert.addAction(UIAlertAction(title: "允许连接", style: .default) { _ in
+            completion(true)
+        })
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController {
+            presenter = presented
+        }
+        presenter.present(alert, animated: true)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {

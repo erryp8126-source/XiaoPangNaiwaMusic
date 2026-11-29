@@ -119,6 +119,78 @@ object SafeHttpGuard {
 
     private val SYNC_LOCAL_BLOCKED_DOMAINS: Set<String> = setOf("localhost", "local", "internal")
 
+    val BUILTIN_SYNC_ALLOWED_DOMAINS: Set<String> = setOf(
+        "supabase.co",
+        "github.com",
+        "githubusercontent.com",
+        "jianguoyun.com",
+        "infini-cloud.net",
+        "teracloud.jp"
+    )
+
+    data class SyncHostRegistrationPlan(
+        val confirmedHosts: Set<String>,
+        val pendingHosts: List<String>,
+        val rejectedUrls: List<String>
+    )
+
+    fun isAllowedSyncHost(host: String, allowedSyncHosts: Set<String>): Boolean {
+        val clean = host.lowercase().trim().trimEnd('.')
+        if (clean.isEmpty() || isBlockedDomain(clean, SYNC_LOCAL_BLOCKED_DOMAINS)) return false
+        return isAllowedDomain(clean, BUILTIN_SYNC_ALLOWED_DOMAINS) ||
+            isExactAllowedHost(clean, allowedSyncHosts)
+    }
+
+    fun planSyncHostRegistration(
+        rawUrls: Collection<String>,
+        retainRawUrls: Collection<String>?,
+        existingConfirmedHosts: Set<String>
+    ): SyncHostRegistrationPlan {
+        val retainedCustomHosts: Set<String>? = retainRawUrls?.mapNotNull { rawUrl ->
+            val host = extractRegistrableSyncHost(rawUrl)
+            if (host != null && !isAllowedDomain(host, BUILTIN_SYNC_ALLOWED_DOMAINS)) host else null
+        }?.toSet()
+
+        val confirmedHosts = existingConfirmedHosts.mapNotNull { raw ->
+            val clean = raw.lowercase().trim().trimEnd('.')
+            if (clean.isEmpty() ||
+                isAllowedDomain(clean, BUILTIN_SYNC_ALLOWED_DOMAINS) ||
+                extractRegistrableSyncHost("https://$clean") == null
+            ) {
+                null
+            } else if (retainedCustomHosts != null && clean !in retainedCustomHosts) {
+                null
+            } else {
+                clean
+            }
+        }.toMutableSet()
+
+        val pendingHosts = mutableListOf<String>()
+        val seenPending = HashSet<String>()
+        val rejectedUrls = mutableListOf<String>()
+
+        for (rawUrl in rawUrls) {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) continue
+            val host = extractRegistrableSyncHost(trimmed)
+            if (host == null) {
+                rejectedUrls.add(trimmed)
+                continue
+            }
+            if (isAllowedDomain(host, BUILTIN_SYNC_ALLOWED_DOMAINS)) {
+                continue
+            }
+            if (host !in confirmedHosts && seenPending.add(host)) {
+                pendingHosts.add(host)
+            }
+        }
+        return SyncHostRegistrationPlan(
+            confirmedHosts = confirmedHosts,
+            pendingHosts = pendingHosts,
+            rejectedUrls = rejectedUrls
+        )
+    }
+
     /**
      * 从用户配置并保存的云同步地址中提取安全的 HTTPS 主机名：
      * 仅接受 HTTPS、禁止 localhost/.local/.internal、若为 IP 字面量则必须为公网/FakeIP 地址
@@ -136,11 +208,9 @@ object SafeHttpGuard {
     }
 
     fun validateSyncUrlSyntax(rawUrl: String, allowedSyncHosts: Set<String>): URI? {
-        if (allowedSyncHosts.isEmpty()) return null
         val parsed = validatePublicHttpUrlSyntax(rawUrl, requireHttps = true) ?: return null
         val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return null
-        if (host.isEmpty() || isBlockedDomain(host, SYNC_LOCAL_BLOCKED_DOMAINS)) return null
-        if (!isExactAllowedHost(host, allowedSyncHosts)) return null
+        if (!isAllowedSyncHost(host, allowedSyncHosts)) return null
         return parsed
     }
 
@@ -341,9 +411,7 @@ object SafeHttpGuard {
     ): Dns {
         return object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
-                if (isBlockedDomain(hostname, SYNC_LOCAL_BLOCKED_DOMAINS) ||
-                    !isExactAllowedHost(hostname, allowedSyncHosts)
-                ) {
+                if (!isAllowedSyncHost(hostname, allowedSyncHosts)) {
                     throw UnknownHostException("Blocked non-allowlisted sync host: $hostname")
                 }
                 val resolved = dnsResolver(hostname)

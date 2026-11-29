@@ -19,7 +19,7 @@ final class AppPrefs {
         static let customMusicApiUrl = "alger_custom_music_api_url"
         static let anonymousToken = "alger_anonymous_token"
         static let deviceId = "alger_device_id"
-        static let savedSyncHosts = "alger_saved_sync_hosts"
+        static let savedSyncHosts = "confirmed_sync_hosts_v1"
     }
 
     private static let maxSavedSyncHosts = 6

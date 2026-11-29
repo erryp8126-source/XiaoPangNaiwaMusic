@@ -73,13 +73,18 @@ const settingsStore = useSettingsStore();
 const cloudSyncStore = useCloudSyncStore();
 
 const syncAlertBadge = computed<'pending' | 'offline' | 'failure' | null>(() => {
-  if (cloudSyncStore.hasPendingRemoteDeletion) return 'pending';
+  if (cloudSyncStore.hasPendingRemoteDeletion || cloudSyncStore.hasPendingSyncHostConfirm) {
+    return 'pending';
+  }
   if (cloudSyncStore.isWaitingForNetwork) return 'offline';
   if (cloudSyncStore.lastFailureAt > 0) return 'failure';
   return null;
 });
 
 const settingsButtonTitle = computed(() => {
+  if (cloudSyncStore.hasPendingSyncHostConfirm) {
+    return '设置 · 待确认自建同步服务器地址';
+  }
   if (syncAlertBadge.value === 'pending') {
     return '设置 · 云同步有批量删除待确认';
   }

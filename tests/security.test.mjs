@@ -7278,3 +7278,58 @@ test("Low-priority repro/fix: Android backup rules exclude WebView data and cred
     }
   }
 });
+
+test("Item 6 follow-up repro/fix: native dialog confirms new & upgraded sync hosts, silent sync marks pending without dialog", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const androidPrefs = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/config/AppPrefs.kt");
+  const androidGuard = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/SafeHttpGuard.kt");
+  const androidBridge = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/bridge/AndroidJsBridge.kt");
+  const androidMain = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/MainActivity.kt");
+
+  const iosPrefs = read("ios/XiaoPangNaiwaMusic/Config/AppPrefs.swift");
+  const iosGuard = read("ios/XiaoPangNaiwaMusic/Server/SafeHttpGuard.swift");
+  const iosBridge = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  const iosMain = read("ios/XiaoPangNaiwaMusic/MainViewController.swift");
+
+  const cloudSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+  const setIndexSrc = read("upstream/src/renderer/views/set/index.vue");
+  const mobileHeaderSrc = read("upstream/src/renderer/layout/components/MobileHeader.vue");
+  const searchBarSrc = read("upstream/src/renderer/layout/components/SearchBar.vue");
+
+  // 1. Both platforms rotate persistence key to force one-time user confirmation for pre-upgrade saved hosts
+  assert.match(androidPrefs, /"confirmed_sync_hosts_v1"/);
+  assert.match(iosPrefs, /"confirmed_sync_hosts_v1"/);
+
+  // 2. Native SafeHttpGuard separates built-in sync domains vs user custom hosts needing explicit confirmation
+  assert.match(androidGuard, /BUILTIN_SYNC_ALLOWED_DOMAINS/);
+  assert.match(androidGuard, /fun planSyncHostRegistration\(/);
+  assert.match(iosGuard, /builtinSyncAllowedDomains/);
+  assert.match(iosGuard, /static func planSyncHostRegistration\(/);
+
+  // 3. Native JS bridges check `interactive` (never pop dialog silently) and display native dialog showing hostnames
+  assert.match(androidBridge, /onConfirmSyncHosts/);
+  assert.match(androidBridge, /pending_confirmation/);
+  assert.match(androidMain, /AlertDialog\.Builder/);
+  assert.match(androidMain, /确认允许自建同步服务器/);
+
+  assert.match(iosBridge, /onConfirmSyncHosts/);
+  assert.match(iosBridge, /pending_confirmation/);
+  assert.match(iosMain, /UIAlertController/);
+  assert.match(iosMain, /确认允许自建同步服务器/);
+
+  // 4. Frontend uses interactive: false on init/silent sync, marks pendingSyncHostConfirm -> 待确认 without failure toast
+  assert.match(cloudSrc, /pendingSyncHostConfirm/);
+  assert.match(cloudSrc, /hasPendingSyncHostConfirm/);
+  assert.match(cloudSrc, /confirmPendingSyncHost/);
+  assert.match(cloudSrc, /interactive:\s*false/);
+  assert.match(cloudSrc, /interactive:\s*true/);
+  assert.match(cloudSrc, /pendingHostConfirm:\s*true/);
+
+  // 5. UI surfaces 待确认 badge & confirmation action
+  assert.match(syncTabSrc, /hasPendingSyncHostConfirm/);
+  assert.match(syncTabSrc, /确认并放行/);
+  assert.match(setIndexSrc, /hasPendingSyncHostConfirm/);
+  assert.match(mobileHeaderSrc, /hasPendingSyncHostConfirm/);
+  assert.match(searchBarSrc, /hasPendingSyncHostConfirm/);
+});

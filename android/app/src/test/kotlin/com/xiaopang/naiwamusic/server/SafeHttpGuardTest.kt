@@ -292,4 +292,29 @@ class SafeHttpGuardTest {
         }
         assertTrue("Expected redirect to unlisted host to be blocked", blockedUnlistedRedirect)
     }
+
+    @Test
+    fun item6FollowUpPlanSyncHostRegistrationRequiresConfirmationForNewAndLegacyHosts() {
+        val publicResolver: (String) -> List<InetAddress> = { listOf(InetAddress.getByName("93.184.216.34")) }
+
+        // Built-in sync hosts (Supabase / Jianguoyun / GitHub) are allowed without requiring custom confirmation
+        val builtinPlan = SafeHttpGuard.planSyncHostRegistration(
+            rawUrls = listOf("https://pylqgtrhbrbabxrdtkyq.supabase.co", "https://dav.jianguoyun.com/dav/"),
+            retainRawUrls = listOf("https://pylqgtrhbrbabxrdtkyq.supabase.co", "https://dav.jianguoyun.com/dav/"),
+            existingConfirmedHosts = emptySet()
+        )
+        assertTrue(builtinPlan.pendingHosts.isEmpty())
+        assertTrue(SafeHttpGuard.validateSyncUrlAndResolve("https://dav.jianguoyun.com/dav/", emptySet(), publicResolver))
+
+        // New or upgraded custom host is placed in pendingHosts (NOT auto-confirmed into confirmedHosts)
+        val newCustomPlan = SafeHttpGuard.planSyncHostRegistration(
+            rawUrls = listOf("https://sync.my-nas.example/dav/"),
+            retainRawUrls = listOf("https://sync.my-nas.example/dav/", "https://old-confirmed.example/dav/"),
+            existingConfirmedHosts = setOf("old-confirmed.example", "removed-stale.example")
+        )
+        assertTrue(newCustomPlan.pendingHosts == listOf("sync.my-nas.example"))
+        assertTrue("old-confirmed.example" in newCustomPlan.confirmedHosts)
+        assertFalse("removed-stale.example" in newCustomPlan.confirmedHosts)
+        assertFalse("sync.my-nas.example" in newCustomPlan.confirmedHosts)
+    }
 }

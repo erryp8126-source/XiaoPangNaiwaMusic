@@ -26,7 +26,7 @@ class AppPrefs(context: Context) {
         const val DEFAULT_AUTO_RESUME_ON_BLUETOOTH_CONNECT: Boolean = false
         private const val KEY_AUTO_RESUME_ON_BLUETOOTH_CONNECT = "auto_resume_on_bluetooth_connect"
 
-        private const val KEY_SAVED_SYNC_HOSTS = "saved_sync_hosts"
+        private const val KEY_SAVED_SYNC_HOSTS = "confirmed_sync_hosts_v1"
         private const val MAX_SAVED_SYNC_HOSTS = 6
 
         fun normalizeAudioCacheMaxMb(value: Int): Int {

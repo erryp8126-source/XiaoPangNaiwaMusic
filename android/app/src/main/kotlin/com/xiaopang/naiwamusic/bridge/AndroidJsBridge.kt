@@ -44,6 +44,7 @@ class AndroidJsBridge(
     private val onStatusBarStyle: (Boolean) -> Unit,
     private val onRequestAudioPermission: ((Boolean) -> Unit) -> Unit,
     private val onPickTextFile: (String, (JsonObject?) -> Unit) -> Unit,
+    private val onConfirmSyncHosts: (List<String>, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
     private val callbackDispatcher: (String, Boolean, String) -> Unit
 ) {
     companion object {
@@ -283,16 +284,98 @@ class AndroidJsBridge(
     }
 
     private fun handleSetSyncHosts(callbackId: String, payload: JsonObject) {
-        val validHosts = LinkedHashSet<String>()
+        val urls = mutableListOf<String>()
         payload.getAsJsonArray("urls")?.forEach { el ->
-            val rawUrl = el?.takeIf { !it.isJsonNull }?.asString ?: return@forEach
-            val host = com.xiaopang.naiwamusic.server.SafeHttpGuard.extractRegistrableSyncHost(rawUrl)
-            if (!host.isNullOrEmpty()) {
-                validHosts.add(host)
+            el?.takeIf { !it.isJsonNull }?.asString?.let { urls.add(it) }
+        }
+        val retainUrls: List<String>? = if (payload.has("retainUrls") && payload.get("retainUrls").isJsonArray) {
+            mutableListOf<String>().apply {
+                payload.getAsJsonArray("retainUrls").forEach { el ->
+                    el?.takeIf { !it.isJsonNull }?.asString?.let { add(it) }
+                }
+            }
+        } else {
+            null
+        }
+        val interactive = payload.get("interactive")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+        val plan = com.xiaopang.naiwamusic.server.SafeHttpGuard.planSyncHostRegistration(
+            rawUrls = urls,
+            retainRawUrls = retainUrls,
+            existingConfirmedHosts = app.prefs.getSavedSyncHosts()
+        )
+        app.prefs.setSavedSyncHosts(plan.confirmedHosts)
+
+        if (plan.pendingHosts.isEmpty()) {
+            callbackDispatcher(
+                callbackId,
+                true,
+                gson.toJson(
+                    mapOf(
+                        "ok" to true,
+                        "status" to "approved",
+                        "confirmedHosts" to plan.confirmedHosts.sorted(),
+                        "pendingHosts" to emptyList<String>(),
+                        "rejectedUrls" to plan.rejectedUrls
+                    )
+                )
+            )
+            return
+        }
+
+        if (!interactive) {
+            callbackDispatcher(
+                callbackId,
+                true,
+                gson.toJson(
+                    mapOf(
+                        "ok" to false,
+                        "status" to "pending_confirmation",
+                        "confirmedHosts" to plan.confirmedHosts.sorted(),
+                        "pendingHosts" to plan.pendingHosts,
+                        "rejectedUrls" to plan.rejectedUrls
+                    )
+                )
+            )
+            return
+        }
+
+        mainHandler.post {
+            onConfirmSyncHosts(plan.pendingHosts) { approved ->
+                if (approved) {
+                    val nextHosts = LinkedHashSet(plan.confirmedHosts).apply { addAll(plan.pendingHosts) }
+                    app.prefs.setSavedSyncHosts(nextHosts)
+                    val persisted = app.prefs.getSavedSyncHosts()
+                    val allSaved = plan.pendingHosts.all { it in persisted }
+                    callbackDispatcher(
+                        callbackId,
+                        true,
+                        gson.toJson(
+                            mapOf(
+                                "ok" to allSaved,
+                                "status" to if (allSaved) "approved" else "pending_confirmation",
+                                "confirmedHosts" to persisted.sorted(),
+                                "pendingHosts" to plan.pendingHosts.filter { it !in persisted },
+                                "rejectedUrls" to plan.rejectedUrls
+                            )
+                        )
+                    )
+                } else {
+                    callbackDispatcher(
+                        callbackId,
+                        true,
+                        gson.toJson(
+                            mapOf(
+                                "ok" to false,
+                                "status" to "rejected",
+                                "confirmedHosts" to plan.confirmedHosts.sorted(),
+                                "pendingHosts" to plan.pendingHosts,
+                                "rejectedUrls" to plan.rejectedUrls
+                            )
+                        )
+                    )
+                }
             }
         }
-        app.prefs.setSavedSyncHosts(validHosts)
-        callbackDispatcher(callbackId, true, gson.toJson(mapOf("hosts" to validHosts.toList())))
     }
 
     private fun handleHttpRequest(callbackId: String, payload: JsonObject) {

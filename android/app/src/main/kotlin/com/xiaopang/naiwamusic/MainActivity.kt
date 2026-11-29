@@ -319,6 +319,7 @@ class MainActivity : AppCompatActivity() {
                 pendingFilePickCallback = cb
                 openDocumentLauncher.launch(arrayOf("text/*", "application/javascript", "application/json", "*/*"))
             },
+            onConfirmSyncHosts = { hosts, cb -> showConfirmSyncHostsDialog(hosts, cb) },
             callbackDispatcher = { callbackId, success, resultJson ->
                 dispatchAsyncCallbackToJs(callbackId, success, resultJson)
             }
@@ -496,6 +497,27 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
         return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun showConfirmSyncHostsDialog(hosts: List<String>, callback: (Boolean) -> Unit) {
+        if (hosts.isEmpty() || isFinishing || isDestroyed) {
+            callback(false)
+            return
+        }
+        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val finish: (Boolean) -> Unit = { approved ->
+            if (settled.compareAndSet(false, true)) {
+                callback(approved)
+            }
+        }
+        val hostLines = hosts.joinToString("\n") { "• $it" }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("确认允许自建同步服务器")
+            .setMessage("即将允许应用通过 HTTPS 连接以下自建同步服务器主机：\n\n$hostLines\n\n请确认上述地址为您本人所有或完全可信。")
+            .setPositiveButton("允许连接") { _, _ -> finish(true) }
+            .setNegativeButton("拒绝") { _, _ -> finish(false) }
+            .setOnCancelListener { finish(false) }
+            .show()
     }
 
     private fun ensureAudioPermission(callback: (Boolean) -> Unit) {
