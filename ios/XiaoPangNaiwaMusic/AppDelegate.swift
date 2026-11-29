@@ -17,9 +17,6 @@ final class AppServices {
         self.prefs = AppPrefs()
         self.ncmClient = NeteaseApiClient(prefs: prefs)
         self.unblockEngine = MusicUnblockEngine()
-        self.unblockEngine.syncHostsProvider = { [weak self] in
-            self?.prefs.getSavedSyncHosts() ?? []
-        }
         self.httpServer = LocalHttpServer(ncmClient: ncmClient, unblockEngine: unblockEngine)
         self.audioManager = AudioPlayerManager(ncmClient: ncmClient, unblockEngine: unblockEngine)
         self.storageManager = LocalMusicAndDownloadManager(
@@ -29,6 +26,9 @@ final class AppServices {
                 self?.onStorageEvent?(ch, payload)
             }
         )
+        self.unblockEngine.syncHostsProvider = { [weak self] in
+            self?.prefs.getSavedSyncHosts() ?? []
+        }
     }
 
     func boot() {
