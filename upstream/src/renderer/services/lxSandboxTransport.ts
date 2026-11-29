@@ -22,7 +22,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; frame-src 'none'; img-src 'none'; object-src 'none'; base-uri 'none'">
 </head>
 <body>
-<script type="module">
+<script>
 (function () {
   var sessionToken = __SESSION_TOKEN__;
   var BLOCKED_GLOBALS = [
@@ -104,7 +104,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
     postToHost({ type: 'log', level: level, args: args });
   }
 
-  async function loadUmdFromBlob(rawCode, exportExpr) {
+  async function loadUmdFromBlob(rawCode, exportExpr, fallbackResolve) {
     var wrapped =
       'const module = { exports: {} };\\n' +
       'const exports = module.exports;\\n' +
@@ -117,6 +117,15 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
     try {
       var mod = await import(url);
       return mod && mod.default;
+    } catch (importErr) {
+      if (typeof fallbackResolve !== 'function') {
+        throw importErr;
+      }
+      var module = { exports: {} };
+      var exports = module.exports;
+      var fn = new Function('module', 'exports', 'define', String(rawCode || ''));
+      fn.call(globalThis, module, exports, undefined);
+      return fallbackResolve(module.exports);
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -420,10 +429,24 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
       lockDownObjectKeys(navigator, BLOCKED_NAVIGATOR_KEYS);
     }
     globalThis.lx = createLxApi(scriptInfo);
-    var wrapped = 'const globalThisRef = globalThis;\\nconst lx = globalThis.lx;\\n' + script + '\\nexport {};';
+    globalThis.__lxScriptExecStarted = false;
+    var wrapped =
+      'globalThis.__lxScriptExecStarted = true;\\n' +
+      'const globalThisRef = globalThis;\\nconst lx = globalThis.lx;\\n' +
+      script +
+      '\\nexport {};';
     var url = URL.createObjectURL(new Blob([wrapped], { type: 'text/javascript;charset=utf-8' }));
     try {
-      await import(url);
+      try {
+        await import(url);
+      } catch (importErr) {
+        if (globalThis.__lxScriptExecStarted) {
+          throw importErr;
+        }
+        var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        var fallbackRunner = new AsyncFunction('globalThisRef', 'lx', String(script || ''));
+        await fallbackRunner(globalThis, globalThis.lx);
+      }
       if (!initialized) {
         throw new Error('脚本未调用 lx.send(EVENT_NAMES.inited, data)');
       }
@@ -440,10 +463,15 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
       if (cryptoInitialized) return;
       cryptoInitialized = true;
       try {
-        var CryptoJSMod = await loadUmdFromBlob(msg.cryptoJsSource, 'export default module.exports;');
+        var CryptoJSMod = await loadUmdFromBlob(
+          msg.cryptoJsSource,
+          'export default module.exports;',
+          function (exp) { return exp; }
+        );
         var JSEncryptMod = await loadUmdFromBlob(
           msg.jsEncryptSource,
-          'const exp = module.exports; export default (exp && (exp.JSEncrypt || exp.default)) || exp || globalThis.JSEncrypt;'
+          'const exp = module.exports; export default (exp && (exp.JSEncrypt || exp.default)) || exp || globalThis.JSEncrypt;',
+          function (exp) { return (exp && (exp.JSEncrypt || exp.default)) || exp || globalThis.JSEncrypt; }
         );
         lxCryptoApi = createLxCryptoApi(CryptoJSMod, JSEncryptMod);
         postToHost({ type: '__sandbox_ready__' });

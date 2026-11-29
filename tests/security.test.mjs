@@ -8950,6 +8950,32 @@ test("Review Item 4 repro/fix: migration reuses remote deletion confirmation bef
   assert.match(syncTabSrc, /showMigrationResultFeedback/);
 });
 
+test("Review Item 6 repro/fix: opaque iframe uses classic script bootstrap + WebKit AsyncFunction fallback while keeping CSP/lockdowns, and iOS XCTest verifies WebKit behavior", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const transportSrc = read("upstream/src/renderer/services/lxSandboxTransport.ts");
+  const iosTestsSrc = read("ios/XiaoPangNaiwaMusicTests/Batch3VerificationTests.swift");
+
+  // Classic <script> bootstrap avoids Safari/WebKit opaque-origin <script type="module"> quirks
+  assert.doesNotMatch(transportSrc, /<script type="module">/);
+  assert.match(transportSrc, /<script>\s*\r?\n\s*\(function \(\)/);
+
+  // Keeps strict opaque sandbox CSP and lockdown
+  assert.match(transportSrc, /sandbox=["']allow-scripts["']|setAttribute\(['"]sandbox['"],\s*['"]allow-scripts['"]\)/);
+  assert.match(transportSrc, /script-src 'unsafe-inline' 'unsafe-eval' blob:/);
+  assert.match(transportSrc, /connect-src 'none'/);
+  assert.match(transportSrc, /worker-src 'none'/);
+  assert.match(transportSrc, /object-src 'none'/);
+
+  // Implements WebKit opaque-origin Function/AsyncFunction fallback gated by __lxScriptExecStarted
+  assert.match(transportSrc, /__lxScriptExecStarted/);
+  assert.match(transportSrc, /new Function\('module',\s*'exports',\s*'define'/);
+  assert.match(transportSrc, /AsyncFunction\s*=\s*Object\.getPrototypeOf\(async function \(\) \{\}\)\.constructor/);
+
+  // Real iOS WebKit WKWebView XCTest exists for opaque iframe loading, eval/new Function, and busy-loop probe
+  assert.match(iosTestsSrc, /^\s*import WebKit\b/m);
+  assert.match(iosTestsSrc, /func testIosWebKitOpaqueIframeSandboxLoadingEvalAndLoopBehavior\(\)/);
+});
+
 
 
 

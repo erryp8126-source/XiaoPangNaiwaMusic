@@ -1,6 +1,27 @@
 import AVFoundation
+import WebKit
 import XCTest
 import JavaScriptCore
+
+private final class WebKitSandboxProbeHandler: NSObject, WKScriptMessageHandler {
+    private let onMessage: (String) -> Void
+
+    init(onMessage: @escaping (String) -> Void) {
+        self.onMessage = onMessage
+        super.init()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        if let json = message.body as? String {
+            DispatchQueue.main.async {
+                self.onMessage(json)
+            }
+        }
+    }
+}
 
 final class Batch3VerificationTests: XCTestCase {
     private var createdFilesToCleanup: [URL] = []
@@ -894,5 +915,184 @@ final class Batch3VerificationTests: XCTestCase {
 
         let scanner = QrScannerViewController { _ in }
         XCTAssertNotNil(scanner)
+    }
+
+    /// 验证 18（Review Item 6）：真实 Apple iOS WebKit（WKWebView）下 opaque <iframe sandbox="allow-scripts"> 的音源脚本加载、eval/new Function 与同步死循环对主页面事件循环影响
+    @MainActor
+    func testIosWebKitOpaqueIframeSandboxLoadingEvalAndLoopBehavior() {
+        let exp = expectation(description: "iOS WebKit opaque iframe sandbox probe completes")
+        var resultJson: String?
+
+        let handler = WebKitSandboxProbeHandler { json in
+            if resultJson == nil {
+                resultJson = json
+                exp.fulfill()
+            }
+        }
+
+        let ucc = WKUserContentController()
+        ucc.add(handler, name: "sandboxProbe")
+        defer {
+            ucc.removeScriptMessageHandler(forName: "sandboxProbe")
+        }
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = ucc
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: config)
+
+        let iframeSrcdoc = #"""
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; connect-src 'none'; worker-src 'none'; child-src 'none'; frame-src 'none'; img-src 'none'; object-src 'none'; base-uri 'none'">
+        </head>
+        <body>
+        <script>
+        (function () {
+          for (var k of ['fetch', 'XMLHttpRequest', 'Worker', 'SharedWorker', 'WebTransport']) {
+            try { Object.defineProperty(globalThis, k, { configurable: false, writable: false, value: undefined }); } catch (e) {}
+          }
+          var inited = false;
+          var reqFn = null;
+          globalThis.lx = {
+            EVENT_NAMES: { inited: 'inited', request: 'request' },
+            on: function (ev, fn) { if (ev === 'request') reqFn = fn; },
+            send: function (ev) { if (ev === 'inited') inited = true; }
+          };
+
+          async function runProbe() {
+            var report = {
+              iframeOrigin: String(window.origin),
+              blobImportOk: false,
+              evalOk: false,
+              fnOk: false,
+              execMethod: '',
+              scriptLoaded: false,
+              allAttacksBlocked: false,
+              busyLoopDone: false,
+              busyElapsedMs: 0,
+              errors: []
+            };
+            var lxCode =
+              "var v1 = eval('21 + 21');\n" +
+              "var v2 = new Function('return 45 + 54')();\n" +
+              "lx.on(lx.EVENT_NAMES.request, async function () { return { v1: v1, v2: v2 }; });\n" +
+              "lx.send(lx.EVENT_NAMES.inited, { sources: {} });";
+
+            globalThis.__lxExecStarted = false;
+            var blobCode =
+              "globalThis.__lxExecStarted = true;\n" +
+              lxCode +
+              "\nexport {};";
+            var blobUrl = URL.createObjectURL(new Blob([blobCode], { type: 'text/javascript;charset=utf-8' }));
+            try {
+              await import(blobUrl);
+              report.blobImportOk = true;
+              report.execMethod = 'blob-import';
+            } catch (err) {
+              report.errors.push('blobImport:' + (err && err.message ? err.message : String(err)));
+              if (!globalThis.__lxExecStarted) {
+                var AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+                await (new AsyncFn('lx', lxCode))(globalThis.lx);
+                report.execMethod = 'async-function-fallback';
+              }
+            } finally {
+              URL.revokeObjectURL(blobUrl);
+            }
+
+            report.scriptLoaded = Boolean(inited && reqFn);
+            if (reqFn) {
+              var out = await reqFn();
+              report.evalOk = Boolean(out && out.v1 === 42);
+              report.fnOk = Boolean(out && out.v2 === 99);
+            }
+
+            var attacks = {};
+            try { await fetch('https://example.com/'); attacks.fetch = 'allowed'; } catch (e) { attacks.fetch = 'blocked'; }
+            try { new Worker('x.js'); attacks.worker = 'allowed'; } catch (e) { attacks.worker = 'blocked'; }
+            try { new SharedWorker('x.js'); attacks.sw = 'allowed'; } catch (e) { attacks.sw = 'blocked'; }
+            try { await import('https://example.com/x.js'); attacks.imp = 'allowed'; } catch (e) { attacks.imp = 'blocked'; }
+            try { parent.document.title = 'pwn'; attacks.dom = 'allowed'; } catch (e) { attacks.dom = 'blocked'; }
+            report.allAttacksBlocked = Object.values(attacks).every(function (v) { return v === 'blocked'; });
+
+            // 让父页面先调度一次 20ms 定时器心跳，随后执行 500ms 同步忙等，实测单线程阻塞时长
+            await new Promise(function (resolve) { setTimeout(resolve, 60); });
+            var t0 = performance.now();
+            while (performance.now() - t0 < 500) {}
+            report.busyElapsedMs = Math.round(performance.now() - t0);
+            report.busyLoopDone = report.busyElapsedMs >= 450;
+
+            window.parent.postMessage(Object.assign({ type: '__probe_done__' }, report), '*');
+          }
+
+          runProbe().catch(function (e) {
+            window.parent.postMessage({ type: '__probe_done__', fatal: String(e && e.message ? e.message : e) }, '*');
+          });
+        })();
+        </script>
+        </body>
+        </html>
+        """#
+
+        guard let encodedSrcdoc = try? JSONSerialization.data(withJSONObject: [iframeSrcdoc]),
+              let srcdocJsonRaw = String(data: encodedSrcdoc, encoding: .utf8) else {
+            XCTFail("Failed to JSON-encode iframe srcdoc")
+            return
+        }
+        let safeSrcdocExpr = srcdocJsonRaw.replacingOccurrences(of: "</", with: "<\\/")
+
+        let harnessHtml = """
+        <!doctype html>
+        <html>
+        <head><meta charset="utf-8"></head>
+        <body>
+        <script>
+        (function () {
+          var iframe = document.createElement('iframe');
+          iframe.setAttribute('sandbox', 'allow-scripts');
+          var lastTick = performance.now();
+          var maxGapMs = 0;
+          var timer = setInterval(function () {
+            var now = performance.now();
+            var gap = now - lastTick;
+            if (gap > maxGapMs) maxGapMs = gap;
+            lastTick = now;
+          }, 25);
+
+          window.addEventListener('message', function (e) {
+            var d = e.data;
+            if (!d || d.type !== '__probe_done__') return;
+            var finalGap = performance.now() - lastTick;
+            if (finalGap > maxGapMs) maxGapMs = finalGap;
+            clearInterval(timer);
+            d.maxParentGapMs = Math.round(maxGapMs);
+            window.webkit.messageHandlers.sandboxProbe.postMessage(JSON.stringify(d));
+          });
+
+          iframe.srcdoc = (\(safeSrcdocExpr))[0];
+          document.body.appendChild(iframe);
+        })();
+        </script>
+        </body>
+        </html>
+        """;
+
+        webView.loadHTMLString(harnessHtml, baseURL: URL(string: "https://pwa.xiaopang.test/"))
+        wait(for: [exp], timeout: 15.0)
+
+        let raw = resultJson ?? "{}"
+        print("[WebKitOpaqueIframeProbe] \(raw)")
+        let dict = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+        XCTAssertNotNil(dict, "Expected JSON probe result from WKWebView, got: \(raw)")
+        XCTAssertNil(dict?["fatal"], "Probe should not fail fatally: \(raw)")
+        XCTAssertEqual(dict?["iframeOrigin"] as? String, "null")
+        XCTAssertEqual(dict?["scriptLoaded"] as? Bool, true)
+        XCTAssertEqual(dict?["evalOk"] as? Bool, true)
+        XCTAssertEqual(dict?["fnOk"] as? Bool, true)
+        XCTAssertEqual(dict?["allAttacksBlocked"] as? Bool, true)
+        XCTAssertEqual(dict?["busyLoopDone"] as? Bool, true)
+        let maxParentGapMs = (dict?["maxParentGapMs"] as? Int) ?? 0
+        XCTAssertGreaterThanOrEqual(maxParentGapMs, 350, "Expected synchronous loop in opaque iframe to stall shared parent event loop >=350ms, got: \(maxParentGapMs)")
     }
 }
