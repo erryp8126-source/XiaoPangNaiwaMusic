@@ -8986,6 +8986,324 @@ test("Review Item 6 repro/fix: opaque iframe uses classic script bootstrap + Web
   assert.match(ciVerifySrc, /tests\/verify_webkit_opaque_iframe\.swift/);
 });
 
+test("Review2 Item 1 repro/fix: tryVerifyAlreadyCompletedOnCloud treats 400/500/statusCode 0/throw/decrypt errors as unknown and preserves pending code across all call sites", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const secretsMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncSecrets.ts")).href
+  );
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+
+  const legacyCode = "NAIWA-7392-K8M4P2";
+  const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+  const makeSnap = (favIds, rev = 2) => ({
+    schema: "xiaopang-music-sync-v1",
+    revision: rev,
+    updatedAt: 1000,
+    clientUpdatedAt: 1000,
+    favoriteList: favIds,
+    playHistory: { musicHistory: [] },
+    customPlaylists: [],
+  });
+
+  const failureModes = [
+    { name: "HTTP 400", res: { ok: false, found: false, payload: null, serverUpdatedAt: 0, statusCode: 400, message: "Bad Request" } },
+    { name: "HTTP 429", res: { ok: false, found: false, payload: null, serverUpdatedAt: 0, statusCode: 429, message: "Too Many Requests" } },
+    { name: "HTTP 500", res: { ok: false, found: false, payload: null, serverUpdatedAt: 0, statusCode: 500, message: "Internal Server Error" } },
+    { name: "statusCode 0", res: { ok: false, found: false, payload: null, serverUpdatedAt: 0, statusCode: 0, message: "Network offline" } },
+    { name: "ok=true but statusCode 500", res: { ok: true, found: false, payload: null, serverUpdatedAt: 0, statusCode: 500, message: "Proxy error" } },
+    { name: "throw Error", throwErr: new Error("Simulated socket reset") },
+  ];
+
+  // Test matrix:
+  // (A) Marker write uncertain (throws after server commit), recheck old blob fails
+  // (B) Marker write uncertain (throws after server commit), recheck old blob is marker, recheck new blob fails / decrypt fails
+  // (C) Entry-point already sees marker on old blob, recheck old/new blob fails
+  for (const mode of failureModes) {
+    for (const target of ["recheckOld_afterMarkerThrow", "recheckNew_afterMarkerThrow", "entry_recheckOld", "entry_recheckNew"]) {
+      const secretMap = new Map([[secretsMod.SECRET_KEY_QUICK_SYNC_CODE, legacyCode]]);
+      const metaMap = new Map();
+      const secretStore = {
+        getSecret: (k) => secretMap.get(k) || "",
+        setSecret: (k, v) => {
+          secretMap.set(k, v);
+          return true;
+        },
+        removeSecret: (k) => {
+          secretMap.delete(k);
+          return true;
+        },
+      };
+
+      const blobs = new Map([
+        [
+          oldId,
+          {
+            payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101, 102], 2)), legacyCode),
+            updated_at: 500,
+          },
+        ],
+      ]);
+
+      let preGeneratedNewCode = "";
+      let newId = "";
+      let oldGetCount = 0;
+      let newGetCount = 0;
+      let injectFault = true;
+
+      if (target.startsWith("entry_")) {
+        // Simulate migration already completed on server for our pending code, but recheck hits failure
+        preGeneratedNewCode = syncCryptoMod.generateFriendlySyncCode();
+        newId = await syncCryptoMod.deriveSyncId(preGeneratedNewCode);
+        secretsMod.persistPendingMigrationCode({
+          newCode: preGeneratedNewCode,
+          meta: { oldSyncId: oldId, newSyncId: newId, createdAt: 900 },
+          isNativeEnv: true,
+          secretStore,
+          writeMetaStorage: (j) => metaMap.set("m", j),
+        });
+        blobs.set(oldId, { payload: syncCryptoMod.createMigratedSyncMarker(), updated_at: 510 });
+        blobs.set(newId, {
+          payload: await syncCryptoMod.encryptSyncPayload(JSON.stringify(makeSnap([101, 102], 3)), preGeneratedNewCode),
+          updated_at: 900,
+        });
+      }
+
+      const runOnce = () =>
+        transportMod.runCrashSafeQuickSyncMigration({
+          oldSyncId: oldId,
+          generateNewCode: () => syncCryptoMod.generateFriendlySyncCode(),
+          deriveNewSyncId: (c) => syncCryptoMod.deriveSyncId(c),
+          loadPendingMigration: () =>
+            secretsMod.hydratePendingMigrationState({
+              rawMetaJson: metaMap.get("m") || null,
+              isNativeEnv: true,
+              secretStore,
+            }),
+          savePendingMigration: (c, m) =>
+            secretsMod.persistPendingMigrationCode({
+              newCode: c,
+              meta: m,
+              isNativeEnv: true,
+              secretStore,
+              writeMetaStorage: (j) => metaMap.set("m", j),
+            }),
+          clearPendingMigration: () =>
+            secretsMod.clearPendingMigrationState({
+              isNativeEnv: true,
+              secretStore,
+              removeMetaStorage: () => metaMap.delete("m"),
+            }),
+          decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+          encryptNew: (snap, c) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), c),
+          decryptNew: (p, c) => syncCryptoMod.decryptSyncPayload(p, c),
+          buildMigratedSnapshot: (oldSnap) => ({ ...oldSnap, revision: (oldSnap.revision || 0) + 1 }),
+          isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+          createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+          getBlob: async (id) => {
+            if (id === oldId) {
+              oldGetCount++;
+              if (injectFault && target === "recheckOld_afterMarkerThrow" && oldGetCount === 2) {
+                if (mode.throwErr) throw mode.throwErr;
+                return mode.res;
+              }
+              if (injectFault && target === "entry_recheckOld" && oldGetCount === 2) {
+                if (mode.throwErr) throw mode.throwErr;
+                return mode.res;
+              }
+            } else {
+              newId = id;
+              newGetCount++;
+              if (injectFault && target === "recheckNew_afterMarkerThrow" && newGetCount === 3) {
+                if (mode.throwErr) throw mode.throwErr;
+                return mode.res;
+              }
+              if (injectFault && target === "entry_recheckNew" && newGetCount === 1) {
+                if (mode.throwErr) throw mode.throwErr;
+                return mode.res;
+              }
+            }
+            const row = blobs.get(id);
+            return row
+              ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at }
+              : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+          },
+          putBlob: async (p) => {
+            const cur = blobs.get(p.p_sync_id);
+            const nextAt = cur ? cur.updated_at + 10 : 900;
+            blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+            if (p.p_sync_id === oldId) {
+              throw new Error("Simulated uncertain timeout after marker write");
+            }
+            return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+          },
+          persistSwitchedCode: (c) => secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, c),
+          applyLocalSnapshot: async (snap) => snap,
+        });
+
+      const failRes = await runOnce();
+      assert.equal(failRes.ok, false, `[${target} / ${mode.name}] must not report ok`);
+      assert.notEqual(
+        failRes.alreadyMigrated,
+        true,
+        `[${target} / ${mode.name}] fetch error MUST NOT return alreadyMigrated=true`
+      );
+      const retainedPending = secretStore.getSecret(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE);
+      assert.ok(retainedPending, `[${target} / ${mode.name}] must keep pendingMigrationCode`);
+      if (preGeneratedNewCode) {
+        assert.equal(retainedPending, preGeneratedNewCode);
+      }
+
+      // Network recovers -> retry finishes migration using the exact retained pending code
+      injectFault = false;
+      const recoveredRes = await runOnce();
+      assert.equal(recoveredRes.ok, true, `[${target} / ${mode.name}] retry after recovery must succeed`);
+      assert.equal(recoveredRes.syncCode, retainedPending);
+      assert.equal(secretStore.getSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), retainedPending);
+      assert.equal(secretStore.getSecret(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), "");
+    }
+  }
+
+  // Decrypt failure during recheckNew must also be treated as unknown (NOT alreadyMigrated) and preserve pending code
+  {
+    const secretMap = new Map([[secretsMod.SECRET_KEY_QUICK_SYNC_CODE, legacyCode]]);
+    const secretStore = {
+      getSecret: (k) => secretMap.get(k) || "",
+      setSecret: (k, v) => {
+        secretMap.set(k, v);
+        return true;
+      },
+      removeSecret: (k) => {
+        secretMap.delete(k);
+        return true;
+      },
+    };
+    const pendingCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(pendingCode);
+    const metaMap = new Map();
+    secretsMod.persistPendingMigrationCode({
+      newCode: pendingCode,
+      meta: { oldSyncId: oldId, newSyncId: newId, createdAt: 1000 },
+      isNativeEnv: true,
+      secretStore,
+      writeMetaStorage: (j) => metaMap.set("m", j),
+    });
+    const resDecryptFail = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => syncCryptoMod.generateFriendlySyncCode(),
+      deriveNewSyncId: (c) => syncCryptoMod.deriveSyncId(c),
+      loadPendingMigration: () =>
+        secretsMod.hydratePendingMigrationState({
+          rawMetaJson: metaMap.get("m") || null,
+          isNativeEnv: true,
+          secretStore,
+        }),
+      savePendingMigration: (c, m) =>
+        secretsMod.persistPendingMigrationCode({
+          newCode: c,
+          meta: m,
+          isNativeEnv: true,
+          secretStore,
+          writeMetaStorage: (j) => metaMap.set("m", j),
+        }),
+      clearPendingMigration: () =>
+        secretsMod.clearPendingMigrationState({
+          isNativeEnv: true,
+          secretStore,
+          removeMetaStorage: () => metaMap.delete("m"),
+        }),
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, c) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), c),
+      decryptNew: (p, c) => syncCryptoMod.decryptSyncPayload(p, c),
+      buildMigratedSnapshot: (oldSnap) => oldSnap,
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        if (id === oldId) {
+          return { ok: true, found: true, payload: syncCryptoMod.createMigratedSyncMarker(), serverUpdatedAt: 510 };
+        }
+        return { ok: true, found: true, payload: "not-valid-encrypted-envelope", serverUpdatedAt: 900 };
+      },
+      putBlob: async () => ({ statusCode: 200, body: { ok: true, updated_at: 910 } }),
+      persistSwitchedCode: (c) => secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, c),
+      applyLocalSnapshot: async (snap) => snap,
+    });
+    assert.equal(resDecryptFail.ok, false);
+    assert.notEqual(resDecryptFail.alreadyMigrated, true, "Decrypt failure on new blob recheck must NOT claim alreadyMigrated");
+    assert.equal(secretStore.getSecret(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), pendingCode);
+  }
+
+  // Positive contrast: old blob is migrated marker AND recheckNew cleanly succeeds with found=false -> migrated_elsewhere
+  {
+    const secretMap = new Map([[secretsMod.SECRET_KEY_QUICK_SYNC_CODE, legacyCode]]);
+    const secretStore = {
+      getSecret: (k) => secretMap.get(k) || "",
+      setSecret: (k, v) => {
+        secretMap.set(k, v);
+        return true;
+      },
+      removeSecret: (k) => {
+        secretMap.delete(k);
+        return true;
+      },
+    };
+    const pendingCode = syncCryptoMod.generateFriendlySyncCode();
+    const newId = await syncCryptoMod.deriveSyncId(pendingCode);
+    const metaMap = new Map();
+    secretsMod.persistPendingMigrationCode({
+      newCode: pendingCode,
+      meta: { oldSyncId: oldId, newSyncId: newId, createdAt: 1000 },
+      isNativeEnv: true,
+      secretStore,
+      writeMetaStorage: (j) => metaMap.set("m", j),
+    });
+    const resOtherDevice = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => syncCryptoMod.generateFriendlySyncCode(),
+      deriveNewSyncId: (c) => syncCryptoMod.deriveSyncId(c),
+      loadPendingMigration: () =>
+        secretsMod.hydratePendingMigrationState({
+          rawMetaJson: metaMap.get("m") || null,
+          isNativeEnv: true,
+          secretStore,
+        }),
+      savePendingMigration: (c, m) =>
+        secretsMod.persistPendingMigrationCode({
+          newCode: c,
+          meta: m,
+          isNativeEnv: true,
+          secretStore,
+          writeMetaStorage: (j) => metaMap.set("m", j),
+        }),
+      clearPendingMigration: () =>
+        secretsMod.clearPendingMigrationState({
+          isNativeEnv: true,
+          secretStore,
+          removeMetaStorage: () => metaMap.delete("m"),
+        }),
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, c) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), c),
+      decryptNew: (p, c) => syncCryptoMod.decryptSyncPayload(p, c),
+      buildMigratedSnapshot: (oldSnap) => oldSnap,
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        if (id === oldId) {
+          return { ok: true, found: true, payload: syncCryptoMod.createMigratedSyncMarker(), serverUpdatedAt: 510 };
+        }
+        return { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async () => ({ statusCode: 200, body: { ok: true, updated_at: 910 } }),
+      persistSwitchedCode: (c) => secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, c),
+      applyLocalSnapshot: async (snap) => snap,
+    });
+    assert.equal(resOtherDevice.ok, false);
+    assert.equal(resOtherDevice.alreadyMigrated, true);
+    assert.equal(secretStore.getSecret(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), "");
+  }
+});
+
 
 
 

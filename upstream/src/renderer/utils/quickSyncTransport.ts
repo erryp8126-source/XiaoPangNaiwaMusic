@@ -236,32 +236,62 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
   const baseDelayMs = Math.max(0, params.retryDelayMs ?? 150);
   let wroteNewBlob = false;
 
+  const isBlobFetchSucceeded = (res: MigrationBlobFetchResult | null | undefined): boolean =>
+    Boolean(
+      res &&
+        res.ok &&
+        (res.statusCode === undefined || (res.statusCode >= 200 && res.statusCode < 300))
+    );
+
   const tryVerifyAlreadyCompletedOnCloud = async (): Promise<
     | { outcome: 'completed'; result: LegacyToV3MigrationResult<TSnapshot> }
     | { outcome: 'migrated_elsewhere' }
-    | { outcome: 'not_migrated' | 'fetch_failed'; statusCode?: number; message?: string }
+    | {
+        outcome: 'not_migrated' | 'fetch_failed' | 'uncertain';
+        statusCode?: number;
+        errorCode?: string;
+        message?: string;
+      }
   > => {
     try {
       const recheckOld = await params.getBlob(params.oldSyncId);
-      if (!recheckOld.ok) {
+      if (!isBlobFetchSucceeded(recheckOld)) {
         return {
           outcome: 'fetch_failed',
-          statusCode: recheckOld.statusCode,
-          message: recheckOld.message
+          statusCode: recheckOld?.statusCode,
+          message: recheckOld?.message || '回查旧口令云端状态失败，待迁移新口令已保留，请稍后继续'
         };
       }
       if (!recheckOld.found || !recheckOld.payload || !params.isMigratedMarker(recheckOld.payload)) {
         return { outcome: 'not_migrated' };
       }
       const recheckNew = await params.getBlob(params.newSyncId);
-      if (!recheckNew.ok || !recheckNew.found || !recheckNew.payload || !recheckNew.payload.trim()) {
+      if (!isBlobFetchSucceeded(recheckNew)) {
+        return {
+          outcome: 'fetch_failed',
+          statusCode: recheckNew?.statusCode,
+          message: recheckNew?.message || '回查新口令云端记录失败，待迁移新口令已保留，请稍后继续'
+        };
+      }
+      if (!recheckNew.found) {
         return { outcome: 'migrated_elsewhere' };
+      }
+      if (!recheckNew.payload || !recheckNew.payload.trim()) {
+        return {
+          outcome: 'uncertain',
+          errorCode: 'decrypt',
+          message: '云端新口令记录内容异常，迁移结果未知，待迁移新口令已保留，请稍后继续'
+        };
       }
       try {
         const plain = await params.decryptNew(recheckNew.payload);
         const obj = JSON.parse(plain);
         if (!obj || typeof obj !== 'object') {
-          return { outcome: 'migrated_elsewhere' };
+          return {
+            outcome: 'uncertain',
+            errorCode: 'decrypt',
+            message: '新口令云端记录格式无效，迁移结果未知，待迁移新口令已保留，请稍后继续'
+          };
         }
         return {
           outcome: 'completed',
@@ -275,20 +305,26 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
             oldMarkerUpdatedAt: recheckOld.serverUpdatedAt || Date.now()
           }
         };
-      } catch {
-        return { outcome: 'migrated_elsewhere' };
+      } catch (decErr: any) {
+        return {
+          outcome: 'uncertain',
+          errorCode: 'decrypt',
+          message: `新口令云端记录解密校验失败（${decErr?.message || '未知原因'}），迁移结果未知，待迁移新口令已保留，请稍后继续`
+        };
       }
     } catch (err: any) {
       return {
         outcome: 'fetch_failed',
-        message: err?.message || String(err)
+        message: err?.message
+          ? `回查云端迁移状态异常（${err.message}），待迁移新口令已保留，请稍后继续`
+          : '回查云端迁移状态异常，待迁移新口令已保留，请稍后继续'
       };
     }
   };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const oldRes = await params.getBlob(params.oldSyncId);
-    if (!oldRes.ok) {
+    if (!isBlobFetchSucceeded(oldRes)) {
       return {
         ok: false,
         wroteNewBlob,
@@ -308,10 +344,21 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
       if (recovery.outcome === 'completed') {
         return recovery.result;
       }
+      if (recovery.outcome === 'migrated_elsewhere') {
+        return {
+          ok: false,
+          alreadyMigrated: true,
+          message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
+        };
+      }
       return {
         ok: false,
-        alreadyMigrated: true,
-        message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
+        wroteNewBlob,
+        statusCode: recovery.statusCode,
+        errorCode: recovery.errorCode,
+        message:
+          recovery.message ||
+          '回查云端迁移状态失败（结果未知），待迁移新口令已保留，请稍后继续升级'
       };
     }
     if (!(oldRes.serverUpdatedAt > 0)) {
@@ -342,7 +389,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
 
     // 探测新 v3 记录是否已存在（失败重入/重启恢复时必须按现有 updated_at 做 CAS，不能固定传 0）
     const existingNewRes = await params.getBlob(params.newSyncId);
-    if (!existingNewRes.ok) {
+    if (!isBlobFetchSucceeded(existingNewRes)) {
       return {
         ok: false,
         wroteNewBlob,
@@ -453,7 +500,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
 
     // 步骤 2：回读新 v3 记录并验证使用新口令解密成功，未通过绝不动旧记录
     const verifyRes = await params.getBlob(params.newSyncId);
-    if (!verifyRes.ok || !verifyRes.found || !verifyRes.payload || !verifyRes.payload.trim()) {
+    if (!isBlobFetchSucceeded(verifyRes) || !verifyRes.found || !verifyRes.payload || !verifyRes.payload.trim()) {
       return {
         ok: false,
         wroteNewBlob: true,
@@ -521,6 +568,17 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
           message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
         };
       }
+      if (recovery.outcome === 'fetch_failed' || recovery.outcome === 'uncertain') {
+        return {
+          ok: false,
+          wroteNewBlob: true,
+          statusCode: recovery.statusCode ?? putOldRes?.statusCode,
+          errorCode: recovery.errorCode,
+          message:
+            recovery.message ||
+            '标记旧口令状态未知且回查云端失败，待迁移新口令已保留，请稍后继续升级'
+        };
+      }
       const status = putOldRes?.statusCode;
       return {
         ok: false,
@@ -568,6 +626,17 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
             ok: false,
             alreadyMigrated: true,
             message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
+          };
+        }
+        if (finalCheck.outcome === 'fetch_failed' || finalCheck.outcome === 'uncertain') {
+          return {
+            ok: false,
+            wroteNewBlob: true,
+            errorCode: finalCheck.errorCode,
+            statusCode: finalCheck.statusCode ?? 409,
+            message:
+              finalCheck.message ||
+              '回查云端迁移状态失败（结果未知），待迁移新口令已保留，请稍后继续升级'
           };
         }
         return {
