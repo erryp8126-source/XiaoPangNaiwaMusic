@@ -26,22 +26,30 @@ final class AppPrefs {
 
     func getSavedSyncHosts() -> Set<String> {
         let arr = defaults.stringArray(forKey: Keys.savedSyncHosts) ?? []
-        return Set(arr.compactMap { raw in
+        var result = Set<String>()
+        for raw in arr {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return clean.isEmpty ? nil : clean
-        })
+            if !clean.isEmpty {
+                result.insert(clean)
+            }
+        }
+        return result
     }
 
     func setSavedSyncHosts(_ hosts: Set<String>) {
-        let cleaned = Array(Set(hosts.compactMap { raw in
+        var unique = Set<String>()
+        for raw in hosts {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return clean.isEmpty ? nil : clean
-        })).sorted().prefix(Self.maxSavedSyncHosts)
-        defaults.set(Array(cleaned), forKey: Keys.savedSyncHosts)
+            if !clean.isEmpty {
+                unique.insert(clean)
+            }
+        }
+        let cleaned = Array(unique.sorted().prefix(Self.maxSavedSyncHosts))
+        defaults.set(cleaned, forKey: Keys.savedSyncHosts)
     }
 
     var anonymousToken: String {

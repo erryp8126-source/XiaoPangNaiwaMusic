@@ -127,14 +127,16 @@ enum SafeHttpGuard {
         retainRawUrls: [String]?,
         existingConfirmedHosts: Set<String>
     ) -> SyncHostRegistrationPlan {
-        let retainedCustomHosts: Set<String>? = retainRawUrls.map { list in
-            Set(list.compactMap { rawUrl in
-                guard let host = extractRegistrableSyncHost(rawUrl),
-                      !isAllowedDomain(host, allowedSuffixes: builtinSyncAllowedDomains) else {
-                    return nil
+        var retainedCustomHosts: Set<String>? = nil
+        if let retainRawUrls = retainRawUrls {
+            var retained = Set<String>()
+            for rawUrl in retainRawUrls {
+                if let host = extractRegistrableSyncHost(rawUrl),
+                   !isAllowedDomain(host, allowedSuffixes: builtinSyncAllowedDomains) {
+                    retained.insert(host)
                 }
-                return host
-            })
+            }
+            retainedCustomHosts = retained
         }
 
         var confirmedHosts = Set<String>()
@@ -182,13 +184,19 @@ enum SafeHttpGuard {
     private static func checkPublicIpLiteralIfApplicable(_ host: String) -> Bool {
         let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         var addr4 = in_addr()
-        if clean.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) {
-            let v4Bytes = withUnsafeBytes(of: &addr4) { Array($0) }
+        let parsed4 = clean.withCString { cstr -> Int32 in
+            inet_pton(AF_INET, cstr, &addr4)
+        }
+        if parsed4 == 1 {
+            let v4Bytes: [UInt8] = withUnsafeBytes(of: &addr4) { Array($0) }
             return v4Bytes.count == 4 && isPublicIPv4(v4Bytes[0], v4Bytes[1], v4Bytes[2], v4Bytes[3])
         }
         var addr6 = in6_addr()
-        if clean.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
-            let v6Bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+        let parsed6 = clean.withCString { cstr -> Int32 in
+            inet_pton(AF_INET6, cstr, &addr6)
+        }
+        if parsed6 == 1 {
+            let v6Bytes: [UInt8] = withUnsafeBytes(of: &addr6) { Array($0) }
             return isPublicIPv6(v6Bytes)
         }
         return true
