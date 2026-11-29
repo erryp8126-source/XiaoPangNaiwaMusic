@@ -6472,6 +6472,118 @@ test("Item 3 repro/fix: fresh device preferences (updatedAt=0) receive cloud set
   assert.match(cloudSrc, /settingsStore\.applySyncedPreferences\(/);
 });
 
+test("Item 3 upgrade repro/fix: pre-upgrade synced device initializes preferencesUpdatedAt to upgrade time, fresh device stays 0, and pre-overwrite backup is recorded", async () => {
+  const prefMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncPreferences.ts")).href
+  );
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+
+  // Case A: Device previously synced on old build (xiaopang_cloud_sync_meta_v1 exists, no preferencesUpdatedAt key)
+  const upgradeTs = 1_750_000_000_000;
+  const upgradedBacking = new Map([
+    [
+      "xiaopang_cloud_sync_meta_v1",
+      JSON.stringify({ lastSyncAt: 1_700_000_000_000, lastSyncedRevision: 4 }),
+    ],
+  ]);
+  const upgradedStorage = {
+    getItem: (k) => upgradedBacking.get(k) ?? null,
+    setItem: (k, v) => upgradedBacking.set(k, String(v)),
+  };
+  const upgradedTracker = prefMod.createPreferencesTimestampTracker(upgradedStorage, {
+    nowMs: upgradeTs,
+  });
+  assert.equal(
+    upgradedTracker.getUpdatedAt(),
+    upgradeTs,
+    "Upgraded synced device must initialize preferencesUpdatedAt to upgrade time",
+  );
+  assert.equal(
+    prefMod.loadPreferencesUpdatedAt(upgradedStorage, { nowMs: upgradeTs + 999_999 }),
+    upgradeTs,
+    "Subsequent restarts must keep persisted upgrade time instead of shifting again",
+  );
+
+  const upgradedLocalSnap = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 4,
+    clientUpdatedAt: upgradeTs + 100,
+    updatedAt: upgradeTs + 100,
+    deviceId: "dev_upgraded",
+    deviceName: "Upgraded Device",
+    preferences: {
+      updatedAt: upgradedTracker.getUpdatedAt(),
+      data: { musicQuality: "lossless", crossfadeEnabled: false },
+    },
+  };
+  const olderCloudSnap = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 4,
+    clientUpdatedAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    deviceId: "dev_other",
+    deviceName: "Other Device",
+    preferences: {
+      updatedAt: 1_700_000_000_000,
+      data: { musicQuality: "standard", crossfadeEnabled: true },
+    },
+  };
+  const mergedWithOlderCloud = mergeMod.smartMergeCloudSnapshots(
+    upgradedLocalSnap,
+    olderCloudSnap,
+    upgradeTs + 200,
+  );
+  assert.equal(mergedWithOlderCloud.preferences.updatedAt, upgradeTs);
+  assert.equal(mergedWithOlderCloud.preferences.data.musicQuality, "lossless");
+
+  const newerCloudSnap = {
+    ...olderCloudSnap,
+    revision: 5,
+    clientUpdatedAt: upgradeTs + 5000,
+    updatedAt: upgradeTs + 5000,
+    preferences: {
+      updatedAt: upgradeTs + 5000,
+      data: { musicQuality: "hires", crossfadeEnabled: true },
+    },
+  };
+  const mergedWithNewerCloud = mergeMod.smartMergeCloudSnapshots(
+    upgradedLocalSnap,
+    newerCloudSnap,
+    upgradeTs + 6000,
+  );
+  assert.equal(mergedWithNewerCloud.preferences.updatedAt, upgradeTs + 5000);
+  assert.equal(mergedWithNewerCloud.preferences.data.musicQuality, "hires");
+
+  // Case B: Brand-new fresh device (never synced before) initializes to 0 and persists '0'
+  const freshBacking = new Map();
+  const freshStorage = {
+    getItem: (k) => freshBacking.get(k) ?? null,
+    setItem: (k, v) => freshBacking.set(k, String(v)),
+  };
+  const freshTracker = prefMod.createPreferencesTimestampTracker(freshStorage, {
+    nowMs: upgradeTs,
+  });
+  assert.equal(freshTracker.getUpdatedAt(), 0, "Fresh device must remain at updatedAt=0");
+  assert.equal(freshBacking.get(prefMod.PREFS_UPDATED_AT_STORAGE_KEY), "0");
+  // Even after first sync writes meta later, re-creating tracker still reads '0'
+  freshBacking.set(
+    "xiaopang_cloud_sync_meta_v1",
+    JSON.stringify({ lastSyncAt: upgradeTs + 1000, lastSyncedRevision: 1 }),
+  );
+  assert.equal(
+    prefMod.createPreferencesTimestampTracker(freshStorage, { nowMs: upgradeTs + 2000 }).getUpdatedAt(),
+    0,
+  );
+
+  // Case C: Overwriting preferences creates local backup beforehand
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  assert.match(cloudSrc, /before-prefs-overwrite/);
+  assert.match(cloudSrc, /haveSyncablePreferencesChanged/);
+});
+
 test("Item 5 repro/fix: put_sync_blob atomic CAS schema, conflict retry up to 3x, and legacy 2-arg fallback", async () => {
   const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
   const schemaSql = read("sync-server/supabase/schema.sql");

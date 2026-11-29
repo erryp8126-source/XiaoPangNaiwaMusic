@@ -964,6 +964,7 @@ export type LocalBackupReason =
   | 'before-merge'
   | 'before-use-remote'
   | 'before-overwrite'
+  | 'before-prefs-overwrite'
   | 'before-import'
   | 'before-rollback';
 

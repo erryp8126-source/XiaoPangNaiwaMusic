@@ -1415,6 +1415,7 @@ const formatBackupReason = (reason: string): string => {
   if (reason === 'before-merge') return '智能合并前快照';
   if (reason === 'before-use-remote') return '云端覆盖前快照';
   if (reason === 'before-overwrite') return '覆盖云端前快照';
+  if (reason === 'before-prefs-overwrite') return '覆盖设置前快照';
   if (reason === 'before-import') return '导入恢复前快照';
   if (reason === 'before-rollback') return '回滚前快照';
   return '本地安全快照';

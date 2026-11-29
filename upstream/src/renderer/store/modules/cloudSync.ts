@@ -37,7 +37,7 @@ import {
   type SyncCustomPlaylist,
   type SyncMergePreview
 } from '@/utils/cloudSyncMerge';
-import { SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
+import { haveSyncablePreferencesChanged, SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
 import {
   decryptSyncPayload,
   deriveSyncId,
@@ -869,7 +869,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const applyRemoteSnapshot = async (
     remote: Partial<CloudSyncSnapshot> | null,
     mode: 'merge' | 'replace' = 'merge',
-    options: { restoreFromBackup?: boolean } = {}
+    options: { restoreFromBackup?: boolean; backupAlreadyRecorded?: boolean } = {}
   ): Promise<{ songsCount: number; favoritesCount: number; totalSeconds: number }> => {
     const playHistoryStore = usePlayHistoryStore();
     const favoriteStore = useFavoriteStore();
@@ -877,6 +877,21 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const settingsStore = useSettingsStore();
 
     if (remote && typeof remote === 'object') {
+      const nextPrefs: Record<string, any> = {};
+      if (remote.preferences?.data && typeof remote.preferences.data === 'object') {
+        for (const key of SYNCABLE_PREF_KEYS) {
+          if (remote.preferences.data[key] !== undefined) {
+            nextPrefs[key] = structuredCloneCompat(remote.preferences.data[key]);
+          }
+        }
+      }
+      const hasPrefChanges =
+        Object.keys(nextPrefs).length > 0 &&
+        haveSyncablePreferencesChanged(settingsStore.setData, nextPrefs);
+      if (hasPrefChanges && !options.restoreFromBackup && !options.backupAlreadyRecorded) {
+        await recordLocalBackupSnapshot('before-prefs-overwrite');
+      }
+
       if (config.value.syncHistory && remote.playHistory) {
         playHistoryStore.mergeRemoteHistory(remote.playHistory, mode);
       }
@@ -889,19 +904,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       if (config.value.syncListeningStats && remote.listeningStats) {
         await listeningStatsStore.mergeRemoteStats(remote.listeningStats);
       }
-      if (remote.preferences?.data && typeof remote.preferences.data === 'object') {
-        const nextPrefs: Record<string, any> = {};
-        for (const key of SYNCABLE_PREF_KEYS) {
-          if (remote.preferences.data[key] !== undefined) {
-            nextPrefs[key] = structuredCloneCompat(remote.preferences.data[key]);
-          }
-        }
-        if (Object.keys(nextPrefs).length > 0) {
-          if (options.restoreFromBackup) {
-            settingsStore.setSetData(nextPrefs, { source: 'user' });
-          } else {
-            settingsStore.applySyncedPreferences(nextPrefs, resolvePreferencesUpdatedAt(remote));
-          }
+      if (Object.keys(nextPrefs).length > 0) {
+        if (options.restoreFromBackup) {
+          settingsStore.setSetData(nextPrefs, { source: 'user' });
+        } else {
+          settingsStore.applySyncedPreferences(nextPrefs, resolvePreferencesUpdatedAt(remote));
         }
       }
 
@@ -1113,7 +1120,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return { status: 'pending-deletion-confirm', diff: applyDiff };
       }
       const backupId = await recordLocalBackupSnapshot('before-use-remote', localSnapshot);
-      const counts = await applyRemoteSnapshot(remoteSnapshot, 'replace');
+      const counts = await applyRemoteSnapshot(remoteSnapshot, 'replace', {
+        backupAlreadyRecorded: Boolean(backupId)
+      });
       const alignedLocal = await buildLocalSnapshot();
       return {
         status: 'use-remote-done',
@@ -1193,7 +1202,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (remoteSnapshot) {
       backupId = await recordLocalBackupSnapshot('before-merge', localSnapshot);
     }
-    const counts = await applyRemoteSnapshot(mergedSnapshot, 'replace');
+    const counts = await applyRemoteSnapshot(mergedSnapshot, 'replace', {
+      backupAlreadyRecorded: Boolean(backupId)
+    });
     return { status: 'upload', snapshotToUpload: mergedSnapshot, applyDiff, backupId, counts };
   };
 
@@ -1528,7 +1539,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           );
         }
         const finalCounts = decision.snapshotToApply
-          ? await applyRemoteSnapshot(decision.snapshotToApply, 'replace')
+          ? await applyRemoteSnapshot(decision.snapshotToApply, 'replace', {
+              backupAlreadyRecorded: Boolean(backupId)
+            })
           : decision.counts;
 
         const outcome = finalizeApplyOutcomes(decision.applyDiff, backupId);
@@ -2873,7 +2886,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       // 导入前自动保留本机快照支持一键回滚
       await recordLocalBackupSnapshot('before-import');
       const counts = await applyRemoteSnapshot(parsed as CloudSyncSnapshot, mode, {
-        restoreFromBackup: true
+        restoreFromBackup: true,
+        backupAlreadyRecorded: true
       });
       const modeLabel = mode === 'replace' ? '覆盖恢复' : '智能合并';
       const msg = `${encryptedStr ? '加密备份' : ''}${modeLabel}成功（历史 ${counts.songsCount} 首 · 喜欢 ${counts.favoritesCount} 首）`;
@@ -2894,7 +2908,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
     await recordLocalBackupSnapshot('before-rollback');
     const counts = await applyRemoteSnapshot(target.snapshot, 'replace', {
-      restoreFromBackup: true
+      restoreFromBackup: true,
+      backupAlreadyRecorded: true
     });
     const msg = `已回滚至本地快照（历史 ${counts.songsCount} 首 · 喜欢 ${counts.favoritesCount} 首）`;
     saveMeta(msg, '本地快照回滚');

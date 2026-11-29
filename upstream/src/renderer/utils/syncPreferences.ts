@@ -9,6 +9,23 @@
  */
 
 export const PREFS_UPDATED_AT_STORAGE_KEY = 'xiaopang_sync_preferences_updated_at_v1';
+export const CLOUD_SYNC_META_STORAGE_KEY = 'xiaopang_cloud_sync_meta_v1';
+
+export function hasSyncedBeforeUpgrade(storage: StorageLike | null = getDefaultStorage()): boolean {
+  try {
+    const rawMeta = storage?.getItem(CLOUD_SYNC_META_STORAGE_KEY);
+    if (!rawMeta) return false;
+    const parsed = JSON.parse(rawMeta);
+    if (!parsed || typeof parsed !== 'object') return false;
+    return (
+      (Number(parsed.lastSyncAt) || 0) > 0 ||
+      (Number(parsed.lastSyncedRevision) || 0) > 0 ||
+      (Number(parsed.lastRemoteUpdatedAt) || 0) > 0
+    );
+  } catch {
+    return false;
+  }
+}
 
 export const SYNCABLE_PREF_KEYS = [
   'musicQuality',
@@ -82,10 +99,24 @@ export function haveSyncablePreferencesChanged(
   return false;
 }
 
-export function loadPreferencesUpdatedAt(storage: StorageLike | null = getDefaultStorage()): number {
+export function loadPreferencesUpdatedAt(
+  storage: StorageLike | null = getDefaultStorage(),
+  options: { nowMs?: number; persistInit?: boolean } = {}
+): number {
   try {
     const raw = storage?.getItem(PREFS_UPDATED_AT_STORAGE_KEY);
-    if (!raw) return 0;
+    if (raw === null || raw === undefined || raw === '') {
+      if (hasSyncedBeforeUpgrade(storage)) {
+        const upgradeTs =
+          Number.isFinite(options.nowMs) && (options.nowMs as number) > 0
+            ? Math.floor(options.nowMs as number)
+            : Date.now();
+        return options.persistInit !== false
+          ? savePreferencesUpdatedAt(upgradeTs, storage)
+          : upgradeTs;
+      }
+      return options.persistInit !== false ? savePreferencesUpdatedAt(0, storage) : 0;
+    }
     const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed < 0) return 0;
     return Math.floor(parsed);
@@ -108,9 +139,13 @@ export function savePreferencesUpdatedAt(
 }
 
 export function createPreferencesTimestampTracker(
-  storage: StorageLike | null = getDefaultStorage()
+  storage: StorageLike | null = getDefaultStorage(),
+  options: { nowMs?: number } = {}
 ) {
-  let updatedAt = loadPreferencesUpdatedAt(storage);
+  let updatedAt = loadPreferencesUpdatedAt(storage, {
+    nowMs: options.nowMs,
+    persistInit: true
+  });
 
   return {
     getUpdatedAt: () => updatedAt,
