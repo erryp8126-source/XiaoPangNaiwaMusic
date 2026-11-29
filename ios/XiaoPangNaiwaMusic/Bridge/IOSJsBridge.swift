@@ -22,7 +22,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
     private let httpServer: LocalHttpServer
     private let audioManager: AudioPlayerManager
     private let storageManager: LocalMusicAndDownloadManager
-    private let secureStore = SecureKeychainStore()
+    private let secureStore: SecureKeychainStore
     private let secretKeysLock = NSLock()
     private var trackedSecretKeys: Set<String> = Set(IOSJsBridge.defaultKnownSecretKeys)
 
@@ -63,6 +63,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         },
         onRefreshUserScripts: (() -> Void)? = nil,
         onAudioCacheSync: (() -> Void)? = nil,
+        secureStore: SecureKeychainStore = SecureKeychainStore(),
         callbackDispatcher: @escaping (String, Bool, String) -> Void
     ) {
         self.prefs = prefs
@@ -71,6 +72,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         self.httpServer = httpServer
         self.audioManager = audioManager
         self.storageManager = storageManager
+        self.secureStore = secureStore
         self.onStatusBarStyle = onStatusBarStyle
         self.onOpenExternalUrl = onOpenExternalUrl
         self.onShowToast = onShowToast
@@ -297,6 +299,16 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
           window.__algerUpdateIosAudioOutputExternal = function(isExternal) {
             _audioOutputExternal = Boolean(isExternal);
           };
+          window.__algerSyncIosSecretCache = function(key, value) {
+            var k = String(key || '');
+            if (!k) return;
+            var v = String(value || '');
+            if (v) {
+              _secureSecrets[k] = v;
+            } else {
+              delete _secureSecrets[k];
+            }
+          };
         })();
         """
 
@@ -462,7 +474,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func handleInvokeAsync(callbackId: String, action: String, payloadJson: String) {
+    func handleInvokeAsync(callbackId: String, action: String, payloadJson: String) {
         let payload = parseJsonDict(payloadJson) ?? [:]
 
         asyncQueue.async { [weak self] in
@@ -534,9 +546,11 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             case "secure-set-secret":
                 let sKey = (payload["key"] as? String) ?? ""
                 let sVal = (payload["value"] as? String) ?? ""
-                self.recordTrackedSecretKey(sKey)
                 let ok = self.secureStore.setSecret(key: sKey, value: sVal)
-                self.notifyRefreshUserScripts()
+                if ok {
+                    self.recordTrackedSecretKey(sKey)
+                    self.notifyRefreshUserScripts()
+                }
                 self.callbackDispatcher(callbackId, true, ok ? "true" : "false")
             case "secure-get-secret":
                 let sKey = (payload["key"] as? String) ?? ""
@@ -545,7 +559,9 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             case "secure-remove-secret":
                 let sKey = (payload["key"] as? String) ?? ""
                 let ok = self.secureStore.removeSecret(key: sKey)
-                self.notifyRefreshUserScripts()
+                if ok {
+                    self.notifyRefreshUserScripts()
+                }
                 self.callbackDispatcher(callbackId, true, ok ? "true" : "false")
             case "get-downloads-path":
                 self.callbackDispatcher(callbackId, true, self.jsonQuote(self.storageManager.getDownloadDir().path))

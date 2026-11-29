@@ -713,9 +713,11 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   requireNewCodeBackupConfirm?: boolean;
   isNewCodeBackupConfirmed?: (candidateNewCode: string) => boolean;
   deriveNewSyncId: (newCode: string) => Promise<string>;
-  loadPendingMigration: () => { newCode: string; meta: CrashSafeMigrationPendingMeta | null };
-  savePendingMigration: (newCode: string, meta: CrashSafeMigrationPendingMeta) => boolean;
-  clearPendingMigration: () => void;
+  loadPendingMigration: () =>
+    | Promise<{ newCode: string; meta: CrashSafeMigrationPendingMeta | null }>
+    | { newCode: string; meta: CrashSafeMigrationPendingMeta | null };
+  savePendingMigration: (newCode: string, meta: CrashSafeMigrationPendingMeta) => Promise<boolean> | boolean;
+  clearPendingMigration: () => Promise<void> | void;
   decryptOld: (payload: string) => Promise<string>;
   encryptNew: (snapshot: TSnapshot, newCode: string) => Promise<string>;
   decryptNew: (payload: string, newCode: string) => Promise<string>;
@@ -732,7 +734,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
     p_payload: string;
     p_expected_updated_at: number;
   }) => Promise<QuickSyncRpcResponse>;
-  persistSwitchedCode: (newCode: string) => boolean;
+  persistSwitchedCode: (newCode: string) => Promise<boolean> | boolean;
   applyLocalSnapshot: (
     mergedSnapshot: TSnapshot,
     migRes: LegacyToV3MigrationResult<TSnapshot>
@@ -740,7 +742,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   maxConflictRetries?: number;
   retryDelayMs?: number;
 }): Promise<CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult>> {
-  const existingPending = params.loadPendingMigration();
+  const existingPending = await params.loadPendingMigration();
   const canReuseExisting =
     Boolean(existingPending.newCode) &&
     (!existingPending.meta?.oldSyncId || existingPending.meta.oldSyncId === params.oldSyncId);
@@ -764,7 +766,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
       ? existingPending.meta.newSyncId
       : await params.deriveNewSyncId(newCode);
 
-  const savedPending = params.savePendingMigration(newCode, {
+  const savedPending = await params.savePendingMigration(newCode, {
     oldSyncId: params.oldSyncId,
     newSyncId,
     createdAt:
@@ -812,7 +814,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
 
   if (!migRes.ok) {
     if (migRes.alreadyMigrated) {
-      params.clearPendingMigration();
+      await params.clearPendingMigration();
       return {
         ok: false,
         migrated: false,
@@ -824,7 +826,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
     if (migRes.pendingDeletionConfirm) {
       const hasCloudState = Boolean(migRes.wroteNewBlob || migRes.hadExistingNewBlob);
       if (!hasCloudState && !canReuseExisting) {
-        params.clearPendingMigration();
+        await params.clearPendingMigration();
       }
       return {
         ok: false,
@@ -839,7 +841,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
     }
     const shouldClearNonResumable = Boolean(migRes.serverSchemaOutdated && !migRes.wroteNewBlob);
     if (shouldClearNonResumable) {
-      params.clearPendingMigration();
+      await params.clearPendingMigration();
     }
     return {
       ok: false,
@@ -855,7 +857,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   }
 
   // 云端迁移已确认完成：必须先切换并持久化新口令，再应用本机数据
-  const switched = params.persistSwitchedCode(newCode);
+  const switched = await params.persistSwitchedCode(newCode);
   if (!switched) {
     return {
       ok: false,
@@ -866,7 +868,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
       migRes
     };
   }
-  params.clearPendingMigration();
+  await params.clearPendingMigration();
 
   try {
     const applyResult = await params.applyLocalSnapshot(migRes.mergedSnapshot!, migRes);

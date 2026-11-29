@@ -193,6 +193,88 @@ export function nativeSecureRemoveSecret(key: string): boolean {
   }
 }
 
+/**
+ * 异步写入硬件安全存储（Keystore / Keychain），返回真实的原生持久化结果。
+ * iOS 端直接走 async invoke 避免同步注入假 true 掩盖 Keychain 写入失败。
+ */
+export async function nativeSecureSetSecretAsync(key: string, value: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !key || !isAndroid()) return false;
+  if (isIOSNativeEnv()) {
+    try {
+      const res = await invokeAndroidAsync<boolean>('secure-set-secret', { key, value }, 10000);
+      if (res === true) {
+        (window as unknown as { __algerSyncIosSecretCache?: (k: string, v: string) => void })
+          .__algerSyncIosSecretCache?.(key, value);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const res = await invokeAndroidAsync<boolean>('secure-set-secret', { key, value }, 10000);
+    if (typeof res === 'boolean') return res;
+  } catch {
+    // Android 同步降级
+  }
+  return nativeSecureSetSecret(key, value);
+}
+
+/**
+ * 异步从硬件安全存储（Keystore / Keychain）回读真实凭据。
+ */
+export async function nativeSecureGetSecretAsync(key: string): Promise<string> {
+  if (typeof window === 'undefined' || !key || !isAndroid()) return '';
+  if (isIOSNativeEnv()) {
+    try {
+      const res = await invokeAndroidAsync<unknown>('secure-get-secret', { key }, 10000);
+      if (typeof res === 'string') {
+        (window as unknown as { __algerSyncIosSecretCache?: (k: string, v: string) => void })
+          .__algerSyncIosSecretCache?.(key, res);
+        return res;
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+  try {
+    const res = await invokeAndroidAsync<unknown>('secure-get-secret', { key }, 10000);
+    if (typeof res === 'string') return res;
+  } catch {
+    // Android 同步降级
+  }
+  return nativeSecureGetSecret(key);
+}
+
+/**
+ * 异步从硬件安全存储（Keystore / Keychain）删除凭据并返回真实结果。
+ */
+export async function nativeSecureRemoveSecretAsync(key: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !key || !isAndroid()) return false;
+  if (isIOSNativeEnv()) {
+    try {
+      const res = await invokeAndroidAsync<boolean>('secure-remove-secret', { key }, 10000);
+      if (res === true) {
+        (window as unknown as { __algerSyncIosSecretCache?: (k: string, v: string) => void })
+          .__algerSyncIosSecretCache?.(key, '');
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const res = await invokeAndroidAsync<boolean>('secure-remove-secret', { key }, 10000);
+    if (typeof res === 'boolean') return res;
+  } catch {
+    // Android 同步降级
+  }
+  return nativeSecureRemoveSecret(key);
+}
+
 export function getNativeNeteaseCookieFromStore(): string {
   if (typeof window === 'undefined') return '';
   try {
@@ -422,7 +504,7 @@ export async function saveImageViaNativeBridge(
   }
 }
 
-const isIOSNativeEnv = (): boolean => {
+export const isIOSNativeEnv = (): boolean => {
   if (typeof window === 'undefined') return false;
   return (
     window.__ALGER_PLATFORM__ === 'ios' ||

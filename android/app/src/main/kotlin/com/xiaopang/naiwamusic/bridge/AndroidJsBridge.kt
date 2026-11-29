@@ -225,6 +225,22 @@ class AndroidJsBridge(
                         } ?: "{}"
                         callbackDispatcher(callbackId, true, ListeningStatsTracker.mergeStatsJson(activity, incoming))
                     }
+                    "secure-set-secret" -> {
+                        val key = payload.get("key")?.asString ?: ""
+                        val value = payload.get("value")?.asString ?: ""
+                        val ok = secureStore.setSecret(key, value)
+                        callbackDispatcher(callbackId, true, if (ok) "true" else "false")
+                    }
+                    "secure-get-secret" -> {
+                        val key = payload.get("key")?.asString ?: ""
+                        val secret = secureStore.getSecret(key)
+                        callbackDispatcher(callbackId, true, gson.toJson(secret))
+                    }
+                    "secure-remove-secret" -> {
+                        val key = payload.get("key")?.asString ?: ""
+                        val ok = secureStore.removeSecret(key)
+                        callbackDispatcher(callbackId, true, if (ok) "true" else "false")
+                    }
                     "clear-netease-cookies" -> {
                         clearNeteaseCookiesInternal {
                             callbackDispatcher(callbackId, true, "true")

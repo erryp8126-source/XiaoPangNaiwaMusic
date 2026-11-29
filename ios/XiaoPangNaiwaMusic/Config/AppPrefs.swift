@@ -99,6 +99,7 @@ final class SecureKeychainStore {
     private let service = "com.xiaopang.naiwamusic.secrets"
     private let lock = NSLock()
     private var memoryFallback: [String: String] = [:]
+    internal var testForceWriteFailure: Bool = false
 
     private func isValidKey(_ key: String) -> Bool {
         guard !key.isEmpty, key.count <= 64 else { return false }
@@ -106,6 +107,7 @@ final class SecureKeychainStore {
     }
 
     func setSecret(key: String, value: String) -> Bool {
+        if testForceWriteFailure { return false }
         guard isValidKey(key) else { return false }
         if value.isEmpty {
             return removeSecret(key: key)

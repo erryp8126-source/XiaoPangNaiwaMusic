@@ -11,17 +11,23 @@ import {
   invokeAndroidAsync,
   isAndroid,
   nativeSecureGetSecret,
+  nativeSecureGetSecretAsync,
   nativeSecureRemoveSecret,
-  nativeSecureSetSecret
+  nativeSecureRemoveSecretAsync,
+  nativeSecureSetSecret,
+  nativeSecureSetSecretAsync
 } from '@/utils/androidBridge';
 import {
+  type AsyncSecretStoreAdapter,
   clearPendingMigrationState,
+  clearPendingMigrationStateAsync,
   hydrateAndMigrateCloudSyncConfig,
   hydratePendingMigrationState,
+  hydratePendingMigrationStateAsync,
   persistCloudSyncConfigSecurely,
-  persistPendingMigrationCode,
-  SECRET_KEY_QUICK_SYNC_CODE,
-  type SecretStoreAdapter
+  persistPendingMigrationCodeAsync,
+  persistSwitchedSyncCodeAsync,
+  SECRET_KEY_QUICK_SYNC_CODE
 } from '@/utils/cloudSyncSecrets';
 import {
   type CloudSyncSnapshot,
@@ -265,10 +271,13 @@ function structuredCloneCompat<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
 
-const nativeSecretStore: SecretStoreAdapter = {
+const nativeSecretStore: AsyncSecretStoreAdapter = {
   getSecret: nativeSecureGetSecret,
   setSecret: nativeSecureSetSecret,
-  removeSecret: nativeSecureRemoveSecret
+  removeSecret: nativeSecureRemoveSecret,
+  getSecretAsync: nativeSecureGetSecretAsync,
+  setSecretAsync: nativeSecureSetSecretAsync,
+  removeSecretAsync: nativeSecureRemoveSecretAsync
 };
 
 function loadConfig(): CloudSyncConfig {
@@ -2095,12 +2104,35 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     const codeChanged = config.value.quick.syncCode !== code;
+    const nextConfig = structuredCloneCompat({
+      ...config.value,
+      provider: 'quick' as const,
+      quick: {
+        ...config.value.quick,
+        syncCode: code
+      }
+    });
+    const persisted = await persistSwitchedSyncCodeAsync({
+      newCode: code,
+      config: nextConfig,
+      isNativeEnv: isAndroid(),
+      secretStore: nativeSecretStore,
+      writeStorage: (sanitizedJson) => {
+        localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
+      }
+    });
+    if (!persisted) {
+      return {
+        ok: false,
+        syncCode: code,
+        message: '未能将同步口令写入系统安全存储，为避免丢失口令已中止切换'
+      };
+    }
     config.value.provider = 'quick';
     config.value.quick.syncCode = code;
     migratedOldCodeDetected.value = false;
     quickSyncMode.value = resolvedInitialMode;
     needsSecurityMigration.value = hasManualInput && resolvedInitialMode === 'legacy';
-    saveConfig();
 
     if (codeChanged) {
       lastSyncedRevision.value = 0;
@@ -2227,8 +2259,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           Boolean(options?.webNewCodeConfirmed && targetCode === candidateCode) ||
           webConfirmedMigrationCode.value === targetCode,
         deriveNewSyncId: (code) => deriveSyncId(code),
-        loadPendingMigration: () =>
-          hydratePendingMigrationState({
+        loadPendingMigration: async () =>
+          hydratePendingMigrationStateAsync({
             rawMetaJson: (() => {
               try {
                 return localStorage.getItem(PENDING_MIGRATION_META_KEY);
@@ -2240,9 +2272,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             secretStore: nativeSecretStore,
             inMemoryCode: pendingMigrationCode.value
           }),
-        savePendingMigration: (newCode, pendingMeta) => {
-          activeNewCode = newCode;
-          const saved = persistPendingMigrationCode({
+        savePendingMigration: async (newCode, pendingMeta) => {
+          const saved = await persistPendingMigrationCodeAsync({
             newCode,
             meta: pendingMeta,
             isNativeEnv: isAndroid(),
@@ -2252,13 +2283,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             }
           });
           if (saved) {
+            activeNewCode = newCode;
             pendingMigrationCode.value = newCode;
             lastMigrationNewCode.value = newCode;
           }
           return saved;
         },
-        clearPendingMigration: () => {
-          clearPendingMigrationState({
+        clearPendingMigration: async () => {
+          await clearPendingMigrationStateAsync({
             isNativeEnv: isAndroid(),
             secretStore: nativeSecretStore,
             removeMetaStorage: () => {
@@ -2338,7 +2370,27 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           });
           return { statusCode: putRes.statusCode, body: putRes.body };
         },
-        persistSwitchedCode: (newCode) => {
+        persistSwitchedCode: async (newCode) => {
+          const nextConfig = structuredCloneCompat({
+            ...config.value,
+            provider: 'quick' as const,
+            quick: {
+              ...config.value.quick,
+              syncCode: newCode
+            }
+          });
+          const saved = await persistSwitchedSyncCodeAsync({
+            newCode,
+            config: nextConfig,
+            isNativeEnv: isAndroid(),
+            secretStore: nativeSecretStore,
+            writeStorage: (sanitizedJson) => {
+              localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
+            }
+          });
+          if (!saved) {
+            return false;
+          }
           activeNewCode = newCode;
           config.value.provider = 'quick';
           config.value.quick.syncCode = newCode;
@@ -2348,10 +2400,6 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           pendingConflict.value = null;
           pendingRemoteDeletion.value = null;
           lastMigrationNewCode.value = newCode;
-          saveConfig();
-          if (isAndroid()) {
-            return nativeSecretStore.getSecret(SECRET_KEY_QUICK_SYNC_CODE) === newCode;
-          }
           return true;
         },
         applyLocalSnapshot: async (finalSnapshot, migRes) => {
@@ -2519,6 +2567,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     quickSyncMode.value = '';
     needsSecurityMigration.value = false;
     migratedOldCodeDetected.value = false;
+    if (isAndroid()) {
+      void nativeSecureRemoveSecretAsync(SECRET_KEY_QUICK_SYNC_CODE);
+    }
     if (options?.clearPendingMigration === true) {
       clearPendingMigrationState({
         isNativeEnv: isAndroid(),
@@ -2527,6 +2578,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           localStorage.removeItem(PENDING_MIGRATION_META_KEY);
         }
       });
+      if (isAndroid()) {
+        void clearPendingMigrationStateAsync({
+          isNativeEnv: true,
+          secretStore: nativeSecretStore,
+          removeMetaStorage: () => {
+            localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+          }
+        });
+      }
       pendingMigrationCode.value = '';
       lastMigrationNewCode.value = '';
     }

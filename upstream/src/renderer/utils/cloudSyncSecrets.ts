@@ -49,6 +49,12 @@ export interface SecretStoreAdapter {
   removeSecret(key: string): boolean;
 }
 
+export interface AsyncSecretStoreAdapter extends SecretStoreAdapter {
+  getSecretAsync(key: string): Promise<string>;
+  setSecretAsync(key: string, value: string): Promise<boolean>;
+  removeSecretAsync(key: string): Promise<boolean>;
+}
+
 function cloneObj<T>(val: T): T {
   return JSON.parse(JSON.stringify(val));
 }
@@ -246,4 +252,132 @@ export function clearPendingMigrationState(params: {
   } catch {
     // ignore
   }
+}
+
+/**
+ * 异步持久化待迁移新口令：原生端必须等待硬件存储真实返回 true 且回读一致才返回成功。
+ */
+export async function persistPendingMigrationCodeAsync(params: {
+  newCode: string;
+  meta: PendingMigrationMeta;
+  isNativeEnv: boolean;
+  secretStore: AsyncSecretStoreAdapter;
+  writeMetaStorage: (metaJson: string) => void;
+}): Promise<boolean> {
+  const code = String(params.newCode || '').trim();
+  if (!code) return false;
+
+  if (params.isNativeEnv) {
+    const saved = await params.secretStore.setSecretAsync(SECRET_KEY_PENDING_MIGRATION_CODE, code);
+    if (!saved) return false;
+    const verified = String(
+      (await params.secretStore.getSecretAsync(SECRET_KEY_PENDING_MIGRATION_CODE)) || ''
+    ).trim();
+    if (verified !== code) return false;
+  }
+
+  try {
+    const safeMeta: PendingMigrationMeta = {
+      oldSyncId: String(params.meta?.oldSyncId || ''),
+      newSyncId: String(params.meta?.newSyncId || ''),
+      createdAt: Number(params.meta?.createdAt) || Date.now()
+    };
+    params.writeMetaStorage(JSON.stringify(safeMeta));
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+export async function hydratePendingMigrationStateAsync(params: {
+  rawMetaJson: string | null;
+  isNativeEnv: boolean;
+  secretStore: AsyncSecretStoreAdapter;
+  inMemoryCode?: string;
+}): Promise<{ newCode: string; meta: PendingMigrationMeta | null }> {
+  let meta: PendingMigrationMeta | null = null;
+  if (params.rawMetaJson) {
+    try {
+      const parsed = JSON.parse(params.rawMetaJson);
+      if (parsed && typeof parsed === 'object') {
+        meta = {
+          oldSyncId: String(parsed.oldSyncId || ''),
+          newSyncId: String(parsed.newSyncId || ''),
+          createdAt: Number(parsed.createdAt) || 0
+        };
+      }
+    } catch {
+      meta = null;
+    }
+  }
+
+  let newCode = String(params.inMemoryCode || '').trim();
+  if (params.isNativeEnv) {
+    const nativeCode = String(
+      (await params.secretStore.getSecretAsync(SECRET_KEY_PENDING_MIGRATION_CODE)) || ''
+    ).trim();
+    if (nativeCode) {
+      newCode = nativeCode;
+    }
+  }
+
+  return { newCode, meta };
+}
+
+export async function clearPendingMigrationStateAsync(params: {
+  isNativeEnv: boolean;
+  secretStore: AsyncSecretStoreAdapter;
+  removeMetaStorage: () => void;
+}): Promise<void> {
+  if (params.isNativeEnv) {
+    try {
+      await params.secretStore.removeSecretAsync(SECRET_KEY_PENDING_MIGRATION_CODE);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    params.removeMetaStorage();
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 异步切换并持久化新口令：原生端等待 Keystore / Keychain 写入与回读确认成功后才写入脱敏配置。
+ */
+export async function persistSwitchedSyncCodeAsync<T extends CloudSyncConfigLike>(params: {
+  newCode: string;
+  config: T;
+  isNativeEnv: boolean;
+  secretStore: AsyncSecretStoreAdapter;
+  writeStorage: (sanitizedJson: string) => void;
+}): Promise<boolean> {
+  const code = String(params.newCode || '').trim();
+  if (!code) return false;
+
+  if (params.isNativeEnv) {
+    const saved = await params.secretStore.setSecretAsync(SECRET_KEY_QUICK_SYNC_CODE, code);
+    if (!saved) return false;
+    const verified = String(
+      (await params.secretStore.getSecretAsync(SECRET_KEY_QUICK_SYNC_CODE)) || ''
+    ).trim();
+    if (verified !== code) return false;
+  }
+
+  const sanitizedJson = JSON.stringify(
+    sanitizeCloudSyncConfigForStorage({
+      ...params.config,
+      quick: {
+        ...params.config.quick,
+        syncCode: code
+      }
+    })
+  );
+  try {
+    params.writeStorage(sanitizedJson);
+  } catch {
+    return false;
+  }
+  return true;
 }

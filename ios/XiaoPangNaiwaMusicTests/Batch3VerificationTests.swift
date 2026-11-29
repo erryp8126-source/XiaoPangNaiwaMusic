@@ -975,4 +975,102 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertEqual(outDict?["reqV2"] as? Int, 99)
         XCTAssertEqual(outDict?["reqSource"] as? String, "kw")
     }
+
+    /// 验证 20：iOS 异步 Keychain 桥接返回真实结果，写入失败时严格 fail-closed 返回 "false" 且不伪造成功
+    func testIosAsyncSecureSecretReturnsRealKeychainResultAndFailsClosed() {
+        let store = SecureKeychainStore()
+        let pendingKey = "cloud_sync_pending_migration_code"
+        let quickKey = "cloud_sync_quick_code"
+        _ = store.removeSecret(key: pendingKey)
+        _ = store.removeSecret(key: quickKey)
+        defer {
+            store.testForceWriteFailure = false
+            _ = store.removeSecret(key: pendingKey)
+            _ = store.removeSecret(key: quickKey)
+        }
+
+        let prefs = AppPrefs()
+        let ncm = NeteaseApiClient(prefs: prefs)
+        let unblock = MusicUnblockEngine()
+        let httpServer = LocalHttpServer(ncmClient: ncm, unblockEngine: unblock)
+        let audio = AudioPlayerManager(ncmClient: ncm, unblockEngine: unblock, skipSystemAudioSetup: true)
+        let storage = LocalMusicAndDownloadManager(portProvider: { 30488 }, tokenProvider: { "tok" }) { _, _ in }
+
+        let lock = NSLock()
+        var pendingCallbacks: [String: (Bool, String) -> Void] = [:]
+        let bridge = IOSJsBridge(
+            prefs: prefs,
+            ncmClient: ncm,
+            unblockEngine: unblock,
+            httpServer: httpServer,
+            audioManager: audio,
+            storageManager: storage,
+            onStatusBarStyle: { _ in },
+            onOpenExternalUrl: { _ in },
+            onShowToast: { _ in },
+            onPickTextFile: { cb in cb(nil) },
+            onPickLocalAudioSources: { cb in cb(["canceled": true, "filePaths": []]) },
+            secureStore: store,
+            callbackDispatcher: { cbId, ok, json in
+                lock.lock()
+                let handler = pendingCallbacks.removeValue(forKey: cbId)
+                lock.unlock()
+                handler?(ok, json)
+            }
+        )
+
+        func invokeAndWait(id: String, action: String, payloadJson: String) -> (Bool, String) {
+            let exp = expectation(description: "async-\(id)")
+            var captured = (false, "")
+            lock.lock()
+            pendingCallbacks[id] = { ok, json in
+                captured = (ok, json)
+                exp.fulfill()
+            }
+            lock.unlock()
+            bridge.handleInvokeAsync(callbackId: id, action: action, payloadJson: payloadJson)
+            wait(for: [exp], timeout: 3.0)
+            return captured
+        }
+
+        // 1. 正常写入 pending key + 异步回读验证一致
+        let setPendingRes = invokeAndWait(
+            id: "cb_set_pending_ok",
+            action: "secure-set-secret",
+            payloadJson: "{\"key\":\"cloud_sync_pending_migration_code\",\"value\":\"IOS8-K9M2-P4Q7-R5T6\"}"
+        )
+        XCTAssertTrue(setPendingRes.0)
+        XCTAssertEqual(setPendingRes.1, "true")
+
+        let getPendingRes = invokeAndWait(
+            id: "cb_get_pending_ok",
+            action: "secure-get-secret",
+            payloadJson: "{\"key\":\"cloud_sync_pending_migration_code\"}"
+        )
+        XCTAssertTrue(getPendingRes.0)
+        let decodedPending = (try? JSONSerialization.jsonObject(with: Data(getPendingRes.1.utf8), options: [.fragmentsAllowed])) as? String
+        XCTAssertEqual(decodedPending, "IOS8-K9M2-P4Q7-R5T6")
+
+        // 2. Keychain 写入失败时：async 接口必须真实返回 "false"，不得落盘，且能安全中止后续切换
+        store.testForceWriteFailure = true
+        let failSwitchRes = invokeAndWait(
+            id: "cb_set_quick_fail",
+            action: "secure-set-secret",
+            payloadJson: "{\"key\":\"cloud_sync_quick_code\",\"value\":\"FAIL-NEW-CODE-9999\"}"
+        )
+        XCTAssertTrue(failSwitchRes.0)
+        XCTAssertEqual(failSwitchRes.1, "false")
+        XCTAssertEqual(store.getSecret(key: quickKey), "")
+
+        // 3. 恢复 Keychain 正常写入与异步删除
+        store.testForceWriteFailure = false
+        let removeRes = invokeAndWait(
+            id: "cb_remove_pending",
+            action: "secure-remove-secret",
+            payloadJson: "{\"key\":\"cloud_sync_pending_migration_code\"}"
+        )
+        XCTAssertTrue(removeRes.0)
+        XCTAssertEqual(removeRes.1, "true")
+        XCTAssertEqual(store.getSecret(key: pendingKey), "")
+    }
 }

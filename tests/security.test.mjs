@@ -9916,3 +9916,254 @@ test("Review2 Item 5 repro/fix: Web migration displays newly generated code and 
   assert.equal(persistedSwitchedCode, "W3B8-K9M2-P4Q7-R5T6-V8X2");
   assert.ok(putBlobCalls >= 2, "Confirmed migration must write new v3 record and old migrated marker");
 });
+
+test("Review2 Item 6 repro/fix: iOS Keychain persistence uses async native bridge result and aborts migration on write or readback failure", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const secretsMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncSecrets.ts")).href
+  );
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const bridgeCoreSrc = read("upstream/src/renderer/utils/bridge/core.ts");
+  const bridgeIdxSrc = read("upstream/src/renderer/utils/androidBridge.ts");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const iosBridgeSrc = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  const iosPrefsSrc = read("ios/XiaoPangNaiwaMusic/Config/AppPrefs.swift");
+  const iosTestSrc = read("ios/XiaoPangNaiwaMusicTests/Batch3VerificationTests.swift");
+  const androidBridgeSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/bridge/AndroidJsBridge.kt");
+
+  assert.equal(
+    typeof secretsMod.persistPendingMigrationCodeAsync,
+    "function",
+    "cloudSyncSecrets.ts must export persistPendingMigrationCodeAsync"
+  );
+  assert.equal(
+    typeof secretsMod.persistSwitchedSyncCodeAsync,
+    "function",
+    "cloudSyncSecrets.ts must export persistSwitchedSyncCodeAsync"
+  );
+  assert.equal(
+    typeof secretsMod.hydratePendingMigrationStateAsync,
+    "function",
+    "cloudSyncSecrets.ts must export hydratePendingMigrationStateAsync"
+  );
+  assert.equal(
+    typeof secretsMod.clearPendingMigrationStateAsync,
+    "function",
+    "cloudSyncSecrets.ts must export clearPendingMigrationStateAsync"
+  );
+
+  // 1. Failing Keychain write on persistPendingMigrationCodeAsync aborts migration with ZERO cloud reads/writes
+  {
+    let metaWritten = false;
+    let getBlobCalls = 0;
+    let putBlobCalls = 0;
+    const failingAsyncStore = {
+      getSecret: () => "",
+      setSecret: () => true, // simulates broken optimistic sync stub
+      removeSecret: () => true,
+      getSecretAsync: async () => "",
+      setSecretAsync: async () => false, // real native Keychain async failure
+      removeSecretAsync: async () => false,
+    };
+    const migAbort = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: "old-id",
+      generateNewCode: () => "K3Y7-M8N9-P2Q4-R6S5-T9V3",
+      deriveNewSyncId: async (c) => `v3-${c}`,
+      loadPendingMigration: async () =>
+        secretsMod.hydratePendingMigrationStateAsync({
+          rawMetaJson: null,
+          isNativeEnv: true,
+          secretStore: failingAsyncStore,
+        }),
+      savePendingMigration: async (newCode, meta) =>
+        secretsMod.persistPendingMigrationCodeAsync({
+          newCode,
+          meta,
+          isNativeEnv: true,
+          secretStore: failingAsyncStore,
+          writeMetaStorage: () => {
+            metaWritten = true;
+          },
+        }),
+      clearPendingMigration: async () => {
+        await secretsMod.clearPendingMigrationStateAsync({
+          isNativeEnv: true,
+          secretStore: failingAsyncStore,
+          removeMetaStorage: () => {},
+        });
+      },
+      decryptOld: async (raw) => raw,
+      encryptNew: async (s) => JSON.stringify(s),
+      decryptNew: async (raw) => raw,
+      buildMigratedSnapshot: async (s) => s,
+      isMigratedMarker: () => false,
+      createMigratedMarker: () => "MIGRATED",
+      getBlob: async () => {
+        getBlobCalls += 1;
+        return { ok: true, found: false, payload: null, serverUpdatedAt: 0, statusCode: 200 };
+      },
+      putBlob: async () => {
+        putBlobCalls += 1;
+        return { statusCode: 200, body: [{ ok: true, updated_at: 1 }] };
+      },
+      persistSwitchedCode: async () => true,
+      applyLocalSnapshot: async (s) => s,
+    });
+    assert.equal(migAbort.ok, false);
+    assert.equal(migAbort.migrated, false);
+    assert.equal(metaWritten, false, "Failed Keychain pending write must not write meta storage");
+    assert.equal(getBlobCalls, 0, "Failed Keychain pending write must abort before any getBlob");
+    assert.equal(putBlobCalls, 0, "Failed Keychain pending write must abort before any putBlob");
+  }
+
+  // 2. Switched code persistence fails closed when setSecretAsync returns false OR readback mismatches,
+  // preserving pendingMigrationCode and NOT writing sanitized config storage.
+  for (const mode of ["set_false", "readback_mismatch"]) {
+    const keychain = new Map([[secretsMod.SECRET_KEY_QUICK_SYNC_CODE, "OLD-CODE-111"]]);
+    let writeStorageCalled = false;
+    let configMutated = false;
+    let pendingState = null;
+    const cloudBlobs = new Map([
+      [
+        "old-id",
+        {
+          ok: true,
+          found: true,
+          payload: JSON.stringify({ favorites: ["s1"], rev: 1 }),
+          serverUpdatedAt: 50,
+          statusCode: 200,
+        },
+      ],
+    ]);
+    const partialAsyncStore = {
+      getSecret: () => "",
+      setSecret: () => true,
+      removeSecret: () => true,
+      getSecretAsync: async (k) => (mode === "readback_mismatch" && k === secretsMod.SECRET_KEY_QUICK_SYNC_CODE ? "STALE" : keychain.get(k) || ""),
+      setSecretAsync: async (k, v) => {
+        if (k === secretsMod.SECRET_KEY_QUICK_SYNC_CODE && mode === "set_false") {
+          return false;
+        }
+        keychain.set(k, v);
+        return true;
+      },
+      removeSecretAsync: async (k) => keychain.delete(k),
+    };
+
+    const migSwitchFail = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: "old-id",
+      generateNewCode: () => "K3Y7-M8N9-P2Q4-R6S5-T9V3",
+      deriveNewSyncId: async (c) => `v3-${c}`,
+      loadPendingMigration: async () => ({
+        newCode: pendingState?.newCode || "",
+        meta: pendingState?.meta || null,
+      }),
+      savePendingMigration: async (newCode, meta) => {
+        const ok = await secretsMod.persistPendingMigrationCodeAsync({
+          newCode,
+          meta,
+          isNativeEnv: true,
+          secretStore: partialAsyncStore,
+          writeMetaStorage: () => {
+            pendingState = { newCode, meta };
+          },
+        });
+        return ok;
+      },
+      clearPendingMigration: async () => {
+        pendingState = null;
+      },
+      decryptOld: async (raw) => raw,
+      encryptNew: async (s) => JSON.stringify(s),
+      decryptNew: async (raw) => raw,
+      buildMigratedSnapshot: async (s) => s,
+      isMigratedMarker: (raw) => typeof raw === "string" && raw === "MIGRATED",
+      createMigratedMarker: () => "MIGRATED",
+      getBlob: async (id) => cloudBlobs.get(id) || { ok: true, found: false, payload: null, serverUpdatedAt: 0, statusCode: 200 },
+      putBlob: async (payload) => {
+        const existing = cloudBlobs.get(payload.p_sync_id);
+        const ts = (existing?.serverUpdatedAt || 0) + 10;
+        cloudBlobs.set(payload.p_sync_id, { ok: true, found: true, payload: payload.p_payload, serverUpdatedAt: ts, statusCode: 200 });
+        return { statusCode: 200, body: [{ ok: true, updated_at: ts }] };
+      },
+      persistSwitchedCode: async (newCode) => {
+        const ok = await secretsMod.persistSwitchedSyncCodeAsync({
+          newCode,
+          config: { quick: { syncCode: newCode, customSupabaseUrl: "", customSupabaseAnonKey: "" }, webdav: { serverUrl: "", username: "", password: "", folderPath: "", fileName: "" }, github: { token: "", gistId: "" } },
+          isNativeEnv: true,
+          secretStore: partialAsyncStore,
+          writeStorage: () => {
+            writeStorageCalled = true;
+          },
+        });
+        if (!ok) return false;
+        configMutated = true;
+        return true;
+      },
+      applyLocalSnapshot: async (s) => s,
+    });
+    assert.equal(migSwitchFail.ok, false, `mode=${mode} must abort on Keychain switch failure`);
+    assert.equal(migSwitchFail.migrated, true);
+    assert.equal(migSwitchFail.syncCode, "K3Y7-M8N9-P2Q4-R6S5-T9V3");
+    assert.equal(migSwitchFail.pendingMigrationCode, "K3Y7-M8N9-P2Q4-R6S5-T9V3");
+    assert.equal(writeStorageCalled, false, `mode=${mode} must not write storage if Keychain write failed`);
+    assert.equal(configMutated, false, `mode=${mode} must not mutate switched syncCode if Keychain write failed`);
+    assert.ok(pendingState, `mode=${mode} must retain pending migration state on switch failure`);
+  }
+
+  // 2b. Happy path: async Keychain persistence succeeds when setSecretAsync returns true and readback matches
+  {
+    const keychain = new Map();
+    let storedJson = "";
+    const okAsyncStore = {
+      getSecret: () => "",
+      setSecret: () => false,
+      removeSecret: () => false,
+      getSecretAsync: async (k) => keychain.get(k) || "",
+      setSecretAsync: async (k, v) => {
+        keychain.set(k, v);
+        return true;
+      },
+      removeSecretAsync: async (k) => keychain.delete(k),
+    };
+    const metaWrittenOk = await secretsMod.persistPendingMigrationCodeAsync({
+      newCode: "GOOD-ASYNC-CODE-2026",
+      meta: { oldSyncId: "old", newSyncId: "new", createdAt: Date.now() },
+      isNativeEnv: true,
+      secretStore: okAsyncStore,
+      writeMetaStorage: () => {},
+    });
+    assert.equal(metaWrittenOk, true);
+    const switchOk = await secretsMod.persistSwitchedSyncCodeAsync({
+      newCode: "GOOD-ASYNC-CODE-2026",
+      config: { quick: { syncCode: "GOOD-ASYNC-CODE-2026", customSupabaseUrl: "", customSupabaseAnonKey: "" }, webdav: { serverUrl: "", username: "", password: "", folderPath: "", fileName: "" }, github: { token: "", gistId: "" } },
+      isNativeEnv: true,
+      secretStore: okAsyncStore,
+      writeStorage: (json) => {
+        storedJson = json;
+      },
+    });
+    assert.equal(switchOk, true);
+    assert.equal(keychain.get(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), "GOOD-ASYNC-CODE-2026");
+    assert.ok(storedJson && !storedJson.includes("GOOD-ASYNC-CODE-2026"));
+  }
+
+  // 3. Bridge, store, iOS & Android native wiring assertions
+  assert.match(bridgeCoreSrc, /export const isIOSNativeEnv/);
+  assert.match(bridgeCoreSrc, /export async function nativeSecureSetSecretAsync/);
+  assert.match(bridgeCoreSrc, /export async function nativeSecureGetSecretAsync/);
+  assert.match(bridgeCoreSrc, /export async function nativeSecureRemoveSecretAsync/);
+  assert.match(bridgeIdxSrc, /nativeSecureSetSecretAsync/);
+  assert.match(cloudSyncSrc, /persistPendingMigrationCodeAsync/);
+  assert.match(cloudSyncSrc, /persistSwitchedSyncCodeAsync/);
+  assert.match(cloudSyncSrc, /clearPendingMigrationStateAsync/);
+  assert.match(cloudSyncSrc, /hydratePendingMigrationStateAsync/);
+  assert.match(iosBridgeSrc, /__algerSyncIosSecretCache/);
+  assert.match(iosBridgeSrc, /case "secure-set-secret":[\s\S]*?if ok/);
+  assert.match(iosPrefsSrc, /testForceWriteFailure/);
+  assert.match(iosTestSrc, /testIosAsyncSecureSecretReturnsRealKeychainResultAndFailsClosed/);
+  assert.match(androidBridgeSrc, /"secure-set-secret"/);
+});
