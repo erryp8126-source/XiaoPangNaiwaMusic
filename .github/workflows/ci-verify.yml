@@ -170,3 +170,19 @@ jobs:
           grep -E "Test Suite|Test Case|Executed|TEST SUCCEEDED|TEST FAILED|error:" build/sim_xctest.log || tail -n 80 build/sim_xctest.log
           xcrun simctl shutdown all </dev/null >/dev/null 2>&1 || true
           exit $TEST_EXIT
+
+      - name: Verify Apple WebKit Opaque Iframe Sandbox (WKWebView)
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const src = fs.readFileSync('upstream/src/renderer/services/lxSandboxTransport.ts', 'utf8');
+          const m = src.match(/const IFRAME_SANDBOX_BOOTSTRAP_HTML = `([\s\S]*?)`;/);
+          if (!m) throw new Error('IFRAME_SANDBOX_BOOTSTRAP_HTML not found');
+          const html = new Function('return `' + m[1] + '`;')();
+          fs.writeFileSync('/tmp/iframe_bootstrap.html', html, 'utf8');
+          EOF
+          swiftc -framework AppKit -framework WebKit tests/verify_webkit_opaque_iframe.swift -o /tmp/verify_webkit_opaque_iframe
+          /tmp/verify_webkit_opaque_iframe \
+            /tmp/iframe_bootstrap.html \
+            upstream/node_modules/crypto-js/crypto-js.js \
+            upstream/node_modules/jsencrypt/bin/jsencrypt.min.js

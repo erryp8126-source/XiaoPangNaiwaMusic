@@ -8971,9 +8971,19 @@ test("Review Item 6 repro/fix: opaque iframe uses classic script bootstrap + Web
   assert.match(transportSrc, /new Function\('module',\s*'exports',\s*'define'/);
   assert.match(transportSrc, /AsyncFunction\s*=\s*Object\.getPrototypeOf\(async function \(\) \{\}\)\.constructor/);
 
-  // Real iOS WebKit WKWebView XCTest exists for opaque iframe loading, eval/new Function, and busy-loop probe
-  assert.match(iosTestsSrc, /^\s*import WebKit\b/m);
-  assert.match(iosTestsSrc, /func testIosWebKitOpaqueIframeSandboxLoadingEvalAndLoopBehavior\(\)/);
+  // iOS Simulator keeps JSC-fast eval/AsyncFunction verification without unhosted WKWebView XPC stall,
+  // while CI Verify iOS compiles and runs real Apple WebKit WKWebView opaque iframe verification.
+  assert.doesNotMatch(iosTestsSrc, /^\s*import WebKit\b/m);
+  assert.match(iosTestsSrc, /func testIosJavaScriptCoreSandboxEvalAndAsyncFunctionFallback\(\)/);
+
+  const webKitVerifierSrc = read("tests/verify_webkit_opaque_iframe.swift");
+  assert.match(webKitVerifierSrc, /^\s*import WebKit\b/m);
+  assert.match(webKitVerifierSrc, /IFRAME_SANDBOX_BOOTSTRAP_HTML|bootstrapHtml/);
+  assert.match(webKitVerifierSrc, /busyLoopDone/);
+  assert.match(webKitVerifierSrc, /maxParentGapMs/);
+
+  const ciVerifySrc = read(".github/workflows/ci-verify.yml");
+  assert.match(ciVerifySrc, /tests\/verify_webkit_opaque_iframe\.swift/);
 });
 
 
