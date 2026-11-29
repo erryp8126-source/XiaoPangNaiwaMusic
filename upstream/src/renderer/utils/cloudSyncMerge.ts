@@ -1631,6 +1631,82 @@ export function formatSyncChangeSummary(
   return `新增 ${diff.totalAdded} · 删除 ${diff.totalDeleted}`;
 }
 
+export function getCategoriesWithDeletions(
+  diff: SyncApplyDiff | null | undefined
+): SyncApplyCategoryDiff[] {
+  if (!diff || !Array.isArray(diff.categories)) return [];
+  return diff.categories
+    .filter((c) => Number(c.deletedCount) > 0)
+    .sort((a, b) => Number(Boolean(b.exceedsThreshold)) - Number(Boolean(a.exceedsThreshold)));
+}
+
+export function getSyncApplyDeletionItemKey(item: SyncApplyDeletionItem): string {
+  if (item.category === 'playlistTracks') {
+    return `playlistTracks:${item.playlistId || ''}:${item.id}`;
+  }
+  if (item.category === 'playHistory') {
+    return `playHistory:${item.historyKind || 'musicHistory'}:${item.id}`;
+  }
+  return `${item.category}:${item.id}`;
+}
+
+export function collectSyncApplyDeletionKeys(
+  diff: SyncApplyDiff | null | undefined
+): string[] {
+  if (!diff || !Array.isArray(diff.categories)) return [];
+  const keys = new Set<string>();
+  for (const cat of diff.categories) {
+    for (const item of cat.deletedItems || []) {
+      keys.add(getSyncApplyDeletionItemKey(item));
+    }
+  }
+  return Array.from(keys);
+}
+
+/**
+ * 校验删除确认：
+ * - 若未传入 approvedDeletionKeys，按常规阈值 requiresConfirmation 判断；
+ * - 若传入用户已确认的 approvedDeletionKeys，则仅放行完全包含在已展示列表内的删除；
+ *   一旦重新拉取后出现任何未在弹窗中展示过的新删除项，立即要求再次确认。
+ */
+export function evaluateDeletionConfirmation(
+  applyDiff: SyncApplyDiff,
+  approvedDeletionKeys?: ReadonlySet<string> | readonly string[] | null
+): { needsConfirmation: boolean; unapprovedItems: SyncApplyDeletionItem[] } {
+  if (!approvedDeletionKeys) {
+    return {
+      needsConfirmation: Boolean(applyDiff.requiresConfirmation),
+      unapprovedItems: []
+    };
+  }
+  const approvedSet =
+    approvedDeletionKeys instanceof Set
+      ? approvedDeletionKeys
+      : new Set(approvedDeletionKeys);
+  const unapprovedItems: SyncApplyDeletionItem[] = [];
+  for (const cat of applyDiff.categories || []) {
+    for (const item of cat.deletedItems || []) {
+      if (!approvedSet.has(getSyncApplyDeletionItemKey(item))) {
+        unapprovedItems.push(item);
+      }
+    }
+  }
+  return {
+    needsConfirmation: unapprovedItems.length > 0,
+    unapprovedItems
+  };
+}
+
+/**
+ * 静默同步不得关闭已经打开的删除确认弹窗
+ */
+export function resolvePendingDeletionModalOpen(
+  currentModalOpen: boolean,
+  silent: boolean
+): boolean {
+  return !silent || Boolean(currentModalOpen);
+}
+
 function stableValueStringify(val: unknown): string {
   if (val === undefined) return 'undefined';
   if (val === null || typeof val !== 'object') return JSON.stringify(val);

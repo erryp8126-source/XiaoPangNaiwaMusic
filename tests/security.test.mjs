@@ -8647,4 +8647,134 @@ test("Review Item 2 repro/fix: in-flight local edits during putBlob (add fav, de
   assert.match(cloudSyncSrc, /reconcileAndApplyAfterUpload/);
 });
 
+test("Review Item 5 repro/fix: deletion modal stays open across silent sync, lists all deleted categories, and re-prompts when new deletions appear on approve", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mergeMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncMerge.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  assert.equal(typeof mergeMod.getCategoriesWithDeletions, "function");
+  assert.equal(typeof mergeMod.collectSyncApplyDeletionKeys, "function");
+  assert.equal(typeof mergeMod.evaluateDeletionConfirmation, "function");
+  assert.equal(typeof mergeMod.resolvePendingDeletionModalOpen, "function");
+
+  // 1. Silent sync never closes an already-open modal
+  assert.equal(mergeMod.resolvePendingDeletionModalOpen(true, true), true);
+  assert.equal(mergeMod.resolvePendingDeletionModalOpen(false, true), false);
+  assert.equal(mergeMod.resolvePendingDeletionModalOpen(false, false), true);
+  assert.match(cloudSyncSrc, /if\s*\(silent\s*&&\s*pendingRemoteDeletion\.value\?\.modalOpen\)/);
+
+  // 2. All categories with deletions are shown (not only threshold-triggered ones)
+  const localSnap = {
+    schema: "xiaopang-music-sync-v1",
+    revision: 2,
+    clientUpdatedAt: 1000,
+    updatedAt: 1000,
+    deviceName: "A",
+    favoriteList: [101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+    customPlaylists: [
+      { id: "pl1", name: "Playlist 1", tracks: [{ id: 501, name: "Track 501", addedAt: 900 }], updatedAt: 900 },
+      { id: "pl2", name: "Playlist 2", tracks: [], updatedAt: 900 },
+    ],
+    playHistory: {
+      musicHistory: [
+        { id: 901, name: "Hist 901", lastPlayTime: 900 },
+        { id: 902, name: "Hist 902", lastPlayTime: 900 },
+      ],
+    },
+    itemTimestamps: {
+      favorites: Object.fromEntries([101, 102, 103, 104, 105, 106, 107, 108, 109, 110].map((id) => [String(id), 900])),
+      customPlaylists: { pl1: 900, pl2: 900 },
+      playHistory: { musicHistory: { "901": 900, "902": 900 } },
+    },
+  };
+  const remoteFirst = {
+    ...localSnap,
+    revision: 3,
+    clientUpdatedAt: 2000,
+    updatedAt: 2000,
+    deviceName: "B",
+    favoriteList: [104, 105, 106, 107, 108, 109, 110], // 3/10 deleted -> exceeds threshold
+    customPlaylists: [{ id: "pl2", name: "Playlist 2", tracks: [], updatedAt: 900 }], // 1 deleted -> below threshold
+    playHistory: { musicHistory: [{ id: 902, name: "Hist 902", lastPlayTime: 900 }] }, // 1 deleted -> below threshold
+    tombstones: {
+      favorites: { "101": 2000, "102": 2000, "103": 2000 },
+      customPlaylists: { pl1: 2000 },
+      playHistory: { musicHistory: { "901": 2000 } },
+    },
+  };
+  const mergedFirst = mergeMod.smartMergeCloudSnapshots(localSnap, remoteFirst, 2100);
+  const diffFirst = mergeMod.computeSyncApplyDiff(localSnap, mergedFirst);
+  assert.equal(diffFirst.requiresConfirmation, true);
+  assert.equal(diffFirst.triggeredCategories.length, 1);
+
+  const visibleCats = mergeMod.getCategoriesWithDeletions(diffFirst);
+  assert.deepEqual(
+    visibleCats.map((c) => c.key),
+    ["favorites", "customPlaylists", "playHistory"],
+    "Modal must list ALL categories that have deletions, with triggered ones first"
+  );
+
+  // 3. Approving shown deletions only applies those shown deletions; new deletions after re-fetch trigger re-confirmation
+  const approvedKeys = new Set(mergeMod.collectSyncApplyDeletionKeys(diffFirst));
+  assert.equal(approvedKeys.has("favorites:101"), true);
+  assert.equal(approvedKeys.has("customPlaylists:pl1"), true);
+  assert.equal(approvedKeys.has("playHistory:musicHistory:901"), true);
+
+  const checkSame = mergeMod.evaluateDeletionConfirmation(diffFirst, approvedKeys);
+  assert.equal(checkSame.needsConfirmation, false);
+  assert.equal(checkSame.unapprovedItems.length, 0);
+
+  // Re-fetch brings one extra deleted favorite (104) and one extra deleted history (902) not shown before
+  const remoteExpanded = {
+    ...remoteFirst,
+    revision: 4,
+    clientUpdatedAt: 2500,
+    updatedAt: 2500,
+    favoriteList: [105, 106, 107, 108, 109, 110],
+    playHistory: { musicHistory: [] },
+    tombstones: {
+      favorites: { "101": 2000, "102": 2000, "103": 2000, "104": 2500 },
+      customPlaylists: { pl1: 2000 },
+      playHistory: { musicHistory: { "901": 2000, "902": 2500 } },
+    },
+  };
+  const mergedExpanded = mergeMod.smartMergeCloudSnapshots(localSnap, remoteExpanded, 2600);
+  const diffExpanded = mergeMod.computeSyncApplyDiff(localSnap, mergedExpanded);
+  const checkExpanded = mergeMod.evaluateDeletionConfirmation(diffExpanded, approvedKeys);
+  assert.equal(checkExpanded.needsConfirmation, true, "New deletion on re-fetch must require confirmation again");
+  assert.equal(checkExpanded.unapprovedItems.length, 2);
+
+  // Also approving all items in modal, then re-fetch has ONLY a single NEW below-threshold deletion -> still re-prompts
+  const remoteNewSmallDel = {
+    ...remoteFirst,
+    revision: 4,
+    clientUpdatedAt: 2500,
+    updatedAt: 2500,
+    playHistory: { musicHistory: [] },
+    tombstones: {
+      favorites: { "101": 2000, "102": 2000, "103": 2000 },
+      customPlaylists: { pl1: 2000 },
+      playHistory: { musicHistory: { "901": 2000, "902": 2500 } },
+    },
+  };
+  const diffSmallNew = mergeMod.computeSyncApplyDiff(
+    localSnap,
+    mergeMod.smartMergeCloudSnapshots(localSnap, remoteNewSmallDel, 2600)
+  );
+  const checkSmallNew = mergeMod.evaluateDeletionConfirmation(diffSmallNew, approvedKeys);
+  assert.equal(checkSmallNew.needsConfirmation, true);
+  assert.equal(checkSmallNew.unapprovedItems[0].id, "902");
+
+  // Store & UI wiring checks
+  assert.doesNotMatch(cloudSyncSrc, /\bbypassDeletionConfirm\b/);
+  assert.match(cloudSyncSrc, /approvedDeletionKeys/);
+  assert.match(cloudSyncSrc, /resolvePendingDeletionModalOpen/);
+  assert.match(syncTabSrc, /getCategoriesWithDeletions/);
+});
+
+
 

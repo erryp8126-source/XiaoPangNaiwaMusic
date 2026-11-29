@@ -25,16 +25,19 @@ import {
 } from '@/utils/cloudSyncSecrets';
 import {
   type CloudSyncSnapshot,
+  collectSyncApplyDeletionKeys,
   computeSyncApplyDiff,
   computeSyncConflictDiff,
   computeSyncMergePreview,
   computeSyncSnapshotDigest,
   detectSyncConflict,
+  evaluateDeletionConfirmation,
   formatSyncChangeSummary,
   type LocalBackupReason,
   type LocalSyncBackupRecord,
   pruneBackupSnapshots,
   reconcilePostUploadSnapshot,
+  resolvePendingDeletionModalOpen,
   resolvePreferencesUpdatedAt,
   smartMergeCloudSnapshots,
   type SyncApplyDiff,
@@ -1257,7 +1260,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     remoteUpdatedAt: number,
     silent: boolean,
     strategy?: ConflictResolutionStrategy,
-    options: { deferApply?: boolean; bypassDeletionConfirm?: boolean } = {}
+    options: { deferApply?: boolean; approvedDeletionKeys?: ReadonlySet<string> } = {}
   ): Promise<SyncDecision> => {
     const localSnapshot = await buildLocalSnapshot();
 
@@ -1289,7 +1292,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
     if (strategy === 'use-remote' && remoteSnapshot) {
       const applyDiff = computeSyncApplyDiff(localSnapshot, remoteSnapshot);
-      if (!options.bypassDeletionConfirm && applyDiff.requiresConfirmation) {
+      const confirmCheck = evaluateDeletionConfirmation(applyDiff, options.approvedDeletionKeys);
+      if (confirmCheck.needsConfirmation) {
         pendingRemoteDeletion.value = {
           provider,
           strategy: 'use-remote',
@@ -1298,7 +1302,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           targetSnapshot: remoteSnapshot,
           remoteUpdatedAt,
           diff: applyDiff,
-          modalOpen: !silent,
+          modalOpen: resolvePendingDeletionModalOpen(
+            Boolean(pendingRemoteDeletion.value?.modalOpen),
+            silent
+          ),
           remoteDeviceName: remoteSnapshot.deviceName || '其他设备',
           maxRemoteTombstoneTs: getMaxTombstoneTimestamp(remoteSnapshot.tombstones)
         };
@@ -1353,18 +1360,24 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     // 默认或用户选择「智能合并（推荐）」：同步前先保留一份本地回滚快照，再按 ID 去重并集 + 较新配置保留
     const mergedSnapshot = smartMergeCloudSnapshots(localSnapshot, remoteSnapshot);
     const applyDiff = computeSyncApplyDiff(localSnapshot, mergedSnapshot);
-    if (remoteSnapshot && !options.bypassDeletionConfirm && applyDiff.requiresConfirmation) {
+    const mergeConfirmCheck = remoteSnapshot
+      ? evaluateDeletionConfirmation(applyDiff, options.approvedDeletionKeys)
+      : { needsConfirmation: false, unapprovedItems: [] };
+    if (mergeConfirmCheck.needsConfirmation) {
       pendingRemoteDeletion.value = {
         provider,
         strategy: strategy || 'smart-merge',
         localSnapshot,
-        remoteSnapshot,
+        remoteSnapshot: remoteSnapshot!,
         targetSnapshot: mergedSnapshot,
         remoteUpdatedAt,
         diff: applyDiff,
-        modalOpen: !silent,
-        remoteDeviceName: remoteSnapshot.deviceName || '其他设备',
-        maxRemoteTombstoneTs: getMaxTombstoneTimestamp(remoteSnapshot.tombstones)
+        modalOpen: resolvePendingDeletionModalOpen(
+          Boolean(pendingRemoteDeletion.value?.modalOpen),
+          silent
+        ),
+        remoteDeviceName: remoteSnapshot!.deviceName || '其他设备',
+        maxRemoteTombstoneTs: getMaxTombstoneTimestamp(remoteSnapshot!.tombstones)
       };
       return { status: 'pending-deletion-confirm', diff: applyDiff };
     }
@@ -1728,7 +1741,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncQuickCode = async (
     silent = false,
     strategy?: ConflictResolutionStrategy,
-    syncOptions: { bypassDeletionConfirm?: boolean } = {}
+    syncOptions: { approvedDeletionKeys?: ReadonlySet<string> } = {}
   ): Promise<CloudSyncResult> => {
     if (!hasQuickSyncEndpoint.value) {
       return {
@@ -1827,7 +1840,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           remoteUpdatedAt,
           silent,
           attemptStrategy,
-          { deferApply: true, bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
+          { deferApply: true, approvedDeletionKeys: syncOptions.approvedDeletionKeys }
         );
 
         if (decision.status === 'conflict') {
@@ -2455,7 +2468,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncWebdav = async (
     silent = false,
     strategy?: ConflictResolutionStrategy,
-    syncOptions: { bypassDeletionConfirm?: boolean } = {}
+    syncOptions: { approvedDeletionKeys?: ReadonlySet<string> } = {}
   ): Promise<CloudSyncResult> => {
     const w = config.value.webdav;
     if (!isWebdavConfigured.value) {
@@ -2528,7 +2541,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       remoteUpdatedAt,
       silent,
       strategy,
-      { deferApply: true, bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
+      { deferApply: true, approvedDeletionKeys: syncOptions.approvedDeletionKeys }
     );
 
     if (decision.status === 'conflict') {
@@ -2647,7 +2660,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncGithubGist = async (
     silent = false,
     strategy?: ConflictResolutionStrategy,
-    syncOptions: { bypassDeletionConfirm?: boolean } = {}
+    syncOptions: { approvedDeletionKeys?: ReadonlySet<string> } = {}
   ): Promise<CloudSyncResult> => {
     if (!isGithubConfigured.value) {
       return { ok: false, message: '请先填写 GitHub Token' };
@@ -2747,7 +2760,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       remoteUpdatedAt,
       silent,
       strategy,
-      { deferApply: true, bypassDeletionConfirm: syncOptions.bypassDeletionConfirm }
+      { deferApply: true, approvedDeletionKeys: syncOptions.approvedDeletionKeys }
     );
 
     if (decision.status === 'conflict') {
@@ -3279,11 +3292,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const syncNow = async (
     silent = false,
     strategy?: ConflictResolutionStrategy,
-    syncOptions: { bypassDeletionConfirm?: boolean } = {}
+    syncOptions: { approvedDeletionKeys?: ReadonlySet<string> } = {}
   ): Promise<CloudSyncResult> => {
     if (syncing.value) {
       applyFailureEvent({ type: 'busy' });
       return { ok: false, busy: true, message: '正在同步中，请稍候...' };
+    }
+    if (silent && pendingRemoteDeletion.value?.modalOpen) {
+      return {
+        ok: false,
+        pendingDeletionConfirm: true,
+        message: '正在等待确认来自其他设备的删除操作'
+      };
     }
     if (!isConfigured.value) {
       return { ok: false, message: '尚未开启云同步，点一下即可生成专属同步口令' };
@@ -3526,9 +3546,19 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       return syncRes;
     }
 
-    // 同意删除
+    // 同意删除：仅允许应用弹窗中已展示并确认的删除项；若重新拉取后出现任何新增删除项则重新要求确认
+    const approvedKeys = new Set(collectSyncApplyDeletionKeys(pending.diff));
     pendingRemoteDeletion.value = null;
-    return syncNow(false, pending.strategy || 'smart-merge', { bypassDeletionConfirm: true });
+    const approveRes = await syncNow(false, pending.strategy || 'smart-merge', {
+      approvedDeletionKeys: approvedKeys
+    });
+    if (approveRes.pendingDeletionConfirm) {
+      return {
+        ...approveRes,
+        message: '重新拉取后检测到新增删除项，请再次确认'
+      };
+    }
+    return approveRes;
   };
 
   const undoLastApprovedDeletion = async (): Promise<CloudSyncResult> => {

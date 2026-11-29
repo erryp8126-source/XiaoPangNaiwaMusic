@@ -1488,7 +1488,7 @@ import {
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useUserStore } from '@/store/modules/user';
 import { getNativeCapabilities, invokeAndroidAsync, isAndroid } from '@/utils/androidBridge';
-import { formatRelativeSyncTime } from '@/utils/cloudSyncMerge';
+import { formatRelativeSyncTime, getCategoriesWithDeletions } from '@/utils/cloudSyncMerge';
 import { encodeSyncCodeQrPayload, parseSyncCodeQrPayload } from '@/utils/syncCodeQr';
 import { validateSyncCode } from '@/utils/syncCrypto';
 
@@ -1545,20 +1545,19 @@ const nowTick = ref(Date.now());
 
 const pendingDeletionVisibleCategories = computed(() => {
   const diff = cloudSyncStore.pendingRemoteDeletion?.diff;
-  if (!diff) return [];
-  const triggered = diff.triggeredCategories;
-  return triggered.length > 0 ? triggered : diff.categories.filter((c) => c.deletedCount > 0);
+  return getCategoriesWithDeletions(diff);
 });
 
 const primaryDeletionModalTitle = computed(() => {
-  const first = cloudSyncStore.pendingRemoteDeletion?.diff.triggeredCategories[0];
-  return first?.modalTitle || '要删除这些同步项目吗？';
+  const visible = pendingDeletionVisibleCategories.value;
+  if (visible.length === 1) return visible[0].modalTitle;
+  return '要删除这些同步项目吗？';
 });
 
 const primaryKeepButtonLabel = computed(() => {
-  const triggered = cloudSyncStore.pendingRemoteDeletion?.diff.triggeredCategories || [];
-  if (triggered.length === 1) return triggered[0].keepButtonLabel;
-  if (triggered.length > 1) return '保留这些内容';
+  const visible = pendingDeletionVisibleCategories.value;
+  if (visible.length === 1) return visible[0].keepButtonLabel;
+  if (visible.length > 1) return '保留这些内容';
   return '保留这些歌';
 });
 
@@ -2156,6 +2155,8 @@ const handleResolveDeletion = async (choice: 'keep' | 'approve') => {
   if (res.ok) {
     latestActionError.value = null;
     message.success(res.message);
+  } else if (res.pendingDeletionConfirm) {
+    message.warning(res.message);
   } else if (res.conflict) {
     message.warning(res.message);
   } else if (res.waitingForNetwork || res.busy) {
