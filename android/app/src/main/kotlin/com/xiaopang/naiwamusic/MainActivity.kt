@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -58,8 +59,28 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingAudioPermissionCallback: ((Boolean) -> Unit)? = null
     private var pendingFilePickCallback: ((JsonObject?) -> Unit)? = null
+    private var pendingCameraPermissionRequest: PermissionRequest? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val requestCameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val req = pendingCameraPermissionRequest
+        pendingCameraPermissionRequest = null
+        if (req == null) return@registerForActivityResult
+        val isGranted = granted || hasCameraPermission()
+        if (!isGranted || !isAllowedCameraPermissionOrigin(req.origin)) {
+            runCatching { req.deny() }
+            return@registerForActivityResult
+        }
+        val camResources = filterCameraOnlyResources(req.resources)
+        if (camResources.isNotEmpty()) {
+            runCatching { req.grant(camResources) }
+        } else {
+            runCatching { req.deny() }
+        }
+    }
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -248,6 +269,8 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing) {
             MusicPlaybackService.eventEmitter = null
         }
+        runCatching { pendingCameraPermissionRequest?.deny() }
+        pendingCameraPermissionRequest = null
         webView.destroy()
         super.onDestroy()
     }
@@ -394,6 +417,36 @@ class MainActivity : AppCompatActivity() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                 return super.onConsoleMessage(consoleMessage)
             }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                runOnUiThread {
+                    if (isDestroyed || !isAllowedCameraPermissionOrigin(request.origin)) {
+                        runCatching { request.deny() }
+                        return@runOnUiThread
+                    }
+                    val cameraResources = filterCameraOnlyResources(request.resources)
+                    if (cameraResources.isEmpty()) {
+                        runCatching { request.deny() }
+                        return@runOnUiThread
+                    }
+                    if (hasCameraPermission()) {
+                        runCatching { request.grant(cameraResources) }
+                    } else {
+                        runCatching { pendingCameraPermissionRequest?.deny() }
+                        pendingCameraPermissionRequest = request
+                        requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                runOnUiThread {
+                    if (request != null && pendingCameraPermissionRequest === request) {
+                        pendingCameraPermissionRequest = null
+                    }
+                }
+            }
         }
 
         val pkgInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
@@ -497,6 +550,13 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
         return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun showConfirmSyncHostsDialog(hosts: List<String>, callback: (Boolean) -> Unit) {
@@ -620,6 +680,21 @@ class MainActivity : AppCompatActivity() {
             if (scheme !in EXTERNAL_BROWSER_SCHEMES) return false
             val host = uri.host?.trim().orEmpty()
             return host.isNotEmpty()
+        }
+
+        internal fun isAllowedCameraPermissionOrigin(origin: String?): Boolean {
+            return isAllowedInternalWebViewUrl(origin)
+        }
+
+        internal fun isAllowedCameraPermissionOrigin(origin: Uri?): Boolean {
+            return isAllowedCameraPermissionOrigin(origin?.toString())
+        }
+
+        internal fun filterCameraOnlyResources(resources: Array<out String>?): Array<String> {
+            return (resources ?: emptyArray())
+                .filter { it == PermissionRequest.RESOURCE_VIDEO_CAPTURE }
+                .distinct()
+                .toTypedArray()
         }
     }
 }

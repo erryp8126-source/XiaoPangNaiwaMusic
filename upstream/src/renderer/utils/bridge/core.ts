@@ -455,7 +455,8 @@ export function getNativeCapabilities(): NativeCapabilities {
           supportsEq: Boolean(parsed.supportsEq),
           supportsFloatingLyric: Boolean(parsed.supportsFloatingLyric),
           supportsBatteryOptimization: Boolean(parsed.supportsBatteryOptimization),
-          supportsAudioCache: Boolean(parsed.supportsAudioCache)
+          supportsAudioCache: Boolean(parsed.supportsAudioCache),
+          supportsNativeQrScanner: Boolean(parsed.supportsNativeQrScanner)
         };
       }
     } catch (e) {
@@ -468,7 +469,8 @@ export function getNativeCapabilities(): NativeCapabilities {
         supportsEq: Boolean(caps.supportsEq),
         supportsFloatingLyric: Boolean(caps.supportsFloatingLyric),
         supportsBatteryOptimization: Boolean(caps.supportsBatteryOptimization),
-        supportsAudioCache: Boolean(caps.supportsAudioCache)
+        supportsAudioCache: Boolean(caps.supportsAudioCache),
+        supportsNativeQrScanner: Boolean((caps as any).supportsNativeQrScanner)
       };
     }
 
@@ -477,7 +479,8 @@ export function getNativeCapabilities(): NativeCapabilities {
       supportsEq: !isIos,
       supportsFloatingLyric: !isIos,
       supportsBatteryOptimization: !isIos,
-      supportsAudioCache: !isIos
+      supportsAudioCache: !isIos,
+      supportsNativeQrScanner: isIos
     };
   }
 
@@ -485,7 +488,8 @@ export function getNativeCapabilities(): NativeCapabilities {
     supportsEq: true,
     supportsFloatingLyric: false,
     supportsBatteryOptimization: false,
-    supportsAudioCache: false
+    supportsAudioCache: false,
+    supportsNativeQrScanner: false
   };
 }
 

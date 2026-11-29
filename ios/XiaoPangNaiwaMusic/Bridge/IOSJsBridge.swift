@@ -32,6 +32,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
     private let onPickLocalAudioSources: (@escaping ([String: Any]) -> Void) -> Void
     private let onShareOrSaveImage: (String, Data, @escaping ([String: Any]) -> Void) -> Void
     private let onConfirmSyncHosts: ([String], @escaping (Bool) -> Void) -> Void
+    private let onScanQrCode: (@escaping ([String: Any]) -> Void) -> Void
     private let onRefreshUserScripts: (() -> Void)?
     private let onAudioCacheSync: (() -> Void)?
     private let callbackDispatcher: (String, Bool, String) -> Void
@@ -56,6 +57,9 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         onConfirmSyncHosts: @escaping ([String], @escaping (Bool) -> Void) -> Void = { _, cb in
             cb(false)
         },
+        onScanQrCode: @escaping (@escaping ([String: Any]) -> Void) -> Void = { cb in
+            cb(["canceled": true, "error": "Unsupported"])
+        },
         onRefreshUserScripts: (() -> Void)? = nil,
         onAudioCacheSync: (() -> Void)? = nil,
         callbackDispatcher: @escaping (String, Bool, String) -> Void
@@ -73,6 +77,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         self.onPickLocalAudioSources = onPickLocalAudioSources
         self.onShareOrSaveImage = onShareOrSaveImage
         self.onConfirmSyncHosts = onConfirmSyncHosts
+        self.onScanQrCode = onScanQrCode
         self.onRefreshUserScripts = onRefreshUserScripts
         self.onAudioCacheSync = onAudioCacheSync
         self.callbackDispatcher = callbackDispatcher
@@ -111,7 +116,8 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             supportsEq: false,
             supportsFloatingLyric: false,
             supportsBatteryOptimization: false,
-            supportsAudioCache: false
+            supportsAudioCache: false,
+            supportsNativeQrScanner: true
           };
           window.__ALGER_CAPABILITIES__ = _capabilities;
           var _serverCfg = \(cfgJson);
@@ -572,6 +578,12 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
                         } else {
                             self.callbackDispatcher(callbackId, true, "null")
                         }
+                    }
+                }
+            case "scan-qr-code":
+                DispatchQueue.main.async {
+                    self.onScanQrCode { result in
+                        self.callbackDispatcher(callbackId, true, self.jsonString(result))
                     }
                 }
             case "clear-netease-cookies":

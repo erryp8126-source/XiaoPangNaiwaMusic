@@ -49,6 +49,7 @@
     "form-data": "^4.0.5",
     "husky": "^9.1.7",
     "jsencrypt": "^3.5.4",
+    "jsqr": "^1.4.0",
     "music-metadata": "^12.8.0",
     "netease-cloud-music-api-alger": "^4.30.0",
     "node-fetch": "^2.7.0",

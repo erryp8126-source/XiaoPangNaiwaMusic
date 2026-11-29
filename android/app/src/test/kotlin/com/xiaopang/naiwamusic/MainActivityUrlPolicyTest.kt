@@ -54,4 +54,25 @@ class MainActivityUrlPolicyTest {
         assertFalse(MainActivity.workerCspHeaderFor("/assets/www/index.html", "document") != null)
         assertFalse(MainActivity.workerCspHeaderFor("/assets/www/assets/index-123.js", "script") != null)
     }
+
+    @Test
+    fun cameraPermissionOriginGrantsVideoOnlyToInternalAppAssetsOrigin() {
+        assertTrue(MainActivity.isAllowedCameraPermissionOrigin("https://appassets.androidplatform.net"))
+        assertTrue(MainActivity.isAllowedCameraPermissionOrigin("https://appassets.androidplatform.net/"))
+        assertFalse(MainActivity.isAllowedCameraPermissionOrigin("http://appassets.androidplatform.net"))
+        assertFalse(MainActivity.isAllowedCameraPermissionOrigin("https://evil.example"))
+        assertFalse(MainActivity.isAllowedCameraPermissionOrigin(null as String?))
+
+        val filtered = MainActivity.filterCameraOnlyResources(
+            arrayOf(
+                "android.webkit.resource.AUDIO_CAPTURE",
+                "android.webkit.resource.VIDEO_CAPTURE",
+                "android.webkit.resource.PROTECTED_MEDIA_ID"
+            )
+        )
+        assertTrue(filtered.contentEquals(arrayOf("android.webkit.resource.VIDEO_CAPTURE")))
+
+        val audioOnly = MainActivity.filterCameraOnlyResources(arrayOf("android.webkit.resource.AUDIO_CAPTURE"))
+        assertTrue(audioOnly.isEmpty())
+    }
 }

@@ -18,6 +18,7 @@ export interface NativeCapabilities {
   supportsFloatingLyric: boolean;
   supportsBatteryOptimization: boolean;
   supportsAudioCache: boolean;
+  supportsNativeQrScanner?: boolean;
 }
 
 export interface AudioCacheLimitUpdateResult {

@@ -7708,3 +7708,94 @@ test("Item 1 repro/fix: PBKDF2-600k+HKDF v3 syncId/AES, 80-bit Scheme A codes, n
   assert.match(syncTabSrc, /migrateQuickSyncCodeToV3|needsSecurityMigration/);
   assert.match(syncTabSrc, /migratedOldCodeDetected/);
 });
+
+test("U3 repro/fix: local XPNW-SYNC:v1 QR generation/parsing, auto-hide & warning, Web Permissions-Policy, Android Scheme A camera policy, and iOS AVFoundation scanner", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const qrMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncCodeQr.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const netlifyToml = read("netlify.toml");
+  const indexHtml = read("upstream/src/renderer/index.html");
+  const musicApiSrc = read("netlify/functions/music-api.mts");
+  const androidManifest = read("android/app/src/main/AndroidManifest.xml");
+  const androidMain = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/MainActivity.kt");
+  const androidBridge = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/bridge/AndroidJsBridge.kt");
+  const iosInfoPlist = read("ios/XiaoPangNaiwaMusic/Info.plist");
+  const iosBridge = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  const iosMain = read("ios/XiaoPangNaiwaMusic/MainViewController.swift");
+  const iosQrVc = read("ios/XiaoPangNaiwaMusic/Bridge/QrScannerViewController.swift");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  // 1. Strict single QR payload format: XPNW-SYNC:v1:<口令> ONLY
+  const generatedCode = syncCryptoMod.generateFriendlySyncCode();
+  const payload = qrMod.encodeSyncCodeQrPayload(generatedCode);
+  assert.equal(payload, `XPNW-SYNC:v1:${generatedCode}`);
+  assert.doesNotMatch(payload, /^https?:\/\//i);
+
+  const parsedNew = qrMod.parseSyncCodeQrPayload(payload, syncCryptoMod.validateSyncCode);
+  assert.equal(parsedNew.valid, true);
+  assert.equal(parsedNew.code, generatedCode);
+
+  const legacyCode = "NAIWA-7392-K8M4P2";
+  const parsedLegacy = qrMod.parseSyncCodeQrPayload(`  xpnw-sync:v1:${legacyCode}  `, syncCryptoMod.validateSyncCode);
+  assert.equal(parsedLegacy.valid, false, "Prefix version tag XPNW-SYNC:v1: must match strictly");
+
+  const parsedLowerCode = qrMod.parseSyncCodeQrPayload(`XPNW-SYNC:v1:${legacyCode.toLowerCase()}`, syncCryptoMod.validateSyncCode);
+  assert.equal(parsedLowerCode.valid, true);
+  assert.equal(parsedLowerCode.code, legacyCode);
+
+  for (const invalidQr of [
+    generatedCode,
+    `https://example.com/?code=${generatedCode}`,
+    `xpnw://sync?code=${generatedCode}`,
+    `XPNW-SYNC:v2:${generatedCode}`,
+    `XPNW-SYNC:v1:${generatedCode}?foo=bar`,
+    `XPNW-SYNC:v1:${generatedCode}:extra`,
+    `XPNW-SYNC:v1:${generatedCode}\nextra`,
+    "XPNW-SYNC:v1:1234567890",
+    "XPNW-SYNC:v1:weak12",
+    "XPNW-SYNC:v1:",
+    "",
+  ]) {
+    const res = qrMod.parseSyncCodeQrPayload(invalidQr, syncCryptoMod.validateSyncCode);
+    assert.equal(res.valid, false, `Expected invalid QR payload to be rejected: ${invalidQr}`);
+  }
+
+  // 2. Web/PWA response headers must not disable camera (explicit camera=(self), no BOM, no camera=())
+  assert.notEqual(netlifyToml.charCodeAt(0), 0xfeff, "netlify.toml must have no UTF-8 BOM");
+  assert.match(netlifyToml, /Permissions-Policy\s*=\s*"[^"]*camera=\(self\)/);
+  assert.doesNotMatch(netlifyToml, /camera=\(\)/);
+  assert.doesNotMatch(indexHtml, /camera=\(\)/);
+  assert.doesNotMatch(musicApiSrc, /camera=\(\)/);
+
+  // 3. Android Scheme A: CAMERA permission + WebChromeClient.onPermissionRequest restricted to internal appassets origin
+  assert.match(androidManifest, /android\.permission\.CAMERA/);
+  assert.match(androidMain, /fun isAllowedCameraPermissionOrigin\(/);
+  assert.match(androidMain, /fun filterCameraOnlyResources\(/);
+  assert.match(androidMain, /onPermissionRequest\(/);
+  assert.match(androidMain, /PermissionRequest\.RESOURCE_VIDEO_CAPTURE/);
+  assert.match(androidBridge, /supportsNativeQrScanner/);
+
+  // 4. iOS AVFoundation camera permission + native AVCaptureMetadataOutput .qr scanner
+  assert.match(iosInfoPlist, /NSCameraUsageDescription/);
+  assert.match(iosQrVc, /AVCaptureSession/);
+  assert.match(iosQrVc, /AVCaptureMetadataOutput/);
+  assert.match(iosQrVc, /\.qr/);
+  assert.match(iosBridge, /supportsNativeQrScanner:\s*true/);
+  assert.match(iosBridge, /case\s+"scan-qr-code":/);
+  assert.match(iosMain, /QrScannerViewController/);
+
+  // 5. CloudSyncTab local QR display (hidden by default, warning, auto-hide) + scanner + manual input preserved
+  assert.match(syncTabSrc, /import QRCode from ['"]qrcode['"]/);
+  assert.match(syncTabSrc, /encodeSyncCodeQrPayload/);
+  assert.match(syncTabSrc, /parseSyncCodeQrPayload/);
+  assert.doesNotMatch(syncTabSrc, /api\.qrserver\.com|chart\.googleapis\.com|quickchart\.io/i);
+  assert.match(syncTabSrc, /showSyncQr\s*=\s*ref\(false\)/);
+  assert.match(syncTabSrc, /二维码等同于口令，请勿截图分享/);
+  assert.match(syncTabSrc, /visibilitychange/);
+  assert.match(syncTabSrc, /onDeactivated|onUnmounted/);
+  assert.match(syncTabSrc, /inputSyncCode/);
+  assert.match(syncTabSrc, /getUserMedia/);
+  assert.match(syncTabSrc, /jsqr/i);
+});

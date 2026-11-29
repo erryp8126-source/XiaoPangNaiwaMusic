@@ -100,7 +100,8 @@ class AndroidJsBridge(
                 "supportsEq" to true,
                 "supportsFloatingLyric" to true,
                 "supportsBatteryOptimization" to true,
-                "supportsAudioCache" to true
+                "supportsAudioCache" to true,
+                "supportsNativeQrScanner" to false
             )
         )
     }

@@ -93,6 +93,9 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             onConfirmSyncHosts: { [weak self] hosts, cb in
                 self?.presentSyncHostConfirmDialog(hosts: hosts, completion: cb)
             },
+            onScanQrCode: { [weak self] cb in
+                self?.presentQrScanner(completion: cb)
+            },
             onRefreshUserScripts: { [weak self] in
                 self?.refreshInjectedUserScripts()
             },
@@ -454,6 +457,16 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             presenter = presented
         }
         presenter.present(alert, animated: true)
+    }
+
+    private func presentQrScanner(completion: @escaping ([String: Any]) -> Void) {
+        let scanner = QrScannerViewController(completion: completion)
+        scanner.modalPresentationStyle = .fullScreen
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController {
+            presenter = presented
+        }
+        presenter.present(scanner, animated: true)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {

@@ -355,9 +355,9 @@
           <div
             class="rounded-2xl bg-black/20 backdrop-blur-md border border-white/20 p-3.5 space-y-2.5"
           >
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
               <span class="text-[11px] text-white/80 font-semibold">我的专属同步口令</span>
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
                   class="text-[11px] text-white/85 hover:text-white flex items-center gap-0.5"
@@ -365,6 +365,13 @@
                 >
                   <i :class="showSyncCode ? 'ri-eye-off-line' : 'ri-eye-line'"></i>
                   {{ showSyncCode ? '隐藏' : '显示' }}
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-bold text-white transition-colors"
+                  @click="toggleSyncQrDisplay"
+                >
+                  <i class="ri-qr-code-line mr-0.5"></i>{{ showSyncQr ? '隐藏二维码' : '显示二维码' }}
                 </button>
                 <button
                   type="button"
@@ -378,6 +385,24 @@
 
             <div class="font-mono text-lg font-extrabold tracking-widest select-all">
               {{ showSyncCode ? config.quick.syncCode : maskCode(config.quick.syncCode) }}
+            </div>
+
+            <div
+              v-if="showSyncQr && syncQrDataUrl"
+              class="rounded-2xl bg-white p-3.5 text-center space-y-2 shadow-inner"
+            >
+              <img
+                :src="syncQrDataUrl"
+                alt="同步口令本地二维码"
+                class="w-44 h-44 mx-auto rounded-lg"
+              />
+              <div class="text-[11px] font-bold text-rose-600 flex items-center justify-center gap-1">
+                <i class="ri-shield-user-line"></i>
+                <span>二维码等同于口令，请勿截图分享</span>
+              </div>
+              <div class="text-[10px] text-slate-500">
+                仅在本地离线生成（XPNW-SYNC:v1 格式），离开页面自动隐藏
+              </div>
             </div>
 
             <div class="text-[11px] text-white/75 flex items-center gap-1">
@@ -456,14 +481,23 @@
             <div class="text-[11px] text-white/80 text-center">
               ── 已有口令？在新设备输入即可 3 秒找回全部数据 ──
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
               <input
                 v-model="inputSyncCode"
                 type="text"
-                placeholder="输入已有或迁移后的同步口令"
-                class="flex-1 min-w-0 h-10 px-3.5 rounded-xl bg-white/15 border border-white/25 text-white placeholder-white/60 text-xs font-mono tracking-wider focus:outline-none focus:bg-white/20"
+                placeholder="输入或粘贴同步口令"
+                class="flex-1 min-w-[140px] h-10 px-3.5 rounded-xl bg-white/15 border border-white/25 text-white placeholder-white/60 text-xs font-mono tracking-wider focus:outline-none focus:bg-white/20"
                 @keyup.enter="handleRestoreByCode"
               />
+              <button
+                type="button"
+                :disabled="cloudSyncStore.syncing"
+                class="h-10 px-3 rounded-xl bg-white/20 hover:bg-white/30 disabled:opacity-50 text-white font-bold text-xs flex-shrink-0 active:scale-95 transition-all flex items-center gap-1"
+                @click="handleStartQrScan"
+              >
+                <i class="ri-qr-scan-2-line text-sm"></i>
+                <span>扫码导入</span>
+              </button>
               <button
                 type="button"
                 :disabled="cloudSyncStore.syncing || !inputSyncCode.trim()"
@@ -1328,12 +1362,64 @@
         </div>
       </div>
     </n-modal>
+
+    <!-- ==================== 7. 本地扫码导入同步口令弹窗（Web / Android） ==================== -->
+    <n-modal
+      v-model:show="showQrScannerModal"
+      preset="card"
+      :z-index="12000"
+      :bordered="false"
+      :mask-closable="true"
+      class="max-w-[440px] w-[92vw] rounded-3xl"
+      title="扫码导入同步口令"
+      @close="closeQrScannerModal"
+    >
+      <div class="space-y-3">
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          请将摄像头对准另一台设备显示的同步口令二维码（仅支持本应用 <span class="font-mono font-bold">XPNW-SYNC:v1:</span> 格式，画面仅在本地识别，绝不上传网络）。
+        </p>
+
+        <div class="relative w-full aspect-square max-h-[300px] mx-auto rounded-2xl overflow-hidden bg-slate-950 flex items-center justify-center">
+          <video
+            ref="qrVideoRef"
+            autoplay
+            muted
+            playsinline
+            class="w-full h-full object-cover"
+          ></video>
+          <div class="pointer-events-none absolute inset-8 rounded-2xl border-2 border-sky-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"></div>
+          <div
+            v-if="qrScannerStatusText"
+            class="absolute inset-x-3 bottom-3 px-3 py-2 rounded-xl bg-black/75 text-white text-[11px] text-center leading-relaxed"
+          >
+            {{ qrScannerStatusText }}
+          </div>
+        </div>
+
+        <input
+          ref="qrImageInputRef"
+          type="file"
+          accept="image/*"
+          class="hidden"
+          @change="handleQrImageFileSelected"
+        />
+
+        <div class="flex items-center justify-between gap-2 pt-1 flex-wrap">
+          <s-btn @click="triggerQrImagePick">
+            <i class="ri-image-line mr-1"></i>从相册/图片识别
+          </s-btn>
+          <s-btn @click="closeQrScannerModal">取消</s-btn>
+        </div>
+      </div>
+    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
+import jsQR from 'jsqr';
 import { useDialog, useMessage } from 'naive-ui';
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import QRCode from 'qrcode';
+import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 
 import {
@@ -1349,8 +1435,10 @@ import {
 } from '@/store/modules/listeningStats';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useUserStore } from '@/store/modules/user';
-import { invokeAndroidAsync, isAndroid } from '@/utils/androidBridge';
+import { getNativeCapabilities, invokeAndroidAsync, isAndroid } from '@/utils/androidBridge';
 import { formatRelativeSyncTime } from '@/utils/cloudSyncMerge';
+import { encodeSyncCodeQrPayload, parseSyncCodeQrPayload } from '@/utils/syncCodeQr';
+import { validateSyncCode } from '@/utils/syncCrypto';
 
 import SBtn from '../SBtn.vue';
 import SettingItem from '../SettingItem.vue';
@@ -1379,6 +1467,12 @@ const isNativeShell = isAndroid();
 const config = cloudSyncStore.config;
 const inputSyncCode = ref('');
 const showSyncCode = ref(true);
+const showSyncQr = ref(false);
+const syncQrDataUrl = ref('');
+const showQrScannerModal = ref(false);
+const qrScannerStatusText = ref('');
+const qrVideoRef = ref<HTMLVideoElement | null>(null);
+const qrImageInputRef = ref<HTMLInputElement | null>(null);
 const editingDeviceName = ref(false);
 const deviceNameDraft = ref('');
 const backupPassphrase = ref('');
@@ -1654,6 +1748,234 @@ const handleCopySyncCode = async () => {
   }
 };
 
+let activeQrStream: MediaStream | null = null;
+let qrScanTimer: number | null = null;
+let qrDecodeCanvas: HTMLCanvasElement | null = null;
+let qrBarcodeDetector: any = null;
+
+const hideSyncQr = () => {
+  showSyncQr.value = false;
+  syncQrDataUrl.value = '';
+};
+
+const toggleSyncQrDisplay = async () => {
+  if (showSyncQr.value) {
+    hideSyncQr();
+    return;
+  }
+  const code = config.quick.syncCode;
+  if (!code) return;
+  try {
+    const payload = encodeSyncCodeQrPayload(code);
+    syncQrDataUrl.value = await QRCode.toDataURL(payload, { width: 220, margin: 2 });
+    showSyncQr.value = true;
+  } catch (err: any) {
+    message.error(err?.message || '生成本地二维码失败');
+  }
+};
+
+const stopQrScannerCamera = () => {
+  if (qrScanTimer !== null) {
+    window.clearInterval(qrScanTimer);
+    qrScanTimer = null;
+  }
+  if (activeQrStream) {
+    try {
+      activeQrStream.getTracks().forEach((track) => track.stop());
+    } catch {
+      // ignore
+    }
+    activeQrStream = null;
+  }
+  if (qrVideoRef.value) {
+    try {
+      qrVideoRef.value.srcObject = null;
+    } catch {
+      // ignore
+    }
+  }
+};
+
+const closeQrScannerModal = () => {
+  stopQrScannerCamera();
+  qrScannerStatusText.value = '';
+  showQrScannerModal.value = false;
+};
+
+const handleDecodedQrText = (rawText: string) => {
+  const parsed = parseSyncCodeQrPayload(rawText, validateSyncCode);
+  if (!parsed.valid || !parsed.code) {
+    message.error(parsed.reason || '二维码格式不正确：仅支持 XPNW-SYNC:v1:<口令>');
+    return;
+  }
+  const scannedCode = parsed.code;
+  dialog.warning({
+    title: '确认导入扫码获取的同步口令',
+    content: `已识别同步口令：${scannedCode}\n\n确认导入此口令并从云端拉取/合并数据吗？`,
+    positiveText: '确认导入',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      inputSyncCode.value = scannedCode;
+      await handleRestoreByCode();
+    }
+  });
+};
+
+const scanVideoFrameOnce = async () => {
+  const video = qrVideoRef.value;
+  if (!video || !showQrScannerModal.value || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+    return;
+  }
+  try {
+    if (qrBarcodeDetector) {
+      const codes = await qrBarcodeDetector.detect(video);
+      const firstVal = codes?.find((c: any) => typeof c?.rawValue === 'string' && c.rawValue.trim())?.rawValue;
+      if (firstVal) {
+        closeQrScannerModal();
+        handleDecodedQrText(firstVal);
+        return;
+      }
+    }
+  } catch {
+    qrBarcodeDetector = null;
+  }
+
+  try {
+    if (!qrDecodeCanvas) {
+      qrDecodeCanvas = document.createElement('canvas');
+    }
+    qrDecodeCanvas.width = video.videoWidth;
+    qrDecodeCanvas.height = video.videoHeight;
+    const ctx = qrDecodeCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+    const imgData = ctx.getImageData(0, 0, video.videoWidth, video.videoHeight);
+    const decoded = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'dontInvert' });
+    if (decoded?.data) {
+      closeQrScannerModal();
+      handleDecodedQrText(decoded.data);
+    }
+  } catch {
+    // ignore single frame failure
+  }
+};
+
+const triggerQrImagePick = () => {
+  qrImageInputRef.value?.click();
+};
+
+const handleQrImageFileSelected = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片加载失败'));
+        el.src = objectUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        message.error('当前环境不支持读取图片画布');
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const decoded = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'attemptBoth' });
+      if (!decoded?.data) {
+        message.warning('未在所选图片中识别到有效同步二维码');
+        return;
+      }
+      closeQrScannerModal();
+      handleDecodedQrText(decoded.data);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch (err: any) {
+    message.error(err?.message || '识别图片二维码失败');
+  }
+};
+
+const handleStartQrScan = async () => {
+  if (!cloudSyncStore.hasQuickSyncEndpoint) {
+    message.warning('尚未配置免费云节点，请先在下方填入 Supabase 地址');
+    openCustomSupabasePanel();
+    return;
+  }
+  hideSyncQr();
+
+  const caps = getNativeCapabilities();
+  if (isNativeShell && caps.supportsNativeQrScanner) {
+    try {
+      const res = await invokeAndroidAsync<{ canceled?: boolean; text?: string; error?: string }>(
+        'scan-qr-code',
+        {},
+        120000
+      );
+      if (res?.canceled) return;
+      if (res?.error) {
+        message.warning(res.error);
+        return;
+      }
+      if (res?.text) {
+        handleDecodedQrText(res.text);
+      }
+    } catch (err: any) {
+      message.error(err?.message || '调起原生相机扫码失败');
+    }
+    return;
+  }
+
+  qrScannerStatusText.value = '正在请求相机权限...';
+  showQrScannerModal.value = true;
+  await nextTick();
+
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    qrScannerStatusText.value = '当前浏览器/WebView 不支持摄像头预览，可点击下方「从相册/图片识别」或手动粘贴口令';
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    });
+    if (!showQrScannerModal.value) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    activeQrStream = stream;
+    if (qrVideoRef.value) {
+      qrVideoRef.value.srcObject = stream;
+      await qrVideoRef.value.play().catch(() => {});
+    }
+    qrBarcodeDetector =
+      typeof (window as any).BarcodeDetector === 'function'
+        ? new (window as any).BarcodeDetector({ formats: ['qr_code'] })
+        : null;
+    qrScannerStatusText.value = '正在识别二维码...';
+    qrScanTimer = window.setInterval(() => {
+      void scanVideoFrameOnce();
+    }, 200);
+  } catch (err: any) {
+    const errName = String(err?.name || '');
+    if (/NotAllowed|Permission/i.test(errName)) {
+      qrScannerStatusText.value = '未获得相机权限，请在系统设置中允许相机访问，或使用下方「从相册/图片识别」';
+    } else if (/NotFound|DevicesNotFound/i.test(errName)) {
+      qrScannerStatusText.value = '未检测到可用摄像头，请点击「从相册/图片识别」或直接粘贴口令';
+    } else {
+      qrScannerStatusText.value = `无法开启摄像头（${err?.message || errName || '未知错误'}），可改用图片识别或手动粘贴口令`;
+    }
+  }
+};
+
 const handleDisconnectQuickSync = () => {
   cloudSyncStore.disconnectQuickSync();
   message.info('已退出当前同步口令（本机数据已保留）');
@@ -1908,14 +2230,41 @@ const handleImportPasted = async () => {
   }
 };
 
+const handlePageVisibilityChange = () => {
+  if (typeof document !== 'undefined' && document.hidden) {
+    hideSyncQr();
+    closeQrScannerModal();
+  }
+};
+
+watch(
+  () => config.quick.syncCode,
+  () => {
+    hideSyncQr();
+  }
+);
+
 onMounted(() => {
   listeningStatsStore.refreshStats();
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handlePageVisibilityChange);
+  }
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 30000);
 });
 
+onDeactivated(() => {
+  hideSyncQr();
+  closeQrScannerModal();
+});
+
 onUnmounted(() => {
+  hideSyncQr();
+  closeQrScannerModal();
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handlePageVisibilityChange);
+  }
   if (tickTimer !== null) {
     window.clearInterval(tickTimer);
     tickTimer = null;

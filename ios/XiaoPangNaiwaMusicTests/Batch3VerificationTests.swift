@@ -857,4 +857,40 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertFalse(customPlan.confirmedHosts.contains("sync.my-nas.example"))
         XCTAssertFalse(SafeHttpGuard.isAllowedSyncHost("sync.my-nas.example", allowedSyncHosts: customPlan.confirmedHosts))
     }
+
+    /// 验证 17（U3）：IOSJsBridge 对 JS 声明 supportsNativeQrScanner=true 且原生扫码器可初始化
+    func testIosBridgeDeclaresNativeQrScannerCapabilityAndInstantiatesVc() {
+        let prefs = AppPrefs()
+        let ncm = NeteaseApiClient(prefs: prefs)
+        let unblock = MusicUnblockEngine()
+        let httpServer = LocalHttpServer(ncmClient: ncm, unblockEngine: unblock)
+        let audio = AudioPlayerManager(ncmClient: ncm, unblockEngine: unblock, skipSystemAudioSetup: true)
+        let storage = LocalMusicAndDownloadManager(portProvider: { 30488 }, tokenProvider: { "tok" }) { _, _ in }
+
+        let bridge = IOSJsBridge(
+            prefs: prefs,
+            ncmClient: ncm,
+            unblockEngine: unblock,
+            httpServer: httpServer,
+            audioManager: audio,
+            storageManager: storage,
+            onStatusBarStyle: { _ in },
+            onOpenExternalUrl: { _ in },
+            onShowToast: { _ in },
+            onPickTextFile: { cb in cb(nil) },
+            onPickLocalAudioSources: { cb in cb(["canceled": true, "filePaths": []]) },
+            callbackDispatcher: { _, _, _ in }
+        )
+
+        let ctx = JSContext()!
+        ctx.evaluateScript("var window = this; window.location = { protocol: 'http:', hostname: '127.0.0.1' }; window.webkit = { messageHandlers: { AlgerIOS: { postMessage: function() {} } } };")
+        ctx.evaluateScript(bridge.makeInjectionScript().source)
+
+        let capStr = ctx.evaluateScript("window.AlgerAndroid.getCapabilities()")?.toString() ?? "{}"
+        let caps = (try? JSONSerialization.jsonObject(with: Data(capStr.utf8))) as? [String: Any]
+        XCTAssertEqual(caps?["supportsNativeQrScanner"] as? Bool, true)
+
+        let scanner = QrScannerViewController { _ in }
+        XCTAssertNotNil(scanner)
+    }
 }
