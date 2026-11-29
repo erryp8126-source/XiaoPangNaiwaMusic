@@ -812,4 +812,27 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertEqual(afterStopTrack?["hasActiveTrack"] as? Bool, false)
         XCTAssertEqual(afterStopState?["playing"] as? Bool, false)
     }
+
+    /// 验证 15（Item 7）：LocalHttpServer 对 LX Worker 响应下发严格 Content-Security-Policy，阻断 Worker 嵌套与网络访问
+    func testLocalHttpServerWorkerCspHeaders() {
+        let workerCsp = LocalHttpServer.workerCspHeaderFor(
+            path: "assets/lxScriptSandbox.worker-abc123.js",
+            secFetchDest: nil
+        )
+        XCTAssertNotNil(workerCsp)
+        XCTAssertTrue(workerCsp?.contains("worker-src 'none'") == true)
+        XCTAssertTrue(workerCsp?.contains("connect-src 'none'") == true)
+
+        let fetchDestWorkerCsp = LocalHttpServer.workerCspHeaderFor(
+            path: "assets/index-abc123.js",
+            secFetchDest: "worker"
+        )
+        XCTAssertEqual(fetchDestWorkerCsp, LocalHttpServer.workerSandboxCsp)
+
+        let normalScriptCsp = LocalHttpServer.workerCspHeaderFor(
+            path: "assets/index-abc123.js",
+            secFetchDest: "script"
+        )
+        XCTAssertNil(normalScriptCsp)
+    }
 }

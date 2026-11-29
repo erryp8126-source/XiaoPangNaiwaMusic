@@ -2,8 +2,14 @@
  * 落雪音源脚本执行器传输层（仅在浏览器 / 原生 WebView 运行时动态加载）
  * - Android / iOS 原生壳：使用 Dedicated Worker（由 MainActivity / LocalHttpServer 对 Worker JS 响应下发严格 HTTP CSP）
  * - Web / PWA：使用 opaque 独立源沙箱 <iframe sandbox="allow-scripts">（origin === 'null'）+ 严格 meta CSP，
- *   无需依赖宿主机 HTTP 响应头即可彻底阻断动态 import() 外连、fetch/XHR/WebSocket/WebTransport 与嵌套 Worker
+ *   并通过 blob: ESM 延迟注入完整 crypto-js / jsencrypt（与 lxCrypto.ts 100% 对等），
+ *   在不放宽 CSP 与隔离的前提下完整支持 md5 / sha1 / sha256 / AES / RSA / randomBytes / Base64 / zlib
  */
+
+// @ts-ignore Vite raw asset import for lazy sandbox crypto injection
+import cryptoJsBundleRaw from 'crypto-js/crypto-js.js?raw';
+// @ts-ignore Bypass jsencrypt exports map via relative node_modules path for single-file UMD injection
+import jsEncryptBundleRaw from '../../../node_modules/jsencrypt/bin/jsencrypt.min.js?raw';
 
 function isNativeBridgeAvailable(): boolean {
   return typeof window !== 'undefined' && (window as any).AlgerAndroid !== undefined;
@@ -87,6 +93,8 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
   var requestCounter = 0;
   var activeCallIds = new Set();
   var pendingHttpCallbacks = new Map();
+  var cryptoInitialized = false;
+  var lxCryptoApi = null;
 
   function postToHost(payload) {
     window.parent.postMessage({ __lxSandboxToken: sessionToken, payload: payload }, '*');
@@ -94,6 +102,220 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
 
   function postLog(level, args) {
     postToHost({ type: 'log', level: level, args: args });
+  }
+
+  async function loadUmdFromBlob(rawCode, exportExpr) {
+    var wrapped =
+      'const module = { exports: {} };\\n' +
+      'const exports = module.exports;\\n' +
+      'const define = undefined;\\n' +
+      '(function (module, exports, define) {\\n' +
+      String(rawCode || '') +
+      '\\n}).call(globalThis, module, exports, define);\\n' +
+      exportExpr;
+    var url = URL.createObjectURL(new Blob([wrapped], { type: 'text/javascript;charset=utf-8' }));
+    try {
+      var mod = await import(url);
+      return mod && mod.default;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function createLxCryptoApi(CryptoJS, JSEncrypt) {
+    function bytesToWordArray(bytes) {
+      var words = [];
+      for (var i = 0; i < bytes.length; i += 4) {
+        words.push(
+          ((bytes[i] || 0) << 24) |
+          ((bytes[i + 1] || 0) << 16) |
+          ((bytes[i + 2] || 0) << 8) |
+          (bytes[i + 3] || 0)
+        );
+      }
+      return CryptoJS.lib.WordArray.create(words, bytes.length);
+    }
+
+    function toWordArray(input) {
+      if (typeof input === 'string') return CryptoJS.enc.Utf8.parse(input);
+      if (input instanceof Uint8Array) return bytesToWordArray(input);
+      if (input instanceof ArrayBuffer) return bytesToWordArray(new Uint8Array(input));
+      if (ArrayBuffer.isView(input)) {
+        return bytesToWordArray(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+      }
+      return input;
+    }
+
+    function toBytes(input) {
+      if (typeof input === 'string') return new TextEncoder().encode(input);
+      if (input instanceof Uint8Array) return input;
+      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+
+    function wordArrayToBytes(wordArray) {
+      var words = Array.isArray(wordArray && wordArray.words) ? wordArray.words : [];
+      var rawSigBytes = Number(wordArray && wordArray.sigBytes !== undefined ? wordArray.sigBytes : 0);
+      var clampedBytes = Math.max(0, Math.min(Number.isFinite(rawSigBytes) ? rawSigBytes : 0, words.length * 4));
+      var result = new Uint8Array(clampedBytes);
+      for (var i = 0; i < clampedBytes; i++) {
+        result[i] = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+      }
+      return result;
+    }
+
+    function bytesToBinaryString(bytes) {
+      var chunkSize = 0x8000;
+      var out = '';
+      for (var i = 0; i < bytes.length; i += chunkSize) {
+        out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+      }
+      return out;
+    }
+
+    function bytesToHex(bytes) {
+      var out = '';
+      for (var i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, '0');
+      }
+      return out;
+    }
+
+    function hexToBytes(hex) {
+      var clean = hex.length % 2 === 0 ? hex : '0' + hex;
+      var out = new Uint8Array(clean.length / 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) & 0xff;
+      }
+      return out;
+    }
+
+    function getModeFromString(mode) {
+      var raw = String(mode || '').trim().toLowerCase();
+      var suffix = raw.indexOf('-') !== -1 ? raw.split('-').pop() || raw : raw;
+      switch (suffix) {
+        case 'cbc': return CryptoJS.mode.CBC;
+        case 'cfb': return CryptoJS.mode.CFB;
+        case 'ctr': return CryptoJS.mode.CTR;
+        case 'ofb': return CryptoJS.mode.OFB;
+        case 'ecb': return CryptoJS.mode.ECB;
+        default: return CryptoJS.mode.CBC;
+      }
+    }
+
+    return {
+      md5: function (str) {
+        return CryptoJS.MD5(str).toString();
+      },
+      sha1: function (str) {
+        return CryptoJS.SHA1(str).toString();
+      },
+      sha256: function (str) {
+        return CryptoJS.SHA256(str).toString();
+      },
+      randomBytes: function (size) {
+        var array = new Uint8Array(Math.max(0, Number(size) || 0));
+        if (array.length > 0 && globalThis.crypto && globalThis.crypto.getRandomValues) {
+          globalThis.crypto.getRandomValues(array);
+        }
+        return bytesToHex(array);
+      },
+      aesEncrypt: function (buffer, mode, key, iv) {
+        var wordArray = toWordArray(buffer);
+        var keyWordArray = toWordArray(key);
+        var modeObj = getModeFromString(mode);
+        var options = { mode: modeObj, padding: CryptoJS.pad.Pkcs7 };
+        if (modeObj !== CryptoJS.mode.ECB && iv !== undefined && iv !== null) {
+          options.iv = toWordArray(iv);
+        }
+        var encrypted = CryptoJS.AES.encrypt(wordArray, keyWordArray, options);
+        return wordArrayToBytes(encrypted.ciphertext);
+      },
+      aesDecrypt: function (buffer, mode, key, iv) {
+        var ciphertext = toWordArray(buffer);
+        var keyWordArray = toWordArray(key);
+        var modeObj = getModeFromString(mode);
+        var cipherParams = CryptoJS.lib.CipherParams.create({ ciphertext: ciphertext });
+        var options = { mode: modeObj, padding: CryptoJS.pad.Pkcs7 };
+        if (modeObj !== CryptoJS.mode.ECB && iv !== undefined && iv !== null) {
+          options.iv = toWordArray(iv);
+        }
+        var decrypted = CryptoJS.AES.decrypt(cipherParams, keyWordArray, options);
+        return wordArrayToBytes(decrypted);
+      },
+      rsaEncrypt: function (buffer, publicKey) {
+        var encrypt = new JSEncrypt();
+        encrypt.setPublicKey(publicKey);
+        var rsaKey = encrypt.getKey && encrypt.getKey();
+        if (!rsaKey || !rsaKey.n || typeof rsaKey.doPublic !== 'function') {
+          throw new Error('Invalid RSA public key');
+        }
+        var plainBytes = toBytes(buffer);
+        var modulusByteLen = (rsaKey.n.bitLength() + 7) >> 3;
+        if (plainBytes.length > modulusByteLen - 11) {
+          throw new Error('Message too long for RSA');
+        }
+        var padded = new Uint8Array(modulusByteLen);
+        padded[0] = 0x00;
+        padded[1] = 0x02;
+        var psLen = modulusByteLen - plainBytes.length - 3;
+        var randBuf = new Uint8Array(psLen);
+        globalThis.crypto.getRandomValues(randBuf);
+        for (var i = 0; i < psLen; i++) {
+          var b = randBuf[i];
+          while (b === 0) {
+            var single = new Uint8Array(1);
+            globalThis.crypto.getRandomValues(single);
+            b = single[0];
+          }
+          padded[2 + i] = b;
+        }
+        padded[2 + psLen] = 0x00;
+        padded.set(plainBytes, 3 + psLen);
+        var BigIntCtor = rsaKey.n.constructor;
+        var m = new BigIntCtor(bytesToHex(padded), 16);
+        var c = rsaKey.doPublic(m);
+        if (!c) throw new Error('RSA encryption failed');
+        var cHex = String(c.toString(16)).padStart(modulusByteLen * 2, '0').slice(-(modulusByteLen * 2));
+        return hexToBytes(cHex);
+      },
+      rsaDecrypt: function (buffer, privateKey) {
+        var decrypt = new JSEncrypt();
+        decrypt.setPrivateKey(privateKey);
+        var rsaKey = decrypt.getKey && decrypt.getKey();
+        if (!rsaKey || !rsaKey.n || !rsaKey.d || typeof rsaKey.doPrivate !== 'function') {
+          throw new Error('Invalid RSA private key');
+        }
+        var cipherBytes = toBytes(buffer);
+        var modulusByteLen = (rsaKey.n.bitLength() + 7) >> 3;
+        if (cipherBytes.length === 0 || cipherBytes.length > modulusByteLen) {
+          throw new Error('RSA decryption failed');
+        }
+        var BigIntCtor = rsaKey.n.constructor;
+        var c = new BigIntCtor(bytesToHex(cipherBytes), 16);
+        var m = rsaKey.doPrivate(c);
+        if (!m) throw new Error('RSA decryption failed');
+        var mHex = String(m.toString(16)).padStart(modulusByteLen * 2, '0').slice(-(modulusByteLen * 2));
+        var padded = hexToBytes(mHex);
+        if (padded.length !== modulusByteLen || padded[0] !== 0x00 || padded[1] !== 0x02) {
+          throw new Error('RSA decryption failed');
+        }
+        var sepIdx = padded.indexOf(0x00, 2);
+        if (sepIdx < 10) {
+          throw new Error('RSA decryption failed');
+        }
+        return padded.slice(sepIdx + 1);
+      },
+      base64Encode: function (data) {
+        return btoa(bytesToBinaryString(toBytes(data)));
+      },
+      base64Decode: function (str) {
+        var bin = atob(String(str || ''));
+        var out = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+    };
   }
 
   function createLxApi(scriptInfo) {
@@ -132,27 +354,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
             return new TextDecoder(encoding || 'utf-8').decode(buf);
           }
         },
-        crypto: {
-          randomBytes: function (size) {
-            var bytes = new Uint8Array(Math.max(0, Number(size) || 0));
-            if (bytes.length > 0 && globalThis.crypto && globalThis.crypto.getRandomValues) {
-              globalThis.crypto.getRandomValues(bytes);
-            }
-            return bytes;
-          },
-          base64Encode: function (buf) {
-            var arr = typeof buf === 'string' ? new TextEncoder().encode(buf) : new Uint8Array(buf);
-            var bin = '';
-            for (var i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
-            return btoa(bin);
-          },
-          base64Decode: function (str) {
-            var bin = atob(String(str || ''));
-            var out = new Uint8Array(bin.length);
-            for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-            return out;
-          }
-        },
+        crypto: lxCryptoApi,
         zlib: {
           inflate: async function (buffer) {
             try {
@@ -234,8 +436,25 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
     var env = event.data;
     if (!env || env.__lxSandboxToken !== sessionToken || !env.payload) return;
     var msg = env.payload;
-    if (msg.type === 'initialize') {
+    if (msg.type === '__init_crypto__') {
+      if (cryptoInitialized) return;
+      cryptoInitialized = true;
       try {
+        var CryptoJSMod = await loadUmdFromBlob(msg.cryptoJsSource, 'export default module.exports;');
+        var JSEncryptMod = await loadUmdFromBlob(
+          msg.jsEncryptSource,
+          'const exp = module.exports; export default (exp && (exp.JSEncrypt || exp.default)) || exp || globalThis.JSEncrypt;'
+        );
+        lxCryptoApi = createLxCryptoApi(CryptoJSMod, JSEncryptMod);
+        postToHost({ type: '__sandbox_ready__' });
+      } catch (err) {
+        postToHost({ type: 'script-error', message: '沙箱加密组件加载失败: ' + (err && err.message ? err.message : String(err)) });
+      }
+    } else if (msg.type === 'initialize') {
+      try {
+        if (!lxCryptoApi) {
+          throw new Error('沙箱加密模块尚未就绪');
+        }
         await initScript(msg.script, msg.scriptInfo);
       } catch (err) {
         postToHost({ type: 'script-error', message: err && err.message ? err.message : String(err) });
@@ -266,7 +485,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
     }
   });
 
-  postToHost({ type: '__sandbox_ready__' });
+  postToHost({ type: '__sandbox_boot__' });
 })();
 </script>
 </body>
@@ -318,6 +537,23 @@ export function createOpaqueIframeSandboxTransport(): Worker {
     if (terminated || event.source !== iframe.contentWindow) return;
     const data = event.data;
     if (!data || data.__lxSandboxToken !== sessionToken || !data.payload) return;
+    if (data.payload.type === '__sandbox_boot__') {
+      const win = iframe.contentWindow;
+      if (win) {
+        win.postMessage(
+          {
+            __lxSandboxToken: sessionToken,
+            payload: {
+              type: '__init_crypto__',
+              cryptoJsSource: cryptoJsBundleRaw,
+              jsEncryptSource: jsEncryptBundleRaw
+            }
+          },
+          '*'
+        );
+      }
+      return;
+    }
     if (data.payload.type === '__sandbox_ready__') {
       ready = true;
       const win = iframe.contentWindow;

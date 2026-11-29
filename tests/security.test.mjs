@@ -7044,12 +7044,35 @@ test("Item 7 repro/fix: LX sandbox blocks Worker/SharedWorker/WebTransport globa
   assert.match(transportSrc, /worker-src\s+'none'/);
   assert.match(transportSrc, /connect-src\s+'none'/);
   assert.match(transportSrc, /blob:/);
+  assert.doesNotMatch(transportSrc, /unsafe-eval/);
+  assert.match(transportSrc, /crypto-js\/crypto-js\.js\?raw/);
+  assert.match(transportSrc, /jsencrypt\/bin\/jsencrypt\.min\.js\?raw/);
+  for (const cryptoFn of [
+    "md5",
+    "sha1",
+    "sha256",
+    "randomBytes",
+    "aesEncrypt",
+    "aesDecrypt",
+    "rsaEncrypt",
+    "rsaDecrypt",
+    "base64Encode",
+    "base64Decode",
+  ]) {
+    assert.match(
+      transportSrc,
+      new RegExp(`\\b${cryptoFn}:\\s*function`),
+      `Web opaque iframe sandbox must expose lx.utils.crypto.${cryptoFn}`,
+    );
+  }
   assert.match(runnerSrc, /import\(['"]\.\/lxSandboxTransport['"]\)/);
 
-  // 3-platform Worker CSP headers (Web Netlify, Android MainActivity, iOS LocalHttpServer)
+  // 3-platform Worker CSP headers (Web Netlify, Android MainActivity, iOS LocalHttpServer) + iOS XCTest coverage
   const netlifyToml = read("netlify.toml");
   const mainActivity = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/MainActivity.kt");
   const iosServer = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
+  const iosTests = read("ios/XiaoPangNaiwaMusicTests/Batch3VerificationTests.swift");
+  assert.match(iosTests, /testLocalHttpServerWorkerCspHeaders/);
   for (const [label, src] of [
     ["netlify.toml", netlifyToml],
     ["MainActivity.kt", mainActivity],
