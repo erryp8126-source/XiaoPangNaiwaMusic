@@ -99,11 +99,11 @@ export class LxMusicStrategy {
       return false;
     }
 
-    // 检查音源列表中是否存在该 ID
+    // 检查音源列表中是否存在该 ID 且未因异常被自动停用
     const lxMusicScripts = settingsStore?.setData?.lxMusicScripts || [];
     const activeScript = lxMusicScripts.find((script: any) => script.id === activeLxApiId);
 
-    return Boolean(activeScript && activeScript.script);
+    return Boolean(activeScript && activeScript.script && activeScript.enabled !== false);
   }
 
   /**
@@ -134,8 +134,8 @@ export class LxMusicStrategy {
       const lxMusicScripts = settingsStore.setData?.lxMusicScripts || [];
       const activeScript = lxMusicScripts.find((script: any) => script.id === activeLxApiId);
 
-      if (!activeScript || !activeScript.script) {
-        console.log('[LxMusicStrategy] 未找到激活的落雪音源脚本');
+      if (!activeScript || !activeScript.script || activeScript.enabled === false) {
+        console.log('[LxMusicStrategy] 未找到可用或未停用的激活落雪音源脚本');
         return null;
       }
 
@@ -147,7 +147,10 @@ export class LxMusicStrategy {
       let runner = getLxMusicRunner();
       if (!runner || !runner.isInitialized()) {
         console.log('[LxMusicStrategy] 初始化落雪音源执行器...');
-        runner = await initLxMusicRunner(activeScript.script);
+        runner = await initLxMusicRunner(activeScript.script, {
+          scriptId: activeScript.id,
+          scriptName: activeScript.name
+        });
       }
 
       // 获取可用音源

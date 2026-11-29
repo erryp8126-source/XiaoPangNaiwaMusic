@@ -3,7 +3,10 @@
  * - Android / iOS 原生壳：使用 Dedicated Worker（由 MainActivity / LocalHttpServer 对 Worker JS 响应下发严格 HTTP CSP）
  * - Web / PWA：使用 opaque 独立源沙箱 <iframe sandbox="allow-scripts">（origin === 'null'）+ 严格 meta CSP，
  *   并通过 blob: ESM 延迟注入完整 crypto-js / jsencrypt（与 lxCrypto.ts 100% 对等），
- *   在不放宽 CSP 与隔离的前提下完整支持 md5 / sha1 / sha256 / AES / RSA / randomBytes / Base64 / zlib
+ *   在不放宽 CSP 与隔离的前提下完整支持 md5 / sha1 / sha256 / AES / RSA / randomBytes / Base64 / zlib。
+ * - 注意：Web / PWA 端若音源脚本在同线程 opaque iframe 内陷入同步死循环（如 while(true){}），
+ *   页面主线程会卡死，无法在页面内依赖定时器中断恢复；宿主会在每次执行脚本前同步写入 localStorage 哨兵，
+ *   并在脚本交还控制权（exec-yielded）时清除；刷新或下次启动检测到残留哨兵时将自动停用该音源。
  */
 
 // @ts-ignore Vite raw asset import for lazy sandbox crypto injection
@@ -486,15 +489,24 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
         await initScript(msg.script, msg.scriptInfo);
       } catch (err) {
         postToHost({ type: 'script-error', message: err && err.message ? err.message : String(err) });
+      } finally {
+        postToHost({ type: 'exec-yielded', phase: 'init' });
       }
     } else if (msg.type === 'invoke-request') {
       if (!requestHandler) {
+        postToHost({ type: 'exec-yielded', phase: 'invoke', callId: msg.callId });
         postToHost({ type: 'invoke-error', callId: msg.callId, message: '脚本未注册请求处理器' });
         return;
       }
       activeCallIds.add(msg.callId);
       try {
-        var result = await requestHandler(msg.payload);
+        var handlerPromise;
+        try {
+          handlerPromise = requestHandler(msg.payload);
+        } finally {
+          postToHost({ type: 'exec-yielded', phase: 'invoke', callId: msg.callId });
+        }
+        var result = await handlerPromise;
         postToHost({ type: 'invoke-result', callId: msg.callId, result: result });
       } catch (err) {
         postToHost({ type: 'invoke-error', callId: msg.callId, message: err && err.message ? err.message : String(err) });
@@ -503,12 +515,19 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
       }
     } else if (msg.type === 'http-response') {
       var cb = pendingHttpCallbacks.get(msg.requestId);
-      if (!cb) return;
+      if (!cb) {
+        postToHost({ type: 'exec-yielded', phase: 'http-callback', requestId: msg.requestId });
+        return;
+      }
       pendingHttpCallbacks.delete(msg.requestId);
-      if (msg.error) {
-        cb(new Error(msg.error), null, null);
-      } else {
-        cb(null, msg.response, msg.body);
+      try {
+        if (msg.error) {
+          cb(new Error(msg.error), null, null);
+        } else {
+          cb(null, msg.response, msg.body);
+        }
+      } finally {
+        postToHost({ type: 'exec-yielded', phase: 'http-callback', requestId: msg.requestId });
       }
     }
   });
@@ -598,6 +617,7 @@ export function createOpaqueIframeSandboxTransport(): Worker {
     }
   };
 
+  (transport as Worker & { __isWebOpaqueIframeSandbox?: boolean }).__isWebOpaqueIframeSandbox = true;
   window.addEventListener('message', handleWindowMessage);
   (document.body || document.documentElement).appendChild(iframe);
   return transport as Worker;

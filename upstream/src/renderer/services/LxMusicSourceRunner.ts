@@ -79,13 +79,261 @@ type WorkerLogMessage = {
   args: any[];
 };
 
+type WorkerExecYieldedMessage = {
+  type: 'exec-yielded';
+  phase: LxWebExecGuardPhase;
+  callId?: string;
+  requestId?: string;
+};
+
 type WorkerToRunnerMessage =
   | WorkerInitializedMessage
   | WorkerScriptErrorMessage
   | WorkerInvokeResultMessage
   | WorkerInvokeErrorMessage
   | WorkerHttpRequestMessage
-  | WorkerLogMessage;
+  | WorkerLogMessage
+  | WorkerExecYieldedMessage;
+
+export const LX_WEB_EXEC_GUARD_STORAGE_KEY = 'xiaopang_lx_web_exec_guard_v1';
+
+export type LxWebExecGuardPhase = 'init' | 'invoke' | 'http-callback';
+
+export interface LxWebExecGuardMarker {
+  scriptId?: string;
+  scriptName: string;
+  scriptHash: string;
+  phase: LxWebExecGuardPhase;
+  startedAt: number;
+}
+
+export interface LxWebGuardStorage {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem: (key: string) => void;
+}
+
+export interface LxCrashGuardConsumeResult {
+  disabled: boolean;
+  marker: LxWebExecGuardMarker | null;
+  disabledScriptId: string | null;
+  disabledScriptName: string | null;
+  userMessage: string | null;
+}
+
+export type LxWebCrashGuardHandler = (
+  marker: LxWebExecGuardMarker
+) => { userMessage?: string; disabled?: boolean } | void;
+
+export interface LxRunnerOptions {
+  scriptId?: string;
+  scriptName?: string;
+  enableWebExecGuard?: boolean;
+  storage?: LxWebGuardStorage | null;
+  onCrashGuardDisable?: LxWebCrashGuardHandler;
+}
+
+let registeredWebCrashGuardHandler: LxWebCrashGuardHandler | null = null;
+
+export const registerLxWebCrashGuardHandler = (handler: LxWebCrashGuardHandler | null): void => {
+  registeredWebCrashGuardHandler = handler;
+};
+
+export const computeLxScriptHash = (script: string): string => {
+  const text = String(script || '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (c + i) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}_${text.length}`;
+};
+
+const resolveDefaultGuardStorage = (
+  explicitStorage?: LxWebGuardStorage | null
+): LxWebGuardStorage | null => {
+  if (explicitStorage !== undefined) return explicitStorage;
+  try {
+    const ls = (globalThis as { localStorage?: LxWebGuardStorage })?.localStorage;
+    if (
+      ls &&
+      typeof ls.getItem === 'function' &&
+      typeof ls.setItem === 'function' &&
+      typeof ls.removeItem === 'function'
+    ) {
+      return ls;
+    }
+  } catch {
+    // localStorage 不可用时忽略
+  }
+  return null;
+};
+
+export const readLxWebExecGuard = (
+  storage?: LxWebGuardStorage | null
+): LxWebExecGuardMarker | null => {
+  const target = resolveDefaultGuardStorage(storage);
+  if (!target) return null;
+  try {
+    const raw = target.getItem(LX_WEB_EXEC_GUARD_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      scriptId: typeof parsed.scriptId === 'string' && parsed.scriptId ? parsed.scriptId : undefined,
+      scriptName:
+        typeof parsed.scriptName === 'string' && parsed.scriptName
+          ? parsed.scriptName
+          : '未知落雪音源',
+      scriptHash: typeof parsed.scriptHash === 'string' ? parsed.scriptHash : '',
+      phase:
+        parsed.phase === 'init' || parsed.phase === 'invoke' || parsed.phase === 'http-callback'
+          ? parsed.phase
+          : 'init',
+      startedAt:
+        typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
+          ? parsed.startedAt
+          : 0
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const writeLxWebExecGuard = (
+  marker: LxWebExecGuardMarker,
+  storage?: LxWebGuardStorage | null
+): boolean => {
+  const target = resolveDefaultGuardStorage(storage);
+  if (!target) return false;
+  try {
+    target.setItem(LX_WEB_EXEC_GUARD_STORAGE_KEY, JSON.stringify(marker));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const clearLxWebExecGuard = (storage?: LxWebGuardStorage | null): void => {
+  const target = resolveDefaultGuardStorage(storage);
+  if (!target) return;
+  try {
+    target.removeItem(LX_WEB_EXEC_GUARD_STORAGE_KEY);
+  } catch {
+    // 忽略清理异常
+  }
+};
+
+export interface ConsumeCrashedWebLxSourceParams {
+  storage?: LxWebGuardStorage | null;
+  lxMusicScripts?: Array<{
+    id?: string;
+    name?: string;
+    script?: string;
+    enabled?: boolean;
+    [key: string]: any;
+  }>;
+  activeLxMusicApiId?: string | null;
+  enabledMusicSources?: string[];
+  applySettings?: (patch: {
+    lxMusicScripts: Array<{
+      id?: string;
+      name?: string;
+      script?: string;
+      enabled?: boolean;
+      [key: string]: any;
+    }>;
+    activeLxMusicApiId: string | null;
+    enabledMusicSources?: string[];
+  }) => void;
+}
+
+/**
+ * 在 Web / PWA 启动或初始化前检查并消费残留的落雪音源死循环哨兵，
+ * 若发现上次执行未交还控制权，则自动停用对应音源并清理激活状态。
+ */
+export const consumeCrashedWebLxSourceAndDisable = (
+  params: ConsumeCrashedWebLxSourceParams = {}
+): LxCrashGuardConsumeResult => {
+  const marker = readLxWebExecGuard(params.storage);
+  if (!marker) {
+    return {
+      disabled: false,
+      marker: null,
+      disabledScriptId: null,
+      disabledScriptName: null,
+      userMessage: null
+    };
+  }
+
+  clearLxWebExecGuard(params.storage);
+
+  const scripts = Array.isArray(params.lxMusicScripts) ? params.lxMusicScripts : [];
+  let matchedScript: { id?: string; name?: string } | null = null;
+  const nextScripts = scripts.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const matchesById = Boolean(marker.scriptId && item.id === marker.scriptId);
+    const matchesByHash = Boolean(
+      marker.scriptHash &&
+        typeof item.script === 'string' &&
+        computeLxScriptHash(item.script) === marker.scriptHash
+    );
+    const matchesActive = Boolean(
+      !marker.scriptId && params.activeLxMusicApiId && item.id === params.activeLxMusicApiId
+    );
+    if (matchesById || matchesByHash || matchesActive) {
+      if (!matchedScript) matchedScript = item;
+      return {
+        ...item,
+        enabled: false
+      };
+    }
+    return item;
+  });
+
+  const disabledScriptId = matchedScript?.id || marker.scriptId || null;
+  const disabledScriptName = matchedScript?.name || marker.scriptName || '自定义落雪音源';
+  const shouldClearActive =
+    !params.activeLxMusicApiId ||
+    params.activeLxMusicApiId === disabledScriptId ||
+    nextScripts.some(
+      (item) => item && item.id === params.activeLxMusicApiId && item.enabled === false
+    );
+
+  const nextActiveId = shouldClearActive ? null : params.activeLxMusicApiId ?? null;
+  const nextEnabledSources = Array.isArray(params.enabledMusicSources)
+    ? params.enabledMusicSources.filter((src) => !(src === 'lxMusic' && nextActiveId === null))
+    : undefined;
+
+  if (typeof params.applySettings === 'function') {
+    const patch: {
+      lxMusicScripts: typeof nextScripts;
+      activeLxMusicApiId: string | null;
+      enabledMusicSources?: string[];
+    } = {
+      lxMusicScripts: nextScripts,
+      activeLxMusicApiId: nextActiveId
+    };
+    if (nextEnabledSources !== undefined) {
+      patch.enabledMusicSources = nextEnabledSources;
+    }
+    params.applySettings(patch);
+  }
+
+  const userMessage = `检测到落雪音源「${disabledScriptName}」上次执行疑似死循环或异常卡死页面，已自动停用。请检查或更换脚本后再启用。`;
+
+  return {
+    disabled: true,
+    marker,
+    disabledScriptId,
+    disabledScriptName,
+    userMessage
+  };
+};
 
 type PendingInvocation = {
   resolve: (value: any) => void;
@@ -418,7 +666,9 @@ export const parseScriptInfo = (script: string): LxScriptInfo => {
 
 /**
  * 落雪音源脚本执行器
- * 通过 Worker 隔离用户脚本执行，避免主线程直接执行动态脚本
+ * - 原生端（Android / iOS）：通过 Dedicated Worker 隔离执行，Worker 线程独立于 UI 主线程
+ * - Web / PWA：使用同线程 opaque 独立源沙箱 iframe，无法在同步死循环时靠页面定时器超时恢复，
+ *   因此配合 localStorage 执行哨兵在重开/刷新页面后自动停用卡死音源
  */
 export class LxMusicSourceRunner {
   private script: string;
@@ -437,11 +687,24 @@ export class LxMusicSourceRunner {
   private initRejecter: ((error: Error) => void) | null = null;
   private initTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private readonly workerFactory?: () => Worker;
+  private readonly scriptId?: string;
+  private readonly scriptName: string;
+  private readonly scriptHash: string;
+  private readonly explicitEnableWebExecGuard?: boolean;
+  private readonly guardStorage?: LxWebGuardStorage | null;
+  private readonly onCrashGuardDisable?: LxWebCrashGuardHandler;
+  private pendingWebExecKeys = new Set<string>();
 
-  constructor(script: string, workerFactory?: () => Worker) {
+  constructor(script: string, workerFactory?: () => Worker, options: LxRunnerOptions = {}) {
     this.script = script;
     this.scriptInfo = parseScriptInfo(script);
     this.workerFactory = workerFactory;
+    this.scriptId = options.scriptId;
+    this.scriptName = options.scriptName || this.scriptInfo.name || '未命名落雪音源';
+    this.scriptHash = computeLxScriptHash(script);
+    this.explicitEnableWebExecGuard = options.enableWebExecGuard;
+    this.guardStorage = options.storage;
+    this.onCrashGuardDisable = options.onCrashGuardDisable;
   }
 
   /**
@@ -533,16 +796,107 @@ export class LxMusicSourceRunner {
     pending.reject(new Error(message));
   }
 
+  private isWebExecGuardActive(): boolean {
+    if (this.explicitEnableWebExecGuard === false) {
+      return false;
+    }
+    const storage = resolveDefaultGuardStorage(this.guardStorage);
+    if (!storage) {
+      return false;
+    }
+    if (this.explicitEnableWebExecGuard === true) {
+      return true;
+    }
+    return Boolean((this.worker as { __isWebOpaqueIframeSandbox?: boolean } | null)?.__isWebOpaqueIframeSandbox);
+  }
+
+  private abortWithCrashGuard(marker: LxWebExecGuardMarker): never {
+    const handler = this.onCrashGuardDisable || registeredWebCrashGuardHandler;
+    let handlerMessage: string | undefined;
+    if (typeof handler === 'function') {
+      try {
+        const res = handler(marker);
+        if (res && typeof res.userMessage === 'string' && res.userMessage) {
+          handlerMessage = res.userMessage;
+        }
+      } catch (err) {
+        console.error('[LxMusicRunner] 停用异常落雪音源回调失败:', err);
+      }
+    }
+    clearLxWebExecGuard(this.guardStorage);
+    const fallbackMessage = `检测到落雪音源「${marker.scriptName || this.scriptName}」上次执行疑似死循环或异常卡死，已自动停用`;
+    const finalMessage =
+      handlerMessage && /死循环|已自动停用/.test(handlerMessage)
+        ? handlerMessage
+        : handlerMessage
+          ? `${fallbackMessage}（${handlerMessage}）`
+          : fallbackMessage;
+    throw new Error(finalMessage);
+  }
+
+  private markWebExecYielded(execKey?: string) {
+    if (!this.isWebExecGuardActive()) {
+      return;
+    }
+    if (execKey) {
+      this.pendingWebExecKeys.delete(execKey);
+    } else if (this.pendingWebExecKeys.size <= 1) {
+      this.pendingWebExecKeys.clear();
+    }
+    if (this.pendingWebExecKeys.size === 0) {
+      clearLxWebExecGuard(this.guardStorage);
+    }
+  }
+
   private postToWorker(message: RunnerToWorkerMessage) {
     if (!this.worker) {
       throw new Error('脚本 Worker 尚未就绪');
+    }
+    if (this.isWebExecGuardActive()) {
+      const phase: LxWebExecGuardPhase =
+        message.type === 'initialize'
+          ? 'init'
+          : message.type === 'invoke-request'
+            ? 'invoke'
+            : 'http-callback';
+      const execKey =
+        message.type === 'initialize'
+          ? 'init'
+          : message.type === 'invoke-request'
+            ? `invoke:${message.callId}`
+            : `http:${message.requestId}`;
+      this.pendingWebExecKeys.add(execKey);
+      writeLxWebExecGuard(
+        {
+          scriptId: this.scriptId,
+          scriptName: this.scriptName,
+          scriptHash: this.scriptHash,
+          phase,
+          startedAt: Date.now()
+        },
+        this.guardStorage
+      );
     }
     this.worker.postMessage(message);
   }
 
   private handleWorkerMessage(message: WorkerToRunnerMessage) {
     switch (message.type) {
+      case 'exec-yielded': {
+        const execKey =
+          message.phase === 'init'
+            ? 'init'
+            : message.phase === 'invoke' && message.callId
+              ? `invoke:${message.callId}`
+              : message.phase === 'http-callback' && message.requestId
+                ? `http:${message.requestId}`
+                : undefined;
+        this.markWebExecYielded(execKey);
+        break;
+      }
+
       case 'initialized':
+        this.markWebExecYielded('init');
         this.sources = message.data.sources;
         this.initialized = true;
         console.log('[LxMusicRunner] 初始化成功:', message.data.sources);
@@ -550,6 +904,7 @@ export class LxMusicSourceRunner {
         break;
 
       case 'script-error':
+        this.markWebExecYielded('init');
         console.error('[LxMusicRunner] 脚本初始化失败:', message.message);
         this.rejectInitialization(new Error(message.message));
         break;
@@ -559,10 +914,12 @@ export class LxMusicSourceRunner {
         break;
 
       case 'invoke-result':
+        this.markWebExecYielded(`invoke:${message.callId}`);
         this.settleInvocationResult(message.callId, message.result);
         break;
 
       case 'invoke-error':
+        this.markWebExecYielded(`invoke:${message.callId}`);
         this.settleInvocationError(message.callId, message.message);
         break;
 
@@ -624,6 +981,7 @@ export class LxMusicSourceRunner {
     });
     this.pendingHttpCancels.clear();
     this.invocationFallbackUrls.clear();
+    this.pendingWebExecKeys.clear();
 
     if (this.worker) {
       this.worker.terminate();
@@ -687,6 +1045,13 @@ export class LxMusicSourceRunner {
         openDevTools: false,
         sources: this.sources
       };
+    }
+
+    if (this.explicitEnableWebExecGuard !== false) {
+      const residualMarker = readLxWebExecGuard(this.guardStorage);
+      if (residualMarker) {
+        this.abortWithCrashGuard(residualMarker);
+      }
     }
 
     await this.ensureWorker();
@@ -995,6 +1360,7 @@ export class LxMusicSourceRunner {
     this.initPromise = null;
     this.sources = {};
     this.invocationFallbackUrls.clear();
+    this.pendingWebExecKeys.clear();
   }
 }
 
@@ -1021,12 +1387,15 @@ export const setLxMusicRunner = (runner: LxMusicSourceRunner | null): void => {
 /**
  * 初始化落雪音源执行器（从脚本内容）
  */
-export const initLxMusicRunner = async (script: string): Promise<LxMusicSourceRunner> => {
+export const initLxMusicRunner = async (
+  script: string,
+  options?: LxRunnerOptions
+): Promise<LxMusicSourceRunner> => {
   if (runnerInstance) {
     runnerInstance.dispose();
   }
 
-  const runner = new LxMusicSourceRunner(script);
+  const runner = new LxMusicSourceRunner(script, undefined, options);
   await runner.initialize();
 
   runnerInstance = runner;

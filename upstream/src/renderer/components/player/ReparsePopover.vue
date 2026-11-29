@@ -139,7 +139,9 @@ const reparseSourceList = computed<ReparseSourceItem[]>(() => {
   const result: ReparseSourceItem[] = [];
   for (const source of allSources.value) {
     if (source.key === 'lxMusic') {
-      const scripts: LxMusicScriptConfig[] = settingsStore.setData.lxMusicScripts || [];
+      const scripts: LxMusicScriptConfig[] = (settingsStore.setData.lxMusicScripts || []).filter(
+        (script: LxMusicScriptConfig) => script && script.enabled !== false
+      );
       for (const script of scripts) {
         result.push({
           id: `lxMusic:${script.id}`,
@@ -236,7 +238,7 @@ const reparseWithLxScript = async (source: ReparseSourceItem) => {
 
   const scripts: LxMusicScriptConfig[] = settingsStore.setData.lxMusicScripts || [];
   const script = scripts.find((s) => s.id === source.lxScriptId);
-  if (!script) return;
+  if (!script || script.enabled === false) return;
 
   try {
     isReparsing.value = true;
@@ -244,7 +246,10 @@ const reparseWithLxScript = async (source: ReparseSourceItem) => {
 
     // 激活该脚本的 runner
     setLxMusicRunner(null);
-    await initLxMusicRunner(script.script);
+    await initLxMusicRunner(script.script, {
+      scriptId: script.id,
+      scriptName: script.name
+    });
     settingsStore.setSetData({ activeLxMusicApiId: script.id });
 
     const songId = Number(playMusic.value.id);

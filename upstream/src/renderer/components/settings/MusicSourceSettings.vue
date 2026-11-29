@@ -173,6 +173,12 @@
                       >
                         v{{ String(api.info.version).replace(/^v/i, '') }}
                       </span>
+                      <span
+                        v-if="api.enabled === false"
+                        class="text-[10px] text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/15 px-1.5 py-0.5 rounded font-medium"
+                      >
+                        已停用
+                      </span>
                     </div>
                   </div>
 
@@ -447,14 +453,17 @@ const addLxMusicScript = async (scriptContent: string) => {
   // 解析脚本信息
   const scriptInfo = parseScriptInfo(scriptContent);
 
+  // 生成唯一 ID（先生成以便 Web 执行哨兵关联本脚本）
+  const id = `lx_api_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
   // 尝试初始化执行器以验证脚本
   try {
-    const runner = await initLxMusicRunner(scriptContent);
+    const runner = await initLxMusicRunner(scriptContent, {
+      scriptId: id,
+      scriptName: scriptInfo.name
+    });
     const sources = runner.getSources();
     const sourceKeys = Object.keys(sources) as LxSourceKey[];
-
-    // 生成唯一 ID
-    const id = `lx_api_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
     // 创建新的脚本配置
     const newApiConfig: LxMusicScriptConfig = {
@@ -502,7 +511,18 @@ const setActiveLxApi = async (apiId: string) => {
     setLxMusicRunner(null);
 
     // 初始化新选中的脚本
-    await initLxMusicRunner(api.script);
+    await initLxMusicRunner(api.script, {
+      scriptId: api.id,
+      scriptName: api.name
+    });
+
+    // 若此前因异常被自动停用，用户显式切换且初始化成功后恢复启用标记
+    if (api.enabled === false) {
+      const updatedScripts = (settingsStore.setData.lxMusicScripts || []).map(
+        (item: LxMusicScriptConfig) => (item.id === apiId ? { ...item, enabled: true } : item)
+      );
+      settingsStore.setSetData({ lxMusicScripts: updatedScripts });
+    }
 
     // 更新激活的音源 ID
     activeLxApiId.value = apiId;

@@ -9571,6 +9571,241 @@ test("Review2 Item 3 repro/fix: reconcilePostUploadSnapshot respects enabled syn
   assert.match(cloudSyncSrc, /if\s*\(!reconciled\.hasInFlightLocalChanges\)/);
 });
 
+test("Review2 Item 4 repro/fix: web LX dead-loop guard sets localStorage marker before execution, clears on control yield, and disables source on residual marker at startup or init", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const lxRunnerMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/LxMusicSourceRunner.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const transportSrc = read("upstream/src/renderer/services/lxSandboxTransport.ts");
+  const appVueSrc = read("upstream/src/renderer/App.vue");
+  const strategySrc = read("upstream/src/renderer/api/lxMusicStrategy.ts");
+  const musicSourceSettingsSrc = read("upstream/src/renderer/components/settings/MusicSourceSettings.vue");
+
+  assert.equal(
+    typeof lxRunnerMod.consumeCrashedWebLxSourceAndDisable,
+    "function",
+    "LxMusicSourceRunner.ts must export consumeCrashedWebLxSourceAndDisable"
+  );
+  assert.equal(typeof lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY, "string");
+
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+  };
+
+  const scriptText = "/* @name BadDeadLoop */\nlx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });";
+
+  // 1. Healthy execution: marker is written synchronously BEFORE postMessage, then cleared when script yields ('exec-yielded')
+  {
+    const storage = makeStorage();
+    const events = [];
+    class HealthyMockSandbox {
+      constructor() {
+        this.__isWebOpaqueIframeSandbox = true;
+        this.onmessage = null;
+      }
+      postMessage(msg) {
+        const rawMarker = storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY);
+        events.push({ type: msg.type, markerPresentBeforeExec: Boolean(rawMarker), parsed: rawMarker ? JSON.parse(rawMarker) : null });
+        if (msg.type === "initialize") {
+          setTimeout(() => {
+            this.onmessage?.({ data: { type: "exec-yielded", phase: "init" } });
+            this.onmessage?.({
+              data: {
+                type: "initialized",
+                data: { sources: { kw: { name: "kw", type: "music", actions: ["musicUrl"], qualitys: ["128k"] } } },
+              },
+            });
+          }, 5);
+        } else if (msg.type === "invoke-request") {
+          setTimeout(() => {
+            this.onmessage?.({ data: { type: "exec-yielded", phase: "invoke", callId: msg.callId } });
+            this.onmessage?.({
+              data: { type: "invoke-result", callId: msg.callId, result: "https://cdn.example.test/ok.mp3" },
+            });
+          }, 5);
+        }
+      }
+      terminate() {}
+    }
+
+    const runner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => new HealthyMockSandbox(),
+      { scriptId: "lx_ok_1", scriptName: "HealthySource", enableWebExecGuard: true, storage }
+    );
+    await runner.initialize();
+    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null, "Marker must be cleared after init yields");
+    const url = await runner.getMusicUrl("kw", { songmid: 1, name: "t", singer: "a", album: "b", source: "wy", interval: "03:00", img: "" }, "128k");
+    assert.equal(url, "https://cdn.example.test/ok.mp3");
+    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null, "Marker must be cleared after invoke yields");
+    assert.equal(events[0].markerPresentBeforeExec, true);
+    assert.equal(events[0].parsed.scriptId, "lx_ok_1");
+    assert.equal(events[0].parsed.phase, "init");
+    assert.equal(events[1].markerPresentBeforeExec, true);
+    assert.equal(events[1].parsed.phase, "invoke");
+    runner.dispose();
+  }
+
+  // 2. Frozen script (infinite loop never emits exec-yielded): sentinel stays in localStorage;
+  // startup check finds residual marker -> disables source, clears marker, returns user warning!
+  {
+    const storage = makeStorage();
+    class HangingMockSandbox {
+      constructor() {
+        this.__isWebOpaqueIframeSandbox = true;
+        this.onmessage = null;
+      }
+      postMessage() {
+        // Infinite synchronous loop freezes JS thread: never sends exec-yielded or initialized
+      }
+      terminate() {}
+    }
+    const runner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => new HangingMockSandbox(),
+      { scriptId: "lx_loop_1", scriptName: "BadDeadLoop", enableWebExecGuard: true, storage }
+    );
+    // Trigger initialize without awaiting infinite hang, then immediately simulate page reload
+    void runner.initialize().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), "Dead loop must leave guard marker in storage");
+    runner.dispose();
+
+    let appliedPatch = null;
+    const guardRes = lxRunnerMod.consumeCrashedWebLxSourceAndDisable({
+      storage,
+      lxMusicScripts: [
+        { id: "lx_loop_1", name: "BadDeadLoop", script: scriptText, enabled: true },
+        { id: "lx_other", name: "Other", script: "// ok", enabled: true },
+      ],
+      activeLxMusicApiId: "lx_loop_1",
+      enabledMusicSources: ["lxMusic", "pyncmd", "migu"],
+      applySettings: (patch) => {
+        appliedPatch = patch;
+      },
+    });
+    assert.equal(guardRes.disabled, true);
+    assert.equal(guardRes.disabledScriptId, "lx_loop_1");
+    assert.match(guardRes.userMessage, /死循环|已自动停用/);
+    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null, "Consumed marker must be cleared");
+    assert.equal(appliedPatch.activeLxMusicApiId, null);
+    assert.deepEqual(appliedPatch.enabledMusicSources, ["pyncmd", "migu"]);
+    assert.equal(appliedPatch.lxMusicScripts.find((s) => s.id === "lx_loop_1").enabled, false);
+    assert.equal(appliedPatch.lxMusicScripts.find((s) => s.id === "lx_other").enabled, true);
+  }
+
+  // 3. Residual marker also aborts initialization immediately without executing script and triggers crash-guard handler
+  {
+    const storage = makeStorage();
+    lxRunnerMod.writeLxWebExecGuard(
+      {
+        scriptId: "lx_loop_2",
+        scriptName: "Loop2",
+        scriptHash: lxRunnerMod.computeLxScriptHash(scriptText),
+        phase: "invoke",
+        startedAt: Date.now() - 2000,
+      },
+      storage
+    );
+    let postedToSandbox = false;
+    let disabledNotified = false;
+    const runner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        postMessage() {
+          postedToSandbox = true;
+        },
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_loop_2",
+        scriptName: "Loop2",
+        enableWebExecGuard: true,
+        storage,
+        onCrashGuardDisable: () => {
+          disabledNotified = true;
+          return { userMessage: "已停用 Loop2" };
+        },
+      }
+    );
+    await assert.rejects(() => runner.initialize(), /死循环|已自动停用/);
+    assert.equal(postedToSandbox, false, "Must NOT execute script when residual guard marker is present");
+    assert.equal(disabledNotified, true);
+    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null);
+  }
+
+  // 4. Overlapping invoke-request calls: sentinel stays until the second call ALSO yields control
+  {
+    const storage = makeStorage();
+    const callIds = [];
+    let sandboxInstance = null;
+    class OverlappingMockSandbox {
+      constructor() {
+        this.__isWebOpaqueIframeSandbox = true;
+        this.onmessage = null;
+        sandboxInstance = this;
+      }
+      postMessage(msg) {
+        if (msg.type === "initialize") {
+          setTimeout(() => {
+            this.onmessage?.({ data: { type: "exec-yielded", phase: "init" } });
+            this.onmessage?.({
+              data: {
+                type: "initialized",
+                data: { sources: { kw: { name: "kw", type: "music", actions: ["musicUrl"], qualitys: ["128k"] } } },
+              },
+            });
+          }, 5);
+        } else if (msg.type === "invoke-request") {
+          callIds.push(msg.callId);
+        }
+      }
+      terminate() {}
+    }
+
+    const runner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => new OverlappingMockSandbox(),
+      { scriptId: "lx_overlap", scriptName: "OverlapSource", enableWebExecGuard: true, storage }
+    );
+    await runner.initialize();
+    const p1 = runner.getMusicUrl("kw", { songmid: 1, name: "t", singer: "a", album: "b", source: "wy", interval: "03:00", img: "" }, "128k");
+    const p2 = runner.getMusicUrl("kw", { songmid: 2, name: "t2", singer: "a", album: "b", source: "wy", interval: "03:00", img: "" }, "128k");
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(callIds.length, 2);
+    // Call 1 yields first while call 2 is still in flight / spinning -> marker MUST stay present!
+    sandboxInstance.onmessage?.({ data: { type: "exec-yielded", phase: "invoke", callId: callIds[0] } });
+    sandboxInstance.onmessage?.({ data: { type: "invoke-result", callId: callIds[0], result: "https://cdn.example.test/1.mp3" } });
+    assert.equal(await p1, "https://cdn.example.test/1.mp3");
+    assert.ok(
+      storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY),
+      "Guard sentinel must stay in storage while overlapping call 2 has not yielded yet"
+    );
+    // Once call 2 also yields, sentinel is cleared
+    sandboxInstance.onmessage?.({ data: { type: "exec-yielded", phase: "invoke", callId: callIds[1] } });
+    sandboxInstance.onmessage?.({ data: { type: "invoke-result", callId: callIds[1], result: "https://cdn.example.test/2.mp3" } });
+    assert.equal(await p2, "https://cdn.example.test/2.mp3");
+    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null);
+    runner.dispose();
+  }
+
+  // 5. Wiring & doc accuracy checks
+  assert.match(transportSrc, /exec-yielded/);
+  assert.match(transportSrc, /__isWebOpaqueIframeSandbox/);
+  assert.doesNotMatch(transportSrc, /超时可恢复/);
+  assert.match(appVueSrc, /consumeCrashedWebLxSourceAndDisable/);
+  assert.match(appVueSrc, /registerLxWebCrashGuardHandler/);
+  assert.match(strategySrc, /enabled\s*!==\s*false|enabled\s*===\s*false/);
+  assert.match(musicSourceSettingsSrc, /已停用/);
+});
+
 
 
 

@@ -47,7 +47,11 @@ import { showFloatingToast } from '@/utils/shortcutToast';
 
 import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
-import { initLxMusicRunner } from './services/LxMusicSourceRunner';
+import {
+  consumeCrashedWebLxSourceAndDisable,
+  initLxMusicRunner,
+  registerLxWebCrashGuardHandler
+} from './services/LxMusicSourceRunner';
 import { isMobile } from './utils';
 import { useAppShortcuts } from './utils/appShortcuts';
 
@@ -396,6 +400,32 @@ onMounted(async () => {
   // 监听网络状态变化，断网时不强制打断当前听歌，由顶部 OfflineBanner 提供一键直达离线音乐库
 
   // 初始化 MusicHook，注入 playerStore
+  const applyWebLxCrashGuard = () => {
+    const guardResult = consumeCrashedWebLxSourceAndDisable({
+      lxMusicScripts: settingsStore.setData?.lxMusicScripts || [],
+      activeLxMusicApiId: settingsStore.setData?.activeLxMusicApiId || null,
+      enabledMusicSources: settingsStore.setData?.enabledMusicSources || [],
+      applySettings: (patch) => {
+        settingsStore.setSetData(patch);
+      }
+    });
+    if (guardResult.disabled && guardResult.userMessage) {
+      showFloatingToast(guardResult.userMessage, 'ri-error-warning-line', 4500);
+    }
+    return guardResult;
+  };
+
+  if (!isNative) {
+    registerLxWebCrashGuardHandler(() => {
+      const res = applyWebLxCrashGuard();
+      return {
+        disabled: res.disabled,
+        userMessage: res.userMessage || undefined
+      };
+    });
+    applyWebLxCrashGuard();
+  }
+
   initMusicHook(playerStore);
 
   // 初始化用户自行导入并激活的落雪自定义音源（仅原生端启用，需在冷启动自动播放前就绪）
@@ -403,10 +433,13 @@ onMounted(async () => {
   if (isNative && activeLxApiId) {
     const lxMusicScripts = settingsStore.setData?.lxMusicScripts || [];
     const activeScript = lxMusicScripts.find((script: any) => script.id === activeLxApiId);
-    if (activeScript && activeScript.script) {
+    if (activeScript && activeScript.script && activeScript.enabled !== false) {
       try {
         console.log('[App] 初始化激活的落雪音源:', activeScript.name);
-        await initLxMusicRunner(activeScript.script);
+        await initLxMusicRunner(activeScript.script, {
+          scriptId: activeScript.id,
+          scriptName: activeScript.name
+        });
       } catch (error) {
         console.error('[App] 初始化落雪音源失败:', error);
       }
