@@ -418,7 +418,7 @@ final class ProbeAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHa
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !started else { return }
         started = true
-        webView.evaluateJavaScript("window.__startProbeFromBase64('\(payloadBase64)')") { [weak self] _, error in
+        webView.evaluateJavaScript("void window.__startProbeFromBase64('\(payloadBase64)'); 'started';") { [weak self] _, error in
             if let error = error, let self = self, !self.finished {
                 self.finished = true
                 fputs("[AppleWebKitOpaqueIframeProbe] evaluateJavaScript error: \(error)\n", stderr)
@@ -463,7 +463,6 @@ final class ProbeAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHa
             fputs("[AppleWebKitOpaqueIframeProbe] Invalid JSON message: \(jsonString)\n", stderr)
             fflush(stderr)
             Foundation.exit(1)
-            return
         }
 
         let msgType = dict["type"] as? String ?? ""
@@ -472,7 +471,6 @@ final class ProbeAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHa
             fputs("[AppleWebKitOpaqueIframeProbe] Fatal JS error: \(jsonString)\n", stderr)
             fflush(stderr)
             Foundation.exit(1)
-            return
         }
 
         guard msgType == "done" else { return }
