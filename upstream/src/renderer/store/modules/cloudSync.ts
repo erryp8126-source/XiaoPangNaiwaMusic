@@ -15,8 +15,12 @@ import {
   nativeSecureSetSecret
 } from '@/utils/androidBridge';
 import {
+  clearPendingMigrationState,
   hydrateAndMigrateCloudSyncConfig,
+  hydratePendingMigrationState,
   persistCloudSyncConfigSecurely,
+  persistPendingMigrationCode,
+  SECRET_KEY_QUICK_SYNC_CODE,
   type SecretStoreAdapter
 } from '@/utils/cloudSyncSecrets';
 import {
@@ -59,8 +63,8 @@ import {
   type SyncTombstones
 } from '@/utils/syncTombstones';
 import {
-  executeLegacyToV3Migration,
-  executeQuickSyncWithOptimisticRetry
+  executeQuickSyncWithOptimisticRetry,
+  runCrashSafeQuickSyncMigration
 } from '@/utils/quickSyncTransport';
 import {
   type ClassifiedSyncError,
@@ -166,6 +170,9 @@ export interface CloudSyncResult {
   needsEmptyCloudConfirm?: boolean;
   migratedOldCode?: boolean;
   migrated?: boolean;
+  recoveredFromMarker?: boolean;
+  localApplyFailed?: boolean;
+  pendingMigrationCode?: string;
   serverSchemaOutdated?: boolean;
   errorInfo?: ClassifiedSyncError;
   syncCode?: string;
@@ -212,6 +219,7 @@ export interface PendingSyncPreview {
 
 const CONFIG_STORAGE_KEY = 'xiaopang_cloud_sync_config_v1';
 const META_STORAGE_KEY = 'xiaopang_cloud_sync_meta_v1';
+const PENDING_MIGRATION_META_KEY = 'xiaopang_cloud_sync_pending_migration_v1';
 const DEVICE_ID_STORAGE_KEY = 'xiaopang_cloud_sync_device_id_v1';
 const LOCAL_BACKUPS_STORAGE_KEY = 'xiaopang_cloud_sync_local_backups_v1';
 const MAX_LOCAL_BACKUP_SNAPSHOTS = 5;
@@ -538,6 +546,20 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const quickSyncMode = ref<'v3' | 'legacy' | ''>('');
   const needsSecurityMigration = ref<boolean>(false);
   const migratedOldCodeDetected = ref<boolean>(false);
+  const initialPendingMigration = hydratePendingMigrationState({
+    rawMetaJson: (() => {
+      try {
+        return localStorage.getItem(PENDING_MIGRATION_META_KEY);
+      } catch {
+        return null;
+      }
+    })(),
+    isNativeEnv: isAndroid(),
+    secretStore: nativeSecretStore
+  });
+  const pendingMigrationCode = ref<string>(initialPendingMigration.newCode || '');
+  const hasPendingMigration = computed(() => Boolean(pendingMigrationCode.value));
+  const lastMigrationNewCode = ref<string>(initialPendingMigration.newCode || '');
   const offlineStore = useOfflineAvailabilityStore();
 
   const lastFailureAt = ref<number>(meta.failureState.lastFailureAt || 0);
@@ -608,10 +630,16 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const getActiveSecretsList = (): string[] => [
     config.value.quick.syncCode,
+    pendingMigrationCode.value,
+    lastMigrationNewCode.value,
     config.value.quick.customSupabaseAnonKey,
     config.value.webdav.password,
     config.value.github.token
   ];
+
+  const dismissMigrationNewCode = () => {
+    lastMigrationNewCode.value = '';
+  };
 
   const effectiveDeviceName = computed(() => {
     const custom = (config.value.customDeviceName || '').trim();
@@ -1958,9 +1986,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   };
 
   /**
-   * 安全升级迁移（第 1 项）：
-   * 使用自动生成的 80 位新口令创建 v3 记录并回读解密验证通过后，
-   * 以 CAS (p_expected_updated_at) 将旧版记录原子覆盖为空的“已迁移”标记。
+   * 安全升级迁移（第 1 项，崩溃安全可断点恢复）：
+   * 1. 写任何云端记录前，先复用或生成 80 位新口令并按现有口令同等的保护方式持久化为“待迁移”状态；
+   * 2. 若新 v3 记录已存在则按其 updated_at 做 CAS（不固定从 0 开始），写入后回读解密确认；
+   * 3. 用 CAS 将旧版记录原子覆盖为空的“已迁移”标记；若标记写入结果不明（如断网/异常），自动回查旧标记与新记录解密状态；
+   * 4. 云端确认成功后先切换并持久化新口令，再应用本机数据；任何失败路径均保留并向用户返回新口令。
    */
   const migrateQuickSyncCodeToV3 = async (): Promise<CloudSyncResult> => {
     if (syncing.value) {
@@ -1976,23 +2006,32 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
     if (isOfflineRightNow()) {
       applyFailureEvent({ type: 'offline' });
-      return { ok: false, waitingForNetwork: true, message: '等待联网 · 请联网后再升级迁移同步口令' };
+      return {
+        ok: false,
+        waitingForNetwork: true,
+        ...(pendingMigrationCode.value
+          ? { syncCode: pendingMigrationCode.value, pendingMigrationCode: pendingMigrationCode.value }
+          : {}),
+        message: '等待联网 · 请联网后再升级迁移同步口令'
+      };
     }
     const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'quick' });
     if (!hostCheck.ok) {
       return {
         ok: false,
         pendingHostConfirm: true,
+        ...(pendingMigrationCode.value
+          ? { syncCode: pendingMigrationCode.value, pendingMigrationCode: pendingMigrationCode.value }
+          : {}),
         message: '已取消放行自建同步服务器，当前未执行迁移'
       };
     }
 
     syncing.value = true;
     const oldCode = normalizeSyncCode(rawOldCode);
-    const newCode = generateFriendlySyncCode();
+    let activeNewCode = pendingMigrationCode.value || '';
     try {
       const oldSyncId = await deriveLegacySyncId(oldCode);
-      const newSyncId = await deriveSyncId(newCode);
       const headers = getSupabaseHeaders();
       const baseUrl = effectiveSupabaseUrl.value;
       let localBeforeMerge: CloudSyncSnapshot | null = null;
@@ -2000,15 +2039,77 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         | { originalCount: number; keptCount: number; droppedCount: number }
         | undefined;
 
-      const migRes = await executeLegacyToV3Migration<CloudSyncSnapshot>({
+      const secretsList = () =>
+        Array.from(
+          new Set(
+            [oldCode, activeNewCode, ...getActiveSecretsList()].filter(
+              (v): v is string => typeof v === 'string' && v.trim().length > 0
+            )
+          )
+        );
+
+      interface MigrationLocalApplySummary {
+        finalCounts: { songsCount: number; favoritesCount: number; totalSeconds: number };
+        finalSnapshot: CloudSyncSnapshot;
+      }
+
+      const migRun = await runCrashSafeQuickSyncMigration<
+        CloudSyncSnapshot,
+        MigrationLocalApplySummary
+      >({
         oldSyncId,
-        newSyncId,
-        decryptOld: (payload) => decryptSyncPayload(payload, oldCode),
-        buildMigratedSnapshot: async (oldSnap) => {
-          localBeforeMerge = await buildLocalSnapshot();
-          return smartMergeCloudSnapshots(localBeforeMerge, oldSnap);
+        generateNewCode: () => generateFriendlySyncCode(),
+        deriveNewSyncId: (code) => deriveSyncId(code),
+        loadPendingMigration: () =>
+          hydratePendingMigrationState({
+            rawMetaJson: (() => {
+              try {
+                return localStorage.getItem(PENDING_MIGRATION_META_KEY);
+              } catch {
+                return null;
+              }
+            })(),
+            isNativeEnv: isAndroid(),
+            secretStore: nativeSecretStore,
+            inMemoryCode: pendingMigrationCode.value
+          }),
+        savePendingMigration: (newCode, pendingMeta) => {
+          activeNewCode = newCode;
+          const saved = persistPendingMigrationCode({
+            newCode,
+            meta: pendingMeta,
+            isNativeEnv: isAndroid(),
+            secretStore: nativeSecretStore,
+            writeMetaStorage: (metaJson) => {
+              localStorage.setItem(PENDING_MIGRATION_META_KEY, metaJson);
+            }
+          });
+          if (saved) {
+            pendingMigrationCode.value = newCode;
+            lastMigrationNewCode.value = newCode;
+          }
+          return saved;
         },
-        encryptNew: async (snap) => {
+        clearPendingMigration: () => {
+          clearPendingMigrationState({
+            isNativeEnv: isAndroid(),
+            secretStore: nativeSecretStore,
+            removeMetaStorage: () => {
+              localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+            }
+          });
+          pendingMigrationCode.value = '';
+        },
+        decryptOld: (payload) => decryptSyncPayload(payload, oldCode),
+        buildMigratedSnapshot: async (oldSnap, existingNewSnap) => {
+          localBeforeMerge = await buildLocalSnapshot();
+          const mergedOld = smartMergeCloudSnapshots(localBeforeMerge, oldSnap);
+          return existingNewSnap
+            ? smartMergeCloudSnapshots(mergedOld, existingNewSnap)
+            : mergedOld;
+        },
+        encryptNew: async (snap, newCode) => {
+          activeNewCode = newCode;
           const encRes = await encryptSnapshotWithinQuickLimit(
             snap,
             newCode,
@@ -2017,11 +2118,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           latestTrimmed = encRes.historyTrimmed;
           return encRes.encryptedEnvelope;
         },
-        decryptNew: (payload) => decryptSyncPayload(payload, newCode),
+        decryptNew: (payload, newCode) => decryptSyncPayload(payload, newCode),
         isMigratedMarker: isMigratedSyncMarker,
         createMigratedMarker: () => createMigratedSyncMarker(),
         getBlob: async (targetSyncId) => {
-          const res = await fetchQuickBlobBySyncId(targetSyncId, [oldCode, newCode]);
+          const res = await fetchQuickBlobBySyncId(targetSyncId, secretsList());
           return {
             ok: res.ok,
             found: res.found,
@@ -2040,94 +2141,133 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             timeout: 25000
           });
           return { statusCode: putRes.statusCode, body: putRes.body };
+        },
+        persistSwitchedCode: (newCode) => {
+          activeNewCode = newCode;
+          config.value.provider = 'quick';
+          config.value.quick.syncCode = newCode;
+          quickSyncMode.value = 'v3';
+          needsSecurityMigration.value = false;
+          migratedOldCodeDetected.value = false;
+          pendingConflict.value = null;
+          pendingRemoteDeletion.value = null;
+          lastMigrationNewCode.value = newCode;
+          saveConfig();
+          if (isAndroid()) {
+            return nativeSecretStore.getSecret(SECRET_KEY_QUICK_SYNC_CODE) === newCode;
+          }
+          return true;
+        },
+        applyLocalSnapshot: async (finalSnapshot, migRes) => {
+          const before = localBeforeMerge || (await buildLocalSnapshot());
+          const backupId = await recordLocalBackupSnapshot('before-merge', before);
+          const finalCounts = await applyRemoteSnapshot(finalSnapshot, 'replace', {
+            backupAlreadyRecorded: Boolean(backupId)
+          });
+
+          if (latestTrimmed) {
+            lastHistoryTrimNotice.value = {
+              ...latestTrimmed,
+              at: Date.now()
+            };
+          }
+
+          const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
+          const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
+          saveMeta(msg, '同步口令云', {
+            revision: finalSnapshot.revision,
+            remoteUpdatedAt: migRes.newUpdatedAt || finalSnapshot.clientUpdatedAt || Date.now(),
+            localDigest: syncedLocalDigest
+          });
+          applyFailureEvent({ type: 'success' });
+          return { finalCounts, finalSnapshot };
         }
       });
 
-      if (!migRes.ok) {
-        if (migRes.alreadyMigrated) {
+      if (!migRun.ok) {
+        if (migRun.alreadyMigrated) {
+          lastMigrationNewCode.value = '';
           return buildMigratedMarkerStopResult([oldCode]);
         }
+        const exposedCode = migRun.syncCode || migRun.pendingMigrationCode || activeNewCode || undefined;
+        if (exposedCode) {
+          lastMigrationNewCode.value = exposedCode;
+        }
         const rawErr = redactSyncSecrets(
-          migRes.message || '升级迁移失败',
-          [oldCode, newCode, ...getActiveSecretsList()]
+          migRun.message || '升级迁移失败',
+          secretsList()
         );
         const errInfo = classifyCloudSyncError({
-          statusCode: migRes.statusCode,
-          errorCode: migRes.errorCode,
+          statusCode: migRun.statusCode,
+          errorCode: migRun.errorCode,
           rawMessage: rawErr,
           provider: 'quick',
           isNativeEnv: isAndroid(),
-          activeSecrets: [oldCode, newCode, ...getActiveSecretsList()]
+          activeSecrets: secretsList()
         });
-        if (migRes.serverSchemaOutdated) {
+        if (migRun.serverSchemaOutdated) {
           errInfo.title = '服务端 SQL 需要先升级';
           errInfo.reason =
             '当前 Supabase 的 put_sync_blob 尚未支持原子 CAS 比较（p_expected_updated_at），已安全中止升级，旧数据保持原样。';
           errInfo.actionHint =
             '请在 Supabase SQL Editor 中执行仓库最新的 sync-server/supabase/schema.sql 后，再点击一键升级。';
+        } else if (migRun.localApplyFailed) {
+          errInfo.title = '新口令已生效 · 本机数据应用异常';
+          errInfo.reason = `云端已升级并切换至新口令，但写入本机数据失败：${rawErr}`;
+          errInfo.actionHint = '请先复制保存下方新口令；新口令已在本地生效，稍后点击「立即同步」即可补全本机数据。';
         }
         return {
           ok: false,
-          migrated: false,
-          serverSchemaOutdated: Boolean(migRes.serverSchemaOutdated),
-          message: rawErr,
+          migrated: migRun.migrated,
+          localApplyFailed: migRun.localApplyFailed,
+          serverSchemaOutdated: Boolean(migRun.serverSchemaOutdated),
+          ...(exposedCode ? { syncCode: exposedCode } : {}),
+          ...(migRun.pendingMigrationCode ? { pendingMigrationCode: migRun.pendingMigrationCode } : {}),
+          message: migRun.localApplyFailed ? errInfo.reason : rawErr,
           errorInfo: errInfo
         };
       }
 
-      const finalSnapshot = migRes.mergedSnapshot!;
-      const before = localBeforeMerge || (await buildLocalSnapshot());
-      const backupId = await recordLocalBackupSnapshot('before-merge', before);
-      const finalCounts = await applyRemoteSnapshot(finalSnapshot, 'replace', {
-        backupAlreadyRecorded: Boolean(backupId)
-      });
-
-      config.value.provider = 'quick';
-      config.value.quick.syncCode = newCode;
-      quickSyncMode.value = 'v3';
-      needsSecurityMigration.value = false;
-      migratedOldCodeDetected.value = false;
-      pendingConflict.value = null;
-      pendingRemoteDeletion.value = null;
-      saveConfig();
-
-      if (latestTrimmed) {
-        lastHistoryTrimNotice.value = {
-          ...latestTrimmed,
-          at: Date.now()
-        };
-      }
-
-      const syncedLocalDigest = computeSyncSnapshotDigest(await buildLocalSnapshot());
+      const applied = migRun.applyResult!;
+      const finalCounts = applied.finalCounts;
+      const finalSnapshot = applied.finalSnapshot;
+      lastMigrationNewCode.value = '';
       const msg = `已升级至高强度 v3 新口令（v${finalSnapshot.revision} · 历史 ${finalCounts.songsCount} 首 · 喜欢 ${finalCounts.favoritesCount} 首）`;
-      saveMeta(msg, '同步口令云', {
-        revision: finalSnapshot.revision,
-        remoteUpdatedAt: migRes.newUpdatedAt || finalSnapshot.clientUpdatedAt || Date.now(),
-        localDigest: syncedLocalDigest
-      });
-      applyFailureEvent({ type: 'success' });
-
       return {
         ok: true,
         migrated: true,
-        syncCode: newCode,
+        recoveredFromMarker: migRun.recoveredFromMarker,
+        syncCode: migRun.syncCode!,
         message: msg,
         ...finalCounts,
         ...(latestTrimmed ? { historyTrimmed: latestTrimmed } : {})
       };
     } catch (err: any) {
-      const rawErr = redactSyncSecrets(err?.message || err || '安全升级异常', [
-        oldCode,
-        newCode,
-        ...getActiveSecretsList()
-      ]);
+      const secrets = Array.from(
+        new Set(
+          [oldCode, activeNewCode, ...getActiveSecretsList()].filter(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0
+          )
+        )
+      );
+      const rawErr = redactSyncSecrets(err?.message || err || '安全升级异常', secrets);
       const errInfo = classifyCloudSyncError({
         rawMessage: rawErr,
         provider: 'quick',
         isNativeEnv: isAndroid(),
-        activeSecrets: [oldCode, newCode, ...getActiveSecretsList()]
+        activeSecrets: secrets
       });
-      return { ok: false, message: `安全升级失败：${errInfo.reason}`, errorInfo: errInfo };
+      const fallbackCode = pendingMigrationCode.value || activeNewCode || '';
+      if (fallbackCode) {
+        lastMigrationNewCode.value = fallbackCode;
+      }
+      return {
+        ok: false,
+        migrated: false,
+        ...(fallbackCode ? { syncCode: fallbackCode, pendingMigrationCode: fallbackCode } : {}),
+        message: `安全升级失败：${errInfo.reason}`,
+        errorInfo: errInfo
+      };
     } finally {
       syncing.value = false;
     }
@@ -2143,6 +2283,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     quickSyncMode.value = '';
     needsSecurityMigration.value = false;
     migratedOldCodeDetected.value = false;
+    clearPendingMigrationState({
+      isNativeEnv: isAndroid(),
+      secretStore: nativeSecretStore,
+      removeMetaStorage: () => {
+        localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+      }
+    });
+    pendingMigrationCode.value = '';
     applyFailureEvent({ type: 'success' });
     saveConfig();
   };
@@ -3460,6 +3608,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     quickSyncMode,
     needsSecurityMigration,
     migratedOldCodeDetected,
+    pendingMigrationCode,
+    hasPendingMigration,
+    lastMigrationNewCode,
+    dismissMigrationNewCode,
     lastFailureAt,
     lastFailureCategory,
     lastFailureTitle,

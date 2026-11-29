@@ -176,6 +176,8 @@ export interface MigrationBlobFetchResult {
 export interface LegacyToV3MigrationResult<TSnapshot> {
   ok: boolean;
   migrated?: boolean;
+  recoveredFromMarker?: boolean;
+  wroteNewBlob?: boolean;
   alreadyMigrated?: boolean;
   serverSchemaOutdated?: boolean;
   verifyFailed?: boolean;
@@ -189,11 +191,12 @@ export interface LegacyToV3MigrationResult<TSnapshot> {
 
 /**
  * 将旧版 SHA-256 syncId 记录原子迁移至新版 PBKDF2-600k + HKDF v3 记录：
- * 1. 先读取并解密旧记录，与本机最新数据合并，写入新 v3 syncId 记录；
+ * 1. 先读取并解密旧记录，并探测目标新 v3 syncId 是否已存在（若存在则复用其 updated_at 做 CAS 合并更新）；
  * 2. 必须回读新 v3 记录并验证使用新口令解密成功，才会继续；
  * 3. 不新增 delete_sync_blob：使用带 p_expected_updated_at 的 3 参 put_sync_blob 将旧记录原子覆盖为空的“已迁移”标记（不含任何用户数据与新口令）；
- * 4. 覆盖旧记录遇到 conflict 时重新拉取旧记录、将期间并发增量合入新记录、重新回读校验后再重试 CAS 覆盖；
- * 5. 若服务端停留在旧 2 参 put_sync_blob（无法原子比较），直接中止并提示升级 SQL，绝不降级覆盖。
+ * 4. 若标记写入抛出异常或返回不确定状态（如断网/5xx），自动回查旧记录是否已是迁移标记且新记录可被新口令解密，确认已完成则直接恢复成功；
+ * 5. 覆盖旧记录遇到 conflict 时重新拉取旧/新记录并重试 CAS 覆盖；
+ * 6. 若服务端停留在旧 2 参 put_sync_blob（无法原子比较），直接中止并提示升级 SQL，绝不降级覆盖。
  */
 export async function executeLegacyToV3Migration<TSnapshot>(params: {
   oldSyncId: string;
@@ -201,7 +204,10 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
   decryptOld: (payload: string) => Promise<string>;
   encryptNew: (snapshot: TSnapshot) => Promise<string>;
   decryptNew: (payload: string) => Promise<string>;
-  buildMigratedSnapshot: (oldSnapshot: TSnapshot) => Promise<TSnapshot> | TSnapshot;
+  buildMigratedSnapshot: (
+    oldSnapshot: TSnapshot,
+    existingNewSnapshot?: TSnapshot | null
+  ) => Promise<TSnapshot> | TSnapshot;
   isMigratedMarker: (rawOrObj: unknown) => boolean;
   createMigratedMarker: () => string;
   getBlob: (syncId: string) => Promise<MigrationBlobFetchResult>;
@@ -215,13 +221,64 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
 }): Promise<LegacyToV3MigrationResult<TSnapshot>> {
   const maxRetries = Math.max(0, params.maxConflictRetries ?? MAX_OPTIMISTIC_CONFLICT_RETRIES);
   const baseDelayMs = Math.max(0, params.retryDelayMs ?? 150);
-  let currentNewUpdatedAt = 0;
+  let wroteNewBlob = false;
+
+  const tryVerifyAlreadyCompletedOnCloud = async (): Promise<
+    | { outcome: 'completed'; result: LegacyToV3MigrationResult<TSnapshot> }
+    | { outcome: 'migrated_elsewhere' }
+    | { outcome: 'not_migrated' | 'fetch_failed'; statusCode?: number; message?: string }
+  > => {
+    try {
+      const recheckOld = await params.getBlob(params.oldSyncId);
+      if (!recheckOld.ok) {
+        return {
+          outcome: 'fetch_failed',
+          statusCode: recheckOld.statusCode,
+          message: recheckOld.message
+        };
+      }
+      if (!recheckOld.found || !recheckOld.payload || !params.isMigratedMarker(recheckOld.payload)) {
+        return { outcome: 'not_migrated' };
+      }
+      const recheckNew = await params.getBlob(params.newSyncId);
+      if (!recheckNew.ok || !recheckNew.found || !recheckNew.payload || !recheckNew.payload.trim()) {
+        return { outcome: 'migrated_elsewhere' };
+      }
+      try {
+        const plain = await params.decryptNew(recheckNew.payload);
+        const obj = JSON.parse(plain);
+        if (!obj || typeof obj !== 'object') {
+          return { outcome: 'migrated_elsewhere' };
+        }
+        return {
+          outcome: 'completed',
+          result: {
+            ok: true,
+            migrated: true,
+            recoveredFromMarker: true,
+            wroteNewBlob: true,
+            mergedSnapshot: obj as TSnapshot,
+            newUpdatedAt: recheckNew.serverUpdatedAt || Date.now(),
+            oldMarkerUpdatedAt: recheckOld.serverUpdatedAt || Date.now()
+          }
+        };
+      } catch {
+        return { outcome: 'migrated_elsewhere' };
+      }
+    } catch (err: any) {
+      return {
+        outcome: 'fetch_failed',
+        message: err?.message || String(err)
+      };
+    }
+  };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const oldRes = await params.getBlob(params.oldSyncId);
     if (!oldRes.ok) {
       return {
         ok: false,
+        wroteNewBlob,
         statusCode: oldRes.statusCode,
         message: oldRes.message || '读取旧口令云端数据失败，迁移已中止'
       };
@@ -229,10 +286,15 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     if (!oldRes.found || !oldRes.payload || !oldRes.payload.trim()) {
       return {
         ok: false,
+        wroteNewBlob,
         message: '云端未找到可迁移的旧口令记录'
       };
     }
     if (params.isMigratedMarker(oldRes.payload)) {
+      const recovery = await tryVerifyAlreadyCompletedOnCloud();
+      if (recovery.outcome === 'completed') {
+        return recovery.result;
+      }
       return {
         ok: false,
         alreadyMigrated: true,
@@ -242,6 +304,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     if (!(oldRes.serverUpdatedAt > 0)) {
       return {
         ok: false,
+        wroteNewBlob,
         serverSchemaOutdated: true,
         message: '服务端 Supabase SQL 缺少记录 updated_at / 原子比较支持，暂无法执行安全迁移；请先更新 schema.sql 后重试'
       };
@@ -252,18 +315,60 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
       const plain = await params.decryptOld(oldRes.payload);
       const parsed = JSON.parse(plain);
       if (!parsed || typeof parsed !== 'object') {
-        return { ok: false, errorCode: 'decrypt', message: '旧口令云端数据格式异常，无法迁移' };
+        return { ok: false, wroteNewBlob, errorCode: 'decrypt', message: '旧口令云端数据格式异常，无法迁移' };
       }
       oldSnapshot = parsed as TSnapshot;
     } catch (err: any) {
       return {
         ok: false,
+        wroteNewBlob,
         errorCode: 'decrypt',
         message: err?.message || '旧口令云端数据解密失败，无法迁移'
       };
     }
 
-    const mergedSnapshot = await params.buildMigratedSnapshot(oldSnapshot);
+    // 探测新 v3 记录是否已存在（失败重入/重启恢复时必须按现有 updated_at 做 CAS，不能固定传 0）
+    const existingNewRes = await params.getBlob(params.newSyncId);
+    if (!existingNewRes.ok) {
+      return {
+        ok: false,
+        wroteNewBlob,
+        statusCode: existingNewRes.statusCode,
+        message: existingNewRes.message || '查询新口令云端记录状态失败，已中止迁移'
+      };
+    }
+
+    let currentNewUpdatedAt = 0;
+    let existingNewSnapshot: TSnapshot | null = null;
+    if (existingNewRes.found && existingNewRes.payload && existingNewRes.payload.trim()) {
+      if (!(existingNewRes.serverUpdatedAt > 0)) {
+        return {
+          ok: false,
+          wroteNewBlob,
+          serverSchemaOutdated: true,
+          message: '服务端未返回新口令记录 updated_at，无法确认 CAS 安全性，已中止迁移'
+        };
+      }
+      try {
+        const existingNewPlain = await params.decryptNew(existingNewRes.payload);
+        const existingNewParsed = JSON.parse(existingNewPlain);
+        if (!existingNewParsed || typeof existingNewParsed !== 'object') {
+          throw new Error('已存在的新口令记录格式无效');
+        }
+        existingNewSnapshot = existingNewParsed as TSnapshot;
+        currentNewUpdatedAt = existingNewRes.serverUpdatedAt;
+      } catch (err: any) {
+        return {
+          ok: false,
+          verifyFailed: true,
+          wroteNewBlob,
+          errorCode: 'decrypt',
+          message: `已存在的新口令记录解密校验失败（${err?.message || '未知原因'}），已中止迁移`
+        };
+      }
+    }
+
+    const mergedSnapshot = await params.buildMigratedSnapshot(oldSnapshot, existingNewSnapshot);
     const encryptedNewEnvelope = await params.encryptNew(mergedSnapshot);
 
     // 步骤 1：严格 3 参 CAS 写入新 v3 记录
@@ -275,6 +380,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     if (isLegacyPutSyncBlobSignatureError(putNewRes.statusCode, putNewRes.body)) {
       return {
         ok: false,
+        wroteNewBlob,
         serverSchemaOutdated: true,
         statusCode: putNewRes.statusCode,
         message: '服务端 Supabase SQL 尚未升级至支持原子 CAS 比较的 put_sync_blob，无法执行安全迁移，请在服务端更新 schema.sql 后重试'
@@ -283,24 +389,44 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     if (putNewRes.statusCode < 200 || putNewRes.statusCode >= 300) {
       return {
         ok: false,
+        wroteNewBlob,
         statusCode: putNewRes.statusCode,
         message: `写入新口令记录失败（HTTP ${putNewRes.statusCode}），旧口令数据未改变`
       };
     }
     const putNewBody = parseRpcBodyObject(putNewRes.body);
     if (putNewBody && putNewBody.ok === false) {
+      const errorCode = String(putNewBody.error || 'unknown');
+      if (errorCode === 'conflict') {
+        if (attempt < maxRetries) {
+          if (baseDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+          }
+          continue;
+        }
+        return {
+          ok: false,
+          wroteNewBlob,
+          errorCode: 'conflict',
+          statusCode: 409,
+          message: '新口令记录存在并发写入冲突，请稍后重试'
+        };
+      }
       return {
         ok: false,
-        errorCode: String(putNewBody.error || 'unknown'),
-        message: `新口令记录写入被拒绝（${putNewBody.error || 'unknown'}），旧口令数据未改变`
+        wroteNewBlob,
+        errorCode,
+        message: `新口令记录写入被拒绝（${errorCode}），旧口令数据未改变`
       };
     }
+    wroteNewBlob = true;
 
     // 步骤 2：回读新 v3 记录并验证使用新口令解密成功，未通过绝不动旧记录
     const verifyRes = await params.getBlob(params.newSyncId);
     if (!verifyRes.ok || !verifyRes.found || !verifyRes.payload || !verifyRes.payload.trim()) {
       return {
         ok: false,
+        wroteNewBlob: true,
         verifyFailed: true,
         statusCode: verifyRes.statusCode,
         message: '新口令记录云端回读失败，已中止迁移，旧口令数据保持原样'
@@ -315,6 +441,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     } catch (err: any) {
       return {
         ok: false,
+        wroteNewBlob: true,
         verifyFailed: true,
         errorCode: 'decrypt',
         message: `新口令记录回读解密校验失败（${err?.message || '未知原因'}），已中止迁移，旧口令数据保持原样`
@@ -325,6 +452,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     if (!(currentNewUpdatedAt > 0)) {
       return {
         ok: false,
+        wroteNewBlob: true,
         serverSchemaOutdated: true,
         message: '服务端未返回原子版本时间戳 updated_at，无法确认 CAS 安全性，已中止迁移'
       };
@@ -332,27 +460,66 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
 
     // 步骤 3：CAS 覆盖旧记录为无用户数据、无新口令的“已迁移”空标记
     const markerPayload = params.createMigratedMarker();
-    const putOldRes = await params.putBlob({
-      p_sync_id: params.oldSyncId,
-      p_payload: markerPayload,
-      p_expected_updated_at: oldRes.serverUpdatedAt
-    });
-    if (isLegacyPutSyncBlobSignatureError(putOldRes.statusCode, putOldRes.body)) {
+    let putOldRes: QuickSyncRpcResponse | null = null;
+    let putOldThrewMessage = '';
+    try {
+      putOldRes = await params.putBlob({
+        p_sync_id: params.oldSyncId,
+        p_payload: markerPayload,
+        p_expected_updated_at: oldRes.serverUpdatedAt
+      });
+    } catch (err: any) {
+      putOldThrewMessage = err?.message || String(err || '写入旧口令标记请求异常');
+    }
+
+    const putOldParsedBody = putOldRes ? parseRpcBodyObject(putOldRes.body) : null;
+    const isUncertainMarkerOutcome =
+      !putOldRes ||
+      putOldRes.statusCode === 0 ||
+      putOldRes.statusCode >= 500 ||
+      (putOldRes.statusCode >= 200 && putOldRes.statusCode < 300 && !putOldParsedBody);
+
+    if (isUncertainMarkerOutcome) {
+      const recovery = await tryVerifyAlreadyCompletedOnCloud();
+      if (recovery.outcome === 'completed') {
+        return recovery.result;
+      }
+      if (recovery.outcome === 'migrated_elsewhere') {
+        return {
+          ok: false,
+          alreadyMigrated: true,
+          message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
+        };
+      }
+      const status = putOldRes?.statusCode;
       return {
         ok: false,
+        wroteNewBlob: true,
+        statusCode: status,
+        message: putOldThrewMessage
+          ? `标记旧口令为已迁移时请求异常（${putOldThrewMessage}），请再次点击继续迁移`
+          : `标记旧口令为已迁移失败（HTTP ${status ?? 0}），旧口令原数据未覆盖`
+      };
+    }
+
+    if (isLegacyPutSyncBlobSignatureError(putOldRes!.statusCode, putOldRes!.body)) {
+      return {
+        ok: false,
+        wroteNewBlob: true,
         serverSchemaOutdated: true,
-        statusCode: putOldRes.statusCode,
+        statusCode: putOldRes!.statusCode,
         message: '服务端 Supabase SQL 尚未升级至支持原子 CAS 比较的 put_sync_blob，已停止覆盖旧口令，请在服务端更新 schema.sql 后重试'
       };
     }
-    if (putOldRes.statusCode < 200 || putOldRes.statusCode >= 300) {
+    if (putOldRes!.statusCode < 200 || putOldRes!.statusCode >= 300) {
       return {
         ok: false,
-        statusCode: putOldRes.statusCode,
-        message: `标记旧口令为已迁移失败（HTTP ${putOldRes.statusCode}），旧口令原数据未覆盖`
+        wroteNewBlob: true,
+        statusCode: putOldRes!.statusCode,
+        message: `标记旧口令为已迁移失败（HTTP ${putOldRes!.statusCode}），旧口令原数据未覆盖`
       };
     }
-    const putOldBody = parseRpcBodyObject(putOldRes.body);
+    const putOldBody = putOldParsedBody;
     if (putOldBody && putOldBody.ok === false) {
       const errorCode = String(putOldBody.error || 'unknown');
       if (errorCode === 'conflict') {
@@ -362,8 +529,20 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
           }
           continue;
         }
+        const finalCheck = await tryVerifyAlreadyCompletedOnCloud();
+        if (finalCheck.outcome === 'completed') {
+          return finalCheck.result;
+        }
+        if (finalCheck.outcome === 'migrated_elsewhere') {
+          return {
+            ok: false,
+            alreadyMigrated: true,
+            message: '该旧口令已在其他设备完成迁移，请直接输入迁移后的新口令'
+          };
+        }
         return {
           ok: false,
+          wroteNewBlob: true,
           errorCode: 'conflict',
           statusCode: 409,
           message: '迁移期间旧口令记录持续被其他设备并发修改（已重试多次仍冲突），请稍后再试'
@@ -371,6 +550,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
       }
       return {
         ok: false,
+        wroteNewBlob: true,
         errorCode,
         message: `旧口令标记写入被拒绝（${errorCode}）`
       };
@@ -379,6 +559,7 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
     return {
       ok: true,
       migrated: true,
+      wroteNewBlob: true,
       mergedSnapshot,
       newUpdatedAt: currentNewUpdatedAt,
       oldMarkerUpdatedAt: Number(putOldBody?.updated_at) || Date.now()
@@ -387,8 +568,189 @@ export async function executeLegacyToV3Migration<TSnapshot>(params: {
 
   return {
     ok: false,
+    wroteNewBlob,
     errorCode: 'conflict',
     statusCode: 409,
     message: '迁移期间发生并发修改冲突，请稍后重试'
   };
+}
+
+export interface CrashSafeMigrationPendingMeta {
+  oldSyncId: string;
+  newSyncId: string;
+  createdAt: number;
+}
+
+export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
+  ok: boolean;
+  migrated: boolean;
+  recoveredFromMarker?: boolean;
+  localApplyFailed?: boolean;
+  alreadyMigrated?: boolean;
+  serverSchemaOutdated?: boolean;
+  syncCode?: string;
+  pendingMigrationCode?: string;
+  errorCode?: string;
+  statusCode?: number;
+  message?: string;
+  migRes?: LegacyToV3MigrationResult<TSnapshot>;
+  applyResult?: TApplyResult;
+  error?: unknown;
+}
+
+/**
+ * 崩溃安全、可断点恢复的迁移总控编排：
+ * 1. 先复用已持久化的待迁移新口令（若无则生成并先按现有口令同等保护方式持久化），然后才允许任何云端写入；
+ * 2. 执行原子迁移（含已有 v3 记录 updated_at 复用与不确定标记结果的回查恢复）；
+ * 3. 云端成功后先切换并持久化新口令，再应用本机数据（本机应用异常绝不回退新口令，也不丢失新口令）；
+ * 4. 任何失败路径均向调用方返回当前新口令（除确定被其他设备迁走的情形外）以便用户复制保留与重试。
+ */
+export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(params: {
+  oldSyncId: string;
+  generateNewCode: () => string;
+  deriveNewSyncId: (newCode: string) => Promise<string>;
+  loadPendingMigration: () => { newCode: string; meta: CrashSafeMigrationPendingMeta | null };
+  savePendingMigration: (newCode: string, meta: CrashSafeMigrationPendingMeta) => boolean;
+  clearPendingMigration: () => void;
+  decryptOld: (payload: string) => Promise<string>;
+  encryptNew: (snapshot: TSnapshot, newCode: string) => Promise<string>;
+  decryptNew: (payload: string, newCode: string) => Promise<string>;
+  buildMigratedSnapshot: (
+    oldSnapshot: TSnapshot,
+    existingNewSnapshot?: TSnapshot | null
+  ) => Promise<TSnapshot> | TSnapshot;
+  isMigratedMarker: (rawOrObj: unknown) => boolean;
+  createMigratedMarker: () => string;
+  getBlob: (syncId: string) => Promise<MigrationBlobFetchResult>;
+  putBlob: (payload: {
+    p_sync_id: string;
+    p_payload: string;
+    p_expected_updated_at: number;
+  }) => Promise<QuickSyncRpcResponse>;
+  persistSwitchedCode: (newCode: string) => boolean;
+  applyLocalSnapshot: (
+    mergedSnapshot: TSnapshot,
+    migRes: LegacyToV3MigrationResult<TSnapshot>
+  ) => Promise<TApplyResult>;
+  maxConflictRetries?: number;
+  retryDelayMs?: number;
+}): Promise<CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult>> {
+  const existingPending = params.loadPendingMigration();
+  const canReuseExisting =
+    Boolean(existingPending.newCode) &&
+    (!existingPending.meta?.oldSyncId || existingPending.meta.oldSyncId === params.oldSyncId);
+  const newCode = canReuseExisting ? existingPending.newCode : params.generateNewCode();
+  const newSyncId =
+    canReuseExisting && existingPending.meta?.newSyncId
+      ? existingPending.meta.newSyncId
+      : await params.deriveNewSyncId(newCode);
+
+  const savedPending = params.savePendingMigration(newCode, {
+    oldSyncId: params.oldSyncId,
+    newSyncId,
+    createdAt:
+      canReuseExisting && existingPending.meta?.createdAt
+        ? existingPending.meta.createdAt
+        : Date.now()
+  });
+  if (!savedPending) {
+    return {
+      ok: false,
+      migrated: false,
+      syncCode: newCode,
+      pendingMigrationCode: newCode,
+      message: '未能将待迁移新口令写入本地安全存储，为避免丢失口令已中止本次迁移'
+    };
+  }
+
+  let migRes: LegacyToV3MigrationResult<TSnapshot>;
+  try {
+    migRes = await executeLegacyToV3Migration<TSnapshot>({
+      oldSyncId: params.oldSyncId,
+      newSyncId,
+      decryptOld: params.decryptOld,
+      encryptNew: (snap) => params.encryptNew(snap, newCode),
+      decryptNew: (payload) => params.decryptNew(payload, newCode),
+      buildMigratedSnapshot: params.buildMigratedSnapshot,
+      isMigratedMarker: params.isMigratedMarker,
+      createMigratedMarker: params.createMigratedMarker,
+      getBlob: params.getBlob,
+      putBlob: params.putBlob,
+      maxConflictRetries: params.maxConflictRetries,
+      retryDelayMs: params.retryDelayMs
+    });
+  } catch (err: any) {
+    return {
+      ok: false,
+      migrated: false,
+      syncCode: newCode,
+      pendingMigrationCode: newCode,
+      message: err?.message || '迁移请求异常，待迁移新口令已保留，可重试继续',
+      error: err
+    };
+  }
+
+  if (!migRes.ok) {
+    if (migRes.alreadyMigrated) {
+      params.clearPendingMigration();
+      return {
+        ok: false,
+        migrated: false,
+        alreadyMigrated: true,
+        message: migRes.message,
+        migRes
+      };
+    }
+    const shouldClearNonResumable = Boolean(migRes.serverSchemaOutdated && !migRes.wroteNewBlob);
+    if (shouldClearNonResumable) {
+      params.clearPendingMigration();
+    }
+    return {
+      ok: false,
+      migrated: false,
+      serverSchemaOutdated: Boolean(migRes.serverSchemaOutdated),
+      syncCode: newCode,
+      ...(shouldClearNonResumable ? {} : { pendingMigrationCode: newCode }),
+      errorCode: migRes.errorCode,
+      statusCode: migRes.statusCode,
+      message: migRes.message,
+      migRes
+    };
+  }
+
+  // 云端迁移已确认完成：必须先切换并持久化新口令，再应用本机数据
+  const switched = params.persistSwitchedCode(newCode);
+  if (!switched) {
+    return {
+      ok: false,
+      migrated: true,
+      syncCode: newCode,
+      pendingMigrationCode: newCode,
+      message: '云端已迁移成功，但持久化新口令到本地安全存储失败，请先复制保存新口令',
+      migRes
+    };
+  }
+  params.clearPendingMigration();
+
+  try {
+    const applyResult = await params.applyLocalSnapshot(migRes.mergedSnapshot!, migRes);
+    return {
+      ok: true,
+      migrated: true,
+      recoveredFromMarker: migRes.recoveredFromMarker,
+      syncCode: newCode,
+      migRes,
+      applyResult
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      migrated: true,
+      localApplyFailed: true,
+      syncCode: newCode,
+      message: err?.message || '云端已升级并切换至新口令，但应用本机数据时失败',
+      migRes,
+      error: err
+    };
+  }
 }

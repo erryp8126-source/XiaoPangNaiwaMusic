@@ -7701,7 +7701,7 @@ test("Item 1 repro/fix: PBKDF2-600k+HKDF v3 syncId/AES, 80-bit Scheme A codes, n
   assert.match(cloudSyncSrc, /deriveLegacySyncId/);
   assert.match(cloudSyncSrc, /encryptSyncPayloadV2/);
   assert.match(cloudSyncSrc, /isMigratedSyncMarker/);
-  assert.match(cloudSyncSrc, /executeLegacyToV3Migration/);
+  assert.match(cloudSyncSrc, /runCrashSafeQuickSyncMigration|executeLegacyToV3Migration/);
   assert.match(cloudSyncSrc, /migrateQuickSyncCodeToV3/);
   assert.match(cloudSyncSrc, /needsSecurityMigration/);
   assert.match(cloudSyncSrc, /migratedOldCodeDetected/);
@@ -7799,3 +7799,433 @@ test("U3 repro/fix: local XPNW-SYNC:v1 QR generation/parsing, auto-hide & warnin
   assert.match(syncTabSrc, /getUserMedia/);
   assert.match(syncTabSrc, /jsqr/i);
 });
+
+test("Review Item 1 repro/fix: crash-safe resumable v3 migration persists pending code, reuses new record updated_at, recovers uncertain marker write, and switches code before local apply", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const secretsMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncSecrets.ts")).href
+  );
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const iosBridgeSrc = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  // 1. Secret persistence contract for pending migration code
+  assert.equal(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE, "cloud_sync_pending_migration_code");
+  assert.equal(typeof secretsMod.persistPendingMigrationCode, "function");
+  assert.equal(typeof secretsMod.hydratePendingMigrationState, "function");
+  assert.equal(typeof secretsMod.clearPendingMigrationState, "function");
+  assert.match(
+    iosBridgeSrc,
+    /defaultKnownSecretKeys[\s\S]*?"cloud_sync_pending_migration_code"/,
+    "IOSJsBridge defaultKnownSecretKeys must preload cloud_sync_pending_migration_code across restarts"
+  );
+  assert.equal(typeof transportMod.runCrashSafeQuickSyncMigration, "function");
+
+  const legacyCode = "NAIWA-7392-K8M4P2";
+  const makeSnap = (favIds, rev = 2, updatedAt = 1000) => ({
+    schema: "xiaopang-music-sync-v1",
+    revision: rev,
+    updatedAt,
+    clientUpdatedAt: updatedAt,
+    favoriteList: favIds,
+    playHistory: { musicHistory: [] },
+    customPlaylists: [],
+  });
+
+  const makeMockEnv = (initialActiveCode = legacyCode) => {
+    const secretMap = new Map([
+      [secretsMod.SECRET_KEY_QUICK_SYNC_CODE, initialActiveCode],
+    ]);
+    const localStorageMap = new Map();
+    const secretStore = {
+      getSecret: (k) => secretMap.get(k) || "",
+      setSecret: (k, v) => {
+        secretMap.set(k, v);
+        return true;
+      },
+      removeSecret: (k) => {
+        secretMap.delete(k);
+        return true;
+      },
+    };
+    return { secretMap, localStorageMap, secretStore };
+  };
+
+  // Scenario A: Pending code is persisted BEFORE first putBlob; marker write succeeds on server then throws exception -> recovered!
+  {
+    const env = makeMockEnv();
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const blobs = new Map([
+      [
+        oldId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayloadV2(
+            JSON.stringify(makeSnap([101, 102], 2, 1000)),
+            legacyCode
+          ),
+          updated_at: 500,
+        },
+      ],
+    ]);
+    const timeline = [];
+    let generatedNewCode = "";
+
+    const res = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => {
+        generatedNewCode = syncCryptoMod.generateFriendlySyncCode();
+        return generatedNewCode;
+      },
+      deriveNewSyncId: (code) => syncCryptoMod.deriveSyncId(code),
+      loadPendingMigration: () =>
+        secretsMod.hydratePendingMigrationState({
+          rawMetaJson: env.localStorageMap.get("pending_meta") || null,
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+        }),
+      savePendingMigration: (newCode, meta) => {
+        timeline.push(["savePending", newCode]);
+        return secretsMod.persistPendingMigrationCode({
+          newCode,
+          meta,
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          writeMetaStorage: (json) => env.localStorageMap.set("pending_meta", json),
+        });
+      },
+      clearPendingMigration: () => {
+        timeline.push(["clearPending"]);
+        secretsMod.clearPendingMigrationState({
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          removeMetaStorage: () => env.localStorageMap.delete("pending_meta"),
+        });
+      },
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, code) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), code),
+      decryptNew: (p, code) => syncCryptoMod.decryptSyncPayload(p, code),
+      buildMigratedSnapshot: (oldSnap) => ({ ...oldSnap, revision: (oldSnap.revision || 0) + 1 }),
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        timeline.push(["getBlob", id]);
+        const row = blobs.get(id);
+        return row
+          ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at }
+          : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (p) => {
+        timeline.push(["putBlob", p.p_sync_id, p.p_expected_updated_at]);
+        // Pending code must ALREADY be in secretStore BEFORE any putBlob runs, and NEVER in localStorage
+        assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), generatedNewCode);
+        assert.equal((env.localStorageMap.get("pending_meta") || "").includes(generatedNewCode), false);
+        const cur = blobs.get(p.p_sync_id);
+        if (p.p_expected_updated_at === 0) {
+          if (cur) return { statusCode: 200, body: { ok: false, error: "conflict" } };
+          blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: 900 });
+          return { statusCode: 200, body: { ok: true, updated_at: 900 } };
+        }
+        if (!cur || cur.updated_at !== p.p_expected_updated_at) {
+          return { statusCode: 200, body: { ok: false, error: "conflict", current_updated_at: cur?.updated_at } };
+        }
+        const nextAt = cur.updated_at + 10;
+        blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+        if (p.p_sync_id === oldId) {
+          // Marker committed on server, then network drops before response reaches client!
+          throw new Error("Simulated socket timeout after server committed marker");
+        }
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+      persistSwitchedCode: (newCode) => {
+        timeline.push(["persistSwitchedCode", newCode]);
+        env.secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, newCode);
+        return true;
+      },
+      applyLocalSnapshot: async (snap) => {
+        timeline.push(["applyLocal", snap.favoriteList]);
+        return { ok: true, snap };
+      },
+    });
+
+    assert.equal(res.ok, true, "Uncertain marker write where marker actually committed must recover and succeed");
+    assert.equal(res.migrated, true);
+    assert.equal(res.syncCode, generatedNewCode);
+    assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), generatedNewCode);
+    assert.equal(env.secretMap.has(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), false);
+    const savePendingIdx = timeline.findIndex((e) => e[0] === "savePending");
+    const firstPutIdx = timeline.findIndex((e) => e[0] === "putBlob");
+    const switchIdx = timeline.findIndex((e) => e[0] === "persistSwitchedCode");
+    const applyIdx = timeline.findIndex((e) => e[0] === "applyLocal");
+    assert.ok(savePendingIdx >= 0 && firstPutIdx > savePendingIdx, "Must save pending code before any cloud write");
+    assert.ok(switchIdx >= 0 && applyIdx > switchIdx, "Must persist switched code BEFORE applying local data");
+  }
+
+  // Scenario B: applyLocalSnapshot throws -> active code MUST already be switched & persisted, and failure result exposes newCode
+  {
+    const env = makeMockEnv();
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const blobs = new Map([
+      [
+        oldId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101], 2, 1000)), legacyCode),
+          updated_at: 500,
+        },
+      ],
+    ]);
+    let switchedBeforeApply = "";
+    const res = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => syncCryptoMod.generateFriendlySyncCode(),
+      deriveNewSyncId: (code) => syncCryptoMod.deriveSyncId(code),
+      loadPendingMigration: () => secretsMod.hydratePendingMigrationState({ rawMetaJson: null, isNativeEnv: true, secretStore: env.secretStore }),
+      savePendingMigration: (newCode, meta) =>
+        secretsMod.persistPendingMigrationCode({
+          newCode,
+          meta,
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          writeMetaStorage: (json) => env.localStorageMap.set("pending_meta", json),
+        }),
+      clearPendingMigration: () =>
+        secretsMod.clearPendingMigrationState({
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          removeMetaStorage: () => env.localStorageMap.delete("pending_meta"),
+        }),
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, code) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), code),
+      decryptNew: (p, code) => syncCryptoMod.decryptSyncPayload(p, code),
+      buildMigratedSnapshot: (oldSnap) => ({ ...oldSnap, revision: 3 }),
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        const row = blobs.get(id);
+        return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async (p) => {
+        const cur = blobs.get(p.p_sync_id);
+        const nextAt = cur ? cur.updated_at + 10 : 900;
+        blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+        return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+      },
+      persistSwitchedCode: (newCode) => {
+        switchedBeforeApply = newCode;
+        env.secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, newCode);
+        return true;
+      },
+      applyLocalSnapshot: async () => {
+        // Active code MUST already be switched in secretStore before apply throws!
+        assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), switchedBeforeApply);
+        throw new Error("Simulated Pinia/localStorage write error");
+      },
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.migrated, true);
+    assert.equal(res.localApplyFailed, true);
+    assert.ok(res.syncCode && res.syncCode === switchedBeforeApply, "User must still receive new syncCode when local apply throws");
+    assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), switchedBeforeApply);
+    assert.equal(env.secretMap.has(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), false);
+  }
+
+  // Scenario C: Mid-migration restart after writing newSyncId (updated_at=900) BEFORE marking oldSyncId
+  {
+    const env = makeMockEnv();
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const blobs = new Map([
+      [
+        oldId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayloadV2(JSON.stringify(makeSnap([101], 2, 1000)), legacyCode),
+          updated_at: 500,
+        },
+      ],
+    ]);
+    let genCount = 0;
+    let firstNewCode = "";
+
+    const runOnce = async (failOnMarker) => {
+      const expectedArgs = [];
+      const res = await transportMod.runCrashSafeQuickSyncMigration({
+        oldSyncId: oldId,
+        generateNewCode: () => {
+          genCount++;
+          firstNewCode = syncCryptoMod.generateFriendlySyncCode();
+          return firstNewCode;
+        },
+        deriveNewSyncId: (code) => syncCryptoMod.deriveSyncId(code),
+        loadPendingMigration: () =>
+          secretsMod.hydratePendingMigrationState({
+            rawMetaJson: env.localStorageMap.get("pending_meta") || null,
+            isNativeEnv: true,
+            secretStore: env.secretStore,
+          }),
+        savePendingMigration: (newCode, meta) =>
+          secretsMod.persistPendingMigrationCode({
+            newCode,
+            meta,
+            isNativeEnv: true,
+            secretStore: env.secretStore,
+            writeMetaStorage: (json) => env.localStorageMap.set("pending_meta", json),
+          }),
+        clearPendingMigration: () =>
+          secretsMod.clearPendingMigrationState({
+            isNativeEnv: true,
+            secretStore: env.secretStore,
+            removeMetaStorage: () => env.localStorageMap.delete("pending_meta"),
+          }),
+        decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+        encryptNew: (snap, code) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), code),
+        decryptNew: (p, code) => syncCryptoMod.decryptSyncPayload(p, code),
+        buildMigratedSnapshot: (oldSnap, existingNewSnap) => ({
+          ...oldSnap,
+          favoriteList: Array.from(new Set([...(oldSnap.favoriteList || []), ...(existingNewSnap?.favoriteList || [])])),
+          revision: Math.max(oldSnap.revision || 0, existingNewSnap?.revision || 0) + 1,
+        }),
+        isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+        createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+        getBlob: async (id) => {
+          const row = blobs.get(id);
+          return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+        },
+        putBlob: async (p) => {
+          expectedArgs.push([p.p_sync_id, p.p_expected_updated_at]);
+          if (failOnMarker && p.p_sync_id === oldId) {
+            return { statusCode: 500, body: { error: "db_unavailable" } };
+          }
+          const cur = blobs.get(p.p_sync_id);
+          if (p.p_expected_updated_at === 0) {
+            if (cur) return { statusCode: 200, body: { ok: false, error: "conflict" } };
+            blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: 900 });
+            return { statusCode: 200, body: { ok: true, updated_at: 900 } };
+          }
+          if (!cur || cur.updated_at !== p.p_expected_updated_at) {
+            return { statusCode: 200, body: { ok: false, error: "conflict" } };
+          }
+          const nextAt = cur.updated_at + 10;
+          blobs.set(p.p_sync_id, { payload: p.p_payload, updated_at: nextAt });
+          return { statusCode: 200, body: { ok: true, updated_at: nextAt } };
+        },
+        persistSwitchedCode: (newCode) => {
+          env.secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, newCode);
+          return true;
+        },
+        applyLocalSnapshot: async (snap) => snap,
+      });
+      return { res, expectedArgs };
+    };
+
+    // Attempt 1 fails on HTTP 500 while writing oldId marker (after newId was written at updated_at=900)
+    const first = await runOnce(true);
+    assert.equal(first.res.ok, false);
+    assert.equal(first.res.syncCode, firstNewCode, "Failure path must expose pending newCode");
+    assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), firstNewCode);
+
+    // Simulated restart: run again WITHOUT regenerating a new code; must probe existing newSyncId & pass p_expected_updated_at=900 (NOT 0)
+    const second = await runOnce(false);
+    assert.equal(second.res.ok, true);
+    assert.equal(genCount, 1, "Restarted migration must reuse the exact same persisted newCode");
+    assert.equal(second.res.syncCode, firstNewCode);
+    const newId = await syncCryptoMod.deriveSyncId(firstNewCode);
+    const secondPutNew = second.expectedArgs.find(([id]) => id === newId);
+    assert.deepEqual(secondPutNew, [newId, 900], "Resumed migration must CAS update existing new record with updated_at=900, NOT 0");
+    assert.equal(syncCryptoMod.isMigratedSyncMarker(blobs.get(oldId).payload), true);
+  }
+
+  // Scenario D: Restart after server committed oldId migrated marker (before client persisted switched code)
+  {
+    const env = makeMockEnv();
+    const oldId = await syncCryptoMod.deriveLegacySyncId(legacyCode);
+    const preCode = syncCryptoMod.generateFriendlySyncCode();
+    const preNewId = await syncCryptoMod.deriveSyncId(preCode);
+    secretsMod.persistPendingMigrationCode({
+      newCode: preCode,
+      meta: { oldSyncId: oldId, newSyncId: preNewId, createdAt: 1234 },
+      isNativeEnv: true,
+      secretStore: env.secretStore,
+      writeMetaStorage: (json) => env.localStorageMap.set("pending_meta", json),
+    });
+
+    const blobs = new Map([
+      [oldId, { payload: syncCryptoMod.createMigratedSyncMarker(), updated_at: 600 }],
+      [
+        preNewId,
+        {
+          payload: await syncCryptoMod.encryptSyncPayload(JSON.stringify(makeSnap([777], 5, 3000)), preCode),
+          updated_at: 950,
+        },
+      ],
+    ]);
+
+    let putCalled = false;
+    let appliedFavs = null;
+    const res = await transportMod.runCrashSafeQuickSyncMigration({
+      oldSyncId: oldId,
+      generateNewCode: () => {
+        throw new Error("Must NOT generate a new code when pending code exists in Keystore/Keychain");
+      },
+      deriveNewSyncId: (code) => syncCryptoMod.deriveSyncId(code),
+      loadPendingMigration: () =>
+        secretsMod.hydratePendingMigrationState({
+          rawMetaJson: env.localStorageMap.get("pending_meta") || null,
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+        }),
+      savePendingMigration: (newCode, meta) =>
+        secretsMod.persistPendingMigrationCode({
+          newCode,
+          meta,
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          writeMetaStorage: (json) => env.localStorageMap.set("pending_meta", json),
+        }),
+      clearPendingMigration: () =>
+        secretsMod.clearPendingMigrationState({
+          isNativeEnv: true,
+          secretStore: env.secretStore,
+          removeMetaStorage: () => env.localStorageMap.delete("pending_meta"),
+        }),
+      decryptOld: (p) => syncCryptoMod.decryptSyncPayload(p, legacyCode),
+      encryptNew: (snap, code) => syncCryptoMod.encryptSyncPayload(JSON.stringify(snap), code),
+      decryptNew: (p, code) => syncCryptoMod.decryptSyncPayload(p, code),
+      buildMigratedSnapshot: (oldSnap) => oldSnap,
+      isMigratedMarker: syncCryptoMod.isMigratedSyncMarker,
+      createMigratedMarker: syncCryptoMod.createMigratedSyncMarker,
+      getBlob: async (id) => {
+        const row = blobs.get(id);
+        return row ? { ok: true, found: true, payload: row.payload, serverUpdatedAt: row.updated_at } : { ok: true, found: false, payload: null, serverUpdatedAt: 0 };
+      },
+      putBlob: async () => {
+        putCalled = true;
+        return { statusCode: 200, body: { ok: true, updated_at: 999 } };
+      },
+      persistSwitchedCode: (newCode) => {
+        env.secretStore.setSecret(secretsMod.SECRET_KEY_QUICK_SYNC_CODE, newCode);
+        return true;
+      },
+      applyLocalSnapshot: async (snap) => {
+        appliedFavs = snap.favoriteList;
+        return snap;
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.recoveredFromMarker, true);
+    assert.equal(res.syncCode, preCode);
+    assert.equal(putCalled, false, "Already-committed cloud migration should complete switch without rewriting blobs");
+    assert.deepEqual(appliedFavs, [777]);
+    assert.equal(env.secretMap.get(secretsMod.SECRET_KEY_QUICK_SYNC_CODE), preCode);
+    assert.equal(env.secretMap.has(secretsMod.SECRET_KEY_PENDING_MIGRATION_CODE), false);
+  }
+
+  // Wiring check in cloudSync.ts and CloudSyncTab.vue
+  assert.match(cloudSyncSrc, /runCrashSafeQuickSyncMigration/);
+  assert.match(cloudSyncSrc, /pendingMigrationCode/);
+  assert.match(syncTabSrc, /pendingMigrationCode/);
+});
+

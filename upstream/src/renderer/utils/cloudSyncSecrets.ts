@@ -8,6 +8,13 @@
 export const SECRET_KEY_GITHUB_TOKEN = 'cloud_sync_github_token';
 export const SECRET_KEY_WEBDAV_PASSWORD = 'cloud_sync_webdav_password';
 export const SECRET_KEY_QUICK_SYNC_CODE = 'cloud_sync_quick_code';
+export const SECRET_KEY_PENDING_MIGRATION_CODE = 'cloud_sync_pending_migration_code';
+
+export interface PendingMigrationMeta {
+  oldSyncId: string;
+  newSyncId: string;
+  createdAt: number;
+}
 
 export interface CloudSyncConfigLike {
   provider?: string;
@@ -154,4 +161,89 @@ export function persistCloudSyncConfigSecurely<T extends CloudSyncConfigLike>(pa
     // ignore storage errors
   }
   return sanitizedJson;
+}
+
+/**
+ * 在任何云端迁移写入之前，按与现有 syncCode 同等的保护级别持久化待迁移新口令：
+ * - 原生端（Android Keystore / iOS Keychain）写入硬件级安全存储，写入失败立即返回 false 中止迁移；
+ * - Web / PWA 端仅保留在会话内存，meta 存储中绝不写入明文新口令。
+ */
+export function persistPendingMigrationCode(params: {
+  newCode: string;
+  meta: PendingMigrationMeta;
+  isNativeEnv: boolean;
+  secretStore: SecretStoreAdapter;
+  writeMetaStorage: (metaJson: string) => void;
+}): boolean {
+  const code = String(params.newCode || '').trim();
+  if (!code) return false;
+
+  if (params.isNativeEnv) {
+    const saved = params.secretStore.setSecret(SECRET_KEY_PENDING_MIGRATION_CODE, code);
+    if (!saved) return false;
+  }
+
+  try {
+    const safeMeta: PendingMigrationMeta = {
+      oldSyncId: String(params.meta?.oldSyncId || ''),
+      newSyncId: String(params.meta?.newSyncId || ''),
+      createdAt: Number(params.meta?.createdAt) || Date.now()
+    };
+    params.writeMetaStorage(JSON.stringify(safeMeta));
+  } catch {
+    // ignore meta storage errors
+  }
+  return true;
+}
+
+export function hydratePendingMigrationState(params: {
+  rawMetaJson: string | null;
+  isNativeEnv: boolean;
+  secretStore: SecretStoreAdapter;
+  inMemoryCode?: string;
+}): { newCode: string; meta: PendingMigrationMeta | null } {
+  let meta: PendingMigrationMeta | null = null;
+  if (params.rawMetaJson) {
+    try {
+      const parsed = JSON.parse(params.rawMetaJson);
+      if (parsed && typeof parsed === 'object') {
+        meta = {
+          oldSyncId: String(parsed.oldSyncId || ''),
+          newSyncId: String(parsed.newSyncId || ''),
+          createdAt: Number(parsed.createdAt) || 0
+        };
+      }
+    } catch {
+      meta = null;
+    }
+  }
+
+  let newCode = String(params.inMemoryCode || '').trim();
+  if (params.isNativeEnv) {
+    const nativeCode = String(params.secretStore.getSecret(SECRET_KEY_PENDING_MIGRATION_CODE) || '').trim();
+    if (nativeCode) {
+      newCode = nativeCode;
+    }
+  }
+
+  return { newCode, meta };
+}
+
+export function clearPendingMigrationState(params: {
+  isNativeEnv: boolean;
+  secretStore: SecretStoreAdapter;
+  removeMetaStorage: () => void;
+}): void {
+  if (params.isNativeEnv) {
+    try {
+      params.secretStore.removeSecret(SECRET_KEY_PENDING_MIGRATION_CODE);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    params.removeMetaStorage();
+  } catch {
+    // ignore
+  }
 }

@@ -10,6 +10,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         "cloud_sync_github_token",
         "cloud_sync_webdav_password",
         "cloud_sync_quick_code",
+        "cloud_sync_pending_migration_code",
         "netease_auth_cookie",
         "bilibili_auth_cookie",
         "qqmusic_auth_cookie"

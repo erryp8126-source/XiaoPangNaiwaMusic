@@ -21,6 +21,57 @@
       </s-btn>
     </div>
 
+    <div
+      v-if="cloudSyncStore.pendingMigrationCode || cloudSyncStore.lastMigrationNewCode"
+      class="rounded-[20px] p-4 bg-sky-50/95 dark:bg-sky-500/10 border border-sky-200/90 dark:border-sky-400/30 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <i class="ri-key-2-line text-lg text-sky-600 dark:text-sky-300 mt-0.5 flex-shrink-0"></i>
+        <div class="min-w-0 space-y-1">
+          <div class="text-sm font-extrabold text-sky-900 dark:text-sky-200">
+            {{
+              cloudSyncStore.hasPendingMigration
+                ? '待完成的 80 位升级新口令 · 请先复制妥善保存'
+                : '本次升级生成的 80 位新口令'
+            }}
+          </div>
+          <div class="text-xs font-mono font-bold text-sky-950 dark:text-sky-100 break-all select-all">
+            {{ cloudSyncStore.pendingMigrationCode || cloudSyncStore.lastMigrationNewCode }}
+          </div>
+          <div class="text-[11px] text-sky-800/85 dark:text-sky-200/85 leading-relaxed">
+            {{
+              cloudSyncStore.hasPendingMigration
+                ? '该新口令已与当前口令同等安全保存，重试或重启后会复用此口令继续完成迁移。'
+                : '请复制保存此新口令，再点击「立即同步」或在其他设备恢复。'
+            }}
+          </div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 flex-shrink-0">
+        <s-btn
+          @click="handleCopySpecificSyncCode(cloudSyncStore.pendingMigrationCode || cloudSyncStore.lastMigrationNewCode)"
+        >
+          复制新口令
+        </s-btn>
+        <s-btn
+          v-if="cloudSyncStore.hasPendingMigration && cloudSyncStore.isQuickSyncConfigured"
+          variant="primary"
+          :disabled="cloudSyncStore.syncing"
+          @click="handleResumePendingMigration"
+        >
+          继续完成升级
+        </s-btn>
+        <button
+          v-else
+          type="button"
+          class="text-xs text-sky-700 dark:text-sky-300 font-semibold hover:opacity-80"
+          @click="cloudSyncStore.dismissMigrationNewCode()"
+        >
+          知道了
+        </button>
+      </div>
+    </div>
+
     <!-- ==================== -1.2 旧口令已迁移停止上传 / 兼容模式安全升级提示 ==================== -->
     <div
       v-if="cloudSyncStore.migratedOldCodeDetected"
@@ -1424,6 +1475,7 @@ import { useRouter } from 'vue-router';
 
 import {
   type ClassifiedSyncError,
+  type CloudSyncResult,
   type ConflictResolutionStrategy,
   type SyncProvider,
   useCloudSyncStore
@@ -1703,6 +1755,59 @@ const handleRestoreByCode = async () => {
   }
 };
 
+const handleCopySpecificSyncCode = async (rawCode: string) => {
+  const code = String(rawCode || '').trim();
+  if (!code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    message.success(`已复制新口令 ${code}`);
+  } catch {
+    message.info(`新口令：${code}`);
+  }
+};
+
+const showMigrationResultFeedback = (res: CloudSyncResult) => {
+  if (res.ok && res.syncCode) {
+    latestActionError.value = null;
+    showSyncCode.value = true;
+    dialog.success({
+      title: '高强度 v3 新口令升级完成',
+      content: `你的新同步口令为：${res.syncCode}\n\n请务必复制或到其他设备重新输入此新口令（旧记录已安全覆盖为“已迁移”空标记）。`,
+      positiveText: '复制新口令',
+      onPositiveClick: () => handleCopySpecificSyncCode(res.syncCode!)
+    });
+    return;
+  }
+  if (res.waitingForNetwork || res.pendingHostConfirm) {
+    message.warning(res.message);
+    return;
+  }
+  const recoveryCode = res.syncCode || res.pendingMigrationCode;
+  if (recoveryCode) {
+    if (res.localApplyFailed || res.migrated) {
+      showSyncCode.value = true;
+    }
+    latestActionError.value = res.errorInfo || null;
+    showActionRawDetail.value = false;
+    dialog.warning({
+      title: res.localApplyFailed
+        ? '新口令已切换生效，请复制保存并重试同步'
+        : '升级未全部完成 · 请复制保留新口令',
+      content: `${formatActionFeedback(res)}\n\n本次生成的 80 位新口令为：${recoveryCode}\n\n请先复制妥善保存，随后可直接点击继续升级或立即同步。`,
+      positiveText: '复制新口令',
+      negativeText: '关闭',
+      onPositiveClick: () => handleCopySpecificSyncCode(recoveryCode)
+    });
+    return;
+  }
+  message.error(formatActionFeedback(res));
+};
+
+const handleResumePendingMigration = async () => {
+  const res = await cloudSyncStore.migrateQuickSyncCodeToV3();
+  showMigrationResultFeedback(res);
+};
+
 const handleUpgradeQuickSyncToV3 = () => {
   dialog.warning({
     title: '升级至 80 位高强度 v3 同步口令',
@@ -1712,27 +1817,7 @@ const handleUpgradeQuickSyncToV3 = () => {
     negativeText: '暂不迁移',
     onPositiveClick: async () => {
       const res = await cloudSyncStore.migrateQuickSyncCodeToV3();
-      if (res.ok && res.syncCode) {
-        latestActionError.value = null;
-        showSyncCode.value = true;
-        dialog.success({
-          title: '高强度 v3 新口令升级完成',
-          content: `你的新同步口令为：${res.syncCode}\n\n请务必复制或到其他设备重新输入此新口令（旧记录已安全覆盖为“已迁移”空标记）。`,
-          positiveText: '复制新口令',
-          onPositiveClick: async () => {
-            try {
-              await navigator.clipboard.writeText(res.syncCode!);
-              message.success(`已复制新口令 ${res.syncCode}`);
-            } catch {
-              message.info(`新口令：${res.syncCode}`);
-            }
-          }
-        });
-      } else if (res.waitingForNetwork || res.pendingHostConfirm) {
-        message.warning(res.message);
-      } else {
-        message.error(formatActionFeedback(res));
-      }
+      showMigrationResultFeedback(res);
     }
   });
 };
