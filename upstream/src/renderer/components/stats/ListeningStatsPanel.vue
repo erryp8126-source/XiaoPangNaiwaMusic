@@ -1,16 +1,13 @@
 <template>
   <div class="listening-stats-panel space-y-4 pb-36">
     <!-- ===== 1. 顶部暖阳总览卡片 ===== -->
-    <section class="hero-summary-card relative overflow-hidden rounded-[26px] p-5 text-white shadow-lg">
+    <section class="hero-summary-card relative overflow-hidden rounded-[26px] p-4 text-white shadow-sm">
       <div class="hero-glow-orb-1" aria-hidden="true"></div>
       <div class="hero-glow-orb-2" aria-hidden="true"></div>
 
       <div class="relative z-10">
         <div class="flex items-center justify-between gap-2">
-          <span class="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-xs font-bold backdrop-blur-md">
-            <i :class="listenerBadge.icon" class="text-amber-200"></i>
-            {{ listenerBadge.title }}
-          </span>
+          <span class="text-sm font-semibold text-white">听歌概览</span>
           <div class="flex items-center gap-1.5">
             <button
               type="button"
@@ -36,27 +33,10 @@
           <div class="mt-1 text-[30px] font-black leading-tight tracking-tight">
             {{ formatDurationFull(stats.totalSeconds) }}
           </div>
-          <div class="mt-1 text-xs text-white/80">
-            {{ listenerBadge.desc }}
-          </div>
-        </div>
-
-        <!-- 下一级进度条 -->
-        <div v-if="listenerBadge.nextTitle" class="mt-3.5">
-          <div class="flex items-center justify-between text-[11px] text-white/80 mb-1">
-            <span>升级进度</span>
-            <span>距「{{ listenerBadge.nextTitle }}」还差 {{ listenerBadge.remainHours }} 小时</span>
-          </div>
-          <div class="h-1.5 w-full rounded-full bg-black/20 overflow-hidden">
-            <div
-              class="h-full rounded-full bg-white/90 transition-all duration-500"
-              :style="{ width: `${listenerBadge.progress}%` }"
-            ></div>
-          </div>
         </div>
 
         <!-- 底部 3 格核心数据 -->
-        <div class="mt-5 grid grid-cols-3 gap-2.5">
+        <div class="mt-3 grid grid-cols-3 gap-2">
           <div class="rounded-2xl bg-black/18 px-3 py-2.5 backdrop-blur-sm">
             <div class="text-[11px] text-white/75">今日听歌</div>
             <div class="mt-0.5 text-sm font-extrabold tabular-nums">
@@ -91,7 +71,7 @@
         </span>
       </div>
 
-      <div class="grid grid-cols-7 gap-2 items-end h-[132px] pt-4">
+      <div class="grid grid-cols-7 gap-1 items-end h-[132px] pt-4">
         <button
           v-for="day in last7Days"
           :key="day.key"
@@ -107,7 +87,7 @@
                 : 'text-slate-400 dark:text-slate-500'
             "
           >
-            {{ day.seconds > 0 ? Math.max(1, Math.round(day.seconds / 60)) + 'm' : '0' }}
+            {{ formatDurationCompact(day.seconds).replace('小时', '时').replace('分钟', '分') }}
           </span>
           <div class="w-full flex-1 flex items-end justify-center">
             <div
@@ -133,6 +113,25 @@
             {{ day.label }}
           </span>
         </button>
+      </div>
+    </section>
+
+    <section class="stats-card rounded-[24px] p-4">
+      <div class="flex items-center gap-2 text-sm font-bold text-slate-800 dark:text-white">
+        <i :class="listenerBadge.icon" class="text-amber-600 dark:text-amber-300" aria-hidden="true"></i>
+        <span>{{ listenerBadge.title }}</span>
+      </div>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ listenerBadge.desc }}</p>
+      <div v-if="listenerBadge.nextTitle" class="mt-3">
+        <p class="mb-1 text-xs text-slate-600 dark:text-slate-300">
+          距「{{ listenerBadge.nextTitle }}」还差 {{ listenerBadge.remainHours }} 小时
+        </p>
+        <progress
+          class="block h-1.5 w-full accent-amber-500"
+          :value="listenerBadge.progress"
+          max="100"
+          aria-label="听歌等级进度"
+        />
       </div>
     </section>
 
@@ -537,8 +536,7 @@ onUnmounted(() => {
 
 <style scoped lang="scss">
 .hero-summary-card {
-  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 52%, #0284c7 100%);
-  box-shadow: 0 12px 28px rgba(234, 88, 12, 0.24);
+  background: linear-gradient(135deg, #93450b, #7c2d12);
 }
 
 .hero-glow-orb-1 {
@@ -548,7 +546,7 @@ onUnmounted(() => {
   width: 150px;
   height: 150px;
   border-radius: 9999px;
-  background: radial-gradient(circle, rgba(255, 241, 180, 0.45) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(255, 241, 180, 0.16) 0%, transparent 70%);
 }
 
 .hero-glow-orb-2 {
@@ -558,7 +556,7 @@ onUnmounted(() => {
   width: 160px;
   height: 160px;
   border-radius: 9999px;
-  background: radial-gradient(circle, rgba(56, 189, 248, 0.4) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(251, 146, 60, 0.15) 0%, transparent 70%);
 }
 
 .stats-card {

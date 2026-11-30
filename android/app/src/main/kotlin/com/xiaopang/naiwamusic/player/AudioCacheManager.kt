@@ -15,6 +15,7 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import com.xiaopang.naiwamusic.config.AppPrefs
@@ -61,6 +62,15 @@ object AudioCacheManager {
         totalCachedBytes: Long,
         minBytes: Long = MIN_VALID_CACHED_BYTES
     ): Boolean = totalCachedBytes >= minBytes
+
+    internal fun hasCompleteCache(contentLength: Long, contiguousBytes: Long): Boolean =
+        contentLength > 0L && contiguousBytes >= contentLength && hasSufficientCachedBytes(contiguousBytes)
+
+    private fun hasCompleteCache(cache: Cache, cacheKey: String): Boolean {
+        val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+        if (contentLength <= 0L) return false
+        return hasCompleteCache(contentLength, cache.getCachedLength(cacheKey, 0L, contentLength))
+    }
 
     fun getMaxCacheMb(context: Context): Int {
         return AppPrefs(context.applicationContext).audioCacheMaxMb
@@ -228,11 +238,15 @@ object AudioCacheManager {
         if (cacheKey.isBlank()) return false
         val cache = getCache(context) ?: return false
         return runCatching {
-            val totalCachedBytes = cache.getCachedSpans(cacheKey)
-                .asSequence()
-                .filter { it.isCached && it.length > 0L }
-                .sumOf { it.length }
-            hasSufficientCachedBytes(totalCachedBytes)
+            hasCompleteCache(cache, cacheKey)
+        }.getOrDefault(false)
+    }
+
+    fun hasPartialCache(context: Context, cacheKey: String): Boolean {
+        if (cacheKey.isBlank()) return false
+        val cache = getCache(context) ?: return false
+        return runCatching {
+            cache.getCachedSpans(cacheKey).isNotEmpty() && !hasCompleteCache(cache, cacheKey)
         }.getOrDefault(false)
     }
 
@@ -260,11 +274,7 @@ object AudioCacheManager {
             val keys = cache.keys.toList()
             for (key in keys) {
                 if (!key.startsWith("song_")) continue
-                val totalCachedBytes = cache.getCachedSpans(key)
-                    .asSequence()
-                    .filter { it.isCached && it.length > 0L }
-                    .sumOf { it.length }
-                if (!hasSufficientCachedBytes(totalCachedBytes)) continue
+                if (!hasCompleteCache(cache, key)) continue
                 val rest = key.removePrefix("song_")
                 val lastUnderscore = rest.lastIndexOf('_')
                 val songId = if (lastUnderscore > 0) rest.substring(0, lastUnderscore) else rest

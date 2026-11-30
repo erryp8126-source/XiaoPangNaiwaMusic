@@ -86,6 +86,10 @@
           <div
             ref="lyricsScrollerRef"
             class="lyrics-scroller"
+            @pointerdown="rememberLyricTap"
+            @pointermove="cancelMovedLyricTap"
+            @pointercancel="lyricTapStart = null"
+            @click="handleLyricBackgroundClick"
             @touchstart="handleTouchStart"
             @touchmove="handleTouchMove"
             @touchend="handleTouchEnd"
@@ -105,7 +109,7 @@
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
               }"
-              @click="item.startTime !== -1 ? setAudioTime(index) : null"
+              @click.stop="item.startTime !== -1 ? setAudioTime(index) : null"
             >
               <!-- 逐字歌词显示 -->
               <div
@@ -445,10 +449,6 @@
 
         <!-- 控制按钮 -->
         <div class="control-buttons">
-          <!-- 返回按钮，仅在全屏歌词模式下显示 -->
-          <div v-if="showFullLyrics" class="back-button" @click.stop="closeFullLyrics">
-            <i class="ri-arrow-down-s-line"></i>
-          </div>
           <div class="side-button" @click="togglePlayMode">
             <i :class="[playModeIcon, { 'intelligence-active': playMode === 3 }]"></i>
           </div>
@@ -708,6 +708,7 @@ const toggleFavorite = () => {
 const showFullLyrics = ref(false);
 const isAutoScrollEnabled = ref(true);
 const lyricsScrollerRef = ref<HTMLElement | null>(null);
+let lyricTapStart: { x: number; y: number; scrollTop: number } | null = null;
 const isTouchScrolling = ref(false);
 const touchStartY = ref(0);
 const lastScrollTop = ref(0);
@@ -757,10 +758,39 @@ const supportAutoScroll = computed(() => {
 // 关闭全屏歌词
 const closeFullLyrics = () => {
   showFullLyrics.value = false;
+  isAutoScrollEnabled.value = true;
+  isTouchScrolling.value = false;
   if (autoScrollTimer.value) {
     clearTimeout(autoScrollTimer.value);
     autoScrollTimer.value = null;
   }
+};
+
+const rememberLyricTap = (event: PointerEvent) => {
+  const scroller = lyricsScrollerRef.value;
+  lyricTapStart = event.isPrimary && event.button === 0 && scroller
+    ? { x: event.clientX, y: event.clientY, scrollTop: scroller.scrollTop }
+    : null;
+};
+
+const cancelMovedLyricTap = (event: PointerEvent) => {
+  if (lyricTapStart && Math.hypot(event.clientX - lyricTapStart.x, event.clientY - lyricTapStart.y) > 8) {
+    lyricTapStart = null;
+  }
+};
+
+const handleLyricBackgroundClick = (event: MouseEvent) => {
+  const tap = lyricTapStart;
+  lyricTapStart = null;
+  if (
+    !tap ||
+    Math.abs((lyricsScrollerRef.value?.scrollTop ?? 0) - tap.scrollTop) > 1 ||
+    !(event.target instanceof Element) ||
+    event.target.closest('.lyric-line')
+  ) {
+    return;
+  }
+  closeFullLyrics();
 };
 
 // 滚动到当前歌词，添加错误处理和日志
@@ -2441,14 +2471,6 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       background: linear-gradient(to top, rgba(0, 0, 0, 0.8) 0%, rgba(0, 0, 0, 0) 100%);
     }
 
-    .back-button {
-      @apply absolute top-4 left-1/2 -translate-x-1/2 w-10 h-10 flex items-center justify-center bg-black bg-opacity-30 rounded-2xl;
-
-      i {
-        @apply text-4xl;
-        color: var(--text-color-primary);
-      }
-    }
   }
 
   .ios-layout-container {

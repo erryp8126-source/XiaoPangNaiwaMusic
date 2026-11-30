@@ -532,12 +532,12 @@ const runSecondaryAction = (fn: () => void) => {
 
 const quickNavItems = computed(() => [
   {
-    key: 'library',
-    label: '我的音乐库',
-    icon: 'ri-disc-fill',
+    key: 'sync',
+    label: '云同步',
+    icon: 'ri-cloud-line',
     tintClass: 'bg-amber-100/90 text-amber-600 dark:bg-amber-500/20 dark:text-amber-300',
     active: false,
-    action: () => router.push('/library')
+    action: () => router.push({ path: '/set', query: { section: 'sync' } })
   },
   {
     key: 'favorite',
@@ -571,7 +571,9 @@ const secondaryNavItems = computed(() => {
   const items = [
     {
       key: 'intelligence',
-      label: t('comp.homeHero.intelligenceMode'),
+      label: isIntelligenceMode.value
+        ? t('comp.searchBar.exitIntelligence')
+        : t('comp.homeHero.intelligenceMode'),
       icon: 'ri-heart-pulse-fill',
       tintClass: 'bg-rose-100/90 text-rose-500 dark:bg-rose-500/20 dark:text-rose-300',
       active: isIntelligenceMode.value,

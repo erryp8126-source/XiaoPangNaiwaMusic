@@ -3,8 +3,8 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 
 import i18n from '@/../i18n/renderer';
-import { getLikedList } from '@/api/music';
-import type { Platform } from '@/types/music';
+import { getLikedList, getMusicDetail } from '@/api/music';
+import type { Platform, SongResult } from '@/types/music';
 import { getLocalStorageItem, setLocalStorageItem } from '@/utils/playerUtils';
 
 const { message } = createDiscreteApi(['message']);
@@ -30,14 +30,43 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
     const { useUserStore } = await import('./user');
     const { usePlayerCoreStore } = await import('./playerCore');
     const { usePlaylistStore } = await import('./playlist');
+    const { useFavoriteStore } = await import('./favorite');
 
     const userStore = useUserStore();
     const playerCore = usePlayerCoreStore();
     const playlistStore = usePlaylistStore();
     const { t } = i18n.global;
 
+    const playLocalFavorites = async () => {
+      const ids = [...new Set(useFavoriteStore().favoriteList.map(Number))]
+        .filter((id) => Number.isSafeInteger(id) && id > 0);
+      if (!ids.length) return false;
+      try {
+        const { data } = await getMusicDetail(ids);
+        const songs: SongResult[] = (data?.songs || []).map((song: SongResult) => ({
+          ...song,
+          picUrl: song.al?.picUrl || '',
+          source: 'netease'
+        }));
+        if (!songs.length) return false;
+        clearIntelligenceMode(true);
+        playlistStore.playMode = 2;
+        playlistStore.setPlayList(songs, false, false);
+        const first = playlistStore.playList[0];
+        if (first && await playerCore.handlePlayMusic(first, true)) {
+          message.info('随机播放喜欢的歌曲');
+        }
+        return true;
+      } catch (error) {
+        console.error('读取应用收藏失败:', error);
+        return false;
+      }
+    };
+
     // 检查是否已具备有效网易云登录凭证（扫码/手机号/Cookie 均可，仅 UID 不可）
-    if (!userStore.hasNeteaseAuth) {
+    const userId = userStore.user?.userId;
+    if (!userStore.hasNeteaseAuth || !userId) {
+      if (await playLocalFavorites()) return;
       message.warning(t('player.playBar.intelligenceMode.needCookieLogin'));
       return;
     }
@@ -54,15 +83,17 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
       );
 
       if (!favoritePlaylist) {
+        if (await playLocalFavorites()) return;
         message.warning(t('player.playBar.intelligenceMode.noFavoritePlaylist'));
         return;
       }
 
       // 获取喜欢的歌曲列表
-      const likedListRes = await getLikedList(userStore.user.userId);
+      const likedListRes = await getLikedList(userId);
       const likedIds = likedListRes.data?.ids || [];
 
       if (likedIds.length === 0) {
+        if (await playLocalFavorites()) return;
         message.warning(t('player.playBar.intelligenceMode.noLikedSongs'));
         return;
       }
@@ -101,12 +132,16 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
 
         // 替换播放列表并开始播放
         playlistStore.setPlayList(intelligenceSongs, false, true);
-        await playerCore.handlePlayMusic(intelligenceSongs[0], true);
+        if (await playerCore.handlePlayMusic(intelligenceSongs[0], true)) {
+          message.info(t('player.playBar.intelligenceMode.title'));
+        }
       } else {
+        if (await playLocalFavorites()) return;
         message.error(t('player.playBar.intelligenceMode.failed'));
       }
     } catch (error) {
       console.error('心动模式播放失败:', error);
+      if (await playLocalFavorites()) return;
       message.error(t('player.playBar.intelligenceMode.error'));
     }
   };

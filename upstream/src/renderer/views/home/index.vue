@@ -6,7 +6,7 @@
   >
     <n-scrollbar class="h-full">
       <div class="home-content w-full max-w-full overflow-x-hidden box-border pb-44 pt-3 page-padding">
-        <!-- 移动端顶部模式快捷切换（心动黑胶 / 发现 / 音乐库） -->
+        <!-- 移动端首页模式切换 -->
         <div v-if="settingsStore.isMobile" class="flex items-center justify-between gap-2 mb-3">
           <div class="classic-mode-switcher">
             <button
@@ -15,16 +15,9 @@
               @click="switchToImmersive"
             >
               <i class="ri-disc-fill text-amber-500"></i>
-              <span>心动</span>
+              <span>随心听</span>
             </button>
             <span class="switcher-tab is-active">发现</span>
-            <button
-              type="button"
-              class="switcher-tab"
-              @click="router.push('/library')"
-            >
-              音乐库
-            </button>
           </div>
         </div>
 

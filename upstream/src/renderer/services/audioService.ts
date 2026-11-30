@@ -13,6 +13,7 @@ import {
 } from '@/utils/androidBridge';
 import { isAutoplayBlockedError } from '@/utils/launchPolicy';
 import { isOfflineQuietError, notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
+import { showBottomToast } from '@/utils/shortcutToast';
 
 export const isPlaybackCancelledError = (err: unknown): boolean =>
   Boolean((err as any)?.isCancelled || (err as any)?.name === 'PlaybackCancelledError');
@@ -1188,6 +1189,9 @@ class AudioService {
     onErrorReject?: (err: Error) => void,
     generation?: number
   ): void {
+    nativeSound.on('recovering', () => {
+      if ((this.currentSound as any) === nativeSound) this.emit('recovering', track);
+    });
     nativeSound.on('buffering', (_id: any, buffering: boolean) => {
       if ((this.currentSound as any) === nativeSound) {
         this.emit('buffering', Boolean(buffering));
@@ -1220,6 +1224,15 @@ class AudioService {
       onErrorReject?.(new Error(typeof error === 'string' ? error : '音频播放失败'));
     });
 
+    nativeSound.on('recovery-failed', (_id: number, reason: string, wasLoaded: boolean) => {
+      if ((this.currentSound as any) !== nativeSound) return;
+      this.emit('buffering', false);
+      this.emit('recovery-failed', reason);
+      this.emit('pause');
+      if (wasLoaded) showBottomToast(reason || '音频恢复失败，已暂停');
+      else onErrorReject?.(new Error(reason || '音频恢复失败'));
+    });
+
     nativeSound.on('play', () => {
       if ((this.currentSound as any) === nativeSound) {
         this.emit('buffering', false);
@@ -1244,6 +1257,11 @@ class AudioService {
     nativeSound.on('seek', () => {
       if ((this.currentSound as any) === nativeSound) {
         this.emit('seek');
+      }
+    });
+    nativeSound.on('seek-ready', (_id: number, position: number, target: number) => {
+      if ((this.currentSound as any) === nativeSound) {
+        this.emit('seek-ready', position, target);
       }
     });
   }
@@ -1635,15 +1653,13 @@ class AudioService {
         { useFavoriteStore },
         { useUserStore },
         { hasPermission },
-        { likeSong },
-        { showBottomToast }
+        { likeSong }
       ] = await Promise.all([
         import('@/store/modules/player'),
         import('@/store/modules/favorite'),
         import('@/store/modules/user'),
         import('@/utils/auth'),
-        import('@/api/music'),
-        import('@/utils/shortcutToast')
+        import('@/api/music')
       ]);
 
       const playerStore = usePlayerStore();
@@ -1681,7 +1697,7 @@ class AudioService {
         }
         favoriteStore.setFavoriteStateLocal(numericId, targetFavorite);
         window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, targetFavorite);
-        showBottomToast(targetFavorite ? '已添加到我喜欢的音乐' : '已取消喜欢');
+        showBottomToast(targetFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
       } catch (error) {
         console.warn('[AudioService] Failed to toggle favorite from native media control:', error);
         window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, wasFavorite);

@@ -20,6 +20,30 @@ import java.util.concurrent.TimeUnit
  */
 class NeteaseApiClient(private val prefs: AppPrefs) {
     companion object {
+        internal fun isTruncatedAudioDuration(actualMs: Long, expectedMs: Long): Boolean =
+            actualMs > 0L && expectedMs >= 90_000L &&
+                actualMs.toDouble() * 100 < expectedMs.toDouble() * 55
+
+        internal fun isRestrictedAudioPreview(audio: JsonObject, expectedMs: Long = 0L): Boolean {
+            if (audio.get("freeTrialInfo")?.isJsonNull == false) return true
+            val duration = runCatching { audio.get("time").asLong }.getOrDefault(0L)
+            val original = expectedMs.takeIf { it > 0L }
+                ?: runCatching { audio.get("dt").asLong }.getOrDefault(0L)
+            return isTruncatedAudioDuration(duration, original)
+        }
+
+        private fun rejectRestrictedSongUrls(response: ApiResponse): ApiResponse {
+            val root = runCatching { JsonParser.parseString(response.body).asJsonObject }.getOrNull()
+                ?: return response
+            val entries = root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray ?: return response
+            var changed = false
+            for (entry in entries) {
+                if (!entry.isJsonObject || !isRestrictedAudioPreview(entry.asJsonObject)) continue
+                entry.asJsonObject.add("url", com.google.gson.JsonNull.INSTANCE)
+                changed = true
+            }
+            return if (changed) response.copy(body = root.toString()) else response
+        }
         private const val TAG = "NeteaseApiClient"
         private const val DOMAIN = "https://music.163.com"
         private const val API_DOMAIN = "https://interface.music.163.com"
@@ -399,7 +423,7 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                     "encodeType" to (params["encodeType"] ?: "flac")
                 )
                 if (level == "sky") data["immerseType"] = "c51"
-                ncmRequest("/api/song/enhance/player/url/v1", data, params, "eapi")
+                rejectRestrictedSongUrls(ncmRequest("/api/song/enhance/player/url/v1", data, params, "eapi"))
             }
             "/song/download/url/v1" -> ncmRequest(
                 "/api/song/enhance/download/url/v1",

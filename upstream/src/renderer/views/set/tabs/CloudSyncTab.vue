@@ -813,7 +813,7 @@
         </n-switch>
       </setting-item>
 
-      <setting-item inline title="同步「我喜欢」红心列表" description="本地收藏与不喜欢列表">
+      <setting-item inline title="同步「我喜欢的歌曲」" description="同步本地红心和不喜欢的歌曲">
         <n-switch v-model:value="config.syncFavorites" @update:value="handleConfigChange">
           <template #checked>开</template>
           <template #unchecked>关</template>
@@ -1071,7 +1071,7 @@
           >
             <div v-if="cloudSyncStore.pendingSyncPreview.preview.diffItems.favorites.length > 0" class="space-y-1">
               <div class="text-[11px] font-bold text-rose-600 dark:text-rose-400">
-                红心收藏（+{{ cloudSyncStore.pendingSyncPreview.preview.addedFavorites }}）
+                我喜欢的歌曲（+{{ cloudSyncStore.pendingSyncPreview.preview.addedFavorites }}）
               </div>
               <div
                 v-for="item in cloudSyncStore.pendingSyncPreview.preview.diffItems.favorites"

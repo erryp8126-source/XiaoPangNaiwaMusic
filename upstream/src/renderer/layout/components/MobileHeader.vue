@@ -31,7 +31,7 @@
       >
         <i :class="isDark ? 'ri-sun-fill text-amber-300' : 'ri-moon-clear-fill text-sky-500'"></i>
       </button>
-      <button type="button" class="header-pill-btn" @click="openSearch">
+      <button v-if="route.path !== '/'" type="button" class="header-pill-btn" aria-label="搜索" @click="openSearch">
         <i class="ri-search-2-line"></i>
       </button>
       <button

@@ -30,6 +30,10 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <queries>
+        <package android:name="com.netease.cloudmusic" />
+    </queries>
+
     <application
         android:name=".NaiwaApp"
         android:allowBackup="true"

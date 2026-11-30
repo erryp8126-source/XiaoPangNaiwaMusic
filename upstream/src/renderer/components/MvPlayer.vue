@@ -11,7 +11,7 @@
       ref="containerRef"
       class="group relative h-full w-full bg-black overflow-hidden"
       :class="{ 'cursor-none': !showCursor && isPlaying }"
-      @mousemove="handleMouseMove"
+      @pointermove="handlePointerMove"
       @click="handleContainerClick"
       @dblclick="handleDoubleClick"
     >
@@ -25,10 +25,10 @@
         @ended="handleEnded"
         @timeupdate="handleTimeUpdate"
         @loadedmetadata="handleLoadedMetadata"
-        @play="isPlaying = true"
+        @play="handlePlayEvent"
         @pause="isPlaying = false"
         @waiting="isBuffering = true"
-        @playing="isBuffering = false"
+        @playing="handlePlaying"
       ></video>
 
       <!-- Loading / Buffering Indicator -->
@@ -74,8 +74,8 @@
 
       <!-- Top Bar (Title & Close) -->
       <div
-        class="absolute top-0 left-0 right-0 p-4 z-[9999999] transition-all duration-300 bg-gradient-to-b from-black/80 to-transparent pointer-events-auto"
-        :class="{ '-translate-y-full opacity-0': !showControls }"
+        class="mv-top-bar absolute top-0 left-0 right-0 p-4 z-[9999999] transition-all duration-300 bg-gradient-to-b from-black/80 to-transparent"
+        :class="showControls ? 'pointer-events-auto' : '-translate-y-full opacity-0 pointer-events-none'"
         style="-webkit-app-region: drag"
         @click.stop
       >
@@ -111,7 +111,7 @@
       <!-- Bottom Controls -->
       <div
         class="absolute bottom-0 left-0 right-0 z-40 transition-all duration-300 bg-gradient-to-t from-black/90 via-black/60 to-transparent pb-6 pt-12 px-4 md:px-6"
-        :class="{ 'translate-y-full opacity-0': !showControls }"
+        :class="{ 'translate-y-full opacity-0 pointer-events-none': !showControls }"
         @click.stop
       >
         <!-- Progress Bar -->
@@ -313,18 +313,20 @@
 </template>
 
 <script setup lang="ts">
-import { breakpointsTailwind, useBreakpoints, useFullscreen, useIdle } from '@vueuse/core';
+import { breakpointsTailwind, useBreakpoints, useFullscreen } from '@vueuse/core';
 import { NButton, NIcon, NSlider, NSpin, NTooltip } from 'naive-ui';
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { getMvUrl } from '@/api/mv';
 import { IMvItem } from '@/types/mv';
-import { upgradeExternalHttpToHttps } from '@/utils';
+import { isRealAndroid, upgradeExternalHttpToHttps } from '@/utils';
+import { registerAndroidBackHandler } from '@/utils/androidBridge';
 
 const { t } = useI18n();
 const breakpoints = useBreakpoints(breakpointsTailwind);
-const isMobile = breakpoints.smaller('md');
+const narrowScreen = breakpoints.smaller('md');
+const isMobile = computed(() => isRealAndroid || narrowScreen.value);
 
 type PlayMode = 'single' | 'auto';
 const PLAY_MODE = {
@@ -371,18 +373,20 @@ const showModeHint = ref(false);
 const doubleTapAction = ref<'forward' | 'rewind' | null>(null);
 
 // Controls Visibility Logic
-const { idle } = useIdle(3000); // 3 seconds idle
 const showControls = computed(() => {
   if (!isPlaying.value) return true; // Always show when paused
   if (isDragging.value) return true;
-  if (isMobile.value) return !idle.value;
-  return !idle.value || showCursor.value; // Desktop logic
+  return showCursor.value;
 });
 
 const showCursor = ref(true);
 let cursorTimer: NodeJS.Timeout | null = null;
 
-const { isFullscreen, toggle: toggleFullscreenState } = useFullscreen(containerRef);
+const { isFullscreen: browserFullscreen, toggle: toggleFullscreenState, exit: exitFullscreen } = useFullscreen(containerRef);
+const nativeFullscreen = ref(false);
+const isFullscreen = computed(() => nativeFullscreen.value || browserFullscreen.value);
+let unregisterBack: (() => void) | undefined;
+let loadSequence = 0;
 
 // Methods
 const formatTime = (seconds: number) => {
@@ -461,7 +465,20 @@ const togglePlayMode = () => {
 };
 
 const toggleFullscreen = () => {
-  toggleFullscreenState();
+  if (isRealAndroid && window.AlgerAndroid?.setMvFullscreen) {
+    nativeFullscreen.value = !nativeFullscreen.value;
+    window.AlgerAndroid.setMvFullscreen(nativeFullscreen.value);
+  } else {
+    void toggleFullscreenState().catch(console.warn);
+  }
+};
+
+const leaveFullscreen = () => {
+  if (nativeFullscreen.value) {
+    nativeFullscreen.value = false;
+    window.AlgerAndroid?.setMvFullscreen?.(false);
+  }
+  if (browserFullscreen.value) void exitFullscreen().catch(console.warn);
 };
 
 const handleClose = () => {
@@ -469,13 +486,15 @@ const handleClose = () => {
 };
 
 const loadMvUrl = async (mv: IMvItem) => {
+  const sequence = ++loadSequence;
   playLoading.value = true;
   autoPlayBlocked.value = false;
   try {
     const res = await getMvUrl(mv.id);
+    if (sequence !== loadSequence || !props.show) return;
     mvUrl.value = res.data.data.url;
     await nextTick();
-    if (videoRef.value) {
+    if (sequence === loadSequence && props.show && videoRef.value) {
       try {
         await videoRef.value.play();
       } catch (error) {
@@ -486,7 +505,7 @@ const loadMvUrl = async (mv: IMvItem) => {
   } catch (error) {
     console.error('Failed to load MV:', error);
   } finally {
-    playLoading.value = false;
+    if (sequence === loadSequence) playLoading.value = false;
   }
 };
 
@@ -495,15 +514,31 @@ const handleMouseMove = () => {
   showCursor.value = true;
   if (cursorTimer) clearTimeout(cursorTimer);
   cursorTimer = setTimeout(() => {
-    if (isPlaying.value && !isDragging.value) {
-      showCursor.value = false;
-    }
+    showCursor.value = false;
   }, 3000);
+};
+
+const handlePointerMove = (event: PointerEvent) => {
+  if (event.pointerType === 'mouse') handleMouseMove();
+};
+
+const handlePlayEvent = () => {
+  isPlaying.value = true;
+  handleMouseMove();
+};
+
+const handlePlaying = () => {
+  isBuffering.value = false;
+  isPlaying.value = true;
 };
 
 const handleContainerClick = () => {
   if (isMobile.value) {
-    // logic handled by UI overlay
+    if (showControls.value && isPlaying.value) {
+      showCursor.value = false;
+    } else {
+      handleMouseMove();
+    }
   } else {
     togglePlay();
   }
@@ -540,27 +575,42 @@ watch(volume, (newVolume) => {
 });
 
 watch(
-  () => props.currentMv,
-  async (newMv) => {
-    if (newMv) await loadMvUrl(newMv);
-  }
-);
-
-watch(
-  () => props.show,
-  (show) => {
-    if (!show && videoRef.value) {
-      videoRef.value.pause();
+  [() => props.show, () => props.currentMv],
+  ([show, mv]) => {
+    if (show) {
+      if (!unregisterBack) {
+        unregisterBack = registerAndroidBackHandler(() => {
+          handleClose();
+          return true;
+        }, 150);
+      }
+      if (mv) void loadMvUrl(mv);
+    } else {
+      ++loadSequence;
+      unregisterBack?.();
+      unregisterBack = undefined;
+      leaveFullscreen();
+      videoRef.value?.pause();
+      isPlaying.value = false;
+      isBuffering.value = false;
+      playLoading.value = false;
     }
-  }
+  },
+  { immediate: true }
 );
 
 onUnmounted(() => {
+  ++loadSequence;
+  unregisterBack?.();
+  leaveFullscreen();
   if (cursorTimer) clearTimeout(cursorTimer);
 });
 </script>
 
 <style scoped>
+.mv-top-bar {
+  padding-top: calc(1rem + max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px)));
+}
 /* Custom Slider Styles to override Naive UI default for cleaner look */
 .mv-slider {
   --n-rail-height: 4px !important;

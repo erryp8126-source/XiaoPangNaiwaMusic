@@ -282,25 +282,27 @@ const handlePlayAll = async () => {
   if (!currentRadio.value) return;
 
   const total = currentRadio.value.programCount;
-  try {
-    message.loading(t('common.loading'));
-    const { data } = await getDjProgram(radioId.value, total);
-    const allPrograms = data.programs || [];
-
-    const songList: SongResult[] = allPrograms.map((program: DjProgram) =>
-      mapDjProgramToSongResult(program)
-    );
-
-    playlistStore.setPlayList(songList);
-    if (songList[0]) {
-      playerStore.setPlay(songList[0]);
-    }
-  } catch (error) {
-    console.error('获取全部节目失败:', error);
-    if (!isOfflineQuietError(error, offlineStore.isOffline)) {
-      message.error(t('common.loadFailed'));
+  const activeRadioId = radioId.value;
+  let programs = currentPrograms.value;
+  if (programs.length < total) {
+    const loadingToast = message.loading(t('common.loading'), { duration: 0 });
+    try {
+      const { data } = await getDjProgram(activeRadioId, total);
+      if (data.programs?.length) programs = data.programs;
+    } catch (error) {
+      console.error('获取全部节目失败:', error);
+      if (!programs.length && radioId.value === activeRadioId &&
+          !isOfflineQuietError(error, offlineStore.isOffline)) {
+        message.error(t('common.loadFailed'));
+      }
+    } finally {
+      loadingToast.destroy();
     }
   }
+  if (radioId.value !== activeRadioId || !programs.length) return;
+  const songList: SongResult[] = programs.map(mapDjProgramToSongResult);
+  playlistStore.setPlayList(songList);
+  await playerStore.setPlay(songList[0]);
 };
 
 // 订阅/取消订阅

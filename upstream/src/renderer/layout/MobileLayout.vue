@@ -15,7 +15,7 @@
       class="mobile-content"
       :class="{
         'has-bottom-menu': shouldShowBottomMenu,
-        'has-player': isPlay && !isImmersiveHomeActive,
+        'has-player': isPlay && !isImmersiveHomeActive && route.name !== 'login',
         'is-immersive-content': isImmersiveHomeActive
       }"
     >
@@ -27,7 +27,7 @@
     </div>
 
     <!-- 底部悬浮播放条（沉浸黑胶首页激活时内部自动隐藏迷你条，仅保留全屏弹窗能力） -->
-    <mobile-play-bar v-if="isPlay" />
+    <mobile-play-bar v-if="isPlay" :hide-mini="route.name === 'login'" />
 
     <!-- 底部悬浮磨砂胶囊导航栏（沉浸黑胶首页激活时自动切为深色透明风格） -->
     <div

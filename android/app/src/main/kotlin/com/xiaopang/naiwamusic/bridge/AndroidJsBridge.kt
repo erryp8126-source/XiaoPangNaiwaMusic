@@ -662,6 +662,21 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun setMvFullscreen(enabled: Boolean) {
+        mainHandler.post {
+            if (enabled) {
+                if (mvPreviousOrientation == null) mvPreviousOrientation = activity.requestedOrientation
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                mvPreviousOrientation?.let { activity.requestedOrientation = it }
+                mvPreviousOrientation = null
+            }
+        }
+    }
+
+    private var mvPreviousOrientation: Int? = null
+
+    @JavascriptInterface
     fun openExternalUrl(url: String) {
         val raw = url.trim()
         if (raw.isEmpty()) return
@@ -671,6 +686,19 @@ class AndroidJsBridge(
         if (!allowedSchemes.contains(scheme)) return
 
         mainHandler.post {
+            if (raw.equals("orpheus://", ignoreCase = true)) {
+                val launched = runCatching {
+                    val launcher = activity.packageManager
+                        .getLaunchIntentForPackage("com.netease.cloudmusic")
+                        ?: return@runCatching false
+                    activity.startActivity(launcher)
+                    true
+                }.getOrDefault(false)
+                if (!launched) {
+                    Toast.makeText(activity, "未检测到网易云音乐，可先保存二维码后手动打开扫一扫", Toast.LENGTH_SHORT).show()
+                }
+                return@post
+            }
             val launched = runCatching {
                 activity.startActivity(Intent(Intent.ACTION_VIEW, parsed))
                 true
@@ -749,6 +777,12 @@ class AndroidJsBridge(
         val normalizedQuality = quality.ifBlank { "higher" }
         return AudioCacheManager.isCached(activity, "song_${songId}_${normalizedQuality}")
     }
+
+    @JavascriptInterface
+    fun hasPartialAudioCache(songId: String, quality: String): Boolean =
+        songId.isNotBlank() && AudioCacheManager.hasPartialCache(
+            activity, "song_${songId}_${quality.ifBlank { "higher" }}"
+        )
 
     @JavascriptInterface
     fun getOfflinePlayableIds(): String {

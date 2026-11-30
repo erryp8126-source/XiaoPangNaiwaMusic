@@ -13,6 +13,41 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun completeCacheRequiresKnownLengthAndContinuousCoverage() {
+        assertFalse(AudioCacheManager.hasCompleteCache(-1L, 9_000_000L))
+        assertFalse(AudioCacheManager.hasCompleteCache(4_000_000L, 3_000_000L))
+        assertTrue(AudioCacheManager.hasCompleteCache(4_000_000L, 4_000_000L))
+    }
+
+    @Test
+    fun previewRatioAllowsOneRetryAndExcludesLocalAudio() {
+        assertTrue(MusicPlaybackService.shouldTriggerShortAudioRecovery(52_000, 266_000, 0, true))
+        assertFalse(MusicPlaybackService.shouldTriggerShortAudioRecovery(55_000, 100_000, 0, true))
+        assertFalse(MusicPlaybackService.shouldTriggerShortAudioRecovery(52_000, 266_000, 1, true))
+        assertFalse(MusicPlaybackService.shouldTriggerShortAudioRecovery(52_000, 266_000, 0, false))
+    }
+
+    @Test
+    fun interruptedTrackKeepsItsPositionAndEvictsBeforeResolvingFreshUrl() {
+        val position = MusicPlaybackService.interruptedAudioResumePosition(196_000L, true, true)
+        assertEquals(196_000L, position)
+        assertNull(MusicPlaybackService.interruptedAudioResumePosition(196_000L, true, false))
+        assertNull(MusicPlaybackService.interruptedAudioResumePosition(196_000L, false, true))
+        val events = mutableListOf<String>()
+        val url = MusicPlaybackService.resolveAfterCacheEviction("song_1_higher", {
+            events.add("evict $it")
+            true
+        }) {
+            events.add("resolve")
+            "https://example.invalid/fresh"
+        }
+        assertEquals(listOf("evict song_1_higher", "resolve"), events)
+        assertEquals("https://example.invalid/fresh", url)
+        assertNull(MusicPlaybackService.resolveAfterCacheEviction("song_1_higher", { false }) {
+            error("A failed eviction must not reuse the same cache key")
+        })
+    }
+    @Test
     fun exposesAllowedTiersAndDefault500MbLimit() {
         assertEquals(500, AppPrefs.DEFAULT_AUDIO_CACHE_MAX_MB)
         assertEquals(listOf(200, 500, 1024, 2048), AppPrefs.AUDIO_CACHE_MAX_MB_OPTIONS)
@@ -73,11 +108,11 @@ class AudioCacheManagerTest {
             )
         )
 
-        // > 25s、未知/0时长或极短合法曲目（< 30s）不误触发
+        // 中等长度曲目仍沿用绝对阈值；未知实际时长和合法短曲不触发。
         assertFalse(
             MusicPlaybackService.shouldTriggerShortAudioRecovery(
                 actualDurationMs = 25_001L,
-                expectedDurationMs = 210_000L,
+                expectedDurationMs = 60_000L,
                 retryCountForTrack = 0,
                 isRemoteHttpUrl = true
             )

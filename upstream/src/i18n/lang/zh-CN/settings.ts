@@ -230,8 +230,8 @@ export default {
         description: '清除播放过的歌曲记录'
       },
       favorite: {
-        label: '收藏记录',
-        description: '清除本地收藏的歌曲记录(不会影响云端收藏)'
+        label: '我喜欢的歌曲',
+        description: '清除本地的歌曲红心记录，保留云端记录'
       },
       user: {
         label: '用户数据',
@@ -450,7 +450,7 @@ export default {
     volumeUpDesc: '提高播放器音量',
     volumeDown: '音量减少',
     volumeDownDesc: '降低播放器音量',
-    toggleFavorite: '收藏/取消收藏',
+    toggleFavorite: '喜欢/取消喜欢歌曲',
     toggleFavoriteDesc: '收藏或取消当前歌曲',
     toggleWindow: '显示/隐藏窗口',
     toggleWindowDesc: '快速显示或隐藏主窗口',

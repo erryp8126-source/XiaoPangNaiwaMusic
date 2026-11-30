@@ -17,16 +17,18 @@
       <div class="backdrop-scrim"></div>
     </div>
 
-    <!-- 1. 顶部极简栏（安全区下方：心动 / 发现 / 音乐库 + 搜索） -->
+    <!-- 顶部导航：设置、模式切换和搜索 -->
     <header class="immersive-top-bar">
-      <div class="top-spacer" aria-hidden="true"></div>
+      <button type="button" class="top-search-btn" aria-label="设置" @click="router.push('/set')">
+        <i class="ri-settings-4-line" aria-hidden="true"></i>
+      </button>
       <nav class="top-mode-tabs" aria-label="首页模式切换">
         <button
           type="button"
           class="top-tab-btn is-active"
           @click="handleHeartbeatTabClick"
         >
-          <span>心动</span>
+          <span>随心听</span>
           <span class="tab-indicator"></span>
         </button>
         <button
@@ -35,13 +37,6 @@
           @click="handleSwitchToDiscover"
         >
           <span>发现</span>
-        </button>
-        <button
-          type="button"
-          class="top-tab-btn"
-          @click="handleGoLibrary"
-        >
-          <span>音乐库</span>
         </button>
       </nav>
       <button
@@ -153,7 +148,7 @@
               <p v-else class="teaser-hint-line">轻点黑胶切歌词 · 滑动切歌</p>
             </template>
             <template v-else-if="isSeeding">
-              <p class="teaser-current-line">正在为你挑选心动好歌…</p>
+              <p class="teaser-current-line">正在挑选推荐歌曲…</p>
               <p class="teaser-hint-line">拉取每日推荐与私人 FM</p>
             </template>
             <template v-else>
@@ -161,7 +156,7 @@
               <div class="empty-actions" @click.stop>
                 <button type="button" class="empty-action-pill" @click="retrySeedTrack">
                   <i class="ri-refresh-line"></i>
-                  <span>加载心动推荐</span>
+                  <span>加载推荐歌曲</span>
                 </button>
                 <button type="button" class="empty-action-pill secondary" @click="handleGoLibrary">
                   <i class="ri-folder-music-line"></i>
@@ -173,7 +168,15 @@
         </div>
 
         <!-- 歌词沉浸视图 -->
-        <div v-else key="lyric-view" class="lyrics-stage" @click="handleLyricsBackgroundTap">
+        <div
+          v-else
+          key="lyric-view"
+          class="lyrics-stage"
+          @pointerdown="rememberLyricsTap"
+          @pointermove="cancelMovedLyricsTap"
+          @pointercancel="lyricsTapStart = null"
+          @click="handleLyricsBackgroundTap"
+        >
           <div class="lyrics-stage-header" @click.stop="toggleLyricsView(false)">
             <span class="back-vinyl-pill">
               <i class="ri-disc-line"></i>
@@ -227,7 +230,7 @@
       <div class="track-meta-row">
         <div class="track-text-col">
           <h1 class="track-title">
-            {{ hasSong ? playMusic.name : isSeeding ? '心动准备中…' : '小庞奶娃音乐' }}
+            {{ hasSong ? playMusic.name : isSeeding ? '随心听准备中…' : '小庞奶娃音乐' }}
           </h1>
           <div class="track-artists">
             <template v-if="artistList && artistList.length > 0">
@@ -252,7 +255,7 @@
             type="button"
             class="icon-action-btn heart-btn"
             :class="{ 'is-favorite': isFavorite }"
-            aria-label="收藏歌曲"
+            :aria-label="isFavorite ? '取消喜欢' : '喜欢这首歌'"
             @click="handleToggleFavorite"
           >
             <i :class="isFavorite ? 'ri-heart-3-fill' : 'ri-heart-3-line'"></i>
@@ -296,7 +299,7 @@
         <div class="progress-meta-row">
           <span class="time-text">{{ secondToMinute(displayTime) }}</span>
           <span
-            v-if="playbackBadgeText"
+            v-if="playbackBadgeText && pendingSeek === null && failedSeek === null"
             class="quality-source-pill"
             :class="`source-${currentPlaybackMeta?.sourceCategory || 'official'}`"
             @click="openSettingsDrawer"
@@ -304,8 +307,12 @@
             <i :class="playbackSourceIcon"></i>
             <span>{{ playbackBadgeText }}</span>
           </span>
-          <span class="time-text">{{ secondToMinute(allTime) }}</span>
+          <span class="time-text">{{ allTime > 0 ? secondToMinute(allTime) : '--:--' }}</span>
         </div>
+        <p v-if="pendingSeek !== null" class="text-center text-xs text-white/85" role="status">跳转中</p>
+        <button v-else-if="failedSeek !== null" type="button" class="mx-auto block text-xs text-amber-200" @click="requestSeek(failedSeek)">
+          跳转失败，点击重试
+        </button>
       </div>
 
       <!-- 播放模式 / 上一首 / 播放暂停 / 下一首 / 播放列表 -->
@@ -335,7 +342,7 @@
           aria-label="播放或暂停"
           @click="handleTogglePlay"
         >
-          <i v-if="playMusic?.playLoading || playerStore.isBuffering" class="ri-loader-4-line animate-spin"></i>
+          <i v-if="pendingSeek !== null || playMusic?.playLoading || playerStore.isBuffering" class="ri-loader-4-line animate-spin"></i>
           <i v-else :class="isPlaying ? 'ri-pause-fill' : 'ri-play-fill ml-0.5'"></i>
         </button>
 
@@ -374,7 +381,9 @@ import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
 import {
   allTime,
   artistList,
+  getLrcIndex,
   lrcArray,
+  lrcTimeArray,
   nowIndex,
   nowTime,
   playMusic,
@@ -386,7 +395,7 @@ import { usePlayMode } from '@/hooks/usePlayMode';
 import { audioService } from '@/services/audioService';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
-import { getImgUrl, secondToMinute } from '@/utils';
+import { getImgUrl, isRealAndroid, secondToMinute } from '@/utils';
 import { registerAndroidBackHandler, triggerHaptic } from '@/utils/androidBridge';
 import {
   DEFAULT_DYNAMIC_PALETTE,
@@ -496,7 +505,12 @@ const currentPlaybackMeta = computed(() => {
   });
 });
 
-const playbackBadgeText = computed(() => formatPlaybackBadgeText(currentPlaybackMeta.value));
+const playbackBadgeText = computed(() => {
+  const meta = currentPlaybackMeta.value;
+  return formatPlaybackBadgeText(
+    meta?.sourceCategory === 'cache' ? { ...meta, sourceLabel: '有缓存' } : meta
+  );
+});
 
 const playbackSourceIcon = computed(() => {
   switch (currentPlaybackMeta.value?.sourceCategory) {
@@ -625,12 +639,34 @@ const handleLyricScrollTouchEnd = () => {
 const handleLyricLineTap = (idx: number, startTime?: number) => {
   if (typeof startTime === 'number' && startTime !== -1) {
     triggerHaptic('selection');
-    setAudioTime(idx);
+    if (isRealAndroid) {
+      const target = lrcTimeArray.value[idx];
+      if (Number.isFinite(target)) requestSeek(target, true);
+    } else {
+      setAudioTime(idx);
+    }
   }
 };
 
+let lyricsTapStart: { x: number; y: number; scrollTop: number } | null = null;
+
+const rememberLyricsTap = (event: PointerEvent) => {
+  lyricsTapStart = event.isPrimary && event.button === 0
+    ? { x: event.clientX, y: event.clientY, scrollTop: lyricsScrollerRef.value?.scrollTop ?? 0 }
+    : null;
+};
+
+const cancelMovedLyricsTap = (event: PointerEvent) => {
+  const tap = lyricsTapStart;
+  if (tap && Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 8) lyricsTapStart = null;
+};
+
 const handleLyricsBackgroundTap = () => {
-  toggleLyricsView(false);
+  const tap = lyricsTapStart;
+  lyricsTapStart = null;
+  if (tap && Math.abs((lyricsScrollerRef.value?.scrollTop ?? 0) - tap.scrollTop) <= 1) {
+    toggleLyricsView(false);
+  }
 };
 
 // ==================== 手势切歌（左右滑 + 上下滑） ====================
@@ -792,8 +828,70 @@ const retrySeedTrack = async () => {
 // 进度条拖拽
 const isDraggingProgress = ref(false);
 const dragTime = ref(0);
+const pendingSeek = ref<number | null>(null);
+const failedSeek = ref<number | null>(null);
+let seekTimer: number | undefined;
+let seekSound: ReturnType<typeof audioService.getCurrentSound> = null;
 
-const displayTime = computed(() => (isDraggingProgress.value ? dragTime.value : nowTime.value));
+const displayTime = computed(() => isDraggingProgress.value ? dragTime.value : pendingSeek.value ?? nowTime.value);
+
+const clearPendingSeek = () => {
+  window.clearTimeout(seekTimer);
+  pendingSeek.value = null;
+  seekSound = null;
+  if (!isDraggingProgress.value) setUserSeeking(false);
+};
+
+const requestSeek = (target: number, resume = false) => {
+  failedSeek.value = null;
+  if (!isRealAndroid) {
+    audioService.seek(target);
+    return;
+  }
+
+  const track = audioService.getCurrentTrack();
+  seekSound = audioService.getCurrentSound();
+  if (!seekSound || track?.id !== playMusic.value?.id || track?.source !== playMusic.value?.source ||
+      seekSound.state() !== 'loaded') {
+    clearPendingSeek();
+    failedSeek.value = target;
+    return;
+  }
+
+  window.clearTimeout(seekTimer);
+  const duration = seekSound.duration();
+  const destination = duration > 0 ? Math.min(target, duration) : target;
+  pendingSeek.value = destination;
+  setUserSeeking(true);
+  seekTimer = window.setTimeout(() => {
+    failedSeek.value = pendingSeek.value;
+    clearPendingSeek();
+  }, 8000);
+  audioService.seek(destination);
+  if (resume && !playerStore.userPlayIntent) seekSound.play();
+};
+
+const onSeekReady = (position: number, confirmedTarget: number) => {
+  const target = pendingSeek.value;
+  if (target === null || confirmedTarget !== target ||
+      seekSound !== audioService.getCurrentSound() ||
+      !Number.isFinite(position) || Math.abs(position - target) > 1.5) return;
+  clearPendingSeek();
+  nowTime.value = position;
+  nowIndex.value = getLrcIndex(position);
+};
+
+const onSeekFailed = () => {
+  if (pendingSeek.value === null || seekSound !== audioService.getCurrentSound()) return;
+  failedSeek.value = pendingSeek.value;
+  clearPendingSeek();
+};
+
+watch([() => playMusic.value?.id, () => playMusic.value?.source], () => {
+  failedSeek.value = null;
+  if (isDraggingProgress.value) finishProgressSeek(false);
+  if (pendingSeek.value !== null) clearPendingSeek();
+});
 const displayProgressPercent = computed(() => {
   const total = allTime.value || 0;
   if (total <= 0) return 0;
@@ -828,10 +926,9 @@ const finishProgressSeek = (commit: boolean) => {
   if (!isDraggingProgress.value) return;
   const target = dragTime.value;
   isDraggingProgress.value = false;
-  setUserSeeking(false);
+  setUserSeeking(pendingSeek.value !== null);
   if (commit && allTime.value > 0) {
-    nowTime.value = target;
-    audioService.seek(target);
+    requestSeek(target);
   }
 };
 
@@ -859,6 +956,10 @@ const unbindBackHandler = () => {
 
 onMounted(() => {
   bindBackHandler();
+  audioService.on('seek-ready', onSeekReady);
+  audioService.on('loaderror', onSeekFailed);
+  audioService.on('playerror', onSeekFailed);
+  audioService.on('recovery-failed', onSeekFailed);
 });
 
 onActivated(() => {
@@ -867,11 +968,19 @@ onActivated(() => {
 
 onDeactivated(() => {
   unbindBackHandler();
+  finishProgressSeek(false);
+  if (pendingSeek.value !== null) clearPendingSeek();
   showPlayerSettings.value = false;
 });
 
 onBeforeUnmount(() => {
   unbindBackHandler();
+  finishProgressSeek(false);
+  if (pendingSeek.value !== null) clearPendingSeek();
+  audioService.off('seek-ready', onSeekReady);
+  audioService.off('loaderror', onSeekFailed);
+  audioService.off('playerror', onSeekFailed);
+  audioService.off('recovery-failed', onSeekFailed);
   if (lyricAutoScrollTimer !== null) {
     window.clearTimeout(lyricAutoScrollTimer);
     lyricAutoScrollTimer = null;
@@ -982,12 +1091,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: calc(var(--safe-area-inset-top, 0px) + 12px) 18px 8px;
-  flex-shrink: 0;
-}
-
-.top-spacer {
-  width: 36px;
-  height: 36px;
   flex-shrink: 0;
 }
 

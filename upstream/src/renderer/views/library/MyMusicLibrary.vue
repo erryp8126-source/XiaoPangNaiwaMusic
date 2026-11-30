@@ -47,7 +47,7 @@
           <span class="whitespace-nowrap">手机本地 {{ formatBytes(localTotalBytes) }}</span>
           <template v-if="nativeCapabilities.supportsAudioCache">
             <span class="opacity-40">·</span>
-            <span class="whitespace-nowrap">缓存 {{ formatBytes(audioCacheBytes) }}</span>
+            <span class="whitespace-nowrap">缓存 {{ audioCacheBytes === null ? '—' : formatBytes(audioCacheBytes) }}</span>
           </template>
         </div>
 
@@ -81,7 +81,7 @@
           <button
             v-if="primaryActionLabel && activeTab !== 'playlists'"
             type="button"
-            class="px-3 py-1.5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition-all bg-amber-500/12 text-amber-700 hover:bg-amber-500/20 dark:bg-amber-500/15 dark:text-[#FFC533] border border-amber-500/25"
+            class="px-3 py-1.5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition-all bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1C1C22] dark:text-zinc-200"
             @click="handlePrimaryAction"
           >
             <i :class="primaryActionIcon" class="text-sm flex-shrink-0"></i>
@@ -89,8 +89,7 @@
           </button>
         </div>
 
-        <!-- 6 分类统一标签栏：收藏 · 已下载 · 手机音乐 · 已缓存 · 最近播放 · 歌单 -->
-        <div class="mt-2.5 flex items-center gap-1.5 overflow-x-auto scrollbar-hide pb-0.5">
+        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
           <button
             v-for="tab in libraryTabs"
             :key="tab.id"
@@ -153,7 +152,7 @@
           </button>
 
           <button
-            v-if="!batchMode && activeTab === 'cached' && nativeCapabilities.supportsAudioCache && audioCacheBytes > 0"
+            v-if="!batchMode && activeTab === 'cached' && (audioCacheBytes ?? 0) > 0"
             type="button"
             class="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300"
             @click="handleClearAllAudioCache"
@@ -628,7 +627,7 @@ const loadingPlaylists = ref(false);
 const rawDownloadedList = ref<any[]>([]);
 const customPlaylists = ref<CustomPlaylistEntry[]>([]);
 const invalidPathSet = ref<Set<string>>(new Set());
-const audioCacheBytes = ref<number>(0);
+const audioCacheBytes = ref<number | null>(null);
 
 const formatBytes = (bytes: number): string => {
   if (!bytes || bytes <= 0) return '0 B';
@@ -652,11 +651,11 @@ const inferQualityTag = (pathOrUrl?: string, existing?: any): string => {
 };
 
 const refreshAudioCacheSize = () => {
-  if (nativeCapabilities.supportsAudioCache) {
-    audioCacheBytes.value = Number((window as any).AlgerAndroid?.getAudioCacheSize?.() || 0);
-  } else {
-    audioCacheBytes.value = 0;
-  }
+  if (!nativeCapabilities.supportsAudioCache) return;
+  const bytes = window.AlgerAndroid?.getAudioCacheSize?.();
+  audioCacheBytes.value = typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0
+    ? bytes
+    : null;
 };
 
 const loadCustomPlaylists = () => {
@@ -795,6 +794,7 @@ const localItems = computed<LibraryFileRow[]>(() =>
 );
 
 const cachedItems = computed<LibraryFileRow[]>(() => {
+  if (audioCacheBytes.value === 0) return [];
   const historyMap = new Map<string, SongResult>();
   for (const s of playHistoryStore.musicHistory || []) {
     if (s?.id !== undefined && s?.id !== null) historyMap.set(String(s.id), s);
@@ -835,7 +835,9 @@ const localTotalBytes = computed(() =>
   localItems.value.reduce((acc, i) => acc + (i.size || 0), 0)
 );
 const totalStorageText = computed(() =>
-  formatBytes(downloadedTotalBytes.value + localTotalBytes.value + audioCacheBytes.value)
+  nativeCapabilities.supportsAudioCache && audioCacheBytes.value === null
+    ? '—'
+    : formatBytes(downloadedTotalBytes.value + localTotalBytes.value + (audioCacheBytes.value ?? 0))
 );
 const invalidFileCount = computed(
   () =>
@@ -844,16 +846,16 @@ const invalidFileCount = computed(
 );
 
 const libraryTabs = computed<Array<{ id: LibraryTab; label: string; count: number }>>(() => [
-  { id: 'favorite', label: '收藏', count: favoriteStore.favoriteList.length },
-  { id: 'downloaded', label: '已下载', count: downloadedItems.value.length },
-  { id: 'local', label: '手机音乐', count: localItems.value.length },
-  { id: 'cached', label: '已缓存', count: cachedItems.value.length },
   { id: 'recent', label: '最近播放', count: recentItems.value.length },
   {
     id: 'playlists',
     label: '歌单',
     count: customPlaylists.value.length + cloudPlaylists.value.length
-  }
+  },
+  { id: 'downloaded', label: '已下载', count: downloadedItems.value.length },
+  { id: 'favorite', label: '我喜欢的歌曲', count: favoriteStore.favoriteList.length },
+  { id: 'local', label: '手机音乐', count: localItems.value.length },
+  { id: 'cached', label: '已缓存', count: cachedItems.value.length }
 ]);
 
 const canBatchDeleteCurrentTab = computed(
@@ -1056,7 +1058,7 @@ const handleImportOrScanLocal = async () => {
 const handleClearAllAudioCache = () => {
   dialog.warning({
     title: '清空音频缓存',
-    content: '仅清理边听边缓存的临时文件，不会删除已下载音乐与「我喜欢」收藏记录。确定清空吗？',
+    content: '清理边听边缓存的临时文件，保留已下载音乐与「我喜欢的歌曲」。确定清空吗？',
     positiveText: '确认清空',
     negativeText: '取消',
     onPositiveClick: async () => {
@@ -1076,7 +1078,7 @@ const confirmBatchDelete = () => {
   dialog.warning({
     title: `批量删除 ${count} 项文件`,
     content:
-      '仅删除所选的本地/下载/缓存文件记录，绝不会删除您的「我喜欢」收藏与云同步记录。是否继续？',
+      '删除所选的本地、下载或缓存文件记录，保留「我喜欢的歌曲」和云同步记录。是否继续？',
     positiveText: '确认删除',
     negativeText: '取消',
     onPositiveClick: async () => {
@@ -1094,21 +1096,21 @@ const confirmBatchDelete = () => {
         }
         await loadDownloadedFiles();
         await offlineStore.refresh();
-        message.success(`已删除 ${removed} 首下载文件（收藏记录已保留）`);
+        message.success(`已删除 ${removed} 首下载文件，红心记录已保留`);
       } else if (activeTab.value === 'local') {
         const idsToRemove = localItems.value
           .filter((i) => selectedKeys.value.has(i.key))
           .map((i) => String(i.id));
         const removed = await localMusicStore.removeEntries(idsToRemove);
         await offlineStore.refresh();
-        message.success(`已从本地库移除 ${removed} 首条目（收藏记录已保留）`);
+        message.success(`已从本地库移除 ${removed} 首条目，红心记录已保留`);
       } else if (activeTab.value === 'cached') {
         if (nativeCapabilities.supportsAudioCache) {
           (window as any).AlgerAndroid?.clearAudioCache?.();
         }
         refreshAudioCacheSize();
         await offlineStore.refresh();
-        message.success('已清理音频缓存（收藏记录已保留）');
+        message.success('已清理音频缓存，红心记录已保留');
       }
       selectedKeys.value = new Set();
       batchMode.value = false;
@@ -1126,6 +1128,7 @@ watch(
   },
   { immediate: true }
 );
+watch(() => offlineStore.cachedIds, refreshAudioCacheSize);
 
 const refreshLibraryData = async () => {
   offlineStore.ensureInitialized();

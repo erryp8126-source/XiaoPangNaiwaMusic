@@ -1535,7 +1535,7 @@ test("phase 2.5 invariants: source folding, unified music library, sync rollback
     "utf-8"
   );
   assert.match(homeHero, /showMoreHomeDrawer/);
-  assert.match(homeHero, /我的音乐库/);
+  assert.match(homeHero, /path: '\/set', query: \{ section: 'sync' \}/);
 });
 
 test("toast UX upgrade: global frosted-glass capsule toast replaces native Toast and removes swipe text popups", () => {
@@ -1667,7 +1667,7 @@ test("immersive launch invariants: vinyl view, anti-conflict bottom bar, native 
   assert.match(vinylSrc, /triggerHaptic/, "Must trigger native haptics on swipe/actions");
   assert.match(vinylSrc, /tonearm-anchor/, "Must render animated vinyl tonearm");
   assert.match(vinylSrc, /vinyl-platter/, "Must render rotating vinyl platter");
-  assert.match(vinylSrc, /心动/);
+  assert.match(vinylSrc, />随心听</);
   assert.match(vinylSrc, /发现/);
   assert.match(vinylSrc, /音乐库/);
   assert.match(vinylSrc, /<mobile-player-settings/);
@@ -1686,7 +1686,7 @@ test("immersive launch invariants: vinyl view, anti-conflict bottom bar, native 
     "utf-8"
   );
   assert.match(mobilePlayBar, /isImmersiveHomeActive/);
-  assert.match(mobilePlayBar, /v-if="!playerStore\.musicFull && !isImmersiveHomeActive"/);
+  assert.match(mobilePlayBar, /v-if="!playerStore\.musicFull && !isImmersiveHomeActive && !hideMini"/);
 
   const appMenu = fs.readFileSync(
     path.join(repoRoot, "upstream/src/renderer/layout/components/AppMenu.vue"),
@@ -2930,6 +2930,18 @@ test("custom LX SSRF relaxation: permits public domains only for scope=lx while 
   assert.match(iosBridgeSrc, /let isCustomLx = \(requestScope == "lx"\)/);
 });
 
+test("rejects official audio previews and durations below 55% before using or caching their URL", async () => {
+  const { isRestrictedAudioPreview } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/audioPreview.ts")).href
+  );
+  assert.equal(isRestrictedAudioPreview({ freeTrialInfo: {}, time: 266_000 }), true);
+  assert.equal(isRestrictedAudioPreview({ freeTrialInfo: null, time: 52_000 }, 266_000), true);
+  assert.equal(isRestrictedAudioPreview({ time: 52_000, dt: 266_000 }), true);
+  assert.equal(isRestrictedAudioPreview({ time: 55_000 }, 100_000), false);
+  assert.equal(isRestrictedAudioPreview({ time: 0 }, 266_000), false);
+  assert.equal(isRestrictedAudioPreview({ time: 20_000 }, 80_000), false);
+});
+
 test("11s kuwo 450KB notice defense: raises threshold to 800KB across platforms and evicts dirty ExoPlayer cache on short duration", () => {
   const androidUnblock = fs.readFileSync(
     path.join(repoRoot, "android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt"),
@@ -2953,7 +2965,7 @@ test("11s kuwo 450KB notice defense: raises threshold to 800KB across platforms 
   const isCachedStart = cacheMgrSrc.indexOf("fun isCached(");
   const evictStart = cacheMgrSrc.indexOf("fun evictCacheKey(", isCachedStart);
   assert.ok(isCachedStart > 0 && evictStart > isCachedStart);
-  assert.match(cacheMgrSrc.slice(isCachedStart, evictStart), /hasSufficientCachedBytes\(/);
+  assert.match(cacheMgrSrc.slice(isCachedStart, evictStart), /hasCompleteCache\(/);
 
   const serviceSrc = fs.readFileSync(
     path.join(repoRoot, "android/app/src/main/kotlin/com/xiaopang/naiwamusic/player/MusicPlaybackService.kt"),

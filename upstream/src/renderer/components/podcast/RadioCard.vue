@@ -77,7 +77,7 @@ const goToDetail = () => {
         v-if="radio?.subCount !== undefined"
         class="text-xs text-neutral-500 dark:text-neutral-400"
       >
-        {{ formatNumber(radio?.subCount || 0) }} subscribers
+        {{ formatNumber(radio?.subCount || 0) }} 订阅
       </p>
     </div>
   </div>

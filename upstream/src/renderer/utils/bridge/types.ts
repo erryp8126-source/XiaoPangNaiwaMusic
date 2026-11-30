@@ -46,6 +46,7 @@ export interface AndroidBridgeInterface {
   audioPause(): void;
   audioStop(): void;
   audioSeek(positionSec: number): void;
+  setMvFullscreen?(enabled: boolean): void;
   audioSetVolume(volume: number): void;
   audioSetRate(rate: number): void;
   audioGetState(): string;
@@ -82,6 +83,7 @@ export interface AndroidBridgeInterface {
   triggerHaptic?(style: string): void;
   isAudioOutputExternal?(): boolean;
   isAudioCached?(songId: string, quality: string): boolean;
+  hasPartialAudioCache?(songId: string, quality: string): boolean;
   getOfflinePlayableIds?(): string;
   exitApp?(): void;
   getAudioCacheSize?(): number;

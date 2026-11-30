@@ -14,6 +14,7 @@ export class NativeHowl {
     album: string;
     cover: string;
     durationSec: number;
+    isPodcast: boolean;
   };
   private _state: 'loading' | 'loaded' | 'unloaded' = 'loading';
   private _buffering = false;
@@ -58,7 +59,7 @@ export class NativeHowl {
         : '';
     const album = track.al?.name || track.song?.album?.name || '';
     const cover = track.picUrl || track.al?.picUrl || '';
-    const expectedDur = (track.dt || track.duration || 0) / 1000;
+    const expectedDur = (track.dt || track.duration || track.song?.duration || 0) / 1000;
 
     this.trackMeta = {
       id: String(track.id || ''),
@@ -66,7 +67,8 @@ export class NativeHowl {
       artist: artists || '未知歌手',
       album,
       cover,
-      durationSec: expectedDur > 0 ? expectedDur : 0
+      durationSec: expectedDur > 0 ? expectedDur : 0,
+      isPodcast: track.isPodcast === true
     };
     if (expectedDur > 0) {
       this._duration = expectedDur;
@@ -99,14 +101,15 @@ export class NativeHowl {
         : '';
     const album = track.al?.name || track.song?.album?.name || '';
     const cover = track.picUrl || track.al?.picUrl || '';
-    const expectedDur = (track.dt || track.duration || 0) / 1000;
+    const expectedDur = (track.dt || track.duration || track.song?.duration || 0) / 1000;
     this.trackMeta = {
       id: String(track.id || this.trackMeta.id),
       title: track.name || this.trackMeta.title,
       artist: artists || this.trackMeta.artist,
       album: album || this.trackMeta.album,
       cover: cover || this.trackMeta.cover,
-      durationSec: expectedDur > 0 ? expectedDur : this.trackMeta.durationSec
+      durationSec: expectedDur > 0 ? expectedDur : this.trackMeta.durationSec,
+      isPodcast: track.isPodcast === true || this.trackMeta.isPodcast
     };
   }
 
@@ -145,6 +148,7 @@ export class NativeHowl {
           cover: this.trackMeta.cover,
           songId: this.trackMeta.id,
           durationSec: this.trackMeta.durationSec,
+          isPodcast: this.trackMeta.isPodcast,
           autoplay,
           seekTime: this._initialSeekTime,
           volume: this._volume,
@@ -187,7 +191,9 @@ export class NativeHowl {
     }
 
     switch (evt.type) {
+      case 'recovering':
       case 'buffering':
+        if (evt.type === 'recovering') this._emit('recovering', this.instanceId);
         if (!this._buffering) {
           this._buffering = true;
           this._emit('buffering', this.instanceId, true);
@@ -241,6 +247,18 @@ export class NativeHowl {
       case 'seek':
         this._emit('seek', this.instanceId);
         break;
+      case 'seek-ready':
+        this.clearBuffering();
+        this._emit('seek-ready', this.instanceId, this._position, evt.seekTarget);
+        break;
+      case 'recovery-failed': {
+        const wasLoaded = this._state === 'loaded';
+        this._playing = false;
+        this._state = 'unloaded';
+        this.clearBuffering();
+        this._emit('recovery-failed', this.instanceId, evt.error, wasLoaded);
+        break;
+      }
       case 'loaderror':
         this._playing = false;
         this._state = 'unloaded';
@@ -438,7 +456,8 @@ export function syncAndroidPlaybackQueue(params: {
         cover: song?.picUrl || song?.al?.picUrl || '',
         url: song?.playMusicUrl || '',
         source: song?.source || 'netease',
-        dt: Number(song?.dt || song?.duration || 0)
+        isPodcast: song?.isPodcast === true,
+        dt: Number(song?.dt || song?.duration || song?.song?.duration || 0)
       };
     });
 

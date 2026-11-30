@@ -2,10 +2,22 @@ package com.xiaopang.naiwamusic.server
 
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NeteaseApiClientTest {
+    @Test
+    fun rejectsTrialFlagsAndShortDurationWithTrackMetadata() {
+        fun preview(json: String, expectedMs: Long = 0L) =
+            NeteaseApiClient.isRestrictedAudioPreview(JsonParser.parseString(json).asJsonObject, expectedMs)
+
+        assertTrue(preview("""{"freeTrialInfo":{},"time":266000}"""))
+        assertTrue(preview("""{"freeTrialInfo":null,"time":52000,"dt":266000}"""))
+        assertTrue(preview("""{"time":52000}""", 266_000))
+        assertFalse(preview("""{"time":55000}""", 100_000))
+        assertFalse(preview("""{"freeTrialInfo":null,"time":0}""", 266_000))
+    }
     @Test
     fun slicePlaylistTrackIdsClampsNegativeOffsetOverflowAndSkipsNullIds() {
         val trackIds = JsonParser.parseString(

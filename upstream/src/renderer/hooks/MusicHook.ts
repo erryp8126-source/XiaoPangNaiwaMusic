@@ -93,7 +93,7 @@ function setupColdStartResumePersistence() {
     try {
       const store = getPlayerStore();
       if (!store.playMusic?.id) return;
-      const curSound = audioService.getCurrentSound();
+      const curSound = getSoundForDisplayedTrack();
       const rawSeek = curSound ? Number(curSound.seek()) : nowTime.value;
       const sec = Number.isFinite(rawSeek) && rawSeek >= 0 ? rawSeek : nowTime.value;
       persistResumeProgressSnapshot(store.playMusic.id, sec, allTime.value);
@@ -512,6 +512,25 @@ export const allTime = ref(0); // 总播放时间
 export const nowIndex = ref(0); // 当前播放歌词
 export const currentLrcProgress = ref(0); // 来存储当前歌词的进度
 export const sound = ref<Howl | null>(audioService.getCurrentSound());
+let previousTrackSound: Howl | null = null;
+
+function getSoundForDisplayedTrack() {
+  const displayedTrack = playerStore?.playMusic;
+  const audioTrack = audioService.getCurrentTrack();
+  const currentSound = audioService.getCurrentSound();
+  if (
+    !displayedTrack?.id ||
+    !audioTrack ||
+    String(audioTrack.id) !== String(displayedTrack.id) ||
+    audioTrack.source !== displayedTrack.source ||
+    currentSound === previousTrackSound ||
+    currentSound?.state() !== 'loaded'
+  ) {
+    return null;
+  }
+  return currentSound;
+}
+
 export const isUserSeeking = ref(false); // 用户是否正在拖动进度条（防止 50ms 定时器回弹覆盖）
 export const setUserSeeking = (seeking: boolean) => {
   isUserSeeking.value = seeking;
@@ -608,6 +627,20 @@ const parseLyricsString = async (
 // 设置音乐相关的监听器
 const setupMusicWatchers = () => {
   const store = getPlayerStore();
+
+  watch(
+    [() => String(store.playMusic?.id ?? ''), () => store.playMusic?.source],
+    () => {
+      previousTrackSound = audioService.getCurrentSound();
+      nowTime.value = 0;
+      const track = store.playMusic;
+      const durationMs = Number(track?.dt || track?.duration || track?.song?.duration || 0);
+      allTime.value = Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : 0;
+      nowIndex.value = 0;
+      currentLrcProgress.value = 0;
+    },
+    { flush: 'sync' }
+  );
 
   // 监听 playerStore.playMusic 的变化以更新歌词数据
   watch(
@@ -714,7 +747,7 @@ const setupAudioListeners = () => {
     interval = window.setInterval(() => {
       try {
         // 每次从 audioService 获取最新的 sound 引用，而不是依赖闭包中的 sound.value
-        const currentSound = audioService.getCurrentSound();
+        const currentSound = getSoundForDisplayedTrack();
         if (!currentSound) {
           // sound 暂时为空（可能在切歌/重建中），不清除 interval，等待恢复
           return;
@@ -825,6 +858,7 @@ const setupAudioListeners = () => {
 
   // 监听seek开始事件，立即更新UI
   audioService.on('seek_start', (time) => {
+    if (isUserSeeking.value || !getSoundForDisplayedTrack()) return;
     // 直接更新显示位置，不检查拖动状态
     nowTime.value = time;
   });
@@ -833,7 +867,7 @@ const setupAudioListeners = () => {
   audioService.on('seek', () => {
     try {
       if (isUserSeeking.value) return;
-      const currentSound = audioService.getCurrentSound();
+      const currentSound = getSoundForDisplayedTrack();
       if (currentSound) {
         // 同步原生/解码器真实时间
         const currentTime = currentSound.seek() as number;
@@ -857,14 +891,14 @@ const setupAudioListeners = () => {
 
   // 立即更新一次时间和进度（解决初始化时进度条不显示问题）
   const updateCurrentTimeAndDuration = () => {
-    const currentSound = audioService.getCurrentSound();
+    const currentSound = getSoundForDisplayedTrack();
     if (currentSound) {
       try {
         // 更新当前时间和总时长
         const currentTime = currentSound.seek() as number;
         if (typeof currentTime === 'number' && !Number.isNaN(currentTime)) {
           nowTime.value = currentTime;
-          allTime.value = currentSound.duration() as number;
+          allTime.value = currentSound.duration() || allTime.value;
         }
       } catch (error) {
         console.error('初始化时间和进度失败:', error);
@@ -1505,7 +1539,7 @@ audioService.on('play', () => {
 
 // 监听URL过期事件，自动清理损坏缓存、重新获取URL并恢复播放（限单曲重试次数且不误清空本地歌曲）
 audioService.on('url_expired', async (expiredTrack) => {
-  if (!expiredTrack) return;
+  if (!expiredTrack || expiredTrack.isPodcast) return;
 
   let store: ReturnType<typeof getPlayerStore>;
   try {
@@ -1615,7 +1649,7 @@ audioService.on('url_expired', async (expiredTrack) => {
 window.addEventListener('audio-ready', ((event: CustomEvent) => {
   try {
     const { sound: newSound } = event.detail;
-    if (newSound) {
+    if (newSound && newSound === getSoundForDisplayedTrack()) {
       // 更新本地 sound 引用
       sound.value = newSound as Howl;
 
@@ -1626,6 +1660,7 @@ window.addEventListener('audio-ready', ((event: CustomEvent) => {
       const currentPosition = newSound.seek() as number;
       if (typeof currentPosition === 'number' && !Number.isNaN(currentPosition)) {
         nowTime.value = currentPosition;
+        allTime.value = newSound.duration() || allTime.value;
       }
 
       console.log('音频就绪，已设置监听器并更新进度显示');

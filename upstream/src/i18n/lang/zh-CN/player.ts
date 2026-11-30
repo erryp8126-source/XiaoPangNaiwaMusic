@@ -65,20 +65,20 @@ export default {
     prev: '上一首',
     next: '下一首',
     volume: '音量',
-    favorite: '已收藏{name}',
-    unFavorite: '已取消收藏{name}',
+    favorite: '已将「{name}」添加到我喜欢的歌曲',
+    unFavorite: '已取消喜欢「{name}」',
     miniPlayBar: '迷你播放栏',
     playbackSpeed: '播放速度',
     advancedControls: '更多设置',
     intelligenceMode: {
-      title: '心动模式',
-      needCookieLogin: '请使用 Cookie 方式登录后使用心动模式',
-      noFavoritePlaylist: '未找到我喜欢的音乐歌单',
-      noLikedSongs: '您还没有喜欢的歌曲',
-      loading: '正在加载心动模式',
+      title: '网易云心动推荐',
+      needCookieLogin: '可以先给歌曲点红心，或登录网易云音乐后使用心动推荐',
+      noFavoritePlaylist: '未找到网易云的「我喜欢的音乐」歌单',
+      noLikedSongs: '请先给几首喜欢的歌点红心',
+      loading: '正在加载网易云心动推荐',
       success: '已加载 {count} 首歌曲',
-      failed: '获取心动模式列表失败',
-      error: '心动模式播放出错'
+      failed: '获取网易云心动推荐失败',
+      error: '网易云心动推荐播放出错'
     }
   },
   eq: {

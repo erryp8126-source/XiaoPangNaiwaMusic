@@ -103,6 +103,10 @@
             </div>
           </div>
           <div class="uesr-signature">{{ userDetail.profile.signature }}</div>
+          <router-link class="sync-status-link self-start" :to="syncSettings">
+            <i class="ri-cloud-line" aria-hidden="true"></i>
+            <span>{{ syncStatus }} · {{ syncLinkLabel }}</span>
+          </router-link>
           <div class="play-list" :class="setAnimationClass('animate__fadeIn')">
             <div class="tab-container">
               <n-tabs v-model:value="currentTab" type="segment" animated>
@@ -184,14 +188,22 @@
         </div>
       </div>
     </template>
-    <!-- 未登录时显示登录组件 -->
+    <!-- 移动端未登录时展示各平台入口 -->
     <div
       v-if="!isLoggedIn && isMobile"
       class="login-container"
       :class="setAnimationClass('animate__fadeIn')"
     >
-      <login-component @login-success="handleLoginSuccess" />
-      <multi-platform-accounts-card hide-primary class="w-full max-w-[420px] px-4 pb-24" />
+      <div class="w-full max-w-[420px] space-y-4 px-4">
+        <multi-platform-accounts-card />
+        <router-link class="sync-status-link" :to="syncSettings">
+          <i class="ri-cloud-line" aria-hidden="true"></i>
+          <span>{{ syncStatus }} · {{ syncLinkLabel }}</span>
+        </router-link>
+        <p class="text-xs text-slate-500 dark:text-zinc-400">
+          最近播放和听歌统计通过小庞奶娃音乐的云同步恢复。换机或重装后，请使用原同步口令。
+        </p>
+      </div>
     </div>
   </div>
 </template>
@@ -208,6 +220,7 @@ import { navigateToMusicList } from '@/components/common/MusicListNavigator';
 import PlayBottom from '@/components/common/PlayBottom.vue';
 import MultiPlatformAccountsCard from '@/components/account/MultiPlatformAccountsCard.vue';
 import SongItem from '@/components/common/SongItem.vue';
+import { useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayerStore } from '@/store/modules/player';
 import { useUserStore } from '@/store/modules/user';
@@ -215,7 +228,6 @@ import { getImgUrl, isElectron, isMobile, setAnimationClass, setAnimationDelay }
 import { triggerHaptic } from '@/utils/androidBridge';
 import { checkLoginStatus as checkAuthStatus, confirmAccountLogout, getLoginTypeLabel } from '@/utils/auth';
 import { isOfflineQuietError } from '@/utils/playbackFeedback';
-import LoginComponent from '@/views/login/index.vue';
 
 defineOptions({
   name: 'User'
@@ -223,6 +235,23 @@ defineOptions({
 
 const { t } = useI18n();
 const userStore = useUserStore();
+const cloudSyncStore = useCloudSyncStore();
+const syncSettings = { path: '/set', query: { section: 'sync' } };
+const syncLinkLabel = computed(() => (cloudSyncStore.isConfigured ? '管理云同步' : '恢复旧数据'));
+const syncStatus = computed(() => {
+  if (!cloudSyncStore.isConfigured) return '云同步未开启';
+  if (cloudSyncStore.syncing) return '正在同步';
+  if (cloudSyncStore.isWaitingForNetwork) return '同步等待联网';
+  if (cloudSyncStore.lastFailureAt > 0) return '最近同步失败';
+  if (!cloudSyncStore.lastSyncAt) return '尚未同步';
+  const time = new Date(cloudSyncStore.lastSyncAt).toLocaleString(undefined, {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+  return `上次同步 ${time}`;
+});
 const playerStore = usePlayerStore();
 const offlineStore = useOfflineAvailabilityStore();
 const router = useRouter();
@@ -482,12 +511,6 @@ const showFollowList = () => {
 //   router.push('/user/followers');
 // };
 
-const handleLoginSuccess = () => {
-  // 处理登录成功后的逻辑
-  checkLoginStatus();
-  loadData();
-};
-
 const isLoggedIn = computed(() => userStore.user);
 const currentLoginType = computed(() => userStore.loginType);
 const currentLoginTypeLabel = computed(() => getLoginTypeLabel(currentLoginType.value, t));
@@ -648,6 +671,10 @@ html.dark .play-list {
   @apply inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-all duration-150 active:scale-95;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+}
+
+.sync-status-link {
+  @apply inline-flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-200;
 }
 
 .account-pill-switch {

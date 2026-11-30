@@ -6,6 +6,7 @@ import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
 import { getImgUrl, isElectron } from '@/utils';
+import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import { getImageLinearBackground } from '@/utils/linearColor';
 import { notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
@@ -85,6 +86,33 @@ export const getSongUrl = async (
   const { useSettingsStore } = await import('@/store/modules/settings');
   const settingsStore = useSettingsStore();
 
+  const applyParsedMeta = (parsedData: any, fallbackFrom?: string) => {
+    if (!parsedData?.url) return;
+    songData.playbackMeta = buildPlaybackMeta({
+      url: parsedData.url,
+      br: parsedData.br,
+      type: parsedData.type,
+      encodeType: parsedData.encodeType,
+      level: parsedData.level,
+      quality: parsedData.quality || settingsStore.setData.musicQuality,
+      strategy: parsedData._strategy,
+      rawSource: parsedData.source || parsedData.platform || parsedData._strategy || 'unblock',
+      platform: parsedData.platform,
+      fallbackFrom
+    });
+  };
+
+  if (songData.isPodcast && !songData.playMusicUrl) {
+    const { data } = await getMusicUrl(numericId, isDownloaded);
+    if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+      throw new Error('Request cancelled');
+    }
+    const episode = data?.data?.[0];
+    if (!episode?.url || episode.freeTrialInfo != null) return null;
+    applyParsedMeta({ ...episode, source: 'official' });
+    return isDownloaded ? episode : resolveCachedPlaybackUrl(episode.url, songData);
+  }
+
   try {
     // 在开始处理前验证请求
     if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
@@ -147,22 +175,6 @@ export const getSongUrl = async (
       }
       throw new Error('未能解析该 B 站音频播放地址');
     }
-
-    const applyParsedMeta = (parsedData: any, fallbackFrom?: string) => {
-      if (!parsedData?.url) return;
-      songData.playbackMeta = buildPlaybackMeta({
-        url: parsedData.url,
-        br: parsedData.br,
-        type: parsedData.type,
-        encodeType: parsedData.encodeType,
-        level: parsedData.level,
-        quality: parsedData.quality || settingsStore.setData.musicQuality,
-        strategy: parsedData._strategy,
-        rawSource: parsedData.source || parsedData.platform || parsedData._strategy || 'unblock',
-        platform: parsedData.platform,
-        fallbackFrom
-      });
-    };
 
     // ==================== 自定义API最优先 ====================
     const globalSources = settingsStore.setData.enabledMusicSources || [];
@@ -250,7 +262,10 @@ export const getSongUrl = async (
     if (data && data.data && data.data[0]) {
       const songDetail = data.data[0];
       const hasNoUrl = !songDetail.url;
-      const isTrial = !!songDetail.freeTrialInfo;
+      const isTrial = isRestrictedAudioPreview(
+        songDetail,
+        Number(songData.dt || songData.duration || songData.song?.duration || 0)
+      );
 
       if (hasNoUrl || isTrial) {
         console.log(`官方URL无效 (无URL: ${hasNoUrl}, 试听: ${isTrial})，进入内置备用解析...`);
@@ -300,6 +315,9 @@ export const getSongUrl = async (
     }
     console.error('官方API请求失败，进入内置备用解析流程:', error);
     const res = await getParsingMusicUrl(numericId, cloneDeep(songData));
+    if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+      throw new Error('Request cancelled');
+    }
     if (res?.data?.data?.url) {
       applyParsedMeta(res.data.data, 'official');
     }
@@ -500,6 +518,13 @@ export const useSongDetail = () => {
     }
 
     try {
+      if (playMusic.playMusicUrl?.startsWith('http') && window.AlgerAndroid?.hasPartialAudioCache) {
+        const { useSettingsStore } = await import('@/store/modules/settings');
+        const quality = useSettingsStore().setData.musicQuality || 'higher';
+        if (window.AlgerAndroid.hasPartialAudioCache(String(playMusic.id), quality)) {
+          playMusic.playMusicUrl = undefined;
+        }
+      }
       const playMusicUrl =
         playMusic.playMusicUrl || (await getSongUrl(playMusic.id, playMusic, false, requestId));
 

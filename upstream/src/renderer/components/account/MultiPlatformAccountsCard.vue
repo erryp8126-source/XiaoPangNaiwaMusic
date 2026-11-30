@@ -1,13 +1,13 @@
 <template>
-  <div class="space-y-3">
-    <!-- 主账号（网易云音乐） -->
+  <div class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-3.5 space-y-3">
+    <div class="text-xs font-semibold text-slate-800 dark:text-[#FAFAFA]">平台账号</div>
     <div
       v-if="!hidePrimary"
-      class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-3.5"
+      class="rounded-xl bg-white/95 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.06] p-3"
     >
       <div class="flex items-center justify-between gap-2 mb-2.5">
         <span class="text-xs font-semibold tracking-wide text-slate-500 dark:text-zinc-400">
-          主账号（网易云音乐）
+          网易云音乐
         </span>
         <span
           v-if="primaryLoginTypeLabel"
@@ -34,13 +34,13 @@
 
           <div class="min-w-0">
             <div class="text-sm font-semibold text-slate-900 dark:text-[#FAFAFA] truncate">
-              {{ userStore.user?.nickname || '未登录网易云主账号' }}
+              {{ userStore.user?.nickname || '未登录' }}
             </div>
             <div class="text-xs text-slate-500 dark:text-zinc-400 truncate mt-0.5">
               {{
                 userStore.user
-                  ? '控制收藏、历史、云同步与日常歌单'
-                  : '登录后可使用红心同步、验证码快捷登录与个人歌单'
+                  ? '网易云收藏与个人歌单'
+                  : '登录后可访问网易云收藏与个人歌单'
               }}
             </div>
           </div>
@@ -61,20 +61,7 @@
       </div>
     </div>
 
-    <!-- 扩展绑定平台（独立隔离，不影响主账号） -->
-    <div
-      class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-3.5 space-y-3"
-    >
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <div class="text-xs font-semibold text-slate-800 dark:text-[#FAFAFA]">
-            扩展绑定平台
-          </div>
-          <div class="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-            独立管理，绑定或解绑绝不影响网易云主账号与本地歌单
-          </div>
-        </div>
-      </div>
+    <div class="space-y-3">
 
       <!-- B 站（Bilibili） -->
       <div

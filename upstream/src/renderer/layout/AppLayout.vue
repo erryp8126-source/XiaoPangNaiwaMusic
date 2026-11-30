@@ -45,6 +45,7 @@
         <mobile-play-bar
           v-else
           v-show="isPlay"
+          :hide-mini="route.name === 'login'"
           :style="settingsStore.isMobile && playerStore.musicFull ? 'bottom: 0;' : ''"
         />
       </template>

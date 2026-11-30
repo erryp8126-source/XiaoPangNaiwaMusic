@@ -6,6 +6,8 @@ import otherRouter from '@/router/other';
 import { useSettingsStore } from '@/store/modules/settings';
 import { isElectron } from '@/utils';
 
+const mobileMenuPaths = new Set(['/', '/list', '/toplist', '/library']);
+
 function buildInitialMenus() {
   const libraryRoute = otherRouter.find((item) => item.path === '/library');
   if (!libraryRoute) return homeRouter;
@@ -34,7 +36,7 @@ export const useMenuStore = defineStore('menu', () => {
         return false;
       }
       if (settingsStore.isMobile) {
-        return item.meta?.isMobile !== false;
+        return mobileMenuPaths.has(item.path);
       }
       return true;
     });

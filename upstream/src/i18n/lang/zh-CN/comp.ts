@@ -114,7 +114,7 @@ export default {
     title: '每日推荐',
     badge: '推荐',
     empty: '暂无推荐歌曲',
-    intelligenceHint: '开启心动模式，发现更多喜欢的音乐'
+    intelligenceHint: '播放我喜欢的歌'
   },
   recommendMV: {
     title: '推荐MV'
@@ -136,7 +136,7 @@ export default {
     dailyRecommend: '每日推荐',
     songs: '首',
     playNow: '立即播放',
-    intelligenceMode: '心动模式',
+    intelligenceMode: '播放我喜欢的歌',
     intelligenceModeOn: '心动中',
     intelligenceModeDesc: '开启智能推荐播放',
     intelligenceModeActiveDesc: '根据你的喜好智能推荐',
@@ -164,7 +164,7 @@ export default {
     fmTrash: '不喜欢',
     fmNext: '下一首',
     quickNav: {
-      myFavorite: '我的收藏',
+      myFavorite: '我喜欢的歌曲',
       playHistory: '播放历史',
       myProfile: '我的主页',
       toplist: '排行榜'
@@ -188,8 +188,8 @@ export default {
     tabMv: 'MV',
     tabCharts: '排行榜',
     cancelSearch: '取消',
-    intelligenceMode: '心动模式',
-    exitIntelligence: '退出心动模式'
+    intelligenceMode: '播放我喜欢的歌',
+    exitIntelligence: '退出网易云心动推荐'
   },
   titleBar: {
     closeTitle: '请选择关闭方式',

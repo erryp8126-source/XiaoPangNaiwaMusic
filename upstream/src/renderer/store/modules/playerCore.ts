@@ -12,7 +12,6 @@ import type { AudioOutputDevice } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import {
-  getNativeCapabilities,
   isAndroid,
   isAndroidAudioCached,
   isExternalAudioOutputConnected
@@ -112,6 +111,19 @@ export const usePlayerCoreStore = defineStore(
     audioService.on('end', clearBufferingState);
     audioService.on('loaderror', clearBufferingState);
     audioService.on('playerror', clearBufferingState);
+    audioService.on('recovering', (track: SongResult) => {
+      if (track.id === playMusic.value?.id && playMusic.value.playbackMeta?.sourceCategory === 'cache') {
+        playMusic.value.playbackMeta = undefined;
+      }
+    });
+    audioService.on('recovery-failed', (reason: string) => {
+      cancelPlaybackCheck();
+      clearBufferingState();
+      setIsPlay(false);
+      userPlayIntent.value = false;
+      lastPlaybackError.value = reason;
+      if (playMusic.value) playMusic.value.playLoading = false;
+    });
 
     // ==================== Computed ====================
     const currentSong = computed(() => playMusic.value);
@@ -204,6 +216,7 @@ export const usePlayerCoreStore = defineStore(
       if (checkPlayTime) {
         clearTimeout(checkPlayTime);
       }
+      if (song.isPodcast) return;
       const sound = audioService.getCurrentSound();
       if (!sound) return;
 
@@ -431,6 +444,15 @@ export const usePlayerCoreStore = defineStore(
       console.log(`[handlePlayMusic] 开始处理歌曲: ${music.name}, 请求ID: ${requestId}`);
 
       const currentSound = audioService.getCurrentSound();
+      const currentTrack = audioService.getCurrentTrack();
+      const sameTrackPosition =
+        currentSound &&
+        currentTrack?.id === music.id &&
+        currentTrack?.source === music.source &&
+        playMusic.value.id === music.id &&
+        playMusic.value.source === music.source
+          ? Number(currentSound.seek())
+          : 0;
       if (currentSound) {
         if (isAndroid()) {
           // 原生壳（Android / iOS）切歌时仅解绑旧实例监听，不提前调用 audioStop()，
@@ -616,7 +638,9 @@ export const usePlayerCoreStore = defineStore(
           isDownloaded: Boolean(updatedPlayMusic.isDownloadedTrack),
           fromDiskCache: hitAndroidDiskCache,
           fallbackQuality: currentQuality,
-          existing: updatedPlayMusic.playbackMeta
+          existing: isAndroid() && !hitAndroidDiskCache && updatedPlayMusic.playbackMeta?.sourceCategory === 'cache'
+            ? undefined
+            : updatedPlayMusic.playbackMeta
         });
 
         // 当主音源解析失败已自动切换备用解灰 / LX 源时，统一收口为单条轻提示
@@ -633,7 +657,7 @@ export const usePlayerCoreStore = defineStore(
         }
 
         // 播放成功后，若当前平台支持原生边听边缓存，即时刷新离线可播缓存徽标
-        if (isAndroid() && getNativeCapabilities().supportsAudioCache && !isLocalUrl && updatedPlayMusic.id) {
+        if (hitAndroidDiskCache && updatedPlayMusic.id) {
           import('./offlineAvailability')
             .then(({ useOfflineAvailabilityStore }) => {
               useOfflineAvailabilityStore().markCached(updatedPlayMusic.id);
@@ -669,7 +693,7 @@ export const usePlayerCoreStore = defineStore(
         }
 
         try {
-          const result = await playAudio(requestId);
+          const result = await playAudio(requestId, sameTrackPosition);
           if (!playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
@@ -755,7 +779,7 @@ export const usePlayerCoreStore = defineStore(
     /**
      * 播放音频
      */
-    const playAudio = async (requestId?: string) => {
+    const playAudio = async (requestId?: string, sameTrackPosition = 0) => {
       if (!playMusicUrl.value || !playMusic.value) return null;
 
       // 如果提供了 requestId，验证请求是否仍然有效
@@ -769,7 +793,8 @@ export const usePlayerCoreStore = defineStore(
         console.log('播放音频，当前播放状态:', shouldPlay ? '播放' : '暂停');
 
         // 检查保存的进度
-        let initialPosition = 0;
+        let initialPosition =
+          Number.isFinite(sameTrackPosition) && sameTrackPosition > 0 ? sameTrackPosition : 0;
         const savedProgress = JSON.parse(localStorage.getItem('playProgress') || '{}');
         console.log(
           '[playAudio] 读取保存的进度:',
@@ -778,6 +803,7 @@ export const usePlayerCoreStore = defineStore(
           playMusic.value.id
         );
         if (
+          initialPosition === 0 &&
           savedProgress.songId === playMusic.value.id &&
           typeof savedProgress.progress === 'number' &&
           savedProgress.progress > 1

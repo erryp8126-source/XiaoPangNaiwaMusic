@@ -4,6 +4,7 @@ import { musicDB } from '@/hooks/musicDB';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
+import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import type { SongResult } from '@/types/music';
 import { isNative } from '@/utils';
 import requestMusic from '@/utils/request_music';
@@ -25,6 +26,9 @@ export interface MusicParseResult {
     message: string;
     data?: {
       url: string;
+      freeTrialInfo?: unknown;
+      time?: number;
+      dt?: number;
       [key: string]: any;
     };
   };
@@ -564,6 +568,11 @@ export class MusicParser {
    */
   static async parseMusic(id: number, data: SongResult): Promise<MusicParseResult> {
     const startTime = performance.now();
+    const expectedMs = Number(data?.dt || data?.duration || data?.song?.duration || 0);
+    const isPreview = (result: MusicParseResult) =>
+      isRestrictedAudioPreview(result?.data?.data, expectedMs);
+    const withoutPreview = (result: MusicParseResult): MusicParseResult =>
+      isPreview(result) ? { data: { code: 404, message: '音源只提供试听片段' } } : result;
 
     try {
       // 非桌面/原生安卓环境：若已绑定 QQ 音乐则优先尝试授权解析，否则使用云端音源解析接口
@@ -571,7 +580,7 @@ export class MusicParser {
         const boundStrategy = new BoundQqMusicStrategy();
         if (boundStrategy.canHandle()) {
           const boundRes = await boundStrategy.parse(id, data);
-          if (boundRes?.data?.data?.url) {
+          if (boundRes?.data?.data?.url && !isPreview(boundRes)) {
             return boundRes;
           }
         }
@@ -580,13 +589,13 @@ export class MusicParser {
           : Array.isArray((data as any)?.song?.artists)
             ? (data as any).song.artists.map((a: any) => a.name).join(' ')
             : '';
-        return await requestMusic.get<any>('/music', {
+        return withoutPreview(await requestMusic.get<any>('/music', {
           params: {
             id,
             name: (data as any)?.name || '',
             artist: artistName
           }
-        });
+        }));
       }
 
       // 获取设置存储
@@ -595,7 +604,7 @@ export class MusicParser {
         settingsStore = useSettingsStore();
       } catch (error) {
         console.error('无法获取设置存储，使用后备方案:', error);
-        return await requestMusic.get<any>('/music', { params: { id } });
+        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
       }
 
       // 获取音源配置
@@ -604,7 +613,7 @@ export class MusicParser {
       // 检查缓存（传入音源配置用于验证缓存有效性）
       console.log(`检查歌曲 ${id} 的缓存...`);
       const cachedResult = await CacheManager.getCachedMusicUrl(id, musicSources);
-      if (cachedResult) {
+      if (cachedResult && !isPreview(cachedResult)) {
         const endTime = performance.now();
         console.log(`✅ 命中缓存，歌曲 ${id}，耗时: ${(endTime - startTime).toFixed(2)}ms`);
         return cachedResult;
@@ -625,7 +634,7 @@ export class MusicParser {
 
       if (musicSources.length === 0) {
         console.warn('没有配置可用的音源，使用后备方案');
-        return await requestMusic.get<any>('/music', { params: { id } });
+        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
       }
 
       // 获取可用的解析策略
@@ -636,7 +645,7 @@ export class MusicParser {
 
       if (availableStrategies.length === 0) {
         console.warn('没有可用的解析策略，使用后备方案');
-        return await requestMusic.get<any>('/music', { params: { id } });
+        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
       }
 
       console.log(
@@ -648,7 +657,7 @@ export class MusicParser {
       for (const strategy of availableStrategies) {
         try {
           const result = await strategy.parse(id, data, quality, musicSources);
-          if (result?.data?.data?.url) {
+          if (result?.data?.data?.url && !isPreview(result)) {
             result.data.data._strategy = result.data.data._strategy || strategy.name;
             const endTime = performance.now();
             console.log(
@@ -675,7 +684,7 @@ export class MusicParser {
     // 后备方案：使用API请求
     try {
       console.log('使用后备方案：API请求');
-      const result = await requestMusic.get<any>('/music', { params: { id } });
+      const result = withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
 
       // 如果后备方案成功，也进行缓存
       if (result?.data?.data?.url) {

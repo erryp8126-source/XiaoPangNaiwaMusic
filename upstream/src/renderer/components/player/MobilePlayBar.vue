@@ -6,12 +6,12 @@
       setAnimationClass('animate__fadeInUp'),
       playerStore.musicFull ? 'play-bar-expanded' : 'play-bar-mini',
       shouldShowMobileMenu ? 'is-menu-show' : 'is-menu-hide',
-      isImmersiveHomeActive && !playerStore.musicFull ? 'is-immersive-hidden' : ''
+      (isImmersiveHomeActive || hideMini) && !playerStore.musicFull ? 'is-immersive-hidden' : ''
     ]"
   >
     <!-- Mini模式 - 奶娃悬浮磨砂胶囊播控条（沉浸黑胶首页激活时自动隐藏，避免双播控条冲突） -->
     <div
-      v-if="!playerStore.musicFull && !isImmersiveHomeActive"
+      v-if="!playerStore.musicFull && !isImmersiveHomeActive && !hideMini"
       class="mobile-mini-controls"
       :class="{ 'has-dynamic-bg': dynamicBackgroundEnabled }"
       :style="miniDynamicStyle"
@@ -48,9 +48,6 @@
         <div class="mini-song-text">
           <div class="mini-song-title-row">
             <span class="mini-song-title">{{ playMusic.name }}</span>
-            <span v-if="play" class="mini-eq">
-              <i></i><i></i><i></i>
-            </span>
           </div>
           <div class="mini-song-artist">
             <template v-for="(artists, artistsindex) in artistList" :key="artistsindex">
@@ -62,11 +59,11 @@
 
       <!-- 右侧播控按钮 -->
       <div class="mini-playback-controls">
-        <button type="button" class="mini-play-btn" @click.stop="playMusicEvent">
+        <button type="button" class="mini-play-btn" :aria-label="play ? '暂停' : '播放'" @click.stop="playMusicEvent">
           <i v-if="isPlayLoading" class="ri-loader-4-line animate-spin"></i>
           <i v-else :class="play ? 'ri-pause-fill' : 'ri-play-fill ml-0.5'"></i>
         </button>
-        <button type="button" class="mini-list-btn" @click.stop="openPlayListDrawer">
+        <button type="button" class="mini-list-btn" aria-label="播放队列" @click.stop="openPlayListDrawer">
           <i class="ri-play-list-2-fill"></i>
         </button>
       </div>
@@ -106,6 +103,8 @@ const playerStore = usePlayerStore();
 const settingsStore = useSettingsStore();
 
 const play = computed(() => playerStore.isPlay);
+defineProps<{ hideMini?: boolean }>();
+
 const isPlayLoading = computed(() =>
   Boolean(playMusic.value?.playLoading || playerStore.isBuffering)
 );
@@ -256,11 +255,11 @@ watch(
   }
 
   &.is-menu-hide {
-    bottom: calc(var(--safe-area-inset-bottom, 10px) + 12px);
+    bottom: calc(var(--safe-area-inset-bottom, 10px) + 8px);
   }
 
   &.play-bar-mini {
-    @apply px-3.5;
+    @apply px-3;
   }
 
   &.is-immersive-hidden {
@@ -268,9 +267,9 @@ watch(
   }
 
   .mobile-mini-controls {
-    @apply relative flex items-center justify-between pl-2 pr-2.5 h-[58px] overflow-hidden;
-    border-radius: 24px;
-    background-color: rgba(255, 255, 255, 0.9);
+    @apply relative flex items-center justify-between pl-2 pr-2 h-[52px] overflow-hidden;
+    border-radius: 20px;
+    background-color: rgba(255, 255, 255, 0.98);
     backdrop-filter: blur(24px) saturate(180%);
     -webkit-backdrop-filter: blur(24px) saturate(180%);
     border: 1px solid rgba(255, 255, 255, 0.94);
@@ -348,7 +347,7 @@ watch(
     @apply relative z-[1] flex items-center flex-1 min-w-0 cursor-pointer py-1;
 
     .mini-cover-ring {
-      @apply relative w-[44px] h-[44px] rounded-full flex-shrink-0 p-[2.5px];
+      @apply relative w-9 h-9 rounded-full flex-shrink-0 p-[2.5px];
       background: linear-gradient(135deg, #ffd147 0%, #f09000 55%, #7dd3fc 100%);
       box-shadow: 0 4px 12px rgba(232, 146, 0, 0.28);
       animation: miniSpin 18s linear infinite;
@@ -394,43 +393,18 @@ watch(
     }
 
     .mini-song-text {
-      @apply ml-3 min-w-0 flex-1 flex flex-col justify-center;
+      @apply ml-2.5 min-w-0 flex-1 flex flex-col justify-center;
 
       .mini-song-title-row {
         @apply flex items-center gap-1.5 min-w-0;
       }
 
       .mini-song-title {
-        @apply text-[14px] font-bold text-slate-800 truncate leading-snug;
+        @apply text-[14px] font-bold text-slate-950 truncate leading-snug;
       }
 
       .mini-song-artist {
-        @apply text-[11.5px] font-medium text-slate-500 truncate leading-tight mt-0.5;
-      }
-    }
-  }
-
-  .mini-eq {
-    @apply inline-flex items-end gap-[2px] h-3 flex-shrink-0;
-
-    i {
-      display: block;
-      width: 2.5px;
-      border-radius: 9999px;
-      background: linear-gradient(to top, #f09000, #ffd147);
-      animation: miniEq 0.75s ease-in-out infinite alternate;
-
-      &:nth-child(1) {
-        height: 5px;
-        animation-delay: 0s;
-      }
-      &:nth-child(2) {
-        height: 10px;
-        animation-delay: 0.2s;
-      }
-      &:nth-child(3) {
-        height: 7px;
-        animation-delay: 0.38s;
+        @apply text-[11.5px] font-medium text-slate-700 truncate leading-tight mt-0.5;
       }
     }
   }
@@ -505,12 +479,5 @@ html.dark .mobile-play-bar {
   }
 }
 
-@keyframes miniEq {
-  0% {
-    transform: scaleY(0.45);
-  }
-  100% {
-    transform: scaleY(1.15);
-  }
-}
+
 </style>

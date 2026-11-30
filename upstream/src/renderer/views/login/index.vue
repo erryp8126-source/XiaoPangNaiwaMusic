@@ -6,20 +6,42 @@
         <!-- 奶娃品牌头徽 -->
         <div class="login-brand">
           <img :src="mascotIcon" alt="小庞奶娃音乐" class="login-brand-icon" />
-          <div class="login-brand-name">小庞奶娃音乐</div>
+          <div class="login-brand-name">网易云音乐登录</div>
         </div>
 
-        <!-- Tab导航 -->
         <div class="login-tabs" :class="setAnimationClass('animate__fadeInUp')">
-          <div
+          <button
+            type="button"
+            class="tab-item"
+            :class="{ active: activeMode === LoginMode.QR }"
+            :aria-pressed="activeMode === LoginMode.QR"
+            @click="switchToMode(LoginMode.QR)"
+          >
+            {{ t('login.title.qr') }}
+          </button>
+          <button
+            type="button"
+            class="tab-item"
+            :aria-expanded="showOtherModes"
+            aria-controls="other-login-modes"
+            @click="showOtherModes = !showOtherModes"
+          >
+            其他登录方式
+            <i :class="showOtherModes ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'" aria-hidden="true" />
+          </button>
+        </div>
+        <div v-show="showOtherModes" id="other-login-modes" class="login-tabs other-login-modes">
+          <button
             v-for="tab in loginTabs"
             :key="tab.key"
+            type="button"
             class="tab-item"
             :class="{ active: activeMode === tab.key }"
+            :aria-pressed="activeMode === tab.key"
             @click="switchToMode(tab.key)"
           >
             {{ tab.label }}
-          </div>
+          </button>
         </div>
 
         <!-- 登录内容区域 -->
@@ -196,12 +218,12 @@ const userStore = useUserStore();
 
 // 当前激活的登录模式
 const activeMode = ref<LoginMode>(LoginMode.QR);
+const showOtherModes = ref(false);
 // 用于控制内容切换动画
 const isTransitioning = ref(false);
 
 // 登录选项配置
 const loginTabs = computed(() => [
-  { key: LoginMode.QR, label: t('login.title.qr') },
   { key: LoginMode.CAPTCHA, label: '验证码登录' },
   { key: LoginMode.COOKIE, label: t('login.title.cookie') },
   { key: LoginMode.UID, label: t('login.title.uid') }
@@ -420,7 +442,7 @@ const handleLoginError = (error: string) => {
   width: 350px;
   min-height: 530px;
   @apply rounded-[28px] relative overflow-hidden;
-  background: linear-gradient(150deg, #1b3a5c 0%, #246a96 46%, #d98200 100%);
+  background: linear-gradient(155deg, #18324d, #245674);
   box-shadow:
     0 20px 48px rgba(36, 106, 150, 0.28),
     inset 0 1px 1px rgba(255, 255, 255, 0.35);
@@ -428,9 +450,7 @@ const handleLoginError = (error: string) => {
 
   .bg {
     @apply absolute inset-0 pointer-events-none;
-    background-image:
-      radial-gradient(circle at 18% 12%, rgba(167, 232, 255, 0.36) 0%, transparent 45%),
-      radial-gradient(circle at 86% 82%, rgba(255, 214, 92, 0.45) 0%, transparent 50%);
+    background-image: radial-gradient(circle at 18% 12%, rgba(167, 232, 255, 0.18), transparent 55%);
   }
 
   .content {
@@ -446,7 +466,7 @@ const handleLoginError = (error: string) => {
       animation-duration: 0.5s;
 
       .tab-item {
-        @apply flex-1 py-2 px-2.5 text-xs md:text-sm text-white/85 text-center cursor-pointer rounded-xl transition-all duration-200 font-semibold;
+        @apply flex-1 whitespace-nowrap py-2 px-1 text-xs text-white/90 text-center cursor-pointer rounded-xl transition-all duration-200 font-semibold;
 
         &.active {
           background: linear-gradient(135deg, #ffd147 0%, #eb8f00 100%);
@@ -454,6 +474,10 @@ const handleLoginError = (error: string) => {
           box-shadow: 0 4px 12px rgba(232, 146, 0, 0.35);
         }
       }
+    }
+
+    .other-login-modes {
+      margin-top: -0.75rem;
     }
 
     .login-content {
