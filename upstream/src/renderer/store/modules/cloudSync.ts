@@ -78,7 +78,8 @@ import {
   buildMigratedMarkerStopOutcome,
   executeQuickSyncWithOptimisticRetry,
   resolvePendingMigrationOwnership,
-  runCrashSafeQuickSyncMigration
+  runCrashSafeQuickSyncMigration,
+  shouldClearPendingMigrationAfterRestore
 } from '@/utils/quickSyncTransport';
 import {
   type ClassifiedSyncError,
@@ -645,6 +646,22 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   };
   const abandonPendingMigration = async (): Promise<void> => {
     await clearAllPendingMigrationRefsAndStorage();
+  };
+  const clearPendingMigrationIfRestoredCode = async (
+    recoveredCode: string,
+    syncSucceeded: boolean
+  ): Promise<boolean> => {
+    if (
+      !shouldClearPendingMigrationAfterRestore({
+        recoveredCode,
+        pendingMigrationCode: pendingMigrationCode.value,
+        syncSucceeded
+      })
+    ) {
+      return false;
+    }
+    await clearAllPendingMigrationRefsAndStorage();
+    return true;
   };
   const prepareWebMigrationCode = (): string => {
     if (pendingMigrationMatchesCurrentCode.value) {
@@ -2224,6 +2241,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     const res = await syncNow(false);
+    await clearPendingMigrationIfRestoredCode(code, Boolean(res.ok));
     return { ...res, syncCode: code };
   };
 
@@ -3608,7 +3626,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       config.value.provider = previewState.provider;
       saveConfig();
     }
-    return syncNow(false, strategy);
+    const res = await syncNow(false, strategy);
+    if (config.value.provider === 'quick' && config.value.quick.syncCode) {
+      await clearPendingMigrationIfRestoredCode(config.value.quick.syncCode, Boolean(res.ok));
+    }
+    return res;
   };
 
   const dismissPendingSyncPreview = () => {
@@ -3787,7 +3809,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       config.value.provider = conflict.provider;
       saveConfig();
     }
-    return syncNow(false, strategy);
+    const res = await syncNow(false, strategy);
+    if (config.value.provider === 'quick' && config.value.quick.syncCode) {
+      await clearPendingMigrationIfRestoredCode(config.value.quick.syncCode, Boolean(res.ok));
+    }
+    return res;
   };
 
   const dismissPendingConflict = () => {
@@ -3891,6 +3917,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       }
       const syncRes = await syncNow(false, 'smart-merge');
       if (syncRes.ok) {
+        if (config.value.provider === 'quick' && config.value.quick.syncCode) {
+          await clearPendingMigrationIfRestoredCode(config.value.quick.syncCode, true);
+        }
         return {
           ...syncRes,
           message: `已保留这些本机项目并同步回其他设备（${syncRes.changeSummary || '已更新'}）`
@@ -3923,6 +3952,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const approveRes = await syncNow(false, pending.strategy || 'smart-merge', {
       approvedDeletionKeys: approvedKeys
     });
+    if (approveRes.ok && config.value.provider === 'quick' && config.value.quick.syncCode) {
+      await clearPendingMigrationIfRestoredCode(config.value.quick.syncCode, true);
+    }
     if (approveRes.pendingDeletionConfirm) {
       return {
         ...approveRes,

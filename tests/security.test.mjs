@@ -10784,4 +10784,66 @@ test("Review3 Item 2 repro/fix: web LX exec guard scopes crash detection to prev
   }
 });
 
+test("Review3 Item 3 repro/fix: restoring with pendingMigrationCode via enableQuickSyncWithCode clears pending migration state and banner", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+
+  assert.equal(
+    typeof transportMod.shouldClearPendingMigrationAfterRestore,
+    "function",
+    "quickSyncTransport.ts must export shouldClearPendingMigrationAfterRestore"
+  );
+
+  // 1. Exact matching / normalization clears pending state only when syncSucceeded is true
+  assert.equal(
+    transportMod.shouldClearPendingMigrationAfterRestore({
+      recoveredCode: " a2b3-c4d5-e6f7-g8h9-j2k3 ",
+      pendingMigrationCode: "A2B3-C4D5-E6F7-G8H9-J2K3",
+      syncSucceeded: true,
+    }),
+    true
+  );
+  assert.equal(
+    transportMod.shouldClearPendingMigrationAfterRestore({
+      recoveredCode: "A2B3-C4D5-E6F7-G8H9-J2K3",
+      pendingMigrationCode: "A2B3-C4D5-E6F7-G8H9-J2K3",
+      syncSucceeded: false,
+    }),
+    false,
+    "Failed/conflict restore must NOT clear pendingMigrationCode before sync finishes"
+  );
+  assert.equal(
+    transportMod.shouldClearPendingMigrationAfterRestore({
+      recoveredCode: "OTHER-CODE-9999",
+      pendingMigrationCode: "A2B3-C4D5-E6F7-G8H9-J2K3",
+      syncSucceeded: true,
+    }),
+    false,
+    "Restoring a DIFFERENT code must NOT erase pendingMigrationCode belonging to original migration"
+  );
+  assert.equal(
+    transportMod.shouldClearPendingMigrationAfterRestore({
+      recoveredCode: "A2B3-C4D5-E6F7-G8H9-J2K3",
+      pendingMigrationCode: "",
+      syncSucceeded: true,
+    }),
+    false
+  );
+
+  // 2. Store wiring across enableQuickSyncWithCode, resolvePendingConflict, and resolvePendingRemoteDeletion
+  assert.match(cloudSyncSrc, /shouldClearPendingMigrationAfterRestore/);
+  assert.match(cloudSyncSrc, /clearPendingMigrationIfRestoredCode/);
+  const enableMatch = cloudSyncSrc.match(/const enableQuickSyncWithCode\s*=\s*async[\s\S]*?const migrateQuickSyncCodeToV3/);
+  assert.ok(enableMatch, "enableQuickSyncWithCode block must exist");
+  assert.match(enableMatch[0], /clearPendingMigrationIfRestoredCode/);
+  const conflictMatch = cloudSyncSrc.match(/const resolvePendingConflict\s*=\s*async[\s\S]*?const dismissPendingConflict/);
+  assert.ok(conflictMatch, "resolvePendingConflict block must exist");
+  assert.match(conflictMatch[0], /clearPendingMigrationIfRestoredCode/);
+});
+
+
 

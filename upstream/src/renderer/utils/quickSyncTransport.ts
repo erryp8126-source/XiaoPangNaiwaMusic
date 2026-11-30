@@ -722,6 +722,22 @@ export function resolvePendingMigrationOwnership(params: {
   return 'mismatch';
 }
 
+export function shouldClearPendingMigrationAfterRestore(params: {
+  recoveredCode?: string | null;
+  pendingMigrationCode?: string | null;
+  syncSucceeded: boolean;
+}): boolean {
+  if (!params.syncSucceeded) return false;
+  const normalize = (v?: string | null) =>
+    String(v || '')
+      .trim()
+      .replace(/\s+/g, '')
+      .toUpperCase();
+  const recovered = normalize(params.recoveredCode);
+  const pending = normalize(params.pendingMigrationCode);
+  return Boolean(recovered && pending && recovered === pending);
+}
+
 /**
  * 崩溃安全、可断点恢复的迁移总控编排：
  * 1. 先复用已持久化的待迁移新口令（若无则生成并先按现有口令同等保护方式持久化），然后才允许任何云端写入；
