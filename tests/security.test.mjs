@@ -9671,17 +9671,29 @@ test("Review2 Item 4 repro/fix: web LX dead-loop guard sets localStorage marker 
     const runner = new lxRunnerMod.LxMusicSourceRunner(
       scriptText,
       () => new HangingMockSandbox(),
-      { scriptId: "lx_loop_1", scriptName: "BadDeadLoop", enableWebExecGuard: true, storage }
+      {
+        scriptId: "lx_loop_1",
+        scriptName: "BadDeadLoop",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_item4_dead",
+      }
     );
-    // Trigger initialize without awaiting infinite hang, then immediately simulate page reload
+    // Trigger initialize without awaiting infinite hang, then snapshot storage before page vanishes
     void runner.initialize().catch(() => {});
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), "Dead loop must leave guard marker in storage");
+    const reloadedStorage = makeStorage();
+    reloadedStorage.setItem(
+      lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY,
+      storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY)
+    );
     runner.dispose();
 
     let appliedPatch = null;
     const guardRes = lxRunnerMod.consumeCrashedWebLxSourceAndDisable({
-      storage,
+      storage: reloadedStorage,
+      currentPageSessionId: "reloaded_session_item4",
       lxMusicScripts: [
         { id: "lx_loop_1", name: "BadDeadLoop", script: scriptText, enabled: true },
         { id: "lx_other", name: "Other", script: "// ok", enabled: true },
@@ -9695,7 +9707,7 @@ test("Review2 Item 4 repro/fix: web LX dead-loop guard sets localStorage marker 
     assert.equal(guardRes.disabled, true);
     assert.equal(guardRes.disabledScriptId, "lx_loop_1");
     assert.match(guardRes.userMessage, /死循环|已自动停用/);
-    assert.equal(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null, "Consumed marker must be cleared");
+    assert.equal(reloadedStorage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null, "Consumed marker must be cleared");
     assert.equal(appliedPatch.activeLxMusicApiId, null);
     assert.deepEqual(appliedPatch.enabledMusicSources, ["pyncmd", "migu"]);
     assert.equal(appliedPatch.lxMusicScripts.find((s) => s.id === "lx_loop_1").enabled, false);
@@ -10453,4 +10465,323 @@ test("Review3 Item 1 repro/fix: pending migration code is strictly bound to matc
   assert.match(syncTabSrc, /pendingMigrationMatchesCurrentCode/);
   assert.match(syncTabSrc, /showAbandonPendingForUpgradeModal/);
 });
+
+test("Review3 Item 2 repro/fix: web LX exec guard scopes crash detection to previous page session and clears own marker on timeout or dispose", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const lxRunnerMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/LxMusicSourceRunner.ts")).href
+  );
+
+  assert.equal(
+    typeof lxRunnerMod.LX_WEB_PAGE_SESSION_ID,
+    "string",
+    "LxMusicSourceRunner.ts must export LX_WEB_PAGE_SESSION_ID"
+  );
+  assert.equal(
+    typeof lxRunnerMod.isResidualWebCrashGuardMarker,
+    "function",
+    "LxMusicSourceRunner.ts must export isResidualWebCrashGuardMarker"
+  );
+
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+      snapshotClone: () => {
+        const cloned = makeStorage();
+        for (const [k, v] of map.entries()) cloned.setItem(k, v);
+        return cloned;
+      },
+    };
+  };
+
+  const scriptText =
+    "/* @name GuardSessionTest */\nlx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });";
+
+  // Case 1: Second runner starts while first runner is still initializing in the SAME page session ->
+  // must NOT disable source; disposing runner1 must NOT delete runner2's own active marker.
+  {
+    const storage = makeStorage();
+    let disableTriggered = false;
+    let runner2Sandbox = null;
+
+    const slowSandbox = {
+      __isWebOpaqueIframeSandbox: true,
+      onmessage: null,
+      postMessage() {
+        // intentionally slow / pending init
+      },
+      terminate() {},
+    };
+
+    const runner1 = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => slowSandbox,
+      {
+        scriptId: "lx_concurrent",
+        scriptName: "ConcurrentSource",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_A",
+        initTimeoutMs: 5000,
+        onCrashGuardDisable: () => {
+          disableTriggered = true;
+        },
+      }
+    );
+    void runner1.initialize().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    const raw1 = storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY);
+    assert.ok(raw1, "runner1 init should write marker with sess_A");
+    assert.equal(JSON.parse(raw1).pageSessionId, "sess_A");
+
+    const runner2 = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => {
+        runner2Sandbox = {
+          __isWebOpaqueIframeSandbox: true,
+          onmessage: null,
+          postMessage(msg) {
+            if (msg.type === "initialize") {
+              setTimeout(() => {
+                this.onmessage?.({ data: { type: "exec-yielded", phase: "init" } });
+                this.onmessage?.({
+                  data: {
+                    type: "initialized",
+                    data: { sources: { kw: { name: "kw", type: "music", actions: ["musicUrl"], qualitys: ["128k"] } } },
+                  },
+                });
+              }, 5);
+            }
+          },
+          terminate() {},
+        };
+        return runner2Sandbox;
+      },
+      {
+        scriptId: "lx_concurrent",
+        scriptName: "ConcurrentSource",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_A",
+        onCrashGuardDisable: () => {
+          disableTriggered = true;
+        },
+      }
+    );
+
+    await runner2.initialize();
+    assert.equal(disableTriggered, false, "Same-session in-flight marker must never trigger source disable");
+
+    // Start an invoke on runner2 (writes runner2's own marker), then dispose runner1 -> runner2's marker must stay!
+    const urlPromise = runner2.getMusicUrl(
+      "kw",
+      { songmid: 10, name: "n", singer: "s", album: "a", source: "wy", interval: "03:00", img: "" },
+      "128k"
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    const markerOwnedBy2 = storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY);
+    assert.ok(markerOwnedBy2);
+    const runner2InstanceId = JSON.parse(markerOwnedBy2).runnerInstanceId;
+
+    runner1.dispose();
+    const afterDispose1 = storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY);
+    assert.ok(afterDispose1, "Disposing runner1 must not remove runner2's active marker");
+    assert.equal(JSON.parse(afterDispose1).runnerInstanceId, runner2InstanceId);
+
+    // Finish runner2 cleanly
+    const activeCall = runner2.pendingInvocations?.keys?.().next?.().value;
+    runner2Sandbox.onmessage?.({ data: { type: "exec-yielded", phase: "invoke", callId: activeCall } });
+    runner2Sandbox.onmessage?.({ data: { type: "invoke-result", callId: activeCall, result: "https://ok.test/1.mp3" } });
+    assert.equal(await urlPromise, "https://ok.test/1.mp3");
+    runner2.dispose();
+  }
+
+  // Case 2: Init timeout clears own marker in terminateWorker, so immediate retry succeeds without disable
+  {
+    const storage = makeStorage();
+    let disableTriggered = false;
+    const runnerTimeout = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        onmessage: null,
+        postMessage() {},
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_timeout",
+        scriptName: "TimeoutSource",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_A",
+        initTimeoutMs: 25,
+        onCrashGuardDisable: () => {
+          disableTriggered = true;
+        },
+      }
+    );
+    await assert.rejects(() => runnerTimeout.initialize(), /初始化超时/);
+    assert.equal(
+      storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY),
+      null,
+      "Timeout termination proves host event loop ran; own marker must be cleared"
+    );
+    assert.equal(disableTriggered, false);
+
+    const runnerRetry = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        onmessage: null,
+        postMessage(msg) {
+          if (msg.type === "initialize") {
+            setTimeout(() => {
+              this.onmessage?.({ data: { type: "exec-yielded", phase: "init" } });
+              this.onmessage?.({
+                data: {
+                  type: "initialized",
+                  data: { sources: { kw: { name: "kw", type: "music", actions: ["musicUrl"], qualitys: ["128k"] } } },
+                },
+              });
+            }, 5);
+          }
+        },
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_timeout",
+        scriptName: "TimeoutSource",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_A",
+        onCrashGuardDisable: () => {
+          disableTriggered = true;
+        },
+      }
+    );
+    await runnerRetry.initialize();
+    assert.equal(disableTriggered, false);
+    runnerRetry.dispose();
+  }
+
+  // Case 3: dispose() clears own marker cleanly
+  {
+    const storage = makeStorage();
+    const runner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        onmessage: null,
+        postMessage() {},
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_dispose",
+        scriptName: "DisposeSource",
+        enableWebExecGuard: true,
+        storage,
+        pageSessionId: "sess_dispose",
+        initTimeoutMs: 5000,
+      }
+    );
+    void runner.initialize().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY));
+    runner.dispose();
+    assert.equal(
+      storage.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY),
+      null,
+      "dispose() proves host remained alive and must clear own marker"
+    );
+    const startupCheck = lxRunnerMod.consumeCrashedWebLxSourceAndDisable({
+      storage,
+      currentPageSessionId: "sess_next_reload",
+      lxMusicScripts: [{ id: "lx_dispose", name: "DisposeSource", script: scriptText, enabled: true }],
+      activeLxMusicApiId: "lx_dispose",
+      enabledMusicSources: ["lxMusic", "pyncmd"],
+      applySettings: () => {},
+    });
+    assert.equal(startupCheck.disabled, false);
+  }
+
+  // Case 4: Real dead-loop freeze + browser reload into NEW page session STILL detects residual marker and disables source
+  {
+    const liveStorage = makeStorage();
+    const deadRunner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        onmessage: null,
+        postMessage() {
+          // Dead loop freezes page before yield/timeout/dispose ever execute
+        },
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_dead",
+        scriptName: "RealDeadLoop",
+        enableWebExecGuard: true,
+        storage: liveStorage,
+        pageSessionId: "sess_dead",
+        initTimeoutMs: 5000,
+      }
+    );
+    void deadRunner.initialize().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    // Snapshot storage BEFORE test-cleanup dispose (in a real browser reload, JS vanishes without calling dispose)
+    const reloadedStorageA = liveStorage.snapshotClone();
+    const reloadedStorageB = liveStorage.snapshotClone();
+    deadRunner.dispose();
+
+    let patched = null;
+    const consumeRes = lxRunnerMod.consumeCrashedWebLxSourceAndDisable({
+      storage: reloadedStorageA,
+      currentPageSessionId: "sess_reloaded",
+      lxMusicScripts: [{ id: "lx_dead", name: "RealDeadLoop", script: scriptText, enabled: true }],
+      activeLxMusicApiId: "lx_dead",
+      enabledMusicSources: ["lxMusic", "pyncmd"],
+      applySettings: (p) => {
+        patched = p;
+      },
+    });
+    assert.equal(consumeRes.disabled, true);
+    assert.equal(consumeRes.disabledScriptId, "lx_dead");
+    assert.equal(patched.activeLxMusicApiId, null);
+    assert.equal(patched.lxMusicScripts[0].enabled, false);
+    assert.deepEqual(patched.enabledMusicSources, ["pyncmd"]);
+    assert.equal(reloadedStorageA.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null);
+
+    let postedAfterReload = false;
+    let onCrashCalled = false;
+    const afterReloadRunner = new lxRunnerMod.LxMusicSourceRunner(
+      scriptText,
+      () => ({
+        __isWebOpaqueIframeSandbox: true,
+        postMessage() {
+          postedAfterReload = true;
+        },
+        terminate() {},
+      }),
+      {
+        scriptId: "lx_dead",
+        scriptName: "RealDeadLoop",
+        enableWebExecGuard: true,
+        storage: reloadedStorageB,
+        pageSessionId: "sess_reloaded",
+        onCrashGuardDisable: () => {
+          onCrashCalled = true;
+          return { userMessage: "已自动停用 RealDeadLoop" };
+        },
+      }
+    );
+    await assert.rejects(() => afterReloadRunner.initialize(), /死循环|已自动停用/);
+    assert.equal(postedAfterReload, false);
+    assert.equal(onCrashCalled, true);
+    assert.equal(reloadedStorageB.getItem(lxRunnerMod.LX_WEB_EXEC_GUARD_STORAGE_KEY), null);
+  }
+});
+
 

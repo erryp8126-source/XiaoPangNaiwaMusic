@@ -97,6 +97,14 @@ type WorkerToRunnerMessage =
 
 export const LX_WEB_EXEC_GUARD_STORAGE_KEY = 'xiaopang_lx_web_exec_guard_v1';
 
+const createWebPageSessionId = (): string => {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `lx_page_${Date.now().toString(36)}_${rand}`;
+};
+
+export const LX_WEB_PAGE_SESSION_ID = createWebPageSessionId();
+let lxRunnerInstanceSeq = 0;
+
 export type LxWebExecGuardPhase = 'init' | 'invoke' | 'http-callback';
 
 export interface LxWebExecGuardMarker {
@@ -105,6 +113,8 @@ export interface LxWebExecGuardMarker {
   scriptHash: string;
   phase: LxWebExecGuardPhase;
   startedAt: number;
+  pageSessionId?: string;
+  runnerInstanceId?: string;
 }
 
 export interface LxWebGuardStorage {
@@ -130,6 +140,8 @@ export interface LxRunnerOptions {
   scriptName?: string;
   enableWebExecGuard?: boolean;
   storage?: LxWebGuardStorage | null;
+  pageSessionId?: string;
+  initTimeoutMs?: number;
   onCrashGuardDisable?: LxWebCrashGuardHandler;
 }
 
@@ -197,11 +209,53 @@ export const readLxWebExecGuard = (
       startedAt:
         typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
           ? parsed.startedAt
-          : 0
+          : 0,
+      pageSessionId:
+        typeof parsed.pageSessionId === 'string' && parsed.pageSessionId
+          ? parsed.pageSessionId
+          : undefined,
+      runnerInstanceId:
+        typeof parsed.runnerInstanceId === 'string' && parsed.runnerInstanceId
+          ? parsed.runnerInstanceId
+          : undefined
     };
   } catch {
     return null;
   }
+};
+
+/**
+ * 只有上一页面会话遗留（或缺少 pageSessionId 的旧版历史）哨兵才判定为卡死遗留；
+ * 当前同一页面会话内的并发执行或超时前在途请求不得误判停用。
+ */
+export const isResidualWebCrashGuardMarker = (
+  marker: LxWebExecGuardMarker | null | undefined,
+  currentPageSessionId: string = LX_WEB_PAGE_SESSION_ID
+): boolean => {
+  if (!marker) return false;
+  if (!marker.pageSessionId) {
+    return true;
+  }
+  return marker.pageSessionId !== currentPageSessionId;
+};
+
+export const clearLxWebExecGuardIfOwned = (
+  owner: { pageSessionId?: string; runnerInstanceId?: string },
+  storage?: LxWebGuardStorage | null
+): boolean => {
+  const marker = readLxWebExecGuard(storage);
+  if (!marker) return false;
+  const sameSession =
+    !owner.pageSessionId || !marker.pageSessionId || marker.pageSessionId === owner.pageSessionId;
+  const sameRunner =
+    !owner.runnerInstanceId ||
+    !marker.runnerInstanceId ||
+    marker.runnerInstanceId === owner.runnerInstanceId;
+  if (sameSession && sameRunner) {
+    clearLxWebExecGuard(storage);
+    return true;
+  }
+  return false;
 };
 
 export const writeLxWebExecGuard = (
@@ -230,6 +284,7 @@ export const clearLxWebExecGuard = (storage?: LxWebGuardStorage | null): void =>
 
 export interface ConsumeCrashedWebLxSourceParams {
   storage?: LxWebGuardStorage | null;
+  currentPageSessionId?: string;
   lxMusicScripts?: Array<{
     id?: string;
     name?: string;
@@ -260,7 +315,8 @@ export const consumeCrashedWebLxSourceAndDisable = (
   params: ConsumeCrashedWebLxSourceParams = {}
 ): LxCrashGuardConsumeResult => {
   const marker = readLxWebExecGuard(params.storage);
-  if (!marker) {
+  const currentPageSessionId = params.currentPageSessionId || LX_WEB_PAGE_SESSION_ID;
+  if (!marker || !isResidualWebCrashGuardMarker(marker, currentPageSessionId)) {
     return {
       disabled: false,
       marker: null,
@@ -692,6 +748,9 @@ export class LxMusicSourceRunner {
   private readonly scriptHash: string;
   private readonly explicitEnableWebExecGuard?: boolean;
   private readonly guardStorage?: LxWebGuardStorage | null;
+  private readonly pageSessionId: string;
+  private readonly runnerInstanceId: string;
+  private readonly initTimeoutMs: number;
   private readonly onCrashGuardDisable?: LxWebCrashGuardHandler;
   private pendingWebExecKeys = new Set<string>();
 
@@ -704,6 +763,12 @@ export class LxMusicSourceRunner {
     this.scriptHash = computeLxScriptHash(script);
     this.explicitEnableWebExecGuard = options.enableWebExecGuard;
     this.guardStorage = options.storage;
+    this.pageSessionId = options.pageSessionId || LX_WEB_PAGE_SESSION_ID;
+    this.runnerInstanceId = `runner_${++lxRunnerInstanceSeq}_${Math.random().toString(36).slice(2, 8)}`;
+    this.initTimeoutMs =
+      typeof options.initTimeoutMs === 'number' && options.initTimeoutMs > 0
+        ? options.initTimeoutMs
+        : 10000;
     this.onCrashGuardDisable = options.onCrashGuardDisable;
   }
 
@@ -834,6 +899,19 @@ export class LxMusicSourceRunner {
     throw new Error(finalMessage);
   }
 
+  private clearOwnWebExecGuard() {
+    if (!this.isWebExecGuardActive()) {
+      return;
+    }
+    clearLxWebExecGuardIfOwned(
+      {
+        pageSessionId: this.pageSessionId,
+        runnerInstanceId: this.runnerInstanceId
+      },
+      this.guardStorage
+    );
+  }
+
   private markWebExecYielded(execKey?: string) {
     if (!this.isWebExecGuardActive()) {
       return;
@@ -844,7 +922,7 @@ export class LxMusicSourceRunner {
       this.pendingWebExecKeys.clear();
     }
     if (this.pendingWebExecKeys.size === 0) {
-      clearLxWebExecGuard(this.guardStorage);
+      this.clearOwnWebExecGuard();
     }
   }
 
@@ -872,7 +950,9 @@ export class LxMusicSourceRunner {
           scriptName: this.scriptName,
           scriptHash: this.scriptHash,
           phase,
-          startedAt: Date.now()
+          startedAt: Date.now(),
+          pageSessionId: this.pageSessionId,
+          runnerInstanceId: this.runnerInstanceId
         },
         this.guardStorage
       );
@@ -982,6 +1062,8 @@ export class LxMusicSourceRunner {
     this.pendingHttpCancels.clear();
     this.invocationFallbackUrls.clear();
     this.pendingWebExecKeys.clear();
+    // 能够运行到这里说明宿主事件循环未被死循环卡死，清理本实例自身的在途标记
+    this.clearOwnWebExecGuard();
 
     if (this.worker) {
       this.worker.terminate();
@@ -1049,7 +1131,7 @@ export class LxMusicSourceRunner {
 
     if (this.explicitEnableWebExecGuard !== false) {
       const residualMarker = readLxWebExecGuard(this.guardStorage);
-      if (residualMarker) {
+      if (residualMarker && isResidualWebCrashGuardMarker(residualMarker, this.pageSessionId)) {
         this.abortWithCrashGuard(residualMarker);
       }
     }
@@ -1063,7 +1145,7 @@ export class LxMusicSourceRunner {
         const timeoutErr = new Error('脚本初始化超时');
         this.rejectInitialization(timeoutErr);
         this.terminateWorker(timeoutErr);
-      }, 10000);
+      }, this.initTimeoutMs);
     });
 
     this.postToWorker({
@@ -1350,6 +1432,9 @@ export class LxMusicSourceRunner {
 
     this.rejectAllInvocations(new Error('执行器已销毁'));
     this.clearInitState();
+    this.pendingWebExecKeys.clear();
+    // 能够正常执行 dispose() 说明页面未卡死，仅清理属于本实例的在途标记
+    this.clearOwnWebExecGuard();
 
     if (this.worker) {
       this.worker.terminate();
@@ -1360,7 +1445,6 @@ export class LxMusicSourceRunner {
     this.initPromise = null;
     this.sources = {};
     this.invocationFallbackUrls.clear();
-    this.pendingWebExecKeys.clear();
   }
 }
 
