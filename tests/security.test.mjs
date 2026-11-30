@@ -9322,6 +9322,8 @@ test("Review2 Item 2 repro/fix: buildMigratedMarkerStopResult guides resuming wh
   const pendingCode = "A2B3-C4D5-E6F7-G8H9";
   const withPending = transportMod.buildMigratedMarkerStopOutcome({
     pendingMigrationCode: pendingCode,
+    pendingMigrationOldSyncId: "old-sync-id-match",
+    currentOldSyncId: "old-sync-id-match",
     rawDetail: "marker_found",
   });
   assert.equal(withPending.ok, false);
@@ -10167,3 +10169,288 @@ test("Review2 Item 6 repro/fix: iOS Keychain persistence uses async native bridg
   assert.match(iosTestSrc, /testIosAsyncSecureSecretReturnsRealKeychainResultAndFailsClosed/);
   assert.match(androidBridgeSrc, /"secure-set-secret"/);
 });
+
+test("Review3 Item 1 repro/fix: pending migration code is strictly bound to matching oldSyncId and never reused or overwritten for another old code", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const transportMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/quickSyncTransport.ts")).href
+  );
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const cloudSyncSrc = read("upstream/src/renderer/store/modules/cloudSync.ts");
+  const syncTabSrc = read("upstream/src/renderer/views/set/tabs/CloudSyncTab.vue");
+
+  assert.equal(
+    typeof transportMod.resolvePendingMigrationOwnership,
+    "function",
+    "quickSyncTransport.ts must export resolvePendingMigrationOwnership"
+  );
+
+  // 1. Unit tests for resolvePendingMigrationOwnership
+  assert.equal(
+    transportMod.resolvePendingMigrationOwnership({
+      pendingCode: "",
+      pendingMeta: { oldSyncId: "sync-A" },
+      currentOldSyncId: "sync-A",
+    }),
+    "none"
+  );
+  assert.equal(
+    transportMod.resolvePendingMigrationOwnership({
+      pendingCode: "NEW-A-80BIT",
+      pendingMeta: { oldSyncId: "sync-A" },
+      currentOldSyncId: "sync-A",
+    }),
+    "match"
+  );
+  assert.equal(
+    transportMod.resolvePendingMigrationOwnership({
+      pendingCode: "NEW-A-80BIT",
+      pendingMeta: { oldSyncId: "sync-A" },
+      currentOldSyncId: "sync-B",
+    }),
+    "mismatch"
+  );
+  assert.equal(
+    transportMod.resolvePendingMigrationOwnership({
+      pendingCode: "NEW-A-80BIT",
+      pendingMeta: null,
+      currentOldSyncId: "sync-B",
+    }),
+    "mismatch"
+  );
+
+  // Shared helper to simulate cloud blobs and encrypted snapshots
+  const runScenario = async (interruptMode) => {
+    const cloudBlobs = new Map([
+      [
+        "legacy-A",
+        {
+          ok: true,
+          found: true,
+          payload: JSON.stringify({ codeTag: "oldA", songs: ["A_song"] }),
+          serverUpdatedAt: 100,
+          statusCode: 200,
+        },
+      ],
+      [
+        "legacy-B",
+        {
+          ok: true,
+          found: true,
+          payload: JSON.stringify({ codeTag: "oldB", songs: ["B_song"] }),
+          serverUpdatedAt: 200,
+          statusCode: 200,
+        },
+      ],
+    ]);
+    let savedPending = null; // { newCode, meta }
+    let switchedCode = "";
+    let generatedIdx = 0;
+    const generatedList = ["NEW-CODE-FOR-A-8888", "NEW-CODE-FOR-B-9999", "NEW-CODE-FOR-C-7777"];
+
+    const makeParams = ({ oldSyncId, localSong, markerMode, preferredNewCode, abandonMismatchedPending }) => {
+      let getCalls = 0;
+      let putCalls = 0;
+      let networkDownAfterMarker = false;
+      const run = () =>
+        transportMod.runCrashSafeQuickSyncMigration({
+          oldSyncId,
+          generateNewCode: () => generatedList[generatedIdx++],
+          preferredNewCode,
+          abandonMismatchedPending,
+          deriveNewSyncId: async (code) => `v3-${code}`,
+          loadPendingMigration: () => ({
+            newCode: savedPending?.newCode || "",
+            meta: savedPending?.meta || null,
+          }),
+          savePendingMigration: (newCode, meta) => {
+            savedPending = { newCode, meta };
+            return true;
+          },
+          clearPendingMigration: () => {
+            savedPending = null;
+          },
+          decryptOld: async (raw) => raw,
+          encryptNew: async (snap, newCode) => JSON.stringify({ ...snap, encryptedWith: newCode }),
+          decryptNew: async (raw, expectedCode) => {
+            const parsed = JSON.parse(raw);
+            if (parsed.encryptedWith !== expectedCode) {
+              throw new Error("wrong key");
+            }
+            return raw;
+          },
+          buildMigratedSnapshot: async (oldSnap) => ({
+            ...oldSnap,
+            songs: Array.from(new Set([...(oldSnap.songs || []), localSong])),
+          }),
+          isMigratedMarker: (rawOrObj) =>
+            Boolean(rawOrObj && typeof rawOrObj === "string" && rawOrObj.includes("MIGRATED_MARKER")),
+          createMigratedMarker: () => "MIGRATED_MARKER",
+          getBlob: async (syncId) => {
+            getCalls += 1;
+            if (networkDownAfterMarker) {
+              return {
+                ok: false,
+                found: false,
+                payload: null,
+                serverUpdatedAt: 0,
+                statusCode: 0,
+                message: "offline after marker write",
+              };
+            }
+            return (
+              cloudBlobs.get(syncId) || {
+                ok: true,
+                found: false,
+                payload: null,
+                serverUpdatedAt: 0,
+                statusCode: 200,
+              }
+            );
+          },
+          putBlob: async (payload) => {
+            putCalls += 1;
+            if (payload.p_sync_id === "legacy-A" && markerMode === "fail_marker") {
+              return { statusCode: 500, body: { error: "marker write failed" } };
+            }
+            const existing = cloudBlobs.get(payload.p_sync_id);
+            const curTs = existing?.found ? existing.serverUpdatedAt : 0;
+            if (curTs !== (payload.p_expected_updated_at || 0)) {
+              return { statusCode: 409, body: { error: "conflict" } };
+            }
+            const nextTs = curTs + 10;
+            cloudBlobs.set(payload.p_sync_id, {
+              ok: true,
+              found: true,
+              payload: payload.p_payload,
+              serverUpdatedAt: nextTs,
+              statusCode: 200,
+            });
+            if (payload.p_sync_id === "legacy-A" && markerMode === "throw_after_marker_write") {
+              networkDownAfterMarker = true;
+              throw new Error("network timeout after marker written");
+            }
+            return { statusCode: 200, body: [{ ok: true, updated_at: nextTs }] };
+          },
+          persistSwitchedCode: (newCode) => {
+            switchedCode = newCode;
+            return true;
+          },
+          applyLocalSnapshot: async (snap) => ({ applied: snap }),
+        });
+      return {
+        run,
+        counts: () => ({ getCalls, putCalls }),
+      };
+    };
+
+    // Step 1: Start A migration and interrupt either right after writing new record OR right after writing marker
+    const stepA = makeParams({
+      oldSyncId: "legacy-A",
+      localSong: "A_local",
+      markerMode: interruptMode,
+    });
+    const resA = await stepA.run();
+    assert.equal(resA.ok, false);
+    assert.equal(switchedCode, "");
+    assert.equal(savedPending?.newCode, "NEW-CODE-FOR-A-8888");
+    assert.equal(savedPending?.meta?.oldSyncId, "legacy-A");
+    const v3KeyA = "v3-NEW-CODE-FOR-A-8888";
+    const snapshotABefore = cloudBlobs.get(v3KeyA)?.payload;
+    assert.ok(snapshotABefore && snapshotABefore.includes("A_song"), "A's v3 blob must already exist on cloud");
+
+    // Step 2: Switch to old code B and attempt upgrade WITHOUT abandoning A's pending code
+    const stepB = makeParams({
+      oldSyncId: "legacy-B",
+      localSong: "B_song_secret",
+      preferredNewCode: "NEW-CODE-FOR-A-8888", // defense-in-depth even if caller tries passing A's code
+    });
+    const resBBlocked = await stepB.run();
+    assert.equal(resBBlocked.ok, false);
+    assert.equal(resBBlocked.migrated, false);
+    assert.equal(resBBlocked.pendingMigrationMismatch, true);
+    assert.equal(resBBlocked.pendingMigrationCode, "NEW-CODE-FOR-A-8888");
+    assert.equal(stepB.counts().getCalls, 0, `${interruptMode}: mismatched upgrade must not read cloud`);
+    assert.equal(stepB.counts().putCalls, 0, `${interruptMode}: mismatched upgrade must not write cloud`);
+    assert.equal(savedPending?.newCode, "NEW-CODE-FOR-A-8888", "A's pending code must remain intact");
+    assert.equal(savedPending?.meta?.oldSyncId, "legacy-A", "A's pending meta must remain intact");
+    assert.equal(cloudBlobs.get(v3KeyA)?.payload, snapshotABefore, "A's cloud record must remain untouched");
+    assert.doesNotMatch(cloudBlobs.get(v3KeyA)?.payload || "", /B_song_secret/, "B's data must not enter A");
+    if (interruptMode === "throw_after_marker_write") {
+      assert.equal(cloudBlobs.get("legacy-A")?.payload, "MIGRATED_MARKER");
+    }
+
+    // Step 3: Missing meta (meta: null) with non-empty pending code must also block with pendingMigrationMismatch
+    const savedBeforeNullMeta = { ...savedPending };
+    savedPending = { newCode: "ORPHAN-PENDING-CODE", meta: null };
+    const stepOrphan = makeParams({
+      oldSyncId: "legacy-B",
+      localSong: "B_song_secret",
+    });
+    const resOrphan = await stepOrphan.run();
+    assert.equal(resOrphan.ok, false);
+    assert.equal(resOrphan.pendingMigrationMismatch, true);
+    assert.equal(resOrphan.pendingMigrationCode, "ORPHAN-PENDING-CODE");
+    assert.equal(savedPending.newCode, "ORPHAN-PENDING-CODE", "Missing-meta pending code must not be overwritten");
+    assert.equal(stepOrphan.counts().putCalls, 0);
+
+    // Step 4: Explicit abandonMismatchedPending=true clears orphan/mismatched pending and upgrades B with a fresh code
+    savedPending = savedBeforeNullMeta;
+    const stepBAbandon = makeParams({
+      oldSyncId: "legacy-B",
+      localSong: "B_song_secret",
+      abandonMismatchedPending: true,
+    });
+    const resBAbandon = await stepBAbandon.run();
+    assert.equal(resBAbandon.ok, true);
+    assert.equal(resBAbandon.migrated, true);
+    assert.notEqual(resBAbandon.syncCode, "NEW-CODE-FOR-A-8888");
+    assert.equal(resBAbandon.syncCode, "NEW-CODE-FOR-B-9999");
+    assert.equal(savedPending, null);
+    assert.equal(cloudBlobs.get(v3KeyA)?.payload, snapshotABefore, "Even after B upgrades, A's v3 record is untouched");
+    assert.doesNotMatch(cloudBlobs.get(v3KeyA)?.payload || "", /B_song_secret/);
+    assert.match(cloudBlobs.get("v3-NEW-CODE-FOR-B-9999")?.payload || "", /B_song_secret/);
+    assert.doesNotMatch(cloudBlobs.get("v3-NEW-CODE-FOR-B-9999")?.payload || "", /A_song/);
+  };
+
+  await runScenario("fail_marker");
+  await runScenario("throw_after_marker_write");
+
+  // 2. buildMigratedMarkerStopOutcome ownership checks
+  const markerMatch = transportMod.buildMigratedMarkerStopOutcome({
+    pendingMigrationCode: "NEW-A-80BIT",
+    pendingMigrationOldSyncId: "sync-A",
+    currentOldSyncId: "sync-A",
+    rawDetail: "marker",
+  });
+  assert.equal(markerMatch.pendingMigrationCode, "NEW-A-80BIT");
+  assert.match(markerMatch.message, /继续完成升级/);
+
+  const markerMismatch = transportMod.buildMigratedMarkerStopOutcome({
+    pendingMigrationCode: "NEW-A-80BIT",
+    pendingMigrationOldSyncId: "sync-A",
+    currentOldSyncId: "sync-B",
+    rawDetail: "marker",
+  });
+  assert.equal(markerMismatch.pendingMigrationCode, undefined);
+  assert.doesNotMatch(markerMismatch.message, /继续完成升级/);
+  assert.match(markerMismatch.errorInfo.actionHint, /更换\/退出/);
+
+  const markerMissingMeta = transportMod.buildMigratedMarkerStopOutcome({
+    pendingMigrationCode: "ORPHAN-CODE",
+    pendingMigrationOldSyncId: "",
+    currentOldSyncId: "sync-B",
+    rawDetail: "marker",
+  });
+  assert.equal(markerMissingMeta.pendingMigrationCode, undefined);
+  assert.doesNotMatch(markerMissingMeta.message, /继续完成升级/);
+
+  // 3. Store & UI wiring
+  assert.match(cloudSyncSrc, /pendingMigrationMeta/);
+  assert.match(cloudSyncSrc, /pendingMigrationMatchesCurrentCode/);
+  assert.match(cloudSyncSrc, /pendingMigrationMismatch/);
+  assert.match(cloudSyncSrc, /abandonPendingMigration/);
+  assert.match(syncTabSrc, /pendingMigrationMatchesCurrentCode/);
+  assert.match(syncTabSrc, /showAbandonPendingForUpgradeModal/);
+});
+

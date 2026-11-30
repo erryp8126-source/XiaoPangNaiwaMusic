@@ -24,6 +24,7 @@ import {
   hydrateAndMigrateCloudSyncConfig,
   hydratePendingMigrationState,
   hydratePendingMigrationStateAsync,
+  type PendingMigrationMeta,
   persistCloudSyncConfigSecurely,
   persistPendingMigrationCodeAsync,
   persistSwitchedSyncCodeAsync,
@@ -76,6 +77,7 @@ import {
 import {
   buildMigratedMarkerStopOutcome,
   executeQuickSyncWithOptimisticRetry,
+  resolvePendingMigrationOwnership,
   runCrashSafeQuickSyncMigration
 } from '@/utils/quickSyncTransport';
 import {
@@ -178,6 +180,7 @@ export interface CloudSyncResult {
   waitingForNetwork?: boolean;
   previewPending?: boolean;
   pendingDeletionConfirm?: boolean;
+  pendingMigrationMismatch?: boolean;
   pendingHostConfirm?: boolean;
   needsPassphrase?: boolean;
   needsEmptyCloudConfirm?: boolean;
@@ -575,20 +578,90 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     secretStore: nativeSecretStore
   });
   const pendingMigrationCode = ref<string>(initialPendingMigration.newCode || '');
+  const pendingMigrationMeta = ref<PendingMigrationMeta | null>(initialPendingMigration.meta || null);
+  const currentLegacySyncId = ref<string>('');
+  let legacySyncIdSeq = 0;
+  watch(
+    () => config.value.quick.syncCode,
+    async (rawCode) => {
+      const seq = ++legacySyncIdSeq;
+      const trimmed = String(rawCode || '').trim();
+      if (!trimmed) {
+        if (seq === legacySyncIdSeq) {
+          currentLegacySyncId.value = '';
+        }
+        return;
+      }
+      try {
+        const derived = await deriveLegacySyncId(normalizeSyncCode(trimmed));
+        if (seq === legacySyncIdSeq) {
+          currentLegacySyncId.value = derived;
+        }
+      } catch {
+        if (seq === legacySyncIdSeq) {
+          currentLegacySyncId.value = '';
+        }
+      }
+    },
+    { immediate: true }
+  );
+  const pendingMigrationMatchesCurrentCode = computed(
+    () =>
+      resolvePendingMigrationOwnership({
+        pendingCode: pendingMigrationCode.value,
+        pendingMeta: pendingMigrationMeta.value,
+        currentOldSyncId: currentLegacySyncId.value
+      }) === 'match'
+  );
   const hasPendingMigration = computed(() => Boolean(pendingMigrationCode.value));
+  const hasMismatchedPendingMigration = computed(
+    () => Boolean(pendingMigrationCode.value) && !pendingMigrationMatchesCurrentCode.value
+  );
   const lastMigrationNewCode = ref<string>(initialPendingMigration.newCode || '');
   const webDraftMigrationCode = ref<string>('');
   const webConfirmedMigrationCode = ref<string>('');
-  const prepareWebMigrationCode = (): string => {
-    const existingPending = String(pendingMigrationCode.value || '').trim();
-    if (existingPending) {
-      webDraftMigrationCode.value = existingPending;
-      return existingPending;
+  const clearAllPendingMigrationRefsAndStorage = async () => {
+    clearPendingMigrationState({
+      isNativeEnv: isAndroid(),
+      secretStore: nativeSecretStore,
+      removeMetaStorage: () => {
+        localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+      }
+    });
+    if (isAndroid()) {
+      await clearPendingMigrationStateAsync({
+        isNativeEnv: true,
+        secretStore: nativeSecretStore,
+        removeMetaStorage: () => {
+          localStorage.removeItem(PENDING_MIGRATION_META_KEY);
+        }
+      });
     }
-    if (webDraftMigrationCode.value) {
+    pendingMigrationCode.value = '';
+    pendingMigrationMeta.value = null;
+    lastMigrationNewCode.value = '';
+    webDraftMigrationCode.value = '';
+    webConfirmedMigrationCode.value = '';
+  };
+  const abandonPendingMigration = async (): Promise<void> => {
+    await clearAllPendingMigrationRefsAndStorage();
+  };
+  const prepareWebMigrationCode = (): string => {
+    if (pendingMigrationMatchesCurrentCode.value) {
+      const existingPending = String(pendingMigrationCode.value || '').trim();
+      if (existingPending) {
+        webDraftMigrationCode.value = existingPending;
+        return existingPending;
+      }
+    }
+    const nonReusablePending = String(pendingMigrationCode.value || '').trim();
+    if (webDraftMigrationCode.value && webDraftMigrationCode.value !== nonReusablePending) {
       return webDraftMigrationCode.value;
     }
-    const generated = generateFriendlySyncCode();
+    let generated = generateFriendlySyncCode();
+    while (nonReusablePending && generated === nonReusablePending) {
+      generated = generateFriendlySyncCode();
+    }
     webDraftMigrationCode.value = generated;
     return generated;
   };
@@ -1566,7 +1639,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
   };
 
-  const buildMigratedMarkerStopResult = (extraSecrets?: Array<string | undefined | null>): CloudSyncResult => {
+  const buildMigratedMarkerStopResult = (
+    extraSecrets?: Array<string | undefined | null>,
+    currentOldSyncId?: string | null
+  ): CloudSyncResult => {
     migratedOldCodeDetected.value = true;
     needsSecurityMigration.value = false;
     quickSyncMode.value = '';
@@ -1577,6 +1653,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     );
     return buildMigratedMarkerStopOutcome({
       pendingMigrationCode: pendingMigrationCode.value,
+      pendingMigrationOldSyncId: pendingMigrationMeta.value?.oldSyncId || '',
+      currentOldSyncId: currentOldSyncId || currentLegacySyncId.value || '',
       rawDetail
     });
   };
@@ -1663,7 +1741,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return {
           ok: false,
           migratedOldCode: true,
-          result: buildMigratedMarkerStopResult([normalizedCode])
+          result: buildMigratedMarkerStopResult([normalizedCode], options.preferredSyncId)
         };
       }
       if (directLegacy.found) {
@@ -1684,10 +1762,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
     if (v3Res.found) {
       if (v3Res.payload && isMigratedSyncMarker(v3Res.payload)) {
+        const legacyIdForCheck =
+          options?.preferredMode === 'legacy' && options?.preferredSyncId
+            ? options.preferredSyncId
+            : await deriveLegacySyncId(normalizedCode);
         return {
           ok: false,
           migratedOldCode: true,
-          result: buildMigratedMarkerStopResult([normalizedCode])
+          result: buildMigratedMarkerStopResult([normalizedCode], legacyIdForCheck)
         };
       }
       return {
@@ -1710,7 +1792,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         return {
           ok: false,
           migratedOldCode: true,
-          result: buildMigratedMarkerStopResult([normalizedCode])
+          result: buildMigratedMarkerStopResult([normalizedCode], legacySyncId)
         };
       }
       return {
@@ -2157,6 +2239,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       approvedDeletionKeys?: ReadonlySet<string>;
       webNewCodeConfirmed?: boolean;
       preferredNewCode?: string;
+      abandonMismatchedPending?: boolean;
     }
   ): Promise<CloudSyncResult> => {
     if (syncing.value) {
@@ -2170,12 +2253,55 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!oldCheck.valid) {
       return { ok: false, message: oldCheck.reason || '当前旧口令无效，无法升级' };
     }
+
+    const oldCode = normalizeSyncCode(rawOldCode);
+    const oldSyncId = await deriveLegacySyncId(oldCode);
+    currentLegacySyncId.value = oldSyncId;
+
+    const hydratedPending = await hydratePendingMigrationStateAsync({
+      rawMetaJson: (() => {
+        try {
+          return localStorage.getItem(PENDING_MIGRATION_META_KEY);
+        } catch {
+          return null;
+        }
+      })(),
+      isNativeEnv: isAndroid(),
+      secretStore: nativeSecretStore,
+      inMemoryCode: pendingMigrationCode.value
+    });
+    if (hydratedPending.newCode) {
+      pendingMigrationCode.value = hydratedPending.newCode;
+    }
+    pendingMigrationMeta.value = hydratedPending.meta;
+
+    let ownership = resolvePendingMigrationOwnership({
+      pendingCode: pendingMigrationCode.value,
+      pendingMeta: pendingMigrationMeta.value,
+      currentOldSyncId: oldSyncId
+    });
+    if (ownership === 'mismatch' && options?.abandonMismatchedPending !== true) {
+      return {
+        ok: false,
+        migrated: false,
+        pendingMigrationMismatch: true,
+        pendingMigrationCode: pendingMigrationCode.value,
+        message: pendingMigrationMeta.value?.oldSyncId
+          ? '本设备已保存另一个旧口令尚未完成的待迁移新口令，无法复用或覆盖。请先切回原旧口令完成升级，或在确认保存并放弃原待迁移口令后再继续。'
+          : '本设备存在缺少来源绑定信息的待迁移新口令，为防止数据串号已中止升级。请先复制保存该待迁移口令，确认放弃后再继续。'
+      };
+    }
+    if (ownership === 'mismatch' && options?.abandonMismatchedPending === true) {
+      await clearAllPendingMigrationRefsAndStorage();
+      ownership = 'none';
+    }
+
     if (isOfflineRightNow()) {
       applyFailureEvent({ type: 'offline' });
       return {
         ok: false,
         waitingForNetwork: true,
-        ...(pendingMigrationCode.value
+        ...(ownership === 'match' && pendingMigrationCode.value
           ? { syncCode: pendingMigrationCode.value, pendingMigrationCode: pendingMigrationCode.value }
           : {}),
         message: '等待联网 · 请联网后再升级迁移同步口令'
@@ -2186,18 +2312,26 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       return {
         ok: false,
         pendingHostConfirm: true,
-        ...(pendingMigrationCode.value
+        ...(ownership === 'match' && pendingMigrationCode.value
           ? { syncCode: pendingMigrationCode.value, pendingMigrationCode: pendingMigrationCode.value }
           : {}),
         message: '已取消放行自建同步服务器，当前未执行迁移'
       };
     }
 
+    const mismatchedCodeSnapshot = String(pendingMigrationCode.value || '').trim();
+    const matchedPendingCode = ownership === 'match' ? mismatchedCodeSnapshot : '';
+    const safePreferredOption =
+      options?.preferredNewCode?.trim() &&
+      options.preferredNewCode.trim() !== mismatchedCodeSnapshot
+        ? options.preferredNewCode.trim()
+        : '';
+    const usableWebDraft =
+      webDraftMigrationCode.value && webDraftMigrationCode.value !== mismatchedCodeSnapshot
+        ? webDraftMigrationCode.value
+        : '';
     const candidateCode =
-      pendingMigrationCode.value ||
-      options?.preferredNewCode?.trim() ||
-      webDraftMigrationCode.value ||
-      generateFriendlySyncCode();
+      matchedPendingCode || safePreferredOption || usableWebDraft || generateFriendlySyncCode();
     const requiresWebBackupConfirm = !isAndroid();
     const isConfirmedForCandidate =
       Boolean(options?.webNewCodeConfirmed) ||
@@ -2210,9 +2344,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         migrated: false,
         needsWebCodeBackupConfirm: true,
         syncCode: candidateCode,
-        ...(pendingMigrationCode.value
-          ? { pendingMigrationCode: pendingMigrationCode.value }
-          : {}),
+        ...(matchedPendingCode ? { pendingMigrationCode: matchedPendingCode } : {}),
         message: '写云端前请先抄写或复制并确认已保存下方新口令'
       };
     }
@@ -2221,10 +2353,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
 
     syncing.value = true;
-    const oldCode = normalizeSyncCode(rawOldCode);
-    let activeNewCode = pendingMigrationCode.value || '';
+    let activeNewCode = ownership === 'match' ? pendingMigrationCode.value : '';
     try {
-      const oldSyncId = await deriveLegacySyncId(oldCode);
       const headers = getSupabaseHeaders();
       const baseUrl = effectiveSupabaseUrl.value;
       let localBeforeMerge: CloudSyncSnapshot | null = null;
@@ -2254,6 +2384,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         oldSyncId,
         generateNewCode: () => generateFriendlySyncCode(),
         preferredNewCode: candidateCode,
+        abandonMismatchedPending: Boolean(options?.abandonMismatchedPending),
         requireNewCodeBackupConfirm: requiresWebBackupConfirm,
         isNewCodeBackupConfirmed: (targetCode) =>
           Boolean(options?.webNewCodeConfirmed && targetCode === candidateCode) ||
@@ -2285,6 +2416,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           if (saved) {
             activeNewCode = newCode;
             pendingMigrationCode.value = newCode;
+            pendingMigrationMeta.value = pendingMeta;
             lastMigrationNewCode.value = newCode;
           }
           return saved;
@@ -2298,6 +2430,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
             }
           });
           pendingMigrationCode.value = '';
+          pendingMigrationMeta.value = null;
         },
         decryptOld: (payload) => decryptSyncPayload(payload, oldCode),
         buildMigratedSnapshot: async (oldSnap, existingNewSnap) => {
@@ -2442,7 +2575,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       if (!migRun.ok) {
         if (migRun.alreadyMigrated) {
           lastMigrationNewCode.value = '';
-          return buildMigratedMarkerStopResult([oldCode]);
+          return buildMigratedMarkerStopResult([oldCode], oldSyncId);
+        }
+        if (migRun.pendingMigrationMismatch) {
+          return {
+            ok: false,
+            migrated: false,
+            pendingMigrationMismatch: true,
+            ...(migRun.pendingMigrationCode ? { pendingMigrationCode: migRun.pendingMigrationCode } : {}),
+            message:
+              migRun.message ||
+              '本设备已保存另一个旧口令的待迁移新口令，无法复用或覆盖'
+          };
         }
         if (migRun.needsWebCodeBackupConfirm) {
           return {
@@ -2541,7 +2685,10 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         isNativeEnv: isAndroid(),
         activeSecrets: secrets
       });
-      const fallbackCode = pendingMigrationCode.value || activeNewCode || '';
+      const fallbackCode =
+        ownership === 'match'
+          ? pendingMigrationCode.value || activeNewCode || ''
+          : activeNewCode || '';
       if (fallbackCode) {
         lastMigrationNewCode.value = fallbackCode;
       }
@@ -2588,6 +2735,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         });
       }
       pendingMigrationCode.value = '';
+      pendingMigrationMeta.value = null;
       lastMigrationNewCode.value = '';
     }
     webConfirmedMigrationCode.value = '';
@@ -3568,7 +3716,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         });
         if (silent && shouldToast && registeredCloudSyncToastSink) {
           registeredCloudSyncToastSink(
-            pendingMigrationCode.value
+            pendingMigrationMatchesCurrentCode.value
               ? '检测到待完成的口令升级，请打开云同步页面点击「继续完成升级」'
               : '旧同步口令已迁移至新口令，已停止上传；请在设置中更换为新口令',
             'ri-error-warning-line',
@@ -3975,7 +4123,11 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     needsSecurityMigration,
     migratedOldCodeDetected,
     pendingMigrationCode,
+    pendingMigrationMeta,
+    pendingMigrationMatchesCurrentCode,
+    hasMismatchedPendingMigration,
     hasPendingMigration,
+    abandonPendingMigration,
     lastMigrationNewCode,
     dismissMigrationNewCode,
     lastFailureAt,

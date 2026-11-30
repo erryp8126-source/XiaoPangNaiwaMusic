@@ -686,6 +686,7 @@ export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
   recoveredFromMarker?: boolean;
   localApplyFailed?: boolean;
   pendingDeletionConfirm?: boolean;
+  pendingMigrationMismatch?: boolean;
   needsWebCodeBackupConfirm?: boolean;
   alreadyMigrated?: boolean;
   serverSchemaOutdated?: boolean;
@@ -699,6 +700,28 @@ export interface CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult> {
   error?: unknown;
 }
 
+export type PendingMigrationOwnershipStatus = 'none' | 'match' | 'mismatch';
+
+/**
+ * 判断本地持久化的待迁移新口令是否严格归属于当前正在操作的旧口令：
+ * - 只有 pendingCode 非空且 meta.oldSyncId 与 currentOldSyncId 均非空并完全相等时返回 'match'；
+ * - pendingCode 非空但 meta 缺失或 oldSyncId 不匹配时返回 'mismatch'，绝不允许复用或覆盖。
+ */
+export function resolvePendingMigrationOwnership(params: {
+  pendingCode?: string | null;
+  pendingMeta?: Pick<CrashSafeMigrationPendingMeta, 'oldSyncId'> | null;
+  currentOldSyncId?: string | null;
+}): PendingMigrationOwnershipStatus {
+  const pendingCode = String(params.pendingCode || '').trim();
+  if (!pendingCode) return 'none';
+  const metaOld = String(params.pendingMeta?.oldSyncId || '').trim();
+  const curOld = String(params.currentOldSyncId || '').trim();
+  if (metaOld && curOld && metaOld === curOld) {
+    return 'match';
+  }
+  return 'mismatch';
+}
+
 /**
  * 崩溃安全、可断点恢复的迁移总控编排：
  * 1. 先复用已持久化的待迁移新口令（若无则生成并先按现有口令同等保护方式持久化），然后才允许任何云端写入；
@@ -710,6 +733,7 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   oldSyncId: string;
   generateNewCode: () => string;
   preferredNewCode?: string;
+  abandonMismatchedPending?: boolean;
   requireNewCodeBackupConfirm?: boolean;
   isNewCodeBackupConfirmed?: (candidateNewCode: string) => boolean;
   deriveNewSyncId: (newCode: string) => Promise<string>;
@@ -743,14 +767,33 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   retryDelayMs?: number;
 }): Promise<CrashSafeQuickSyncMigrationResult<TSnapshot, TApplyResult>> {
   const existingPending = await params.loadPendingMigration();
-  const canReuseExisting =
-    Boolean(existingPending.newCode) &&
-    (!existingPending.meta?.oldSyncId || existingPending.meta.oldSyncId === params.oldSyncId);
+  const ownership = resolvePendingMigrationOwnership({
+    pendingCode: existingPending.newCode,
+    pendingMeta: existingPending.meta,
+    currentOldSyncId: params.oldSyncId
+  });
+  const existingCode = String(existingPending.newCode || '').trim();
+  if (ownership === 'mismatch' && params.abandonMismatchedPending !== true) {
+    return {
+      ok: false,
+      migrated: false,
+      pendingMigrationMismatch: true,
+      pendingMigrationCode: existingCode,
+      message: existingPending.meta?.oldSyncId
+        ? '本设备已保存另一个旧口令尚未完成的待迁移新口令，无法复用或覆盖。请先切回原旧口令完成升级，或在确认保存并放弃原待迁移口令后再继续。'
+        : '本设备存在缺少来源绑定信息的待迁移新口令，为防止数据串号已中止升级。请先复制保存该待迁移口令，确认放弃后再继续。'
+    };
+  }
+  if (ownership === 'mismatch' && params.abandonMismatchedPending === true) {
+    await params.clearPendingMigration();
+  }
+  const canReuseExisting = ownership === 'match';
   const preferred =
     typeof params.preferredNewCode === 'string' ? params.preferredNewCode.trim() : '';
+  const safePreferred = preferred && preferred !== existingCode ? preferred : '';
   const newCode = canReuseExisting
     ? existingPending.newCode
-    : preferred || params.generateNewCode();
+    : safePreferred || params.generateNewCode();
   if (params.requireNewCodeBackupConfirm && !params.isNewCodeBackupConfirmed?.(newCode)) {
     return {
       ok: false,
@@ -895,10 +938,19 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
 
 export function buildMigratedMarkerStopOutcome(params: {
   pendingMigrationCode?: string | null;
+  pendingMigrationOldSyncId?: string | null;
+  currentOldSyncId?: string | null;
   rawDetail: string;
 }) {
   const pendingCode = String(params.pendingMigrationCode || '').trim();
-  if (pendingCode) {
+  const ownership = resolvePendingMigrationOwnership({
+    pendingCode,
+    pendingMeta: params.pendingMigrationOldSyncId
+      ? { oldSyncId: params.pendingMigrationOldSyncId }
+      : null,
+    currentOldSyncId: params.currentOldSyncId
+  });
+  if (ownership === 'match') {
     return {
       ok: false as const,
       migratedOldCode: true as const,

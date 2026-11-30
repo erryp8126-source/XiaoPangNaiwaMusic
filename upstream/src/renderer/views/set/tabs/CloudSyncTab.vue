@@ -30,9 +30,11 @@
         <div class="min-w-0 space-y-1">
           <div class="text-sm font-extrabold text-sky-900 dark:text-sky-200">
             {{
-              cloudSyncStore.hasPendingMigration
-                ? '待完成的 80 位升级新口令 · 请先复制妥善保存'
-                : '本次升级生成的 80 位新口令'
+              cloudSyncStore.hasMismatchedPendingMigration && cloudSyncStore.isQuickSyncConfigured
+                ? '检测到其他口令遗留的 80 位新口令（未与当前口令绑定）'
+                : cloudSyncStore.hasPendingMigration
+                  ? '待完成的 80 位升级新口令 · 请先复制妥善保存'
+                  : '本次升级生成的 80 位新口令'
             }}
           </div>
           <div class="text-xs font-mono font-bold text-sky-950 dark:text-sky-100 break-all select-all">
@@ -40,9 +42,11 @@
           </div>
           <div class="text-[11px] text-sky-800/85 dark:text-sky-200/85 leading-relaxed">
             {{
-              cloudSyncStore.hasPendingMigration
-                ? '该新口令已与当前口令同等安全保存，重试或重启后会复用此口令继续完成迁移。'
-                : '请复制保存此新口令，再点击「立即同步」或在其他设备恢复。'
+              cloudSyncStore.hasMismatchedPendingMigration && cloudSyncStore.isQuickSyncConfigured
+                ? '该待迁移口令归属于此前另一组旧口令（或缺少来源绑定信息），不会复用也不会被当前口令覆盖。可先切回原旧口令继续升级，或复制/恢复后再手动清除。'
+                : cloudSyncStore.hasPendingMigration
+                  ? '该新口令已与当前口令同等安全保存，重试或重启后会复用此口令继续完成迁移。'
+                  : '请复制保存此新口令，再点击「立即同步」或在其他设备恢复。'
             }}
           </div>
         </div>
@@ -54,7 +58,7 @@
           复制新口令
         </s-btn>
         <s-btn
-          v-if="cloudSyncStore.hasPendingMigration && cloudSyncStore.isQuickSyncConfigured"
+          v-if="cloudSyncStore.hasPendingMigration && cloudSyncStore.pendingMigrationMatchesCurrentCode && cloudSyncStore.isQuickSyncConfigured"
           variant="primary"
           :disabled="cloudSyncStore.syncing"
           @click="handleResumePendingMigration"
@@ -72,7 +76,7 @@
           <button
             type="button"
             class="text-xs text-rose-600 dark:text-rose-300 font-semibold hover:opacity-80"
-            @click="showDisconnectClearPendingModal = true"
+            @click="openClearPendingModal(!cloudSyncStore.isQuickSyncConfigured || cloudSyncStore.pendingMigrationMatchesCurrentCode)"
           >
             清除
           </button>
@@ -98,14 +102,14 @@
         <div class="min-w-0 space-y-1">
           <div class="text-sm font-extrabold text-rose-900 dark:text-rose-200">
             {{
-              cloudSyncStore.hasPendingMigration
+              cloudSyncStore.hasPendingMigration && cloudSyncStore.pendingMigrationMatchesCurrentCode
                 ? '检测到待完成的口令升级 · 已暂停旧口令上传'
                 : '旧口令已迁移 · 已停止上传写入'
             }}
           </div>
           <div class="text-xs text-rose-800/90 dark:text-rose-200/85 leading-relaxed">
             {{
-              cloudSyncStore.hasPendingMigration
+              cloudSyncStore.hasPendingMigration && cloudSyncStore.pendingMigrationMatchesCurrentCode
                 ? '当前设备保存着待迁移的 80 位新口令，已暂停旧口令上传。请先点击右侧「继续完成升级」校验云端并切换至新口令，切勿直接退出。'
                 : '云端检测到当前旧口令记录已安全迁移为新的 80 位高强度口令。为防止旧版覆盖，本设备已停止自动与手动上传；请点击右侧按钮退出当前旧口令，并输入或扫码导入迁移后的新口令。'
             }}
@@ -113,7 +117,7 @@
         </div>
       </div>
       <s-btn
-        v-if="cloudSyncStore.hasPendingMigration"
+        v-if="cloudSyncStore.hasPendingMigration && cloudSyncStore.pendingMigrationMatchesCurrentCode"
         variant="primary"
         :disabled="cloudSyncStore.syncing"
         @click="handleResumePendingMigration"
@@ -1528,14 +1532,72 @@
             variant="primary"
             @click="confirmResumeFromClearModal"
           >
-            {{ cloudSyncStore.isQuickSyncConfigured ? '返回并继续升级' : '暂不清除，返回保留' }}
+            {{
+              clearModalDisconnectAfter && cloudSyncStore.isQuickSyncConfigured && cloudSyncStore.pendingMigrationMatchesCurrentCode
+                ? '返回并继续升级'
+                : '暂不清除，返回保留'
+            }}
           </s-btn>
           <button
             type="button"
             class="px-4 py-2 rounded-full text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-sm"
             @click="confirmDisconnectAndClearPending"
           >
-            确认退出并清除待迁移口令
+            {{ clearModalDisconnectAfter ? '确认退出并清除待迁移口令' : '确认清除待迁移口令' }}
+          </button>
+        </div>
+      </div>
+    </n-modal>
+
+    <!-- ==================== 10. 检测到不匹配的待迁移新口令：展示并二次确认放弃 ==================== -->
+    <n-modal
+      v-model:show="showAbandonPendingForUpgradeModal"
+      preset="card"
+      :z-index="12000"
+      :bordered="false"
+      :mask-closable="true"
+      class="max-w-[460px] w-[92vw] rounded-3xl"
+      title="检测到其他口令的待迁移新口令"
+    >
+      <div class="space-y-3">
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          本设备当前还保存着另一个旧口令尚未完成升级的 80 位新口令（或缺少原口令绑定信息）。为防止新旧口令串号导致覆盖，系统不会把该新口令复用给当前口令。建议先切回原旧口令完成升级；若确需放弃该待迁移口令并为当前口令生成全新口令，请先复制保存下方口令并确认。
+        </p>
+
+        <div class="rounded-2xl p-3 bg-sky-50/90 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-400/30 space-y-2">
+          <div class="text-[11px] font-bold text-sky-900 dark:text-sky-200">当前保存的待迁移 80 位新口令：</div>
+          <div class="font-mono text-xs font-extrabold text-sky-950 dark:text-sky-100 break-all select-all">
+            {{ cloudSyncStore.pendingMigrationCode }}
+          </div>
+          <div class="flex items-center gap-2 pt-0.5">
+            <s-btn @click="handleCopySpecificSyncCode(cloudSyncStore.pendingMigrationCode)">
+              <i class="ri-file-copy-line mr-1"></i>复制该待迁移口令
+            </s-btn>
+          </div>
+        </div>
+
+        <label class="flex items-start gap-2 rounded-2xl p-2.5 bg-rose-50/85 dark:bg-rose-500/10 border border-rose-200/75 dark:border-rose-400/25 cursor-pointer select-none">
+          <input
+            v-model="abandonPendingConfirmedChecked"
+            type="checkbox"
+            class="mt-0.5 accent-rose-600 rounded cursor-pointer"
+          />
+          <span class="text-xs text-rose-900 dark:text-rose-200 leading-relaxed">
+            我已复制保存上述待迁移口令，确认放弃它并改为升级当前同步口令。
+          </span>
+        </label>
+
+        <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
+          <s-btn variant="primary" @click="showAbandonPendingForUpgradeModal = false">
+            暂不放弃，返回先处理原口令
+          </s-btn>
+          <button
+            type="button"
+            :disabled="!abandonPendingConfirmedChecked || cloudSyncStore.syncing"
+            class="px-4 py-2 rounded-full text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+            @click="confirmAbandonPendingAndUpgrade"
+          >
+            确认放弃原待迁移口令并继续升级
           </button>
         </div>
       </div>
@@ -1652,6 +1714,9 @@ const showSyncQr = ref(false);
 const syncQrDataUrl = ref('');
 const showQrScannerModal = ref(false);
 const showDisconnectClearPendingModal = ref(false);
+const clearModalDisconnectAfter = ref(true);
+const showAbandonPendingForUpgradeModal = ref(false);
+const abandonPendingConfirmedChecked = ref(false);
 const showWebMigrationConfirmModal = ref(false);
 const webMigrationDraftCode = ref('');
 const webMigrationSavedChecked = ref(false);
@@ -1932,6 +1997,11 @@ const showMigrationResultFeedback = (res: CloudSyncResult) => {
   if (res.pendingDeletionConfirm) {
     return;
   }
+  if (res.pendingMigrationMismatch) {
+    abandonPendingConfirmedChecked.value = false;
+    showAbandonPendingForUpgradeModal.value = true;
+    return;
+  }
   if (res.needsWebCodeBackupConfirm && res.syncCode) {
     openWebMigrationConfirmModal(res.syncCode);
     return;
@@ -1972,8 +2042,23 @@ const showMigrationResultFeedback = (res: CloudSyncResult) => {
   message.error(formatActionFeedback(res));
 };
 
+const confirmAbandonPendingAndUpgrade = async () => {
+  if (!abandonPendingConfirmedChecked.value || cloudSyncStore.syncing) return;
+  showAbandonPendingForUpgradeModal.value = false;
+  abandonPendingConfirmedChecked.value = false;
+  const res = await cloudSyncStore.migrateQuickSyncCodeToV3({
+    abandonMismatchedPending: true
+  });
+  showMigrationResultFeedback(res);
+};
+
 const handleResumePendingMigration = async () => {
-  if (!isNativeShell && cloudSyncStore.pendingMigrationCode) {
+  if (cloudSyncStore.hasMismatchedPendingMigration) {
+    abandonPendingConfirmedChecked.value = false;
+    showAbandonPendingForUpgradeModal.value = true;
+    return;
+  }
+  if (!isNativeShell && cloudSyncStore.pendingMigrationCode && cloudSyncStore.pendingMigrationMatchesCurrentCode) {
     openWebMigrationConfirmModal(cloudSyncStore.pendingMigrationCode);
     return;
   }
@@ -1982,6 +2067,11 @@ const handleResumePendingMigration = async () => {
 };
 
 const handleUpgradeQuickSyncToV3 = () => {
+  if (cloudSyncStore.hasMismatchedPendingMigration) {
+    abandonPendingConfirmedChecked.value = false;
+    showAbandonPendingForUpgradeModal.value = true;
+    return;
+  }
   if (!isNativeShell) {
     openWebMigrationConfirmModal();
     return;
@@ -2245,17 +2335,31 @@ const handleRestorePendingCodeDirectly = async () => {
   await handleRestoreByCode();
 };
 
+const openClearPendingModal = (disconnectAfter: boolean) => {
+  clearModalDisconnectAfter.value = disconnectAfter;
+  showDisconnectClearPendingModal.value = true;
+};
+
 const confirmResumeFromClearModal = () => {
   showDisconnectClearPendingModal.value = false;
-  if (cloudSyncStore.isQuickSyncConfigured) {
+  if (
+    clearModalDisconnectAfter.value &&
+    cloudSyncStore.isQuickSyncConfigured &&
+    cloudSyncStore.pendingMigrationMatchesCurrentCode
+  ) {
     void handleResumePendingMigration();
   }
 };
 
-const confirmDisconnectAndClearPending = () => {
+const confirmDisconnectAndClearPending = async () => {
   showDisconnectClearPendingModal.value = false;
-  cloudSyncStore.disconnectQuickSync({ clearPendingMigration: true });
-  message.info('已清除待迁移口令并退出当前同步（本机数据已保留）');
+  if (clearModalDisconnectAfter.value) {
+    cloudSyncStore.disconnectQuickSync({ clearPendingMigration: true });
+    message.info('已清除待迁移口令并退出当前同步（本机数据已保留）');
+  } else {
+    await cloudSyncStore.abandonPendingMigration();
+    message.info('已清除本地保留的待迁移新口令');
+  }
 };
 
 const handleDisconnectQuickSync = () => {
@@ -2263,6 +2367,23 @@ const handleDisconnectQuickSync = () => {
   if (!pendingCode) {
     cloudSyncStore.disconnectQuickSync();
     message.info('已退出当前同步口令（本机数据已保留）');
+    return;
+  }
+  if (cloudSyncStore.hasMismatchedPendingMigration) {
+    dialog.warning({
+      title: '发现其他口令的待迁移新口令',
+      content:
+        '退出当前同步口令不会删除本设备保留的其他待迁移新口令；如果你确认要一并查看并清除它，请在下一步确认。',
+      positiveText: '仅退出当前同步口令',
+      negativeText: '查看并清除待迁移口令…',
+      onPositiveClick: () => {
+        cloudSyncStore.disconnectQuickSync();
+        message.info('已退出当前同步口令（另存的待迁移新口令已保留）');
+      },
+      onNegativeClick: () => {
+        openClearPendingModal(true);
+      }
+    });
     return;
   }
   dialog.warning({
@@ -2275,7 +2396,7 @@ const handleDisconnectQuickSync = () => {
       void handleResumePendingMigration();
     },
     onNegativeClick: () => {
-      showDisconnectClearPendingModal.value = true;
+      openClearPendingModal(true);
     }
   });
 };
