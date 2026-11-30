@@ -77,6 +77,7 @@ export interface SongResult {
   dt?: number;
   isFirstPlay?: boolean;
   isPodcast?: boolean;
+  discardPartialAudioCache?: boolean;
   isDownloadedTrack?: boolean;
   playbackMeta?: PlaybackAudioMeta;
 }

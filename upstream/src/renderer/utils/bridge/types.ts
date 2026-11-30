@@ -46,6 +46,7 @@ export interface AndroidBridgeInterface {
   audioPause(): void;
   audioStop(): void;
   audioSeek(positionSec: number): void;
+  completeAudioRecovery?(requestId: number, url: string | null): void;
   setMvFullscreen?(enabled: boolean): void;
   audioSetVolume(volume: number): void;
   audioSetRate(rate: number): void;

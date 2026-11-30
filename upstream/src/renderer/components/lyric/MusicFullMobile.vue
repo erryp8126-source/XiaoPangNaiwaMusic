@@ -75,6 +75,10 @@
       <transition name="fade">
         <div v-if="showFullLyrics && !isLandscape" class="fullscreen-lyrics" :class="config.theme">
           <div class="fullscreen-header">
+            <button type="button" class="return-to-cover" @click="closeFullLyrics">
+              <i class="ri-disc-line" aria-hidden="true"></i>
+              <span>返回封面</span>
+            </button>
             <div class="song-title">{{ playMusic.name }}</div>
             <div class="artist-name">
               <span v-for="(item, index) in artistList" :key="index">
@@ -2360,6 +2364,11 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
+  .return-to-cover {
+    @apply mb-1 flex min-h-[44px] items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-semibold;
+    color: var(--text-color-active);
+  }
+
   .lyrics-scroller {
     @apply flex-1 overflow-y-auto px-4;
     scroll-behavior: smooth;
@@ -2375,7 +2384,7 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     padding-top: 24px;
     padding-bottom: 200px;
     margin-bottom: calc(var(--safe-area-inset-bottom, 14px) + 168px);
-    margin-top: calc(var(--safe-area-inset-top, 12px) + 84px);
+    margin-top: calc(var(--safe-area-inset-top, 12px) + 132px);
 
     .lyrics-padding-top {
       height: 56px;

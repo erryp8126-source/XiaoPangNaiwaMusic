@@ -2,9 +2,9 @@
 import { usePlayerStore } from '@/store';
 import type { DjProgram } from '@/types/podcast';
 import { formatNumber, getImgUrl, secondToMinute } from '@/utils';
-import { mapDjProgramToSongResult } from '@/utils/podcastUtils';
+import { buildPodcastPlaybackQueue } from '@/utils/podcastUtils';
 
-defineProps<{
+const props = defineProps<{
   programs: DjProgram[];
   loading?: boolean;
 }>();
@@ -30,9 +30,9 @@ const formatDate = (timestamp: number): string => {
 
 const playProgram = async (program: DjProgram) => {
   try {
-    const song = mapDjProgramToSongResult(program);
-    playerStore.setPlayList([song]);
-    await playerStore.setPlay(song);
+    const { queue, selected } = buildPodcastPlaybackQueue(props.programs, program);
+    playerStore.setPlayList(queue);
+    await playerStore.setPlay(selected);
   } catch (error) {
     console.error('播放节目失败:', error);
   }

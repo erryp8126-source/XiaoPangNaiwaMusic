@@ -2930,6 +2930,21 @@ test("custom LX SSRF relaxation: permits public domains only for scope=lx while 
   assert.match(iosBridgeSrc, /let isCustomLx = \(requestScope == "lx"\)/);
 });
 
+test("podcast queue keeps all currently listed episodes and selects the tapped episode", async () => {
+  const { buildPodcastPlaybackQueue } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/podcastUtils.ts")).href
+  );
+  const episodes = [1, 2, 3].map((id) => ({
+    id,
+    mainSong: { id: 100 + id, name: `Episode ${id}`, duration: 120_000 },
+    radio: { id: 4, name: "Radio" }
+  }));
+  const { queue, selected } = buildPodcastPlaybackQueue(episodes, episodes[1]);
+  assert.deepEqual(queue.map((song) => song.id), [101, 102, 103]);
+  assert.equal(selected, queue[1]);
+  assert.equal(queue[2].isPodcast, true);
+});
+
 test("rejects official audio previews and durations below 55% before using or caching their URL", async () => {
   const { isRestrictedAudioPreview } = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/audioPreview.ts")).href

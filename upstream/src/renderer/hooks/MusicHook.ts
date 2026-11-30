@@ -359,6 +359,25 @@ const setupAndroidBackgroundSync = () => {
     applyNativeTrackSync(payload, true);
   });
 
+  onAndroidEvent('audio-recovery-request', (_, payload: { requestId: number; songId: string }) => {
+    void (async () => {
+      if (!Number.isSafeInteger(payload?.requestId)) return;
+      let url: string | null = null;
+      try {
+        const track = getPlayerStore().playMusic;
+        if (String(track?.id) === payload.songId) {
+          const { getSongUrl } = await import('@/hooks/usePlayerHooks');
+          const fresh = await getSongUrl(track.id, { ...track, playMusicUrl: undefined });
+          if (typeof fresh === 'string' && String(getPlayerStore().playMusic?.id) === payload.songId) {
+            url = fresh;
+          }
+        }
+      } finally {
+        window.AlgerAndroid?.completeAudioRecovery?.(payload.requestId, url);
+      }
+    })().catch(console.warn);
+  });
+
   // 监听原生心动模式队列即将耗尽时的补货回调，自动拉取新一轮心动推荐
   onAndroidEvent('intelligence-refill', (_, payload: any) => {
     void (async () => {

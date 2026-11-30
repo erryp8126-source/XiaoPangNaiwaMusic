@@ -518,10 +518,12 @@ export const useSongDetail = () => {
     }
 
     try {
-      if (playMusic.playMusicUrl?.startsWith('http') && window.AlgerAndroid?.hasPartialAudioCache) {
+      let discardPartialAudioCache = false;
+      if (!isOfflineNow() && window.AlgerAndroid?.hasPartialAudioCache && !playMusic.playMusicUrl?.startsWith('local:')) {
         const { useSettingsStore } = await import('@/store/modules/settings');
         const quality = useSettingsStore().setData.musicQuality || 'higher';
         if (window.AlgerAndroid.hasPartialAudioCache(String(playMusic.id), quality)) {
+          discardPartialAudioCache = true;
           playMusic.playMusicUrl = undefined;
         }
       }
@@ -549,7 +551,7 @@ export const useSongDetail = () => {
       }
 
       playMusic.playLoading = false;
-      return { ...playMusic, playMusicUrl, backgroundColor, primaryColor } as SongResult;
+      return { ...playMusic, playMusicUrl, discardPartialAudioCache, backgroundColor, primaryColor } as SongResult;
     } catch (error) {
       if ((error as Error).message === 'Request cancelled') {
         throw error;

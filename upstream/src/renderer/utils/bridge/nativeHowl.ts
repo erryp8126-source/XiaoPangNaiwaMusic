@@ -4,17 +4,27 @@ import { isAndroid } from './core';
 let activeNativeHowl: NativeHowl | null = null;
 let nativeHowlSeq = 0;
 
+function getNativeTrackSource(
+  track: { id?: unknown; bvid?: unknown; source?: string } | null | undefined,
+  fallback = 'netease'
+): string {
+  if (track?.bvid || /^BV[0-9A-Za-z]+/.test(String(track?.id ?? ''))) return 'bilibili';
+  return track?.source || fallback;
+}
+
 export class NativeHowl {
   public readonly instanceId: number;
   private url: string;
   private trackMeta: {
     id: string;
+    source: string;
     title: string;
     artist: string;
     album: string;
     cover: string;
     durationSec: number;
     isPodcast: boolean;
+    discardPartialAudioCache: boolean;
   };
   private _state: 'loading' | 'loaded' | 'unloaded' = 'loading';
   private _buffering = false;
@@ -63,12 +73,14 @@ export class NativeHowl {
 
     this.trackMeta = {
       id: String(track.id || ''),
+      source: getNativeTrackSource(track),
       title: track.name || '未知歌曲',
       artist: artists || '未知歌手',
       album,
       cover,
       durationSec: expectedDur > 0 ? expectedDur : 0,
-      isPodcast: track.isPodcast === true
+      isPodcast: track.isPodcast === true,
+      discardPartialAudioCache: track.discardPartialAudioCache === true
     };
     if (expectedDur > 0) {
       this._duration = expectedDur;
@@ -104,12 +116,14 @@ export class NativeHowl {
     const expectedDur = (track.dt || track.duration || track.song?.duration || 0) / 1000;
     this.trackMeta = {
       id: String(track.id || this.trackMeta.id),
+      source: getNativeTrackSource(track, this.trackMeta.source),
       title: track.name || this.trackMeta.title,
       artist: artists || this.trackMeta.artist,
       album: album || this.trackMeta.album,
       cover: cover || this.trackMeta.cover,
       durationSec: expectedDur > 0 ? expectedDur : this.trackMeta.durationSec,
-      isPodcast: track.isPodcast === true || this.trackMeta.isPodcast
+      isPodcast: track.isPodcast === true || this.trackMeta.isPodcast,
+      discardPartialAudioCache: track.discardPartialAudioCache === true
     };
   }
 
@@ -147,8 +161,10 @@ export class NativeHowl {
           album: this.trackMeta.album,
           cover: this.trackMeta.cover,
           songId: this.trackMeta.id,
+          source: this.trackMeta.source,
           durationSec: this.trackMeta.durationSec,
           isPodcast: this.trackMeta.isPodcast,
+          discardPartialAudioCache: this.trackMeta.discardPartialAudioCache,
           autoplay,
           seekTime: this._initialSeekTime,
           volume: this._volume,
@@ -455,7 +471,7 @@ export function syncAndroidPlaybackQueue(params: {
         album: song?.al?.name || song?.song?.album?.name || '',
         cover: song?.picUrl || song?.al?.picUrl || '',
         url: song?.playMusicUrl || '',
-        source: song?.source || 'netease',
+        source: getNativeTrackSource(song),
         isPodcast: song?.isPodcast === true,
         dt: Number(song?.dt || song?.duration || song?.song?.duration || 0)
       };

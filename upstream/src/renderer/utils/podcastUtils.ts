@@ -74,3 +74,11 @@ export const mapDjProgramToSongResult = (program: DjProgram): SongResult => {
     program
   };
 };
+
+export function buildPodcastPlaybackQueue(programs: DjProgram[], target: DjProgram) {
+  const queue = programs.map(mapDjProgramToSongResult);
+  const selected = queue.find((song) => song.program?.id === target.id);
+  if (selected) return { queue, selected };
+  const fallback = mapDjProgramToSongResult(target);
+  return { queue: [...queue, fallback], selected: fallback };
+}

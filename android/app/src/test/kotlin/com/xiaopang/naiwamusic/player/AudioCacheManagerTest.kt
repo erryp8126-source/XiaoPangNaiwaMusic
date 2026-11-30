@@ -2,6 +2,7 @@ package com.xiaopang.naiwamusic.player
 
 import androidx.media3.datasource.cache.Cache
 import com.xiaopang.naiwamusic.config.AppPrefs
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -28,24 +29,39 @@ class AudioCacheManagerTest {
     }
 
     @Test
-    fun interruptedTrackKeepsItsPositionAndEvictsBeforeResolvingFreshUrl() {
+    fun interruptedTrackKeepsItsPositionAndEvictsOnlyAfterResolvingFreshUrl() {
         val position = MusicPlaybackService.interruptedAudioResumePosition(196_000L, true, true)
         assertEquals(196_000L, position)
         assertNull(MusicPlaybackService.interruptedAudioResumePosition(196_000L, true, false))
         assertNull(MusicPlaybackService.interruptedAudioResumePosition(196_000L, false, true))
         val events = mutableListOf<String>()
-        val url = MusicPlaybackService.resolveAfterCacheEviction("song_1_higher", {
+        val url = MusicPlaybackService.resolveBeforeCacheEviction("song_1_higher", {
             events.add("evict $it")
             true
         }) {
             events.add("resolve")
             "https://example.invalid/fresh"
         }
-        assertEquals(listOf("evict song_1_higher", "resolve"), events)
+        assertEquals(listOf("resolve", "evict song_1_higher"), events)
         assertEquals("https://example.invalid/fresh", url)
-        assertNull(MusicPlaybackService.resolveAfterCacheEviction("song_1_higher", { false }) {
-            error("A failed eviction must not reuse the same cache key")
+        assertNull(MusicPlaybackService.resolveBeforeCacheEviction("song_1_higher", { false }) {
+            "https://example.invalid/fresh"
         })
+        assertNull(MusicPlaybackService.resolveBeforeCacheEviction("song_1_higher", {
+            error("Keep the partial cache when no replacement URL is available")
+        }) { null })
+    }
+
+    @Test
+    fun recoveryWaitsForConnectivityAndRearmsOnlyAfterPlaybackAdvances() = runBlocking {
+        var waits = 0
+        MusicPlaybackService.awaitOnline({ waits == 2 }) { waits++ }
+        assertEquals(2, waits)
+        assertFalse(MusicPlaybackService.isStableAfterRecovery(2_999L, 2_500L))
+        assertFalse(MusicPlaybackService.isStableAfterRecovery(4_000L, 0L))
+        assertTrue(MusicPlaybackService.isStableAfterRecovery(3_000L, 1_500L))
+        assertTrue(MusicPlaybackService.requiresFrontendAudioResolution("bilibili"))
+        assertFalse(MusicPlaybackService.requiresFrontendAudioResolution("netease"))
     }
     @Test
     fun exposesAllowedTiersAndDefault500MbLimit() {

@@ -484,6 +484,11 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun completeAudioRecovery(requestId: Int, url: String?) {
+        MusicPlaybackService.instance?.completeAudioRecovery(requestId, url)
+    }
+
+    @JavascriptInterface
     fun audioSeek(positionSec: Double) {
         MusicPlaybackService.instance?.seekTo(positionSec)
     }
