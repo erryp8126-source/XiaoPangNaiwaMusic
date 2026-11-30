@@ -32,14 +32,23 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
             return isTruncatedAudioDuration(duration, original)
         }
 
-        private fun rejectRestrictedSongUrls(response: ApiResponse): ApiResponse {
+        internal fun rejectRestrictedSongUrls(
+            response: ApiResponse,
+            requestedSongId: Long?,
+            expectedMs: Long
+        ): ApiResponse {
             val root = runCatching { JsonParser.parseString(response.body).asJsonObject }.getOrNull()
                 ?: return response
             val entries = root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray ?: return response
             var changed = false
             for (entry in entries) {
-                if (!entry.isJsonObject || !isRestrictedAudioPreview(entry.asJsonObject)) continue
-                entry.asJsonObject.add("url", com.google.gson.JsonNull.INSTANCE)
+                if (!entry.isJsonObject) continue
+                val audio = entry.asJsonObject
+                val songId = runCatching { audio.get("id").asLong }.getOrNull()
+                val matchesRequest = requestedSongId != null &&
+                    (songId == requestedSongId || (songId == null && entries.size() == 1))
+                if (!isRestrictedAudioPreview(audio, if (matchesRequest) expectedMs else 0L)) continue
+                audio.add("url", com.google.gson.JsonNull.INSTANCE)
                 changed = true
             }
             return if (changed) response.copy(body = root.toString()) else response
@@ -423,7 +432,11 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                     "encodeType" to (params["encodeType"] ?: "flac")
                 )
                 if (level == "sky") data["immerseType"] = "c51"
-                rejectRestrictedSongUrls(ncmRequest("/api/song/enhance/player/url/v1", data, params, "eapi"))
+                rejectRestrictedSongUrls(
+                    ncmRequest("/api/song/enhance/player/url/v1", data, params, "eapi"),
+                    requestedSongId = params["id"]?.toLongOrNull(),
+                    expectedMs = params["expectedDurationMs"]?.toLongOrNull() ?: 0L
+                )
             }
             "/song/download/url/v1" -> ncmRequest(
                 "/api/song/enhance/download/url/v1",

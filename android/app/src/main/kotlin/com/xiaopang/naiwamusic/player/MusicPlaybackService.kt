@@ -1920,7 +1920,8 @@ class MusicPlaybackService : MediaSessionService() {
             if (item.id.isNotBlank()) {
                 val params = mutableMapOf(
                     "id" to item.id,
-                    "level" to nativeMusicQuality
+                    "level" to nativeMusicQuality,
+                    "expectedDurationMs" to if (item.isPodcast) "0" else item.dt.toString()
                 )
                 if (nativeUserCookie.isNotBlank()) {
                     params["cookie"] = nativeUserCookie

@@ -2,6 +2,7 @@ import { musicDB } from '@/hooks/musicDB';
 import { useSettingsStore, useUserStore } from '@/store';
 import type { ILyric } from '@/types/lyric';
 import type { SongResult } from '@/types/music';
+import { isRealAndroid } from '@/utils';
 import request from '@/utils/request';
 
 import { MusicParser, type MusicParseResult } from './musicParser';
@@ -21,7 +22,7 @@ export const getMusicQualityDetail = (id: number) => {
 };
 
 // 根据音乐Id获取音乐播放URl
-export const getMusicUrl = async (id: number, isDownloaded: boolean = false) => {
+export const getMusicUrl = async (id: number, isDownloaded = false, expectedDurationMs = 0) => {
   const userStore = useUserStore();
   const settingStore = useSettingsStore();
   // 判断是否登录
@@ -48,6 +49,9 @@ export const getMusicUrl = async (id: number, isDownloaded: boolean = false) => 
   return await request.get('/song/url/v1', {
     params: {
       id,
+      ...(isRealAndroid && Number.isSafeInteger(expectedDurationMs) && expectedDurationMs > 0
+        ? { expectedDurationMs }
+        : {}),
       level: settingStore.setData.musicQuality || 'higher',
       encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac'
     }

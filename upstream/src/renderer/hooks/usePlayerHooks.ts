@@ -251,7 +251,8 @@ export const getSongUrl = async (
     }
 
     // 正常获取URL流程
-    const { data } = await getMusicUrl(numericId, isDownloaded);
+    const expectedDurationMs = Number(songData.dt || songData.duration || songData.song?.duration || 0);
+    const { data } = await getMusicUrl(numericId, isDownloaded, expectedDurationMs);
 
     // 验证请求
     if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
@@ -262,10 +263,7 @@ export const getSongUrl = async (
     if (data && data.data && data.data[0]) {
       const songDetail = data.data[0];
       const hasNoUrl = !songDetail.url;
-      const isTrial = isRestrictedAudioPreview(
-        songDetail,
-        Number(songData.dt || songData.duration || songData.song?.duration || 0)
-      );
+      const isTrial = isRestrictedAudioPreview(songDetail, expectedDurationMs);
 
       if (hasNoUrl || isTrial) {
         console.log(`官方URL无效 (无URL: ${hasNoUrl}, 试听: ${isTrial})，进入内置备用解析...`);
