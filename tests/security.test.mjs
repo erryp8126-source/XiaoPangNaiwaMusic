@@ -10411,6 +10411,7 @@ test("Review3 Item 1 repro/fix: pending migration code is strictly bound to matc
     const stepBAbandon = makeParams({
       oldSyncId: "legacy-B",
       localSong: "B_song_secret",
+      preferredNewCode: "new-code-for-a-8888",
       abandonMismatchedPending: true,
     });
     const resBAbandon = await stepBAbandon.run();

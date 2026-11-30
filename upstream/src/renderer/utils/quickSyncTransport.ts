@@ -806,7 +806,9 @@ export async function runCrashSafeQuickSyncMigration<TSnapshot, TApplyResult>(pa
   const canReuseExisting = ownership === 'match';
   const preferred =
     typeof params.preferredNewCode === 'string' ? params.preferredNewCode.trim() : '';
-  const safePreferred = preferred && preferred !== existingCode ? preferred : '';
+  const canonicalCode = (code: string) => code.replace(/\s+/g, '').toUpperCase();
+  const safePreferred =
+    preferred && canonicalCode(preferred) !== canonicalCode(existingCode) ? preferred : '';
   const newCode = canReuseExisting
     ? existingPending.newCode
     : safePreferred || params.generateNewCode();

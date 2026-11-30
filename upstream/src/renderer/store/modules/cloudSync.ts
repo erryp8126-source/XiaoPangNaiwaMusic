@@ -2293,6 +2293,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
     pendingMigrationMeta.value = hydratedPending.meta;
 
+    const priorPendingCode = String(pendingMigrationCode.value || '').trim();
     let ownership = resolvePendingMigrationOwnership({
       pendingCode: pendingMigrationCode.value,
       pendingMeta: pendingMigrationMeta.value,
@@ -2337,15 +2338,15 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       };
     }
 
-    const mismatchedCodeSnapshot = String(pendingMigrationCode.value || '').trim();
-    const matchedPendingCode = ownership === 'match' ? mismatchedCodeSnapshot : '';
+    const matchedPendingCode = ownership === 'match' ? priorPendingCode : '';
+    const isPriorPendingCode = (code?: string) =>
+      Boolean(priorPendingCode && normalizeSyncCode(code || '') === normalizeSyncCode(priorPendingCode));
     const safePreferredOption =
-      options?.preferredNewCode?.trim() &&
-      options.preferredNewCode.trim() !== mismatchedCodeSnapshot
+      options?.preferredNewCode?.trim() && !isPriorPendingCode(options.preferredNewCode)
         ? options.preferredNewCode.trim()
         : '';
     const usableWebDraft =
-      webDraftMigrationCode.value && webDraftMigrationCode.value !== mismatchedCodeSnapshot
+      webDraftMigrationCode.value && !isPriorPendingCode(webDraftMigrationCode.value)
         ? webDraftMigrationCode.value
         : '';
     const candidateCode =
