@@ -2263,19 +2263,19 @@ test("v1.0.1 patch: VPN FakeIP (198.18.0.0/15) allowed, private SSRF still block
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf-8"));
   const upstreamPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "upstream/package.json"), "utf-8"));
-  assert.equal(rootPkg.version, "1.1.0");
-  assert.equal(upstreamPkg.version, "1.1.0");
+  assert.equal(rootPkg.version, "1.1.1");
+  assert.equal(upstreamPkg.version, "1.1.1");
 
   const gradleKts = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle.kts"), "utf-8");
-  assert.match(gradleKts, /versionCode\s*=\s*10100/);
-  assert.match(gradleKts, /versionName\s*=\s*"1\.1\.0"/);
+  assert.match(gradleKts, /versionCode\s*=\s*10101/);
+  assert.match(gradleKts, /versionName\s*=\s*"1\.1\.1"/);
 
   const projectYml = fs.readFileSync(path.join(repoRoot, "ios/project.yml"), "utf-8");
-  assert.match(projectYml, /MARKETING_VERSION:\s*"1\.1\.0"/);
-  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"10100"/);
+  assert.match(projectYml, /MARKETING_VERSION:\s*"1\.1\.1"/);
+  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"10101"/);
   const readmeMd = fs.readFileSync(path.join(repoRoot, "README.md"), "utf-8");
-  assert.match(readmeMd, /\(v1\.1\.0\)/);
-  assert.match(readmeMd, /XiaoPangNaiwaMusic-v1\.1\.0-unsigned\.ipa/);
+  assert.match(readmeMd, /\(v1\.1\.1\)/);
+  assert.match(readmeMd, /XiaoPangNaiwaMusic-v1\.1\.1-unsigned\.ipa/);
 });
 
 test("dark mode overhaul: zero :global(.dark) selectors, neutral charcoal tokens & warm gold SearchBar accents", () => {
