@@ -232,15 +232,40 @@
               </div>
             </div>
 
-            <button
-              type="button"
-              class="px-3.5 py-1.5 rounded-full text-xs font-extrabold text-white shadow-sm whitespace-nowrap flex-shrink-0 active:scale-95 transition-all inline-flex items-center gap-1.5"
-              style="background: linear-gradient(135deg, #D97706 0%, #EA580C 100%)"
-              @click="openReleaseAnnouncementFromCommon"
-            >
-              <i class="ri-sparkling-line text-sm"></i>
-              <span>查看更新公告</span>
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="min-h-9 rounded-full border border-amber-600/30 bg-amber-50 px-3.5 text-xs font-bold text-amber-800 inline-flex items-center gap-1.5 disabled:opacity-60 dark:bg-amber-500/10 dark:text-amber-300"
+                :disabled="checking"
+                @click="checkForUpdates(true)"
+              >
+                <i :class="checking ? 'ri-loader-4-line animate-spin' : 'ri-refresh-line'" aria-hidden="true"></i>
+                {{ checking ? t('settings.about.checking') : t('settings.about.checkUpdate') }}
+              </button>
+              <button
+                type="button"
+                class="px-3.5 py-1.5 rounded-full text-xs font-extrabold text-white shadow-sm whitespace-nowrap flex-shrink-0 active:scale-95 transition-all inline-flex items-center gap-1.5"
+                style="background: linear-gradient(135deg, #D97706 0%, #EA580C 100%)"
+                @click="openReleaseAnnouncementFromCommon"
+              >
+                <i class="ri-sparkling-line text-sm"></i>
+                <span>查看更新公告</span>
+              </button>
+            </div>
+            <div role="status" class="w-full text-xs text-slate-600 empty:hidden dark:text-zinc-300">
+              <div v-if="updateCheckUnavailable" class="flex items-center gap-2">
+                <span>暂时无法获取版本</span>
+                <button
+                  type="button"
+                  class="min-h-8 rounded-md px-1.5 font-semibold text-amber-800 underline dark:text-amber-300"
+                  :disabled="checking"
+                  @click="checkForUpdates(true)"
+                >{{ t('common.retry') }}</button>
+              </div>
+              <p v-else-if="latestCheckedAt">
+                {{ t('settings.about.latest') }} · {{ formatRelativeSyncTime(latestCheckedAt, nowTick) }}检查
+              </p>
+            </div>
           </div>
 
           <basic-tab id="settings-basic" mode="common" />
@@ -300,6 +325,7 @@ import { useRoute } from 'vue-router';
 import PlayBottom from '@/components/common/PlayBottom.vue';
 import { useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useSettingsStore } from '@/store/modules/settings';
+import { useSettingsUpdateCheck } from '@/hooks/useSettingsUpdateCheck';
 import { isElectron } from '@/utils';
 import { dispatchOpenReleaseAnnouncement } from '@/utils/announcementPolicy';
 import { formatRelativeSyncTime } from '@/utils/cloudSyncMerge';
@@ -321,6 +347,7 @@ const message = useMessage();
 const dialog = useDialog();
 const { t } = useI18n();
 const route = useRoute();
+const { checking, checkForUpdates, updateCheckUnavailable, latestCheckedAt } = useSettingsUpdateCheck();
 
 // ==================== 设置数据管理 ====================
 const saveSettings = useDebounceFn((data) => {

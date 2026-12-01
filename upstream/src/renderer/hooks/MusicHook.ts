@@ -456,6 +456,14 @@ const setupAndroidFloatingLyricSync = () => {
   });
 
   watch(
+    [correctionTime, () => getPlayerStore().playMusic?.id],
+    ([offset, id]) => {
+      if (id) window.AlgerAndroid?.syncFloatingLyricOffset?.(String(id), Math.round(offset * 1000));
+    },
+    { immediate: true }
+  );
+
+  watch(
     () => [lrcArray.value.length, getPlayerStore().playMusic?.id],
     () => {
       syncAndroidFloatingLyricLines();
@@ -634,7 +642,7 @@ const parseLyricsString = async (
         duration: line.duration
       });
 
-      lrcTimeArray.push(line.startTime);
+      lrcTimeArray.push(line.startTime / 1000);
     }
     return { lrcArray, lrcTimeArray, hasWordByWord };
   } catch (error) {
@@ -713,6 +721,8 @@ const setupMusicWatchers = () => {
             lrcArray.value = rawLrc as any;
           }
         }
+        nowIndex.value = getLrcIndex(nowTime.value);
+
         // 当歌词数据更新时，如果歌词窗口打开，则发送数据
         if (isElectron && isLyricWindowOpen.value) {
           console.log('歌词窗口已打开，同步最新歌词数据');
@@ -810,7 +820,7 @@ const setupAudioListeners = () => {
         // === 逐字歌词行内进度 ===
         const { start, end } = currentLrcTiming.value;
         if (typeof start === 'number' && typeof end === 'number' && start !== end) {
-          const elapsed = currentTime - start;
+          const elapsed = currentTime + correctionTime.value - start;
           const duration = end - start;
           const progress = (elapsed / duration) * 100;
           currentLrcProgress.value = Math.min(Math.max(progress, 0), 100);
@@ -824,7 +834,7 @@ const setupAudioListeners = () => {
               JSON.stringify({
                 type: 'update',
                 nowIndex: nowIndex.value,
-                nowTime: nowTime.value,
+                nowTime: nowTime.value + correctionTime.value,
                 isPlay: getPlayerStore().play
               })
             );
@@ -878,8 +888,8 @@ const setupAudioListeners = () => {
   // 监听seek开始事件，立即更新UI
   audioService.on('seek_start', (time) => {
     if (isUserSeeking.value || !getSoundForDisplayedTrack()) return;
-    // 直接更新显示位置，不检查拖动状态
     nowTime.value = time;
+    refreshLyricPosition();
   });
 
   // 监听seek完成事件
@@ -893,14 +903,7 @@ const setupAudioListeners = () => {
         if (typeof currentTime === 'number' && !Number.isNaN(currentTime)) {
           nowTime.value = currentTime;
 
-          // 检查是否需要更新歌词
-          const newIndex = getLrcIndex(nowTime.value);
-          if (newIndex !== nowIndex.value) {
-            nowIndex.value = newIndex;
-            if (isElectron && isLyricWindowOpen.value) {
-              sendLyricToWin();
-            }
-          }
+          refreshLyricPosition();
         }
       }
     } catch (error) {
@@ -1105,7 +1108,11 @@ const loadCorrectionMap = () => {
   }
 };
 const saveCorrectionMap = () => {
-  localStorage.setItem(CORRECTION_KEY, JSON.stringify(correctionTimeMap.value));
+  try {
+    localStorage.setItem(CORRECTION_KEY, JSON.stringify(correctionTimeMap.value));
+  } catch {
+    // 当前会话仍可使用歌词校准。
+  }
 };
 
 loadCorrectionMap();
@@ -1119,25 +1126,31 @@ const setupCorrectionTimeWatcher = () => {
   watch(
     () => playMusic.value?.id,
     (id) => {
-      if (!id) return;
-      correctionTime.value = correctionTimeMap.value[id] ?? 0;
+      const savedOffset = id ? correctionTimeMap.value?.[id] : undefined;
+      correctionTime.value =
+        typeof savedOffset === 'number' && Number.isFinite(savedOffset) ? savedOffset : 0;
     },
     { immediate: true }
   );
 };
 
-/**
- * 调整歌词矫正时间（每首歌独立）
- * @param delta 增加/减少的秒数（正为加，负为减）
- */
-export const adjustCorrectionTime = (delta: number) => {
+const setCorrectionTime = (seconds: number) => {
   const id = playMusic.value?.id;
   if (!id) return;
-  const newVal = Math.max(-10, Math.min(10, (correctionTime.value ?? 0) + delta));
+  const newVal = Math.max(-30, Math.min(30, Math.round(seconds * 10) / 10));
   correctionTime.value = newVal;
-  correctionTimeMap.value[id] = newVal;
+  if (newVal === 0) delete correctionTimeMap.value[id];
+  else correctionTimeMap.value[id] = newVal;
   saveCorrectionMap();
+  refreshLyricPosition();
 };
+
+// 正偏移会提前显示歌词。
+export const adjustCorrectionTime = (delta: number) => {
+  setCorrectionTime(correctionTime.value + delta);
+};
+
+export const resetCorrectionTime = () => setCorrectionTime(0);
 
 // 获取当前播放歌词
 export const isCurrentLrc = (index: number, time: number): boolean => {
@@ -1166,14 +1179,12 @@ export const getLrcIndex = (time: number): number => {
 
   // 拖回前奏区间时回到第一句歌词
   if (correctedTime < lrcTimeArray.value[0]) {
-    nowIndex.value = 0;
     return 0;
   }
 
   // 处理最后一句歌词的情况
   const lastIndex = lrcTimeArray.value.length - 1;
   if (correctedTime >= lrcTimeArray.value[lastIndex]) {
-    nowIndex.value = lastIndex;
     return lastIndex;
   }
 
@@ -1183,12 +1194,17 @@ export const getLrcIndex = (time: number): number => {
     const nextTime = lrcTimeArray.value[i + 1];
 
     if (correctedTime >= currentTime && correctedTime < nextTime) {
-      nowIndex.value = i;
       return i;
     }
   }
 
   return nowIndex.value;
+};
+
+export const refreshLyricPosition = () => {
+  nowIndex.value = getLrcIndex(nowTime.value);
+  currentLrcProgress.value = 0;
+  if (isElectron && isLyricWindowOpen.value) sendLyricToWin();
 };
 
 // 获取当前播放歌词进度
@@ -1232,10 +1248,13 @@ export const setAudioTime = (index: number) => {
   const currentSound = audioService.getCurrentSound() || sound.value;
   if (!currentSound) return;
 
-  const targetTime = lrcTimeArray.value[index];
-  if (typeof targetTime !== 'number' || Number.isNaN(targetTime)) return;
+  const lyricTime = lrcTimeArray.value[index];
+  if (!Number.isFinite(lyricTime)) return;
 
+  const audioTime = Math.max(0, lyricTime - correctionTime.value);
+  const targetTime = allTime.value > 0 ? Math.min(audioTime, allTime.value) : audioTime;
   nowTime.value = targetTime;
+  refreshLyricPosition();
   audioService.seek(targetTime);
   if (!currentSound.playing()) {
     currentSound.play();
@@ -1286,7 +1305,7 @@ export const sendLyricToWin = () => {
       const updateData = {
         type: 'full',
         nowIndex,
-        nowTime: nowTime.value,
+        nowTime: nowTime.value + correctionTime.value,
         startCurrentTime: lrcTimeArray.value[nowIndex] || 0,
         nextTime: lrcTimeArray.value[nowIndex + 1] || 0,
         isPlay: getPlayerStore().play,
@@ -1339,7 +1358,7 @@ const startLyricSync = () => {
         const updateData = {
           type: 'update',
           nowIndex: getLrcIndex(nowTime.value),
-          nowTime: nowTime.value,
+          nowTime: nowTime.value + correctionTime.value,
           isPlay: getPlayerStore().play
         };
         window.api.sendLyric(JSON.stringify(updateData));

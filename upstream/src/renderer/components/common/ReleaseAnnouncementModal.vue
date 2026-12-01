@@ -28,7 +28,7 @@
                 <span
                   class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 dark:bg-[#1C1C22] text-slate-700 dark:text-zinc-200 border border-slate-200/80 dark:border-white/[0.08]"
                 >
-                  v{{ activeAnnouncement.version }} · {{ activeAnnouncement.date }}
+                  v{{ activeAnnouncement.version }}<span v-if="activeAnnouncement.date"> · {{ activeAnnouncement.date }}</span>
                 </span>
               </div>
               <h2 class="text-lg font-extrabold text-slate-900 dark:text-white leading-snug">
@@ -66,7 +66,7 @@
               "
               @click="selectedAnnouncementId = item.id"
             >
-              v{{ item.version }} ({{ item.date }})
+              v{{ item.version }}<span v-if="item.date"> ({{ item.date }})</span>
             </button>
           </div>
 
@@ -135,11 +135,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import {
-  LATEST_ANNOUNCEMENT,
-  RELEASE_ANNOUNCEMENTS,
+  RELEASE_ANNOUNCEMENTS as ALL_RELEASE_ANNOUNCEMENTS,
   type ReleaseAnnouncement,
   type ReleaseAnnouncementSection
 } from '@/constants/releaseAnnouncements';
@@ -154,9 +153,21 @@ import {
   OPEN_RELEASE_ANNOUNCEMENT_EVENT
 } from '@/utils/announcementPolicy';
 
+import { localAnnouncementVisible } from '@/utils/remoteRelease';
+
+import { compareSemver } from '@/utils/updatePromptPolicy';
+
+import config from '../../../../package.json';
+
+const RELEASE_ANNOUNCEMENTS = ALL_RELEASE_ANNOUNCEMENTS.filter(
+  (announcement) => compareSemver(announcement.version, config.version) <= 0
+);
+const LATEST_ANNOUNCEMENT = RELEASE_ANNOUNCEMENTS[0];
+
 const DISCLAIMER_KEY = 'disclaimer_agreed_timestamp';
 
 const visible = ref(false);
+watch(visible, (value) => { localAnnouncementVisible.value = value; }, { flush: 'sync' });
 const selectedAnnouncementId = ref(LATEST_ANNOUNCEMENT.id);
 const onboardingActive = ref(
   typeof window !== 'undefined' && Boolean((window as any).__xiaopangOnboardingActive)
@@ -305,6 +316,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  localAnnouncementVisible.value = false;
   clearAutoCheckTimer();
   unregisterBackHandler?.();
   unregisterBackHandler = null;

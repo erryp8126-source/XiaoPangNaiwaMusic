@@ -605,6 +605,11 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun syncFloatingLyricOffset(songId: String, offsetMs: Long) {
+        floatingLyricManager.syncLyricOffsetFromJs(songId, offsetMs)
+    }
+
+    @JavascriptInterface
     fun getFloatingLyricStyle(): String {
         return floatingLyricManager.getStyleConfigJson()
     }

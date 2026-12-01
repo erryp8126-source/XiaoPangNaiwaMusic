@@ -36,6 +36,9 @@
             {{ t('settings.about.hasUpdate') }} {{ updateInfo.latestVersion }}
           </n-tag>
         </div>
+        <p v-if="updateCheckUnavailable" role="status" class="mt-2 text-xs text-slate-600 dark:text-zinc-300">
+          {{ t('settings.about.messages.checkError') }}
+        </p>
         <div v-if="hasManualUpdateFallback" class="mt-2 text-xs text-amber-600">
           <i class="ri-information-line mr-1"></i>
           {{ appUpdateState.errorMessage || t('settings.about.messages.checkError') }}
@@ -137,7 +140,8 @@ import { useSettingsStore } from '@/store/modules/settings';
 import { isElectron, isRealAndroid } from '@/utils';
 import { clearNativeLastCrashLog, getNativeLastCrashLog } from '@/utils/androidBridge';
 import { dispatchOpenReleaseAnnouncement } from '@/utils/announcementPolicy';
-import { checkUpdate, UpdateResult } from '@/utils/update';
+import type { UpdateResult } from '@/utils/update';
+import { useSettingsUpdateCheck } from '@/hooks/useSettingsUpdateCheck';
 
 import config from '../../../../../package.json';
 import { APP_UPDATE_STATUS, hasAvailableAppUpdate } from '../../../../shared/appUpdate';
@@ -150,13 +154,7 @@ const { t } = useI18n();
 const settingsStore = useSettingsStore();
 const message = inject(SETTINGS_MESSAGE_KEY)!;
 
-const checking = ref(false);
-const webUpdateInfo = ref<UpdateResult>({
-  hasUpdate: false,
-  latestVersion: '',
-  currentVersion: config.version,
-  releaseInfo: null
-});
+const { checking, webUpdateInfo, checkForUpdates, updateCheckUnavailable } = useSettingsUpdateCheck();
 
 const appUpdateState = computed(() => settingsStore.appUpdateState);
 const hasAppUpdate = computed(() => hasAvailableAppUpdate(appUpdateState.value));
@@ -183,45 +181,6 @@ const updateInfo = computed<UpdateResult>(() => {
       : null
   };
 });
-
-const checkForUpdates = async (isClick = false) => {
-  checking.value = true;
-  try {
-    if (isElectron) {
-      const result = await window.api.checkAppUpdate(isClick);
-      settingsStore.setAppUpdateState(result);
-
-      if (hasAvailableAppUpdate(result)) {
-        if (isClick) {
-          settingsStore.setShowUpdateModal(true);
-        }
-      } else if (result.status === APP_UPDATE_STATUS.notAvailable && isClick) {
-        message.success(t('settings.about.latest'));
-      } else if (result.status === APP_UPDATE_STATUS.error && isClick) {
-        message.error(result.errorMessage || t('settings.about.messages.checkError'));
-      }
-
-      return;
-    }
-
-    const result = await checkUpdate(config.version);
-    if (result) {
-      webUpdateInfo.value = result;
-      if (!result.hasUpdate && isClick) {
-        message.success(t('settings.about.latest'));
-      }
-    } else if (isClick) {
-      message.success(t('settings.about.latest'));
-    }
-  } catch (error) {
-    console.error('检查更新失败:', error);
-    if (isClick) {
-      message.error(t('settings.about.messages.checkError'));
-    }
-  } finally {
-    checking.value = false;
-  }
-};
 
 const AUTHOR_GITHUB_URL = 'https://github.com/erryp8126-source/XiaoPangNaiwaMusic';
 const ORIGINAL_AUTHOR_GITHUB_URL = 'https://github.com/algerkong/AlgerMusicPlayer';

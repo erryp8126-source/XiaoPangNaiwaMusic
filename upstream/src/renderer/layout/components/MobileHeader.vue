@@ -31,7 +31,7 @@
       >
         <i :class="isDark ? 'ri-sun-fill text-amber-300' : 'ri-moon-clear-fill text-sky-500'"></i>
       </button>
-      <button v-if="route.path !== '/'" type="button" class="header-pill-btn" aria-label="搜索" @click="openSearch">
+      <button v-if="route.path !== '/'" type="button" class="header-pill-btn header-search-btn" aria-label="搜索" @click="openSearch">
         <i class="ri-search-2-line"></i>
       </button>
       <button
@@ -219,5 +219,19 @@ html.dark .header-pill-btn {
 
 .theme-btn:active i {
   transform: rotate(25deg);
+}
+
+.header-pill-btn.header-search-btn {
+  background: rgba(255, 255, 255, 0.63);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  border-color: rgba(40, 45, 55, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 4px 14px rgba(28, 32, 40, 0.08);
+}
+
+html.dark .header-pill-btn.header-search-btn {
+  background: rgba(37, 37, 43, 0.69);
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13), 0 5px 16px rgba(0, 0, 0, 0.26);
 }
 </style>

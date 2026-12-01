@@ -556,18 +556,16 @@ onMounted(() => {
 const actualTime = ref(0);
 
 // 计算当前行的进度（从本地 lrcTimeArray 取时间，避免依赖 IPC 传入的 startCurrentTime/nextTime）
-// 注意：lrcTimeArray 单位为毫秒（来自 yrcParser），actualTime 单位为秒，需要 * 1000 对齐
 const currentProgress = computed(() => {
   const times = staticData.value.lrcTimeArray;
   const idx = currentIndex.value;
-  const startTimeMs = times[idx];
-  const endTimeMs = times[idx + 1];
+  const startTime = times[idx];
+  const endTime = times[idx + 1];
   // 使用严格判断，避免 startTimeMs=0 时被误判为无效
-  if (startTimeMs === undefined || endTimeMs === undefined || endTimeMs <= startTimeMs) return 0;
+  if (startTime === undefined || endTime === undefined || endTime <= startTime) return 0;
 
-  const currentTimeMs = actualTime.value * 1000; // seconds → ms，与 lrcTimeArray 单位对齐
-  const elapsed = currentTimeMs - startTimeMs;
-  const duration = endTimeMs - startTimeMs;
+  const elapsed = actualTime.value - startTime;
+  const duration = endTime - startTime;
   return Math.min(Math.max(elapsed / duration, 0), 1);
 });
 

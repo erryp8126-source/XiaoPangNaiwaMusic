@@ -377,10 +377,24 @@ class FloatingLyricManager(
             private set
         var lyricLines: List<LyricLine> = emptyList()
             private set
+        private var offsetSongId = ""
+        private var lyricOffsetMs = 0L
         var fallbackTopText: String = "小庞奶娃音乐"
             private set
         var fallbackBottomText: String = ""
             private set
+
+        fun updateLyricOffset(songId: String, offsetMs: Long) {
+            offsetSongId = songId
+            lyricOffsetMs = offsetMs.coerceIn(-30_000L, 30_000L)
+        }
+
+        fun lyricPositionMs(playbackPositionMs: Long): Long =
+            if (lyricLinesSongId.isNotBlank() && lyricLinesSongId == offsetSongId) {
+                playbackPositionMs + lyricOffsetMs
+            } else {
+                playbackPositionMs
+            }
 
         fun onTrackChanged(songId: String, title: String, artist: String): TrackChangeDecision {
             val cleanTitle = title.ifBlank { "小庞奶娃音乐" }
@@ -1288,6 +1302,14 @@ class FloatingLyricManager(
         }
     }
 
+    fun syncLyricOffsetFromJs(songId: String, offsetMs: Long) {
+        runOnMain {
+            if (isReleased) return@runOnMain
+            lyricState.updateLyricOffset(songId, offsetMs)
+            renderFromNativePosition()
+        }
+    }
+
     /**
      * 兼容旧桥接接口（本地无时间轴歌曲 / 兜底更新）
      */
@@ -1364,7 +1386,9 @@ class FloatingLyricManager(
             return
         }
 
-        val posMs = MusicPlaybackService.instance?.getCurrentPositionMs() ?: 0L
+        val posMs = lyricState.lyricPositionMs(
+            MusicPlaybackService.instance?.getCurrentPositionMs() ?: 0L
+        )
         val idx = LyricParser.findLineIndex(lines, posMs)
 
         if (idx < 0) {

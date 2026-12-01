@@ -169,7 +169,6 @@ watch(
 const miniDynamicStyle = computed(() => {
   const palette = dynamicPalette.value;
   return {
-    '--mini-dark-primary': palette.primaryCss,
     '--mini-dark-secondary': palette.secondaryCss,
     '--mini-orb-primary': palette.orbPrimaryCss,
     '--mini-orb-secondary': palette.orbSecondaryCss,
@@ -245,13 +244,15 @@ watch(
 
 <style lang="scss" scoped>
 .mobile-play-bar {
+  --mini-title: #0f172a;
+  --mini-artist: #334155;
   @apply fixed left-0 w-full flex flex-col;
   z-index: 9500;
   animation-duration: 0.28s !important;
   transition: bottom 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 
   &.is-menu-show {
-    bottom: calc(var(--safe-area-inset-bottom, 10px) + 74px);
+    bottom: calc(var(--safe-area-inset-bottom, 10px) + 8px + var(--mobile-dock-height, 54px) + 12px);
   }
 
   &.is-menu-hide {
@@ -268,21 +269,19 @@ watch(
 
   .mobile-mini-controls {
     @apply relative flex items-center justify-between pl-2 pr-2 h-[52px] overflow-hidden;
-    border-radius: 20px;
-    background-color: rgba(255, 255, 255, 0.98);
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.86);
     backdrop-filter: blur(24px) saturate(180%);
     -webkit-backdrop-filter: blur(24px) saturate(180%);
-    border: 1px solid rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(28, 32, 40, 0.10);
     box-shadow:
-      0 10px 30px rgba(72, 126, 162, 0.16),
-      0 2px 8px rgba(232, 146, 0, 0.09);
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 7px 23px rgba(28, 32, 40, 0.13);
     transition: background-color 0.75s ease, border-color 0.6s ease;
 
     &.has-dynamic-bg {
-      background-color: var(--mini-light-primary, rgba(255, 255, 255, 0.9));
-
       .mini-dynamic-bg {
-        opacity: 1;
+        opacity: 0.18;
       }
     }
   }
@@ -400,11 +399,13 @@ watch(
       }
 
       .mini-song-title {
-        @apply text-[14px] font-bold text-slate-950 truncate leading-snug;
+        @apply text-[14px] font-bold truncate leading-snug;
+        color: var(--mini-title);
       }
 
       .mini-song-artist {
-        @apply text-[11.5px] font-medium text-slate-700 truncate leading-tight mt-0.5;
+        @apply text-[11.5px] font-medium truncate leading-tight mt-0.5;
+        color: var(--mini-artist);
       }
     }
   }
@@ -428,16 +429,14 @@ watch(
 }
 
 html.dark .mobile-play-bar {
+  --mini-title: #fafafa;
+  --mini-artist: #c4c4ca;
   .mobile-mini-controls {
-    background-color: rgba(15, 15, 19, 0.94);
+    background-color: rgba(24, 24, 29, 0.82);
     border-color: rgba(255, 255, 255, 0.08);
     box-shadow:
-      0 12px 34px rgba(0, 0, 0, 0.56),
-      0 0 0 0.5px rgba(255, 197, 51, 0.12);
-
-    &.has-dynamic-bg {
-      background-color: var(--mini-dark-primary, rgba(15, 15, 19, 0.94));
-    }
+      inset 0 1px 0 rgba(255, 255, 255, 0.17),
+      0 7px 23px rgba(0, 0, 0, 0.38);
   }
 
   .mini-dynamic-bg {
@@ -454,14 +453,6 @@ html.dark .mobile-play-bar {
 
   .mini-progress-track {
     background: rgba(255, 255, 255, 0.1);
-  }
-
-  .mini-song-title {
-    color: #fafafa;
-  }
-
-  .mini-song-artist {
-    color: #a1a1aa;
   }
 
   .mini-list-btn {

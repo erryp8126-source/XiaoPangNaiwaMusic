@@ -23,6 +23,39 @@ export interface ReleaseAnnouncement {
 
 export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
   {
+    id: 'v1.1.2-playback-and-updates',
+    version: '1.1.2',
+    date: '',
+    period: 'v1.1.2',
+    title: '播放续接、歌词微调与更新提醒',
+    subtitle: '改善 Android 播放稳定性，并让歌词校准和版本更新更容易找到。',
+    sections: [
+      {
+        id: 'playback',
+        title: '播放与缓存',
+        icon: 'ri-play-circle-line',
+        accent: 'amber',
+        items: [
+          { title: '拦截 VIP 试听片段', detail: '识别约 52 秒的无损试听片段，避免写入完整歌曲缓存。' },
+          { title: '断流原位续播', detail: '识别不完整缓存，换取新音源后从原进度继续播放。' },
+          { title: '切歌与蓝牙', detail: '隔离上一首歌的进度事件，刷新蓝牙连接变化后的音频路由。' }
+        ]
+      },
+      {
+        id: 'mobile',
+        title: '歌词与移动端',
+        icon: 'ri-smartphone-line',
+        accent: 'sky',
+        items: [
+          { title: '歌词微调', detail: '按歌保存提前或延后时间，拖动进度后立即更新高亮。' },
+          { title: 'MV 全屏返回', detail: '系统返回键优先关闭 MV 全屏或视频浮层。' },
+          { title: '玻璃底栏', detail: '横拖高亮并松手切页，迷你播控与底栏保留 12 px 间距。' },
+          { title: '应用内更新提醒', detail: '在首页静默检查新版本，支持稍后提醒或忽略当前版本。' }
+        ]
+      }
+    ]
+  },
+  {
     id: '2026-11-27-update',
     version: '1.1.0',
     date: '2026-11-28',
@@ -165,5 +198,3 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
     ]
   }
 ];
-
-export const LATEST_ANNOUNCEMENT: ReleaseAnnouncement = RELEASE_ANNOUNCEMENTS[0];

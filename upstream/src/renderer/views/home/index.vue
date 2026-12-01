@@ -27,8 +27,8 @@
           class="home-search-pill md:hidden"
           @click="router.push('/mobile-search')"
         >
-          <i class="ri-search-2-line text-[17px] text-amber-500 dark:text-amber-400"></i>
-          <span class="flex-1 text-left text-[13.5px] text-slate-400 dark:text-slate-400 truncate">
+          <i class="ri-search-2-line text-[17px]" aria-hidden="true"></i>
+          <span class="flex-1 text-left text-[13.5px] truncate">
             搜索想听的歌曲、歌手或歌单…
           </span>
           <span class="search-tag">热搜</span>
@@ -148,28 +148,28 @@ html.dark .classic-mode-switcher {
 
 .home-search-pill {
   @apply w-full flex items-center gap-2.5 px-4 py-2.5 mb-4 rounded-full transition-all duration-200 active:scale-[0.98];
-  background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid rgba(186, 218, 238, 0.45);
-  box-shadow: 0 6px 18px rgba(82, 134, 168, 0.08);
+  background: rgba(255, 255, 255, 0.63);
+  color: #515762;
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  border: 1px solid rgba(40, 45, 55, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 4px 14px rgba(28, 32, 40, 0.08);
 
   .search-tag {
     @apply px-2.5 py-0.5 rounded-full text-[11px] font-bold;
-    background: linear-gradient(135deg, rgba(255, 206, 68, 0.25) 0%, rgba(125, 211, 252, 0.25) 100%);
-    color: #d97706;
+    background: rgba(35, 40, 50, 0.07);
+    color: inherit;
   }
 }
 
 html.dark .home-search-pill {
-  background: #1c1c22;
+  background: rgba(37, 37, 43, 0.69);
   border-color: rgba(255, 255, 255, 0.08);
-  color: #a1a1aa;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
+  color: #d1d1d7;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13), 0 5px 16px rgba(0, 0, 0, 0.26);
 
   .search-tag {
-    background: rgba(255, 197, 51, 0.16);
-    color: #ffc533;
+    background: rgba(255, 255, 255, 0.10);
   }
 }
 

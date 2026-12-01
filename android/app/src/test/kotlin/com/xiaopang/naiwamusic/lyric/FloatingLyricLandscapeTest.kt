@@ -246,6 +246,36 @@ class FloatingLyricLandscapeTest {
     }
 
     @Test
+    fun lyricOffsetFollowsTheSongAndKeepsNativeWordTiming() {
+        val state = FloatingLyricManager.LyricTrackState()
+        val lines = listOf(
+            LyricLine(startMs = 0L, durationMs = 2000L, text = "First line"),
+            LyricLine(
+                startMs = 2000L,
+                durationMs = 2000L,
+                text = "Second line",
+                words = listOf(WordSegment(2000L, 1000L, 6))
+            )
+        )
+
+        state.updateLyricOffset("1001", 500L)
+        state.onTrackChanged("1001", "Song A", "Artist")
+        assertTrue(state.applyNativeLyrics("1001", lines))
+        assertEquals(1, LyricParser.findLineIndex(state.lyricLines, state.lyricPositionMs(1750L)))
+        assertEquals(lines, state.lyricLines)
+
+        state.updateLyricOffset("1001", -500L)
+        assertEquals(0, LyricParser.findLineIndex(state.lyricLines, state.lyricPositionMs(2250L)))
+        state.updateLyricOffset("1001", 0L)
+        assertEquals(2250L, state.lyricPositionMs(2250L))
+
+        state.updateLyricOffset("1001", 500L)
+        state.onTrackChanged("2002", "Song B", "Artist")
+        assertTrue(state.applyJsLyrics("2002", "Song B", lines))
+        assertEquals(1750L, state.lyricPositionMs(1750L))
+    }
+
+    @Test
     fun lyricTrackStateClearsStaleYrcAndDoesNotFreezeOnTrackSwitch() {
         val state = FloatingLyricManager.LyricTrackState()
         val yrcSongA = listOf(

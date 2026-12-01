@@ -101,6 +101,16 @@
 
 ### 4. iPhone Safari PWA / 网页版免签在线体验
 - **Netlify 全栈版（前端 + 云端音乐接口同域直连）**：**https://xiaopang-naiwa-music.netlify.app**
+
+### Android 更新下载镜像
+
+如有经过目标网络实测的 HTTPS 下载站，可用它分发与 GitHub Release 完全相同的正式签名 APK。为每个版本使用独立且不可变的对象路径，并保留 `.apk` 后缀。
+
+1. 从当前 GitHub Release 下载正式 APK，用 `apksigner verify --print-certs 文件.apk` 核对发布签名。将同一个文件上传到镜像。
+2. 从镜像重新下载 APK。用 `Get-FileHash -Algorithm SHA256 文件.apk` 或 `sha256sum 文件.apk` 比较两个文件的 SHA-256，并核对 GitHub Releases API 中该资产的 `digest`。
+3. 在 Netlify Functions 环境设置 `APP_APK_MIRROR_JSON`，例如 `{"version":"1.1.2","asset":"XiaoPangNaiwaMusic-v1.1.2.apk","sha256":"<64 位十六进制 SHA-256>","url":"https://downloads.example.com/releases/XiaoPangNaiwaMusic-v1.1.2.apk"}`。重新部署后检查 `/api/app/latest-release` 的 `apkMirrorUrl`。
+
+更新接口只在配置与当前正式版本、APK 资产名和 GitHub 的 SHA-256 全部匹配时返回镜像。新版客户端会优先打开镜像，并保留 GitHub 备用入口。每次正式发版都需要核验新 APK 并更新镜像配置。
 - **GitHub Pages 镜像版（默认自动连接上方云端接口）**：**https://erryp8126-source.github.io/XiaoPangNaiwaMusic/**
 - 在 iPhone Safari 打开上方任意链接，点击「分享 → 添加到主屏幕」即可免证书全屏使用，开箱即看歌单、热搜、歌词与听歌，且支持「一键口令云同步」。
 

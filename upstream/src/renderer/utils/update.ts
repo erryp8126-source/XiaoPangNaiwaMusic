@@ -1,19 +1,10 @@
 import { useDateFormat } from '@vueuse/core';
 import axios from 'axios';
 
-import config from '../../../package.json';
+import { fetchRemoteRelease, type RemoteRelease } from './remoteRelease';
+import { compareSemver } from './updatePromptPolicy';
 
-interface GithubReleaseInfo {
-  tag_name: string;
-  body: string;
-  published_at: string;
-  html_url: string;
-  assets: Array<{
-    browser_download_url: string;
-    name: string;
-    size: number;
-  }>;
-}
+import config from '../../../package.json';
 
 interface ProxyNode {
   url: string;
@@ -33,6 +24,7 @@ interface ProxyResponse {
 }
 
 export interface UpdateResult {
+  remoteRelease?: RemoteRelease;
   hasUpdate: boolean;
   latestVersion: string;
   currentVersion: string;
@@ -123,56 +115,6 @@ export const getProxyNodes = async (): Promise<string[]> => {
 };
 
 /**
- * 获取 GitHub 最新发布版本信息
- */
-export const getLatestReleaseInfo = async (): Promise<GithubReleaseInfo | null> => {
-  try {
-    const token = import.meta.env.VITE_GITHUB_TOKEN;
-    const headers = {};
-    // 构建 API URL 列表（指向当前项目仓库 Releases）
-    const apiUrls = [
-      'https://api.github.com/repos/erryp8126-source/XiaoPangNaiwaMusic/releases/latest'
-    ];
-
-    if (token) {
-      headers['Authorization'] = `token ${token}`;
-    }
-
-    for (const url of apiUrls) {
-      try {
-        const response = await axios.get(url, {
-          headers,
-          timeout: REQUEST_TIMEOUT
-        });
-
-        if (url.includes('package.json')) {
-          // 如果是 package.json，获取对应的 CHANGELOG
-          const changelogUrl = url.replace('package.json', 'CHANGELOG.md');
-          const changelogResponse = await axios.get(changelogUrl, {
-            timeout: REQUEST_TIMEOUT
-          });
-
-          return {
-            tag_name: response.data.version,
-            body: changelogResponse.data,
-            html_url: 'https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/latest',
-            assets: []
-          } as unknown as GithubReleaseInfo;
-        }
-        return response.data;
-      } catch (err) {
-        console.warn(`尝试访问 ${url} 失败:`, err);
-        continue;
-      }
-    }
-    throw new Error('所有 API 地址均无法访问');
-  } catch (error) {
-    console.error('获取 GitHub Release 信息失败:', error);
-    return null;
-  }
-};
-
-/**
  * 格式化时间
  */
 export const formatDate = (dateStr: string): string => {
@@ -185,58 +127,23 @@ export const formatDate = (dateStr: string): string => {
  * @param v2 版本号2
  * @returns 如果v1大于v2返回1，如果v1小于v2返回-1，如果相等返回0
  */
-export const compareVersions = (v1: string, v2: string): number => {
-  const v1Parts = v1.split('.').map(Number);
-  const v2Parts = v2.split('.').map(Number);
+export const compareVersions = compareSemver;
 
-  for (let i = 0; i < Math.max(v1Parts.length, v2Parts.length); i++) {
-    const v1Part = v1Parts[i] || 0;
-    const v2Part = v2Parts[i] || 0;
-
-    if (v1Part > v2Part) return 1;
-    if (v1Part < v2Part) return -1;
-  }
-
-  return 0;
-};
-
-/**
- * 检查更新
- */
-export const checkUpdate = async (
-  currentVersion: string = config.version
-): Promise<UpdateResult | null> => {
-  try {
-    const releaseInfo = await getLatestReleaseInfo();
-    console.log('releaseInfo', releaseInfo);
-    if (!releaseInfo) {
-      return null;
-    }
-
-    const latestVersion = releaseInfo.tag_name.replace('v', '');
-    // 比较版本号，只有当新版本大于当前版本时才返回更新信息
-    if (compareVersions(latestVersion, currentVersion) <= 0) {
-      return null;
-    }
-    console.log('latestVersion', latestVersion);
-    console.log('currentVersion', currentVersion);
-
-    return {
-      hasUpdate: true,
-      latestVersion,
-      currentVersion,
-      releaseInfo: {
-        tag_name: latestVersion,
-        body: `## 更新内容\n\n- 版本: ${latestVersion}\n${releaseInfo.body}`,
-        html_url: releaseInfo.html_url,
-        assets: releaseInfo.assets.map((asset) => ({
-          browser_download_url: asset.browser_download_url,
-          name: asset.name
-        }))
-      }
-    };
-  } catch (error) {
-    console.error('检查更新失败:', error);
-    return null;
-  }
-};
+export async function checkUpdate(currentVersion: string = config.version): Promise<UpdateResult | null> {
+  const remoteRelease = await fetchRemoteRelease();
+  if (!remoteRelease?.version) return null;
+  const { version, notes, releaseUrl, apkUrl } = remoteRelease;
+  const hasUpdate = compareSemver(version, currentVersion) > 0;
+  return {
+    hasUpdate,
+    latestVersion: version,
+    currentVersion,
+    remoteRelease,
+    releaseInfo: hasUpdate ? {
+      tag_name: version,
+      body: notes,
+      html_url: releaseUrl,
+      assets: apkUrl ? [{ name: 'Android APK', browser_download_url: apkUrl }] : []
+    } : null
+  };
+}

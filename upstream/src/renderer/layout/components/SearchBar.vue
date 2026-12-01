@@ -211,7 +211,7 @@
           <div class="menu-row" @click="toGithubRelease">
             <i class="ri-github-fill" /><span>{{ t('comp.searchBar.currentVersion') }}</span>
             <span class="ver-chip ml-auto">{{ updateInfo.currentVersion }}</span>
-            <n-tag v-if="updateInfo.hasUpdate" type="success" size="small" class="ml-1">New</n-tag>
+            <n-tag v-if="hasUpdateBadge" type="success" size="small" class="ml-1">New</n-tag>
           </div>
         </div>
       </div>
@@ -246,6 +246,9 @@ import { useUserStore } from '@/store/modules/user';
 import { getImgUrl, isElectron } from '@/utils';
 import { confirmAccountLogout } from '@/utils/auth';
 import { checkUpdate, UpdateResult } from '@/utils/update';
+
+import { remoteReleaseSnapshot } from '@/utils/remoteRelease';
+import { compareSemver } from '@/utils/updatePromptPolicy';
 
 import config from '../../../../package.json';
 
@@ -500,6 +503,9 @@ const updateInfo = ref<UpdateResult>({
   currentVersion: config.version,
   releaseInfo: null
 });
+const hasUpdateBadge = computed(() => isElectron
+  ? updateInfo.value.hasUpdate
+  : compareSemver(remoteReleaseSnapshot.value?.version || '', config.version) > 0);
 const checkForUpdates = async () => {
   try {
     const r = await checkUpdate(config.version);
@@ -512,7 +518,7 @@ const checkForUpdates = async () => {
 onMounted(() => {
   loadHotSearch();
   loadPage();
-  checkForUpdates();
+  if (isElectron) void checkForUpdates();
   isElectron && initZoomFactor();
 });
 </script>

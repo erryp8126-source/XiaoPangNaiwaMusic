@@ -71,14 +71,52 @@
       <!-- 播放设置弹窗 -->
       <mobile-player-settings v-model:visible="showPlayerSettings" />
 
+      <div
+        v-if="showLyricCorrection && supportAutoScroll && (showFullLyrics || isLandscape)"
+        id="mobile-lyric-correction"
+        class="lyric-correction-panel"
+        role="group"
+        aria-label="歌词时间微调"
+      >
+        <div class="flex items-center justify-between gap-2 px-2">
+          <span class="font-semibold">歌词时间微调</span>
+          <output>
+            {{ correctionTime > 0 ? '提前 ' : correctionTime < 0 ? '延后 ' : '' }}{{
+              Math.abs(correctionTime).toFixed(1)
+            }} 秒
+          </output>
+        </div>
+        <div class="flex items-center gap-1">
+          <button type="button" @click="adjustCorrectionTime(0.5)">提前 0.5秒</button>
+          <button type="button" @click="adjustCorrectionTime(-0.5)">延后 0.5秒</button>
+          <button type="button" :disabled="correctionTime === 0" @click="resetCorrectionTime">
+            重置
+          </button>
+          <button type="button" @click="showLyricCorrection = false">完成</button>
+        </div>
+      </div>
+
       <!-- 全屏歌词页面 - 竖屏模式下 -->
       <transition name="fade">
         <div v-if="showFullLyrics && !isLandscape" class="fullscreen-lyrics" :class="config.theme">
           <div class="fullscreen-header">
-            <button type="button" class="return-to-cover" @click="closeFullLyrics">
-              <i class="ri-disc-line" aria-hidden="true"></i>
-              <span>返回封面</span>
-            </button>
+            <div class="flex gap-2">
+              <button type="button" class="lyric-header-button" @click="closeFullLyrics">
+                <i class="ri-disc-line" aria-hidden="true"></i>
+                <span>返回封面</span>
+              </button>
+              <button
+                v-if="supportAutoScroll"
+                type="button"
+                class="lyric-header-button"
+                aria-controls="mobile-lyric-correction"
+                :aria-expanded="showLyricCorrection"
+                @click="showLyricCorrection = !showLyricCorrection"
+              >
+                <i class="ri-timer-line" aria-hidden="true"></i>
+                <span>歌词微调</span>
+              </button>
+            </div>
             <div class="song-title">{{ playMusic.name }}</div>
             <div class="artist-name">
               <span v-for="(item, index) in artistList" :key="index">
@@ -95,8 +133,8 @@
             @pointercancel="lyricTapStart = null"
             @click="handleLyricBackgroundClick"
             @touchstart="handleTouchStart"
-            @touchmove="handleTouchMove"
             @touchend="handleTouchEnd"
+            @touchcancel="handleTouchEnd"
             @scroll="handleScroll"
           >
             <div class="lyrics-padding-top"></div>
@@ -113,7 +151,7 @@
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
               }"
-              @click.stop="item.startTime !== -1 ? setAudioTime(index) : null"
+              @click.stop="item.startTime !== -1 ? seekToLyricLine(index) : null"
             >
               <!-- 逐字歌词显示 -->
               <div
@@ -334,6 +372,16 @@
                 </span>
               </p>
             </div>
+            <button
+              v-if="supportAutoScroll"
+              type="button"
+              class="lyric-header-button"
+              aria-controls="mobile-lyric-correction"
+              :aria-expanded="showLyricCorrection"
+              @click="showLyricCorrection = !showLyricCorrection"
+            >
+              歌词微调
+            </button>
             <div class="favorite-icon landscape" @click="toggleFavorite">
               <i class="ri-heart-3-fill" :class="{ favorite: isFavorite }"></i>
             </div>
@@ -344,8 +392,8 @@
             ref="landscapeLyricsRef"
             class="landscape-lyrics-scroller"
             @touchstart="handleTouchStart"
-            @touchmove="handleTouchMove"
             @touchend="handleTouchEnd"
+            @touchcancel="handleTouchEnd"
             @scroll="handleScroll"
           >
             <div class="lyrics-padding-top"></div>
@@ -362,7 +410,7 @@
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
               }"
-              @click="item.startTime !== -1 ? setAudioTime(index) : null"
+              @click="item.startTime !== -1 ? seekToLyricLine(index) : null"
             >
               <!-- 逐字歌词显示 -->
               <div
@@ -481,6 +529,7 @@ import { useI18n } from 'vue-i18n';
 
 import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
 import {
+  adjustCorrectionTime,
   allTime,
   artistList,
   correctionTime,
@@ -488,6 +537,8 @@ import {
   nowIndex,
   nowTime,
   playMusic,
+  refreshLyricPosition,
+  resetCorrectionTime,
   setAudioTime,
   setUserSeeking,
   textColors,
@@ -710,12 +761,10 @@ const toggleFavorite = () => {
 
 // 歌词全屏控制
 const showFullLyrics = ref(false);
-const isAutoScrollEnabled = ref(true);
+const showLyricCorrection = ref(false);
 const lyricsScrollerRef = ref<HTMLElement | null>(null);
 let lyricTapStart: { x: number; y: number; scrollTop: number } | null = null;
 const isTouchScrolling = ref(false);
-const touchStartY = ref(0);
-const lastScrollTop = ref(0);
 const autoScrollTimer = ref<number | null>(null);
 const isSongChanging = ref(false);
 
@@ -759,15 +808,19 @@ const supportAutoScroll = computed(() => {
   return lrcArray.value.length > 0 && lrcArray.value[0].startTime !== -1;
 });
 
-// 关闭全屏歌词
-const closeFullLyrics = () => {
-  showFullLyrics.value = false;
-  isAutoScrollEnabled.value = true;
+const releaseLyricScroll = () => {
   isTouchScrolling.value = false;
-  if (autoScrollTimer.value) {
+  if (autoScrollTimer.value !== null) {
     clearTimeout(autoScrollTimer.value);
     autoScrollTimer.value = null;
   }
+};
+
+// 关闭全屏歌词
+const closeFullLyrics = () => {
+  showFullLyrics.value = false;
+  showLyricCorrection.value = false;
+  releaseLyricScroll();
 };
 
 const rememberLyricTap = (event: PointerEvent) => {
@@ -844,25 +897,23 @@ const scrollToCurrentLyric = (immediate = false, customScrollerRef?: HTMLElement
   }
 };
 
-// 监听歌词变化，自动滚动
-watch(nowIndex, (newIndex, oldIndex) => {
-  console.log(`歌词索引变化: ${oldIndex} -> ${newIndex}`);
-
-  // 歌曲切换时不自动滚动
-  if (isSongChanging.value) return;
-
-  // 在竖屏全屏歌词模式下滚动
-  if (showFullLyrics.value) {
-    nextTick(() => {
-      scrollToCurrentLyric(false);
-    });
+const centerVisibleLyric = () => {
+  if (isLandscape.value) {
+    scrollToCurrentLyric(false, landscapeLyricsRef.value);
+  } else if (showFullLyrics.value) {
+    scrollToCurrentLyric();
   }
-  // 在横屏模式下滚动
-  else if (isLandscape.value) {
-    nextTick(() => {
-      scrollToCurrentLyric(false, landscapeLyricsRef.value);
-    });
-  }
+};
+
+const seekToLyricLine = (index: number) => {
+  releaseLyricScroll();
+  setAudioTime(index);
+  void nextTick(centerVisibleLyric);
+};
+
+// 歌词换行后再滚动，避免每次播放计时更新都打断滚动动画。
+watch([nowIndex, lrcArray], () => {
+  if (!isSongChanging.value) void nextTick(centerVisibleLyric);
 });
 
 // 当显示状态变化时，触发滚动
@@ -876,93 +927,24 @@ watch(showFullLyrics, (newVal) => {
   }
 });
 
-// 监听音乐播放时间变化，触发歌词滚动更新
-watch(nowTime, () => {
-  // 只有当系统不是由于用户手动拖动进度条而更新时间时才触发滚动
-  if (!isDraggingProgress.value && !isTouchScrolling.value) {
-    // 在竖屏全屏歌词模式下滚动
-    if (showFullLyrics.value) {
-      scrollToCurrentLyric(false);
-    }
-    // 在横屏模式下滚动
-    else if (isLandscape.value) {
-      scrollToCurrentLyric(false, landscapeLyricsRef.value);
-    }
-  }
-});
-
-// 处理滚动事件
-const handleScroll = () => {
-  if (!isTouchScrolling.value) return;
-
-  // 用户手动滚动时，临时停止自动滚动
-  isAutoScrollEnabled.value = false;
-
-  // 清除之前的计时器
-  if (autoScrollTimer.value) {
-    clearTimeout(autoScrollTimer.value);
-  }
-
-  // 设置新的计时器，3秒后恢复自动滚动
-  autoScrollTimer.value = window.setTimeout(() => {
-    isAutoScrollEnabled.value = true;
-    isTouchScrolling.value = false;
-
-    // 滚动到当前歌词
-    if (showFullLyrics.value) {
-      scrollToCurrentLyric(false);
-    } else if (isLandscape.value) {
-      scrollToCurrentLyric(false, landscapeLyricsRef.value);
-    }
-  }, 3000);
-};
-
-// 触摸相关事件
-const handleTouchStart = (e: TouchEvent) => {
-  touchStartY.value = e.touches[0].clientY;
-
-  // 根据当前模式获取正确的滚动容器
-  const scrollerRef = showFullLyrics.value
-    ? lyricsScrollerRef.value
-    : isLandscape.value
-      ? landscapeLyricsRef.value
-      : lyricsScrollerRef.value;
-
-  lastScrollTop.value = scrollerRef?.scrollTop || 0;
+const handleTouchStart = () => {
+  releaseLyricScroll();
   isTouchScrolling.value = true;
-
-  // 用户开始触摸时，暂时停止自动滚动
-  isAutoScrollEnabled.value = false;
-
-  // 清除之前可能存在的计时器
-  if (autoScrollTimer.value) {
-    clearTimeout(autoScrollTimer.value);
-    autoScrollTimer.value = null;
-  }
-};
-
-const handleTouchMove = () => {
-  if (!isTouchScrolling.value) return;
-  // 实际的滚动处理由浏览器默认行为完成
 };
 
 const handleTouchEnd = () => {
-  // 设置计时器，3秒后恢复自动滚动
-  if (autoScrollTimer.value) {
-    clearTimeout(autoScrollTimer.value);
-  }
+  if (!isTouchScrolling.value) return;
+  if (autoScrollTimer.value !== null) clearTimeout(autoScrollTimer.value);
 
   autoScrollTimer.value = window.setTimeout(() => {
-    isAutoScrollEnabled.value = true;
-    isTouchScrolling.value = false;
-
-    // 恢复自动滚动到当前歌词
-    if (showFullLyrics.value) {
-      scrollToCurrentLyric(true);
-    } else if (isLandscape.value) {
-      scrollToCurrentLyric(true, landscapeLyricsRef.value);
-    }
+    releaseLyricScroll();
+    centerVisibleLyric();
   }, 3000);
+};
+
+const handleScroll = () => {
+  // 惯性滚动停止后，再给用户三秒阅读时间。
+  if (autoScrollTimer.value !== null) handleTouchEnd();
 };
 
 // 封面手势：左滑下一首、右滑上一首、下拉收起播放页
@@ -1129,8 +1111,11 @@ const finishProgressDrag = (commit: boolean, e?: PointerEvent) => {
   setUserSeeking(false);
 
   if (commit) {
+    releaseLyricScroll();
     nowTime.value = targetTime;
+    refreshLyricPosition();
     audioService.seek(targetTime);
+    void nextTick(centerVisibleLyric);
   }
 };
 
@@ -1358,8 +1343,12 @@ onMounted(() => {
       playerStore.setPlayListDrawerVisible(false);
       return true;
     }
+    if (isVisible.value && showLyricCorrection.value && supportAutoScroll.value) {
+      showLyricCorrection.value = false;
+      return true;
+    }
     if (isVisible.value && showFullLyrics.value && !isLandscape.value) {
-      showFullLyrics.value = false;
+      closeFullLyrics();
       return true;
     }
     return false;
@@ -1369,10 +1358,6 @@ onMounted(() => {
   if (savedConfig) {
     config.value = { ...config.value, ...JSON.parse(savedConfig) };
   }
-
-  // 初始化自动滚动状态
-  isAutoScrollEnabled.value = true;
-  isTouchScrolling.value = false;
 
   // 等待DOM元素渲染完成后初始化歌词滚动
   nextTick(() => {
@@ -1402,11 +1387,7 @@ watch(isVisible, (newVal) => {
     }
   } else {
     finishProgressDrag(false);
-    showFullLyrics.value = false;
-    if (autoScrollTimer.value) {
-      clearTimeout(autoScrollTimer.value);
-      autoScrollTimer.value = null;
-    }
+    closeFullLyrics();
   }
 });
 
@@ -2333,6 +2314,20 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 }
 
 // 全屏歌词相关样式
+.lyric-header-button {
+  @apply mb-1 flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-semibold;
+  color: var(--text-color-active);
+}
+
+.lyric-correction-panel {
+  @apply absolute left-1/2 z-[10001] flex w-max max-w-[calc(100%-16px)] -translate-x-1/2 flex-col gap-1 rounded-2xl bg-slate-900/95 p-2 text-sm text-white shadow-xl;
+  top: calc(var(--safe-area-inset-top, 12px) + 62px);
+
+  button {
+    @apply min-h-[44px] whitespace-nowrap rounded-lg bg-white/10 px-2 text-xs disabled:opacity-40;
+  }
+}
+
 .fullscreen-lyrics {
   @apply flex flex-col w-full h-full relative;
 
@@ -2362,11 +2357,6 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       @apply text-xs text-opacity-80 text-center max-w-full line-clamp-1;
       color: var(--text-color-primary);
     }
-  }
-
-  .return-to-cover {
-    @apply mb-1 flex min-h-[44px] items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-semibold;
-    color: var(--text-color-active);
   }
 
   .lyrics-scroller {

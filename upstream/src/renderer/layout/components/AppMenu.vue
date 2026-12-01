@@ -4,19 +4,36 @@
     <nav
       v-if="isMobile"
       class="mobile-dock"
-      :class="{ 'is-immersive-dark': isImmersiveHomeActive }"
+      :class="{
+        'is-immersive-dark': isImmersiveHomeActive,
+        'is-dragging': dragPosition !== null,
+        'is-reduced-motion': settingsStore.effectiveReducedMotion
+      }"
+      :style="{ '--dock-count': menuCount }"
       aria-label="主导航"
+      @pointerdown="startDockDrag"
+      @pointermove="moveDockDrag"
+      @pointerup="finishDockDrag"
+      @pointercancel="cancelDockDrag"
+      @lostpointercapture.self="cancelDockDrag"
     >
+      <span
+        v-if="visualIndex >= 0"
+        class="dock-active-pill"
+        :style="{ '--dock-position': dragPosition ?? visualIndex }"
+        aria-hidden="true"
+      />
       <router-link
         v-for="(item, index) in menus"
         :key="item.path"
         :to="item.path"
         class="dock-item"
-        :class="{ 'is-active': isChecked(index) }"
-        @click="handleMobileDockClick(item.path)"
+        draggable="false"
+        :class="{ 'is-active': visualIndex === index }"
+        @click.capture="handleDockLink($event, item.path)"
       >
         <div class="dock-pill">
-          <i class="dock-icon" :class="getMobileIcon(item.path, isChecked(index))"></i>
+          <i class="dock-icon" :class="getMobileIcon(item.path, visualIndex === index)" aria-hidden="true"></i>
           <span class="dock-label">{{ getMobileLabel(item) }}</span>
         </div>
       </router-link>
@@ -61,13 +78,14 @@
 
 <script lang="ts" setup>
 import type { Ref } from 'vue';
-import { inject, ref, watch } from 'vue';
+import { computed, inject, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 
 import icon from '@/assets/icon.png';
 import { useSettingsStore } from '@/store';
 import { isMobile } from '@/utils';
+import { triggerHaptic } from '@/utils/androidBridge';
 
 const props = defineProps({
   size: {
@@ -89,7 +107,7 @@ const props = defineProps({
 });
 
 const route = useRoute();
-const path = ref(route.path);
+const router = useRouter();
 const settingsStore = useSettingsStore();
 const isImmersiveHomeActive = inject<Ref<boolean>>('isImmersiveHomeActive', ref(false));
 
@@ -100,12 +118,85 @@ const handleMobileDockClick = (menuPath: string) => {
   }
 };
 
-watch(
-  () => route.path,
-  async (newParams) => {
-    path.value = newParams;
-  }
+const menuCount = computed(() => Math.max(1, props.menus.length));
+const activeIndex = computed(() =>
+  props.menus.findIndex((item: { path: string }) => item.path === route.path)
 );
+const dragPosition = ref<number | null>(null);
+const pendingDockPath = ref<string | null>(null);
+const visualIndex = computed(() => dragPosition.value === null
+  ? props.menus.findIndex((item: { path: string }) => item.path === (pendingDockPath.value ?? route.path))
+  : Math.round(dragPosition.value));
+
+let gesture: { id: number; x: number; y: number; firstCenter: number; width: number; index: number } | null = null;
+let suppressPointerClick = false;
+
+const startDockDrag = (event: PointerEvent) => {
+  if (!event.isPrimary || event.button !== 0) return;
+  suppressPointerClick = false;
+  const firstItem = (event.currentTarget as HTMLElement).querySelector('.dock-item');
+  const bounds = firstItem?.getBoundingClientRect();
+  if (!bounds?.width) return;
+  gesture = {
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    firstCenter: bounds.left + bounds.width / 2,
+    width: bounds.width,
+    index: activeIndex.value
+  };
+};
+
+const moveDockDrag = (event: PointerEvent) => {
+  if (!gesture || event.pointerId !== gesture.id) return;
+  if (dragPosition.value === null) {
+    const dx = Math.abs(event.clientX - gesture.x);
+    const dy = Math.abs(event.clientY - gesture.y);
+    if (dy > 6 && dy > dx) {
+      gesture = null;
+      return;
+    }
+    if (dx <= 6) return;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    suppressPointerClick = true;
+  }
+  const position = (event.clientX - gesture.firstCenter) / gesture.width;
+  dragPosition.value = Math.max(0, Math.min(menuCount.value - 1, position));
+  if (visualIndex.value !== gesture.index) {
+    gesture.index = visualIndex.value;
+    triggerHaptic('selection');
+  }
+};
+
+const cancelDockDrag = (event: PointerEvent) => {
+  if (gesture?.id !== event.pointerId) return;
+  gesture = null;
+  dragPosition.value = null;
+};
+
+const finishDockDrag = (event: PointerEvent) => {
+  if (gesture?.id !== event.pointerId) return;
+  if (dragPosition.value !== null) {
+    moveDockDrag(event);
+    const target = props.menus[visualIndex.value]?.path;
+    if (target) {
+      handleMobileDockClick(target);
+      pendingDockPath.value = target;
+      void router.push(target).finally(() => {
+        if (pendingDockPath.value === target) pendingDockPath.value = null;
+      });
+    }
+  }
+  cancelDockDrag(event);
+};
+
+const handleDockLink = (event: MouseEvent, menuPath: string) => {
+  if (suppressPointerClick && event.detail !== 0) {
+    event.preventDefault();
+    return;
+  }
+  handleMobileDockClick(menuPath);
+};
 
 const { t, te } = useI18n();
 
@@ -115,7 +206,7 @@ const formatMenuTitle = (title?: string) => {
 };
 
 const isChecked = (index: number) => {
-  return path.value === props.menus[index]?.path;
+  return activeIndex.value === index;
 };
 
 const iconStyle = (index: number) => {
@@ -158,97 +249,96 @@ const toggleMenu = () => {
 </script>
 
 <style lang="scss" scoped>
-/* ===== 移动端悬浮磨砂胶囊导航栏 ===== */
 .mobile-dock {
-  @apply flex items-center justify-around w-full px-2 py-1.5;
-  border-radius: 26px;
-  background: rgba(255, 255, 255, 0.86);
+  --dock-edge: 5px;
+  --dock-text: #505258;
+  --dock-active: #15161a;
+  position: relative;
+  display: flex;
+  isolation: isolate;
+  width: 100%;
+  height: var(--mobile-dock-height, 54px);
+  padding: var(--dock-edge);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.57);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.92);
-  box-shadow:
-    0 10px 32px rgba(72, 126, 162, 0.14),
-    0 2px 6px rgba(232, 146, 0, 0.06);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    inset 0 0 0 1px rgba(21, 22, 26, 0.09), 0 7px 25px rgba(21, 22, 26, 0.13);
+  touch-action: pan-y;
+  user-select: none;
 }
 
-html.dark .mobile-dock:not(.is-immersive-dark) {
-  background: rgba(15, 15, 19, 0.94);
-  border-color: rgba(255, 255, 255, 0.08);
-  box-shadow:
-    0 12px 36px rgba(0, 0, 0, 0.56),
-    0 0 0 0.5px rgba(255, 197, 51, 0.08);
-}
-
+html.dark .mobile-dock,
 .mobile-dock.is-immersive-dark {
-  background: rgba(12, 16, 26, 0.58);
-  border-color: rgba(255, 255, 255, 0.12);
-  box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --dock-text: #c4c4ca;
+  --dock-active: #fff;
+  background: rgba(24, 24, 29, 0.69);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 8px 26px rgba(0, 0, 0, 0.35);
+}
 
-  .dock-item {
-    .dock-pill {
-      color: rgba(255, 255, 255, 0.6);
-    }
+.dock-active-pill {
+  position: absolute;
+  z-index: -1;
+  inset: var(--dock-edge) auto var(--dock-edge) var(--dock-edge);
+  width: calc((100% - 2 * var(--dock-edge)) / var(--dock-count));
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.64), rgba(236, 239, 244, 0.24));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(45, 47, 55, 0.13), 0 2px 8px rgba(30, 32, 40, 0.13);
+  transform: translate3d(calc(var(--dock-position) * 100%), 0, 0);
+  transition: transform 340ms cubic-bezier(0.34, 1.38, 0.64, 1);
+}
 
-    &.is-active .dock-pill {
-      color: #ffd147;
-      background: rgba(255, 209, 71, 0.14);
-      box-shadow: inset 0 0 0 1px rgba(255, 209, 71, 0.24);
-    }
-  }
+html.dark .dock-active-pill,
+.is-immersive-dark .dock-active-pill {
+  background: linear-gradient(155deg, rgba(244, 246, 251, 0.25), rgba(244, 246, 251, 0.08));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.11), 0 2px 8px rgba(0, 0, 0, 0.24);
 }
 
 .dock-item {
-  @apply flex-1 flex items-center justify-center no-underline select-none;
+  flex: 1 1 0;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+  color: var(--dock-text);
+  border-radius: 999px;
   -webkit-tap-highlight-color: transparent;
 
-  .dock-pill {
-    @apply flex flex-col items-center justify-center py-1.5 px-3 rounded-[18px] transition-all duration-200;
-    min-width: 54px;
-    color: #64748b;
-  }
-
-  .dock-icon {
-    @apply text-[21px] leading-none transition-transform duration-200;
-  }
-
-  .dock-label {
-    @apply text-[10.5px] font-semibold mt-1 leading-none tracking-tight whitespace-nowrap;
-    white-space: nowrap;
-  }
-
-  &:active .dock-pill {
-    transform: scale(0.9);
-  }
-
-  &.is-active {
-    .dock-pill {
-      color: #d97706;
-      background: linear-gradient(135deg, rgba(255, 215, 102, 0.28) 0%, rgba(167, 224, 248, 0.26) 100%);
-      box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.22);
-    }
-
-    .dock-icon {
-      transform: translateY(-1px) scale(1.06);
-    }
-
-    .dock-label {
-      @apply font-bold;
-    }
-  }
+  &.is-active { color: var(--dock-active); }
+  &:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 }
 
-html.dark .dock-item {
-  .dock-pill {
-    color: #a1a1aa;
-  }
+.dock-pill {
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+}
 
-  &.is-active .dock-pill {
-    color: #ffc533;
-    background: linear-gradient(135deg, rgba(255, 197, 51, 0.2) 0%, rgba(232, 146, 0, 0.12) 100%);
-    box-shadow: inset 0 0 0 1px rgba(255, 197, 51, 0.28);
+.dock-icon {
+  font-size: 20px;
+  line-height: 1;
+  transition: transform 280ms cubic-bezier(0.34, 1.38, 0.64, 1);
+}
+
+.is-active .dock-icon { transform: translateY(-1px) scale(1.07); }
+.dock-label { font-size: 11px; line-height: 1; font-weight: 600; white-space: nowrap; }
+
+.is-dragging .dock-active-pill {
+  transform: translate3d(calc(var(--dock-position) * 100%), 0, 0) scale(1.06);
+  transition: none;
+}
+
+.is-reduced-motion {
+  .dock-active-pill { transition: transform 150ms linear; }
+  &.is-dragging .dock-active-pill { transition: none; }
+  .dock-active-pill, &.is-dragging .dock-active-pill {
+    transform: translate3d(calc(var(--dock-position) * 100%), 0, 0);
   }
+  .dock-icon { transform: none; transition: none; }
 }
 
 /* ===== 桌面侧边栏样式 ===== */

@@ -68,6 +68,7 @@ export interface AndroidBridgeInterface {
   setFloatingLyricHideInLandscape?(enabled: boolean): boolean;
   updateFloatingLyric(text: string, translation: string, songTitle: string, isPlaying: boolean): void;
   syncFloatingLyricLines?(songId: string, songTitle: string, linesJson: string): void;
+  syncFloatingLyricOffset?(songId: string, offsetMs: number): void;
   getFloatingLyricStyle?(): string;
   setFloatingLyricStyle?(configJson: string): string;
   // Bluetooth Auto-Resume & Diagnostics (Android only)

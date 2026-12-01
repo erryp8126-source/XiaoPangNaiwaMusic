@@ -23,6 +23,66 @@ const safeFetchWithRedirects = musicApiMod.safeFetchWithRedirects;
 
 const TRUSTED_ORIGIN = "https://erryp8126-source.github.io";
 
+const updatePolicy = await import("../upstream/src/renderer/utils/updatePromptPolicy.ts");
+
+test("APK mirror requires an exact release version, asset name, digest, and HTTPS APK URL", () => {
+  const select = musicApiMod.selectReleaseApkMirror;
+  const sha256 = "a".repeat(64);
+  const asset = "XiaoPangNaiwaMusic-v1.1.2.apk";
+  const url = "https://downloads.example.test/releases/" + asset;
+  const config = { version: "1.1.2", asset, sha256, url };
+  const assets = [{ name: asset, digest: "sha256:" + sha256 }];
+  assert.equal(select("1.1.2", assets, JSON.stringify(config)), url);
+  assert.equal(select("1.1.3", assets, JSON.stringify(config)), null);
+  assert.equal(select("1.1.2", [{ name: asset }], JSON.stringify(config)), null);
+  assert.equal(select("1.1.2", assets, JSON.stringify({ ...config, asset: "other.apk" })), null);
+  assert.equal(select("1.1.2", assets, JSON.stringify({ ...config, sha256: "b".repeat(64) })), null);
+  for (const invalid of ["http://example.test/file.apk", "https://user@example.test/file.apk",
+    "https://example.test/file.zip", "https://example.test/file.apk#fragment"]) {
+    assert.equal(select("1.1.2", assets, JSON.stringify({ ...config, url: invalid })), null);
+  }
+  assert.equal(select("1.1.2", assets, "{"), null);
+});
+
+test("remote updates compare valid SemVer, including prereleases and build metadata", () => {
+  const { compareSemver } = updatePolicy;
+  assert.equal(compareSemver("v1.10.0", "1.9.9"), 1);
+  assert.equal(compareSemver("1.2.0-rc.2", "1.2.0-rc.10"), -1);
+  assert.equal(compareSemver("1.2.0", "1.2.0-rc.1"), 1);
+  assert.equal(compareSemver("1.2.0-beta", "1.2.0-1"), 1);
+  assert.equal(compareSemver("1.2.0+android", "1.2.0+ios"), 0);
+  assert.equal(compareSemver("not-a-version", "1.0.0"), 0);
+  assert.equal(compareSemver("2.0.0-01", "1.0.0"), 0);
+});
+
+test("remote updates honor per-version ignore and snooze, while allowing manual checks", () => {
+  const { shouldPromptUpdate, UPDATE_SNOOZE_INTERVAL } = updatePolicy;
+  const input = { remote: "1.1.2", local: "1.1.1", ignoredThrough: "", now: 10, remindAt: 0 };
+  assert(shouldPromptUpdate(input));
+  assert(!shouldPromptUpdate({ ...input, ignoredThrough: "1.1.2" }));
+  assert(shouldPromptUpdate({ ...input, ignoredThrough: "1.1.2", remote: "1.1.3" }));
+  assert(shouldPromptUpdate({ ...input, ignoredThrough: "1.1.2", manual: true }));
+  assert(!shouldPromptUpdate({ ...input, remindAt: input.now + UPDATE_SNOOZE_INTERVAL }));
+  assert(shouldPromptUpdate({ ...input, now: input.now + UPDATE_SNOOZE_INTERVAL, remindAt: input.now + UPDATE_SNOOZE_INTERVAL }));
+});
+
+test("automatic update checks wait for the home page and each startup dialog", () => {
+  const { canCheckAutomatically, UPDATE_CHECK_INTERVAL } = updatePolicy;
+  const ready = { home: true, disclaimerAgreed: true, onboarding: false, announcement: false, lastCheck: 100, now: 100 + UPDATE_CHECK_INTERVAL };
+  assert(canCheckAutomatically(ready));
+  for (const blocker of [
+    { home: false }, { disclaimerAgreed: false }, { onboarding: true },
+    { announcement: true }, { now: ready.now - 1 }
+  ]) assert(!canCheckAutomatically({ ...ready, ...blocker }));
+});
+
+test("public latest-release endpoint rejects writes even without credentials", async () => {
+  const response = await musicApiHandler(
+    new Request("https://example.test/api/app/latest-release", { method: "POST" }), {}
+  );
+  assert.equal(response.status, 405);
+});
+
 test("syncCrypto: rejects cyclic sequences, any-length pure digits, short codes, and weak codes", () => {
   const weakCodes = [
     "123456",
@@ -4075,8 +4135,17 @@ test("release announcements: structured changelog, independent ID gating, anti-s
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/announcementPolicy.ts")).href
   );
 
-  const latest = announcementsMod.LATEST_ANNOUNCEMENT;
-  assert.ok(latest, "LATEST_ANNOUNCEMENT must be exported");
+  const published = announcementsMod.RELEASE_ANNOUNCEMENTS.filter(
+    (entry) => updatePolicy.compareSemver(entry.version, "1.1.1") <= 0
+  );
+  const latest = published[0];
+  assert.ok(latest, "the last installed version should have an announcement");
+  assert.equal(announcementsMod.RELEASE_ANNOUNCEMENTS[0].version, "1.1.2");
+  assert(!published.some((entry) => entry.version === "1.1.2"));
+  assert.match(
+    fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/components/common/ReleaseAnnouncementModal.vue"), "utf-8"),
+    /compareSemver\(announcement\.version, config\.version\) <= 0/
+  );
   assert.equal(latest.id, "2026-11-27-update");
   assert.equal(latest.version, "1.1.0");
   assert.equal(latest.date, "2026-11-28");

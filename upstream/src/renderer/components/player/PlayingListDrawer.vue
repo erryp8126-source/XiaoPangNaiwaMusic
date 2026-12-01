@@ -765,6 +765,8 @@ html.dark .music-play-list-content {
     border-right: none;
     border-bottom: none;
     padding-bottom: var(--safe-area-inset-bottom, 10px);
+    background: rgba(255, 255, 255, 0.83);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 -8px 36px rgba(28, 32, 40, 0.17);
 
     &-content {
       @apply px-3.5;
@@ -772,6 +774,16 @@ html.dark .music-play-list-content {
       .delete-btn {
         @apply visible;
       }
+    }
+  }
+
+  html.dark .playlist-panel {
+    background: rgba(24, 24, 29, 0.86);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 -8px 36px rgba(0, 0, 0, 0.40);
+
+    :deep(.song-item-operating-play:not(.is-playing-btn)) {
+      background: #2c2c33;
+      color: #f4f4f6;
     }
   }
 }

@@ -745,7 +745,117 @@ async function checkIpRateLimit(clientIp: string, apiPath: string = "/"): Promis
 }
 
 /** 仅开放前端实际调用的网易云路由白名单，杜绝将 250+ 全量接口暴露为任意开放代理 */
+const LATEST_RELEASE_PATH = "/app/latest-release";
+const RELEASE_REPO = "erryp8126-source/XiaoPangNaiwaMusic";
+const RELEASE_PAGE = `https://github.com/${RELEASE_REPO}/releases`;
+const RELEASE_CACHE_MS = 600_000;
+
+function releaseText(value: unknown, max: number): string {
+  return typeof value === "string"
+    ? value.slice(0, max)
+      .replace(/<(script|style|iframe)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(/<[^>]*>/g, "")
+      .replace(/!?\[([^\]]*)\]\([^\r\n)]*\)/g, "$1")
+      .trim()
+    : "";
+}
+
+function releaseLink(value: unknown, segment: "tag" | "download"): string {
+  if (typeof value !== "string" || !value.startsWith(`${RELEASE_PAGE}/${segment}/`)) return "";
+  return value;
+}
+
+export function selectReleaseApkMirror(
+  version: string,
+  assets: { name?: unknown; digest?: unknown }[],
+  config: string | undefined,
+): string | null {
+  if (!config) return null;
+  try {
+    const mirror = JSON.parse(config);
+    if (mirror?.version !== version || typeof mirror.url !== "string" ||
+        typeof mirror.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(mirror.sha256)) return null;
+    const url = new URL(mirror.url);
+    if (url.protocol !== "https:" || url.username || url.password || url.hash ||
+        !/\.apk$/i.test(url.pathname)) return null;
+    const digest = `sha256:${mirror.sha256.toLowerCase()}`;
+    const matched = assets.some((asset) => asset?.name === mirror.asset &&
+      typeof asset.name === "string" && /\.apk$/i.test(asset.name) &&
+      typeof asset.digest === "string" && asset.digest.toLowerCase() === digest);
+    return matched ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadLatestRelease() {
+  const response = await safeFetchWithRedirects(
+    `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`,
+    {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "XiaoPangNaiwaMusic" },
+      signal: AbortSignal.timeout(6000),
+    },
+    { allowedSuffixes: new Set(["api.github.com"]), requireHttps: true }
+  );
+  if (!response.ok) throw new Error("Release unavailable");
+  const data = await response.json();
+  const version = releaseText(data.tag_name, 100).replace(/^v/i, "");
+  if (!/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) throw new Error("Invalid release version");
+  const assets = Array.isArray(data.assets) ? data.assets : [];
+  const apkUrl = assets
+    .filter((asset) => typeof asset?.name === "string" && /\.apk$/i.test(asset.name))
+    .map((asset) => releaseLink(asset.browser_download_url, "download"))
+    .find(Boolean) || null;
+  return {
+    version,
+    publishedAt: releaseText(data.published_at, 40),
+    notes: releaseText(data.body, 12_000),
+    apkUrl,
+    apkMirrorUrl: selectReleaseApkMirror(version, assets, process.env.APP_APK_MIRROR_JSON),
+    releaseUrl: releaseLink(data.html_url, "tag") || `${RELEASE_PAGE}/latest`,
+  };
+}
+
+let releaseCache: Awaited<ReturnType<typeof loadLatestRelease>> | undefined;
+let releaseRetryAt = 0;
+let releaseRequest: Promise<void> | undefined;
+
+async function latestReleaseResponse(headers: Record<string, string>): Promise<Response> {
+  if (Date.now() >= releaseRetryAt) {
+    releaseRequest ??= loadLatestRelease()
+      .then((release) => {
+        releaseCache = release;
+        releaseRetryAt = Date.now() + RELEASE_CACHE_MS;
+      })
+      .catch(() => { releaseRetryAt = Date.now() + 60_000; })
+      .finally(() => { releaseRequest = undefined; });
+    await releaseRequest;
+  }
+  let notice: { id: string; title: string; content: string } | undefined;
+  try {
+    const raw = JSON.parse(process.env.APP_REMOTE_NOTICE_JSON || "null");
+    if (raw) {
+      const id = releaseText(raw.id, 100);
+      const title = releaseText(raw.title, 160);
+      const content = releaseText(raw.content, 6000);
+      if (id && title && content) notice = { id, title, content };
+    }
+  } catch {
+    // An invalid optional notice must not affect release checks.
+  }
+  if (!releaseCache && !notice) {
+    return Response.json({ code: 503 }, { status: 503, headers: { ...headers, "Cache-Control": "no-store" } });
+  }
+  const release = releaseCache ?? {
+    version: "", publishedAt: "", notes: "", apkUrl: null, releaseUrl: `${RELEASE_PAGE}/latest`,
+  };
+  return Response.json({ ...release, notice }, {
+    headers: { ...headers, "Cache-Control": "public, max-age=600, s-maxage=600" },
+  });
+}
+
 const ALLOWED_ROUTES = new Set([
+  LATEST_RELEASE_PATH,
   // 认证与账号
   "/login/qr/key",
   "/login/qr/create",
@@ -2645,15 +2755,24 @@ function resolveModuleName(apiPath: string): string {
 }
 
 export default async (req: Request, context: Context): Promise<Response> => {
+  const reqUrl = new URL(req.url);
+  let apiPath = reqUrl.pathname
+    .replace(/^\/\.netlify\/functions\/music-api/, "")
+    .replace(/^\/api(?=\/|$)/, "")
+    .replace(/\/+$/, "");
+  if (!apiPath.startsWith("/")) apiPath = `/${apiPath}`;
+  const isReleaseRoute = apiPath === LATEST_RELEASE_PATH && ALLOWED_ROUTES.has(apiPath);
   const resolvedOrigin = extractRequestOrigin(req);
-  if (!resolvedOrigin || !isTrustedOrigin(resolvedOrigin)) {
+  if (!isReleaseRoute && (!resolvedOrigin || !isTrustedOrigin(resolvedOrigin))) {
     return Response.json(
       { code: 403, msg: "Forbidden Origin" },
       { status: 403, headers: { Vary: "Origin, Referer" } }
     );
   }
 
-  const corsHeaders = buildCorsHeaders(resolvedOrigin);
+  const corsHeaders = isReleaseRoute
+    ? { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, OPTIONS" }
+    : buildCorsHeaders(resolvedOrigin!);
 
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders });
@@ -2666,14 +2785,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
     );
   }
 
-  const reqUrl = new URL(req.url);
-  let apiPath = reqUrl.pathname
-    .replace(/^\/\.netlify\/functions\/music-api/, "")
-    .replace(/^\/api(?=\/|$)/, "")
-    .replace(/\/+$/, "");
-  if (!apiPath.startsWith("/")) apiPath = `/${apiPath}`;
-
-  if (!verifyApiCredential(req, apiPath)) {
+  if (isReleaseRoute && req.method !== "GET") {
+    return Response.json({ code: 405 }, { status: 405, headers: { ...corsHeaders, Allow: "GET, OPTIONS" } });
+  }
+  if (!isReleaseRoute && !verifyApiCredential(req, apiPath)) {
     return Response.json(
       { code: 401, msg: "Unauthorized" },
       { status: 401, headers: corsHeaders }
@@ -2700,6 +2815,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
       }
     );
   }
+
+  if (isReleaseRoute) return latestReleaseResponse(rateHeaders);
 
   if (apiPath === "/" || apiPath === "/health") {
     const commit = (process.env.COMMIT_REF || "").trim().slice(0, 7) || "local";

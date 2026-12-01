@@ -7,6 +7,7 @@
     "node": ">=22.6.0"
   },
   "scripts": {
+    "postinstall": "node scripts/patch-netease-cloud-module.mjs",
     "test:security": "node --test tests/security.test.mjs"
   },
   "dependencies": {
