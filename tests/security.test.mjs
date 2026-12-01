@@ -11110,3 +11110,55 @@ test("review fixes: release APK selection & CDN Cache-Control, notice+update que
   assert.match(appMenuSrc, /try\s*\{\s*\(event\.currentTarget as HTMLElement\)\.setPointerCapture\(event\.pointerId\);\s*\}\s*catch/);
 });
 
+test("track-switching speedups & mobile playlist/playbar frosted-glass polish", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const playbackServiceSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/player/MusicPlaybackService.kt");
+  assert.match(playbackServiceSrc, /internal class ResolvedUrlCache/);
+  assert.match(playbackServiceSrc, /RESOLVED_URL_CACHE_TTL_MS\s*=\s*15L\s*\*\s*60L\s*\*\s*1000L/);
+  assert.match(playbackServiceSrc, /shouldInvalidateResolvedUrlOnError/);
+  assert.match(playbackServiceSrc, /resolvedUrlCache\.invalidateSong\(currentSongId\)/);
+  assert.match(playbackServiceSrc, /AudioCacheManager\.isCached\(this,\s*completeCacheKey\)/);
+  assert.match(playbackServiceSrc, /val advanceSeq = \+\+nativeAdvanceSeq/);
+  assert.match(playbackServiceSrc, /exoPlayer\.seekToNextMediaItem\(\)/);
+  assert.match(playbackServiceSrc, /reuseOptimisticState:\s*Boolean\s*=\s*false/);
+
+  const ncmKtSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/NeteaseApiClient.kt");
+  assert.match(ncmKtSrc, /internal const val DEFAULT_CN_REAL_IP\s*=\s*"116\.25\.146\.177"/);
+  assert.match(ncmKtSrc, /applyDefaultCnRealIpHeaders\(headers,\s*queryParams\["realIP"\]\)/);
+
+  const ncmSwiftSrc = read("ios/XiaoPangNaiwaMusic/Server/NeteaseApiClient.swift");
+  assert.match(ncmSwiftSrc, /116\.25\.146\.177/);
+
+  const unblockSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
+  assert.match(unblockSrc, /SEARCH_HTTP_TIMEOUT_MS\s*=\s*3_500L/);
+  assert.match(unblockSrc, /PROBE_HTTP_TIMEOUT_MS\s*=\s*2_500L/);
+  assert.match(unblockSrc, /TOTAL_UNBLOCK_TIMEOUT_MS\s*=\s*6_000L/);
+  assert.match(unblockSrc, /internal class SourceHealthTracker/);
+  assert.match(unblockSrc, /private fun raceConcurrentSources\(/);
+
+  const playerCoreSrc = read("upstream/src/renderer/store/modules/playerCore.ts");
+  const playLoadingIdx = playerCoreSrc.indexOf("music.playLoading = true;");
+  const promiseAllIdx = playerCoreSrc.indexOf("const [lyrics, updatedPlayMusic] = await Promise.all([");
+  assert.ok(playLoadingIdx > 0 && promiseAllIdx > playLoadingIdx, "playLoading must activate before awaiting lyrics/detail");
+
+  const playerHooksSrc = read("upstream/src/renderer/hooks/usePlayerHooks.ts");
+  assert.match(playerHooksSrc, /const \[playMusicUrl,\s*\{\s*backgroundColor,\s*primaryColor\s*\}\]\s*=\s*await Promise\.all\(\[/);
+
+  const musicListPageSrc = read("upstream/src/renderer/views/music/MusicListPage.vue");
+  assert.match(musicListPageSrc, /class="play-all-btn[^"]*whitespace-nowrap flex-shrink-0/);
+  assert.match(musicListPageSrc, /class="action-btn-pill[^"]*whitespace-nowrap flex-shrink-0/);
+  assert.match(musicListPageSrc, /class="offline-filter-btn[^"]*whitespace-nowrap flex-shrink-0/);
+
+  const mobilePlayBarSrc = read("upstream/src/renderer/components/player/MobilePlayBar.vue");
+  assert.doesNotMatch(mobilePlayBarSrc, /animate__fadeInUp/);
+  assert.match(mobilePlayBarSrc, /backdrop-filter:\s*blur\(28px\)\s*saturate\(180%\)/);
+  assert.match(mobilePlayBarSrc, /-webkit-backdrop-filter:\s*blur\(28px\)\s*saturate\(180%\)/);
+
+  const indexCssSrc = read("upstream/src/renderer/index.css");
+  const reducedMotionMediaBlock = indexCssSrc.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) || [];
+  for (const block of reducedMotionMediaBlock) {
+    assert.doesNotMatch(block, /\.mobile-mini-controls\b/);
+  }
+});
+
+

@@ -95,6 +95,17 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
 
         internal fun normalizePlaylistParam(raw: String?, fallback: String): String =
             raw?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+
+        internal const val DEFAULT_CN_REAL_IP = "116.25.146.177"
+
+        internal fun applyDefaultCnRealIpHeaders(
+            headers: MutableMap<String, String>,
+            explicitRealIp: String?
+        ) {
+            val effectiveRealIp = explicitRealIp?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CN_REAL_IP
+            headers["X-Real-IP"] = effectiveRealIp
+            headers["X-Forwarded-For"] = effectiveRealIp
+        }
     }
 
     private val gson = Gson()
@@ -936,11 +947,7 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
         dataMap["e_r"] = false
 
         val headers = LinkedHashMap<String, String>()
-        val realIP = queryParams["realIP"]
-        if (!realIP.isNullOrBlank()) {
-            headers["X-Real-IP"] = realIP
-            headers["X-Forwarded-For"] = realIP
-        }
+        applyDefaultCnRealIpHeaders(headers, queryParams["realIP"])
 
         val targetUrl: String
         val formParams: Map<String, String>

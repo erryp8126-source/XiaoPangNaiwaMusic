@@ -6,6 +6,13 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -14,10 +21,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -25,9 +36,23 @@ import kotlin.math.abs
  * 支持酷我 / 酷狗 / 咪咕 / GD音乐台以及 LX Music 脚本与云同步无跨域请求代理
  */
 class MusicUnblockEngine internal constructor(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val customSourceRunner: ((String) -> UnblockResult?)? = null,
     private val customProbeExecutor: ((Request) -> Response)? = null
 ) {
-    constructor() : this(null)
+    constructor() : this(
+        clockMs = { System.currentTimeMillis() },
+        customSourceRunner = null,
+        customProbeExecutor = null
+    )
+
+    internal constructor(customProbeExecutor: ((Request) -> Response)?) : this(
+        clockMs = { System.currentTimeMillis() },
+        customSourceRunner = null,
+        customProbeExecutor = customProbeExecutor
+    )
+
+    internal val healthTracker = SourceHealthTracker(clockMs = clockMs)
 
     @Volatile
     private var syncHostsProvider: () -> Set<String> = { emptySet() }
@@ -41,6 +66,12 @@ class MusicUnblockEngine internal constructor(
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         internal val DEFAULT_ENABLED_SOURCES = listOf("pyncmd", "gdmusic", "migu", "kugou", "kuwo")
+        internal val PRIMARY_TIER_SOURCES = setOf("pyncmd", "gdmusic", "migu", "kugou")
+        internal const val SEARCH_HTTP_TIMEOUT_MS = 3_500L
+        internal const val PROBE_HTTP_TIMEOUT_MS = 2_500L
+        internal const val TOTAL_UNBLOCK_TIMEOUT_MS = 6_000L
+        internal const val SOURCE_FAILURE_THRESHOLD = 2
+        internal const val SOURCE_COOLDOWN_MS = 5L * 60L * 1000L
         internal const val MIN_VALID_AUDIO_BYTES = 800L * 1024L // 800 KB：拦截 11s 320k 酷我提示音（~450 KB）等占位小文件
         internal const val MIN_SHORT_TRACK_AUDIO_BYTES = 80L * 1024L // 80 KB：原曲 < 30 秒时适度放宽
         internal const val SHORT_TRACK_DURATION_THRESHOLD_MS = 30_000L
@@ -53,6 +84,88 @@ class MusicUnblockEngine internal constructor(
 
         internal fun clampProxyTimeoutMs(timeoutMs: Long): Long =
             timeoutMs.coerceIn(MIN_PROXY_TIMEOUT_MS, MAX_PROXY_TIMEOUT_MS)
+
+        internal class SourceHealthTracker(
+            private val failureThreshold: Int = SOURCE_FAILURE_THRESHOLD,
+            private val cooldownMs: Long = SOURCE_COOLDOWN_MS,
+            private val clockMs: () -> Long = { System.currentTimeMillis() }
+        ) {
+            companion object {
+                fun normalizeSourceKey(raw: String): String {
+                    return when (val trimmed = raw.trim().lowercase(Locale.ROOT)) {
+                        "qq", "joox" -> "gdmusic"
+                        else -> trimmed
+                    }
+                }
+            }
+
+            private data class State(
+                var consecutiveFailures: Int = 0,
+                var cooldownUntilMs: Long = 0L
+            )
+
+            private val lock = Any()
+            private val states = ConcurrentHashMap<String, State>()
+
+            fun isCoolingDown(source: String): Boolean {
+                val key = normalizeSourceKey(source)
+                if (key.isEmpty()) return false
+                val now = clockMs()
+                synchronized(lock) {
+                    val state = states[key] ?: return false
+                    if (state.cooldownUntilMs <= 0L) return false
+                    if (now >= state.cooldownUntilMs) {
+                        state.consecutiveFailures = 0
+                        state.cooldownUntilMs = 0L
+                        return false
+                    }
+                    return true
+                }
+            }
+
+            fun recordSuccess(source: String) {
+                val key = normalizeSourceKey(source)
+                if (key.isEmpty()) return
+                synchronized(lock) {
+                    val state = states.getOrPut(key) { State() }
+                    state.consecutiveFailures = 0
+                    state.cooldownUntilMs = 0L
+                }
+            }
+
+            fun recordFailure(source: String) {
+                val key = normalizeSourceKey(source)
+                if (key.isEmpty()) return
+                val now = clockMs()
+                synchronized(lock) {
+                    val state = states.getOrPut(key) { State() }
+                    if (state.cooldownUntilMs > 0L && now >= state.cooldownUntilMs) {
+                        state.consecutiveFailures = 0
+                        state.cooldownUntilMs = 0L
+                    }
+                    state.consecutiveFailures += 1
+                    if (state.consecutiveFailures >= failureThreshold) {
+                        state.cooldownUntilMs = now + cooldownMs
+                    }
+                }
+            }
+
+            fun partitionSources(ordered: List<String>): Pair<List<String>, List<String>> {
+                val healthy = ArrayList<String>(ordered.size)
+                val cooled = ArrayList<String>()
+                val seen = LinkedHashSet<String>()
+                for (raw in ordered) {
+                    val key = normalizeSourceKey(raw)
+                    if (key.isEmpty() || !seen.add(key)) continue
+                    if (isCoolingDown(key)) {
+                        cooled.add(key)
+                    } else {
+                        healthy.add(key)
+                    }
+                }
+                return healthy to cooled
+            }
+        }
 
         internal fun readBoundedResponseText(
             resp: Response,
@@ -536,8 +649,20 @@ class MusicUnblockEngine internal constructor(
         .dns(SafeHttpGuard.createSafeDns(SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS))
         .build()
 
-    // 音频流 CDN 探测客户端：仅约束公网 IP + 手动重定向校验，允许第三方公网音频 CDN
+    // 解灰搜索专用短超时客户端（3.5s）
+    private val searchClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .writeTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .callTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
+
+    // 音频流 CDN 探测客户端（2.5s）：仅约束公网 IP + 手动重定向校验，允许第三方公网音频 CDN
     private val mediaProbeClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(PROBE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(PROBE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .writeTimeout(PROBE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .callTimeout(PROBE_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .dns(SafeHttpGuard.createPublicIpOnlyDns())
         .build()
 
@@ -558,37 +683,197 @@ class MusicUnblockEngine internal constructor(
         val keyword = "$songName $artists".trim()
         if (keyword.isBlank() && songId.isBlank()) return null
 
-        val ordered = if (enabledSources.isEmpty()) {
-            DEFAULT_ENABLED_SOURCES
-        } else {
-            enabledSources
-        }
-
-        for (src in ordered) {
-            val result = when (src.lowercase()) {
-                "pyncmd" -> if (songId.isNotBlank()) runCatching { searchPyncmd(songId, expectedDurationMs) }.getOrNull() else null
-                "kuwo" -> if (keyword.isNotBlank()) runCatching { searchKuwo(keyword, songName, artists, expectedDurationMs) }.getOrNull() else null
-                "kugou" -> if (keyword.isNotBlank()) runCatching { searchKugou(keyword, songName, artists, expectedDurationMs) }.getOrNull() else null
-                "migu" -> if (keyword.isNotBlank()) runCatching { searchMigu(keyword, songName, artists, expectedDurationMs) }.getOrNull() else null
-                "gdmusic", "qq", "joox" -> if (keyword.isNotBlank()) runCatching { searchGdMusic(keyword, songId, songName, artists, expectedDurationMs) }.getOrNull() else null
-                else -> null
+        val configured = if (enabledSources.isEmpty()) DEFAULT_ENABLED_SOURCES else enabledSources
+        val allCandidates = ArrayList<String>(configured.size + 2)
+        allCandidates.addAll(configured)
+        if (customSourceRunner == null) {
+            if (songId.isNotBlank() && allCandidates.none { it.equals("pyncmd", ignoreCase = true) }) {
+                allCandidates.add("pyncmd")
             }
-            if (result != null && result.url.startsWith("http")) {
-                safeLogD("Unblocked [$keyword/$songId] via ${result.platform}: ${result.url.take(80)}")
-                return result
+            if (keyword.isNotBlank() && allCandidates.none {
+                    val low = it.lowercase(Locale.ROOT)
+                    low == "gdmusic" || low == "qq" || low == "joox"
+                }
+            ) {
+                allCandidates.add("gdmusic")
             }
         }
 
-        // 兜底尝试 pyncmd 与 GD 音乐台
-        if (!ordered.any { it.equals("pyncmd", ignoreCase = true) } && songId.isNotBlank()) {
-            val pyncmdFallback = runCatching { searchPyncmd(songId, expectedDurationMs) }.getOrNull()
-            if (pyncmdFallback != null && pyncmdFallback.url.startsWith("http")) return pyncmdFallback
-        }
-        if (!ordered.any { it.equals("gdmusic", ignoreCase = true) } && keyword.isNotBlank()) {
-            val fallback = runCatching { searchGdMusic(keyword, songId, songName, artists, expectedDurationMs) }.getOrNull()
-            if (fallback != null && fallback.url.startsWith("http")) return fallback
+        val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
+        val deadlineMs = clockMs() + TOTAL_UNBLOCK_TIMEOUT_MS
+
+        if (healthySources.isNotEmpty()) {
+            val tier1Healthy = healthySources.filter { it in PRIMARY_TIER_SOURCES }
+            val remainingHealthy = healthySources.filter { it !in PRIMARY_TIER_SOURCES }
+
+            if (tier1Healthy.isNotEmpty()) {
+                val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
+                val racedWinner = raceConcurrentSources(
+                    tier1Healthy, songId, keyword, songName, artists, expectedDurationMs, raceBudgetMs
+                )
+                if (racedWinner != null && racedWinner.url.startsWith("http")) {
+                    safeLogD("Unblocked [$keyword/$songId] via ${racedWinner.platform} (race): ${racedWinner.url.take(80)}")
+                    return racedWinner
+                }
+            }
+
+            for (src in remainingHealthy) {
+                val remainingMs = deadlineMs - clockMs()
+                if (remainingMs <= 0L) break
+                val res = runSourceWithTimeout(
+                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs
+                )
+                if (res != null && res.url.startsWith("http")) {
+                    safeLogD("Unblocked [$keyword/$songId] via ${res.platform}: ${res.url.take(80)}")
+                    return res
+                }
+            }
+        } else if (cooledSources.isNotEmpty()) {
+            // 若所有源均处于冷却期（如短暂断网后恢复），保留末位保底尝试避免彻底无声
+            for (src in cooledSources.take(2)) {
+                val remainingMs = deadlineMs - clockMs()
+                if (remainingMs <= 0L) break
+                val res = runSourceWithTimeout(
+                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs
+                )
+                if (res != null && res.url.startsWith("http")) {
+                    safeLogD("Unblocked [$keyword/$songId] via cooled fallback ${res.platform}")
+                    return res
+                }
+            }
         }
         return null
+    }
+
+    private fun executeSourceSearch(
+        sourceKey: String,
+        songId: String,
+        keyword: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long
+    ): UnblockResult? {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        customSourceRunner?.let { runner ->
+            return runner.invoke(sourceKey)
+        }
+        return when (sourceKey) {
+            "pyncmd" -> if (songId.isNotBlank()) searchPyncmd(songId, expectedDurationMs) else null
+            "kuwo" -> if (keyword.isNotBlank()) searchKuwo(keyword, songName, artists, expectedDurationMs) else null
+            "kugou" -> if (keyword.isNotBlank()) searchKugou(keyword, songName, artists, expectedDurationMs) else null
+            "migu" -> if (keyword.isNotBlank()) searchMigu(keyword, songName, artists, expectedDurationMs) else null
+            "gdmusic" -> if (keyword.isNotBlank()) searchGdMusic(keyword, songId, songName, artists, expectedDurationMs) else null
+            else -> null
+        }
+    }
+
+    private fun raceConcurrentSources(
+        sources: List<String>,
+        songId: String,
+        keyword: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        timeoutMs: Long
+    ): UnblockResult? {
+        if (sources.isEmpty() || timeoutMs <= 0L) return null
+        if (sources.size == 1) {
+            return runSourceWithTimeout(sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs)
+        }
+        return runBlocking {
+            val winner = CompletableDeferred<UnblockResult?>()
+            val winnerClaimed = AtomicBoolean(false)
+            val completed = AtomicInteger(0)
+            val pendingSources = ConcurrentHashMap.newKeySet<String>()
+            pendingSources.addAll(sources)
+
+            val jobs = sources.map { src ->
+                launch(Dispatchers.IO) {
+                    try {
+                        val res = runInterruptible {
+                            executeSourceSearch(src, songId, keyword, songName, artists, expectedDurationMs)
+                        }
+                        if (res != null && res.url.startsWith("http")) {
+                            if (winnerClaimed.compareAndSet(false, true)) {
+                                healthTracker.recordSuccess(src)
+                                winner.complete(res)
+                            }
+                        } else if (!winnerClaimed.get()) {
+                            healthTracker.recordFailure(src)
+                        }
+                    } catch (_: CancellationException) {
+                        // 被更快的胜出源取消时，绝不计为失败
+                    } catch (_: InterruptedException) {
+                        // 被中断取消时不计为失败
+                    } catch (_: Throwable) {
+                        if (!winnerClaimed.get()) {
+                            healthTracker.recordFailure(src)
+                        }
+                    } finally {
+                        pendingSources.remove(src)
+                        if (completed.incrementAndGet() == sources.size && !winnerClaimed.get()) {
+                            winner.complete(null)
+                        }
+                    }
+                }
+            }
+
+            val raced = try {
+                withTimeoutOrNull(timeoutMs) {
+                    winner.await()
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+
+            if (raced == null && !winnerClaimed.get()) {
+                pendingSources.forEach { timedOutSrc ->
+                    healthTracker.recordFailure(timedOutSrc)
+                }
+            }
+            raced
+        }
+    }
+
+    private fun runSourceWithTimeout(
+        sourceKey: String,
+        songId: String,
+        keyword: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        timeoutMs: Long
+    ): UnblockResult? {
+        if (timeoutMs <= 0L) return null
+        return runBlocking {
+            val completedNormal = AtomicBoolean(false)
+            val res = withTimeoutOrNull(timeoutMs) {
+                try {
+                    val out = runInterruptible(Dispatchers.IO) {
+                        executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs)
+                    }
+                    completedNormal.set(true)
+                    out
+                } catch (_: CancellationException) {
+                    null
+                } catch (_: InterruptedException) {
+                    null
+                } catch (_: Throwable) {
+                    completedNormal.set(true)
+                    null
+                }
+            }
+            if (res != null && res.url.startsWith("http")) {
+                healthTracker.recordSuccess(sourceKey)
+                res
+            } else {
+                // 仅当源真实失败或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
+                if (completedNormal.get() || timeoutMs >= SEARCH_HTTP_TIMEOUT_MS) {
+                    healthTracker.recordFailure(sourceKey)
+                }
+                null
+            }
+        }
     }
 
     /**
@@ -980,6 +1265,11 @@ class MusicUnblockEngine internal constructor(
                 }
                 true
             }
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: InterruptedIOException) {
+            if (Thread.currentThread().isInterrupted) throw e
+            false
         } catch (_: Exception) {
             false
         }
@@ -990,13 +1280,18 @@ class MusicUnblockEngine internal constructor(
             val builder = Request.Builder().url(url).get()
             headers.forEach { (k, v) -> builder.header(k, v) }
             SafeHttpGuard.executeWithSafeRedirects(
-                client,
+                searchClient,
                 builder.build(),
                 SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
             ).use { resp ->
                 if (!resp.isSuccessful) return null
                 readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
             }
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: InterruptedIOException) {
+            if (Thread.currentThread().isInterrupted) throw e
+            null
         } catch (_: Exception) {
             null
         }

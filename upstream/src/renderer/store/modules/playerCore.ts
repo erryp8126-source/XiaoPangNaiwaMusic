@@ -104,6 +104,9 @@ export const usePlayerCoreStore = defineStore(
     });
     const clearBufferingState = () => {
       isBuffering.value = false;
+      if (playMusic.value) {
+        playMusic.value.playLoading = false;
+      }
     };
     audioService.on('load', clearBufferingState);
     audioService.on('play', clearBufferingState);
@@ -481,43 +484,18 @@ export const usePlayerCoreStore = defineStore(
 
       const originalMusic = { ...music };
 
-      const { loadLrc } = useLyrics();
-      const { getSongDetail } = useSongDetail();
-
-      // 并行加载歌词和背景色
-      const [lyrics, { backgroundColor, primaryColor }] = await Promise.all([
-        (async () => {
-          if (music.lyric && music.lyric.lrcTimeArray.length > 0) {
-            return music.lyric;
-          }
-          return await loadLrc(music.id);
-        })(),
-        (async () => {
-          if (music.backgroundColor && music.primaryColor) {
-            return { backgroundColor: music.backgroundColor, primaryColor: music.primaryColor };
-          }
-          return await getImageLinearBackground(getImgUrl(music?.picUrl, '30y30'));
-        })()
-      ]);
-
-      // 在更新状态前再次验证请求
-      if (!playbackRequestManager.isRequestValid(requestId)) {
-        console.log(`[handlePlayMusic] 加载歌词/背景色后请求已失效: ${requestId}`);
-        lastPlaybackOutcome.value = 'cancelled';
-        return 'cancelled';
-      }
-
-      // 设置歌词和背景色
-      music.lyric = lyrics;
-      music.backgroundColor = backgroundColor;
-      music.primaryColor = primaryColor;
+      // 切歌请求一旦激活立即点亮加载状态，使迷你播控条播放按钮即时呈现旋转加载圈
       music.playLoading = true;
-
-      // 更新 playMusic 和播放状态
       playMusic.value = music;
       play.value = shouldPlay;
       isPlay.value = shouldPlay;
       userPlayIntent.value = shouldPlay;
+      if (shouldPlay) {
+        isBuffering.value = true;
+      }
+
+      const { loadLrc } = useLyrics();
+      const { getSongDetail } = useSongDetail();
 
       // 更新标题
       let title = music.name;
@@ -580,8 +558,16 @@ export const usePlayerCoreStore = defineStore(
           }, 30000);
         }
 
-        // 获取歌曲详情
-        const updatedPlayMusic = await getSongDetail(originalMusic, requestId);
+        // 并行加载歌词与歌曲详情（音源 URL + 封面主色调），避免串行等待叠加延迟
+        const [lyrics, updatedPlayMusic] = await Promise.all([
+          (async () => {
+            if (originalMusic.lyric && originalMusic.lyric.lrcTimeArray.length > 0) {
+              return originalMusic.lyric;
+            }
+            return await loadLrc(originalMusic.id);
+          })(),
+          getSongDetail(originalMusic, requestId)
+        ]);
 
         // 在获取详情后再次验证请求
         if (!playbackRequestManager.isRequestValid(requestId)) {
@@ -591,6 +577,7 @@ export const usePlayerCoreStore = defineStore(
         }
 
         updatedPlayMusic.lyric = lyrics;
+        updatedPlayMusic.playLoading = true;
 
         // 若所有音源均未能返回有效播放地址，立即结束 loading 并给出清晰原因，杜绝无限转圈
         if (!updatedPlayMusic.playMusicUrl || !String(updatedPlayMusic.playMusicUrl).trim()) {
@@ -700,12 +687,20 @@ export const usePlayerCoreStore = defineStore(
           }
 
           if (result) {
-            // 播放成功，清除 isFirstPlay 标记，避免暂停时被误判为新歌
+            // 播放成功，清除 isFirstPlay 与 loading 标记
+            playMusic.value.playLoading = false;
             playMusic.value.isFirstPlay = false;
+            if (!shouldPlay) {
+              isBuffering.value = false;
+            }
             playbackRequestManager.completeRequest(requestId);
             lastPlaybackOutcome.value = 'playing';
             return 'playing';
           } else {
+            isBuffering.value = false;
+            if (playMusic.value) {
+              playMusic.value.playLoading = false;
+            }
             if (lastPlaybackOutcome.value === 'autoplay-blocked') {
               playbackRequestManager.failRequest(requestId);
               return 'autoplay-blocked';
@@ -715,10 +710,13 @@ export const usePlayerCoreStore = defineStore(
             return 'failed';
           }
         } catch (error) {
-          isBuffering.value = false;
           if (isPlaybackCancelledError(error) || !playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
+          }
+          isBuffering.value = false;
+          if (playMusic.value) {
+            playMusic.value.playLoading = false;
           }
           if (isAutoplayBlockedError(error)) {
             lastPlaybackOutcome.value = 'autoplay-blocked';
@@ -731,12 +729,12 @@ export const usePlayerCoreStore = defineStore(
           return 'failed';
         }
       } catch (error) {
-        isBuffering.value = false;
         if (isPlaybackCancelledError(error) || !playbackRequestManager.isRequestValid(requestId)) {
           console.info(`[handlePlayMusic] 切歌请求已被新切歌取消: ${requestId}`);
           lastPlaybackOutcome.value = 'cancelled';
           return 'cancelled';
         }
+        isBuffering.value = false;
         if (isAutoplayBlockedError(error)) {
           console.info('[handlePlayMusic] Browser autoplay blocked, staying paused ready-to-play');
           if (playMusic.value) {
@@ -873,10 +871,10 @@ export const usePlayerCoreStore = defineStore(
 
         return newSound;
       } catch (error) {
-        isBuffering.value = false;
         if (isPlaybackCancelledError(error) || (requestId && !playbackRequestManager.isRequestValid(requestId))) {
           throw error;
         }
+        isBuffering.value = false;
         if (isAutoplayBlockedError(error)) {
           console.info('[playAudio] Browser autoplay blocked, staying paused ready-to-play');
           if (playMusic.value) {

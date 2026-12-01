@@ -119,22 +119,22 @@
           v-if="songList.length > 0"
           class="action-bar sticky top-0 z-20 page-padding-x py-3 bg-[#f6fafd]/85 dark:bg-[#0f141c]/85 backdrop-blur-xl border-b border-sky-100/70 dark:border-white/5"
         >
-          <div class="flex items-center justify-between gap-4">
-            <div class="flex items-center gap-2.5">
+          <div class="flex items-center justify-between gap-2 md:gap-4 overflow-x-auto action-bar-scroll">
+            <div class="flex items-center gap-2 md:gap-2.5 flex-shrink-0">
               <!-- Play All Button -->
               <button
-                class="play-all-btn flex items-center gap-1.5 md:gap-2 px-4 md:px-6 py-2 md:py-2.5 rounded-full text-white font-bold text-xs md:text-sm transition-all duration-200 active:scale-95 shadow-naiwa-glow"
+                class="play-all-btn flex items-center gap-1.5 md:gap-2 px-3.5 md:px-6 py-2 md:py-2.5 rounded-full text-white font-bold text-xs md:text-sm transition-all duration-200 active:scale-95 shadow-naiwa-glow whitespace-nowrap flex-shrink-0"
                 style="background: linear-gradient(135deg, #ffc21c 0%, #eb8f00 100%)"
                 @click="handlePlayAll"
               >
-                <i class="ri-play-fill text-base md:text-lg" />
+                <i class="ri-play-fill text-base md:text-lg flex-shrink-0" />
                 <span>{{ t('comp.musicList.playAll') }}</span>
               </button>
 
               <!-- Collect Button -->
               <button
                 v-if="canCollect"
-                class="action-btn-pill flex items-center gap-1.5 md:gap-2 px-4 md:px-5 py-2 md:py-2.5 rounded-full font-semibold text-xs md:text-sm transition-all duration-200 active:scale-95 shadow-sm border"
+                class="action-btn-pill flex items-center gap-1.5 md:gap-2 px-3 md:px-5 py-2 md:py-2.5 rounded-full font-semibold text-xs md:text-sm transition-all duration-200 active:scale-95 shadow-sm border whitespace-nowrap flex-shrink-0"
                 :class="
                   isCollected
                     ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-500 border-rose-200/80 dark:border-rose-500/30'
@@ -202,11 +202,11 @@
             </div>
 
             <!-- Right Tools -->
-            <div class="flex items-center gap-2 md:gap-3">
+            <div class="flex items-center gap-1.5 md:gap-3 flex-shrink-0">
               <!-- 仅看离线可播筛选开关 -->
               <button
                 type="button"
-                class="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-all active:scale-95 whitespace-nowrap"
+                class="offline-filter-btn flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 rounded-full text-xs font-bold border transition-all active:scale-95 whitespace-nowrap flex-shrink-0"
                 :class="
                   onlyOfflinePlayable
                     ? 'bg-emerald-500 text-white border-emerald-500 shadow-sm shadow-emerald-500/30'
@@ -951,6 +951,20 @@ onMounted(checkCollectionStatus);
   transition:
     background-color 0.3s,
     box-shadow 0.3s;
+}
+
+.action-bar-scroll {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.play-all-btn,
+.action-btn-pill,
+.offline-filter-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .animate-item {

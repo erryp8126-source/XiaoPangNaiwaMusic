@@ -65,4 +65,22 @@ class NeteaseApiClientTest {
         assertEquals("hot", NeteaseApiClient.normalizePlaylistParam("  ", "hot"))
         assertEquals("华语", NeteaseApiClient.normalizePlaylistParam(" 华语 ", "全部"))
     }
+
+    @Test
+    fun applyDefaultCnRealIpHeadersUsesDomesticIpWhenOmittedAndRespectsExplicitOverride() {
+        val headersDefault = LinkedHashMap<String, String>()
+        NeteaseApiClient.applyDefaultCnRealIpHeaders(headersDefault, null)
+        assertEquals(NeteaseApiClient.DEFAULT_CN_REAL_IP, headersDefault["X-Real-IP"])
+        assertEquals(NeteaseApiClient.DEFAULT_CN_REAL_IP, headersDefault["X-Forwarded-For"])
+
+        val headersBlank = LinkedHashMap<String, String>()
+        NeteaseApiClient.applyDefaultCnRealIpHeaders(headersBlank, "   ")
+        assertEquals(NeteaseApiClient.DEFAULT_CN_REAL_IP, headersBlank["X-Real-IP"])
+        assertEquals(NeteaseApiClient.DEFAULT_CN_REAL_IP, headersBlank["X-Forwarded-For"])
+
+        val headersExplicit = LinkedHashMap<String, String>()
+        NeteaseApiClient.applyDefaultCnRealIpHeaders(headersExplicit, " 223.5.5.5 ")
+        assertEquals("223.5.5.5", headersExplicit["X-Real-IP"])
+        assertEquals("223.5.5.5", headersExplicit["X-Forwarded-For"])
+    }
 }

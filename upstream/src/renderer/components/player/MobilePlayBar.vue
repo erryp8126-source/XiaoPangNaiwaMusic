@@ -3,7 +3,6 @@
     ref="playBarRef"
     class="mobile-play-bar"
     :class="[
-      setAnimationClass('animate__fadeInUp'),
       playerStore.musicFull ? 'play-bar-expanded' : 'play-bar-mini',
       shouldShowMobileMenu ? 'is-menu-show' : 'is-menu-hide',
       (isImmersiveHomeActive || hideMini) && !playerStore.musicFull ? 'is-immersive-hidden' : ''
@@ -87,7 +86,7 @@ import MusicFullWrapper from '@/components/lyric/MusicFullWrapper.vue';
 import { allTime, artistList, nowTime, playMusic } from '@/hooks/MusicHook';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
-import { getImgUrl, setAnimationClass } from '@/utils';
+import { getImgUrl } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
 import {
   DEFAULT_DYNAMIC_PALETTE,
@@ -270,9 +269,11 @@ watch(
   .mobile-mini-controls {
     @apply relative flex items-center justify-between pl-2 pr-2 h-[52px] overflow-hidden;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.86);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    background-color: rgba(255, 255, 255, 0.72);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    isolation: isolate;
+    transform: translateZ(0);
     border: 1px solid rgba(28, 32, 40, 0.10);
     box-shadow:
       inset 0 1px 0 rgba(255, 255, 255, 0.9),
@@ -432,7 +433,7 @@ html.dark .mobile-play-bar {
   --mini-title: #fafafa;
   --mini-artist: #c4c4ca;
   .mobile-mini-controls {
-    background-color: rgba(24, 24, 29, 0.82);
+    background-color: rgba(24, 24, 29, 0.74);
     border-color: rgba(255, 255, 255, 0.08);
     box-shadow:
       inset 0 1px 0 rgba(255, 255, 255, 0.17),

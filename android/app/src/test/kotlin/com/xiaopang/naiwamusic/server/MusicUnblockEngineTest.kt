@@ -5,11 +5,14 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
 import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 
 class MusicUnblockEngineTest {
     private lateinit var server: HttpServer
@@ -409,5 +412,114 @@ class MusicUnblockEngineTest {
         assertEquals("It's My Life", item.get("SONGNAME").asString)
         assertEquals("Bon Jovi", item.get("ARTIST").asString)
         assertEquals("Rock 'n' Roll", item.get("NOTE").asString)
+    }
+
+    @Test
+    fun `races primary tier sources concurrently without penalizing cancelled slow siblings`() {
+        assertEquals(3_500L, MusicUnblockEngine.SEARCH_HTTP_TIMEOUT_MS)
+        assertEquals(2_500L, MusicUnblockEngine.PROBE_HTTP_TIMEOUT_MS)
+        assertEquals(6_000L, MusicUnblockEngine.TOTAL_UNBLOCK_TIMEOUT_MS)
+        assertEquals(2, MusicUnblockEngine.SOURCE_FAILURE_THRESHOLD)
+        assertEquals(5L * 60L * 1000L, MusicUnblockEngine.SOURCE_COOLDOWN_MS)
+
+        val invoked = CopyOnWriteArrayList<String>()
+        val racingEngine = MusicUnblockEngine(
+            customSourceRunner = { src ->
+                invoked.add(src)
+                when (src) {
+                    "pyncmd", "kugou" -> {
+                        Thread.sleep(2_500L)
+                        MusicUnblockEngine.UnblockResult(
+                            url = "https://cdn.example.invalid/$src.mp3",
+                            platform = src
+                        )
+                    }
+                    "migu" -> {
+                        Thread.sleep(15L)
+                        null
+                    }
+                    "gdmusic" -> {
+                        Thread.sleep(60L)
+                        MusicUnblockEngine.UnblockResult(
+                            url = "https://cdn.example.invalid/gdmusic-fast.mp3",
+                            platform = "gdmusic"
+                        )
+                    }
+                    else -> null
+                }
+            }
+        )
+
+        val startedAt = System.currentTimeMillis()
+        val res = racingEngine.unblock(
+            songId = "12345",
+            songName = "Test Song",
+            artists = "Test Artist",
+            enabledSources = listOf("pyncmd", "gdmusic", "migu", "kugou")
+        )
+        val elapsedMs = System.currentTimeMillis() - startedAt
+
+        assertNotNull(res)
+        assertEquals("gdmusic", res!!.platform)
+        assertEquals("https://cdn.example.invalid/gdmusic-fast.mp3", res.url)
+        assertTrue("Expected concurrent race to finish well under 1500ms, took ${elapsedMs}ms", elapsedMs < 1_500L)
+        assertTrue(invoked.containsAll(listOf("pyncmd", "gdmusic", "migu", "kugou")))
+        // Cancelled slow siblings must NOT be penalized
+        assertFalse(racingEngine.healthTracker.isCoolingDown("pyncmd"))
+        assertFalse(racingEngine.healthTracker.isCoolingDown("kugou"))
+        assertFalse(racingEngine.healthTracker.isCoolingDown("migu"))
+    }
+
+    @Test
+    fun `demotes source into 5 minute cooldown after 2 consecutive failures and recovers afterwards`() {
+        var nowMs = 10_000_000L
+        val invoked = CopyOnWriteArrayList<String>()
+        var failPyncmd = true
+        var failGdMusic = true
+
+        val cooldownEngine = MusicUnblockEngine(
+            clockMs = { nowMs },
+            customSourceRunner = { src ->
+                invoked.add(src)
+                when (src) {
+                    "pyncmd" -> if (failPyncmd) null else MusicUnblockEngine.UnblockResult(
+                        url = "https://cdn.example.invalid/pyncmd-recovered.mp3",
+                        platform = "pyncmd"
+                    )
+                    "gdmusic" -> if (failGdMusic) null else MusicUnblockEngine.UnblockResult(
+                        url = "https://cdn.example.invalid/gdmusic-ok.mp3",
+                        platform = "gdmusic"
+                    )
+                    else -> null
+                }
+            }
+        )
+
+        // Strike 1
+        assertNull(cooldownEngine.unblock("1", "Song", "Artist", listOf("pyncmd")))
+        assertFalse(cooldownEngine.healthTracker.isCoolingDown("pyncmd"))
+
+        // Strike 2 -> cooldown activated
+        assertNull(cooldownEngine.unblock("1", "Song", "Artist", listOf("pyncmd")))
+        assertTrue(cooldownEngine.healthTracker.isCoolingDown("pyncmd"))
+
+        // Healthy source exists -> cooled source pyncmd must be skipped
+        invoked.clear()
+        failGdMusic = false
+        val duringCooldown = cooldownEngine.unblock("1", "Song", "Artist", listOf("pyncmd", "gdmusic"))
+        assertNotNull(duringCooldown)
+        assertEquals("gdmusic", duringCooldown!!.platform)
+        assertFalse("Cooled source should be skipped when healthy sources exist", invoked.contains("pyncmd"))
+
+        // Advance clock by 5 minutes -> cooldown clears and pyncmd can win again
+        nowMs += MusicUnblockEngine.SOURCE_COOLDOWN_MS
+        assertFalse(cooldownEngine.healthTracker.isCoolingDown("pyncmd"))
+        invoked.clear()
+        failPyncmd = false
+        failGdMusic = true
+        val afterCooldown = cooldownEngine.unblock("1", "Song", "Artist", listOf("pyncmd", "gdmusic"))
+        assertNotNull(afterCooldown)
+        assertEquals("pyncmd", afterCooldown!!.platform)
+        assertTrue(invoked.contains("pyncmd"))
     }
 }

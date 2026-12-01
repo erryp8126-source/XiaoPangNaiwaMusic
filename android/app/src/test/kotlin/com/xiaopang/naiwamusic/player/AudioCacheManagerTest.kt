@@ -244,4 +244,45 @@ class AudioCacheManagerTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun resolvedUrlCacheRespects15MinTtlInvalidationAndLocalSkips() {
+        var nowMs = 1_000_000L
+        val cache = MusicPlaybackService.ResolvedUrlCache(clockMs = { nowMs })
+        assertEquals(15L * 60L * 1000L, MusicPlaybackService.RESOLVED_URL_CACHE_TTL_MS)
+
+        // 1. 远程 HTTP(S) URL 可命中缓存，local:/// 与 loopback 不写入
+        cache.put("1001", "higher", "https://cdn.example.invalid/song-1001-higher.mp3")
+        cache.put("1001", "lossless", "https://cdn.example.invalid/song-1001-flac.flac")
+        cache.put("1002", "higher", "local:///storage/emulated/0/Music/a.mp3")
+        cache.put("1003", "higher", "http://127.0.0.1:8888/proxy/a.mp3")
+        cache.put("1004", "higher", "http://localhost:8888/proxy/b.mp3")
+
+        assertEquals("https://cdn.example.invalid/song-1001-higher.mp3", cache.get("1001", "higher"))
+        assertEquals("https://cdn.example.invalid/song-1001-flac.flac", cache.get("1001", "lossless"))
+        assertNull(cache.get("1002", "higher"))
+        assertNull(cache.get("1003", "higher"))
+        assertNull(cache.get("1004", "higher"))
+
+        // 2. 15 分钟内仍有效，超过 15 分钟自动过期
+        nowMs += MusicPlaybackService.RESOLVED_URL_CACHE_TTL_MS - 1L
+        assertEquals("https://cdn.example.invalid/song-1001-higher.mp3", cache.get("1001", "higher"))
+        nowMs += 1L
+        assertNull(cache.get("1001", "higher"))
+
+        // 3. invalidateSong 精准清除同曲目所有音质条目；403/404 触发失效
+        cache.put("2001", "higher", "https://cdn.example.invalid/2001-hi.mp3")
+        cache.put("2001", "exhigh", "https://cdn.example.invalid/2001-ex.mp3")
+        cache.put("2002", "higher", "https://cdn.example.invalid/2002-hi.mp3")
+        cache.invalidateSong("2001")
+        assertNull(cache.get("2001", "higher"))
+        assertNull(cache.get("2001", "exhigh"))
+        assertEquals("https://cdn.example.invalid/2002-hi.mp3", cache.get("2002", "higher"))
+
+        assertTrue(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(403))
+        assertTrue(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(404))
+        assertFalse(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(200))
+        assertFalse(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(500))
+        assertFalse(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(503))
+    }
 }

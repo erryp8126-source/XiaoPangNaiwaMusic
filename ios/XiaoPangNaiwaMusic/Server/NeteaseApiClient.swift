@@ -657,10 +657,10 @@ final class NeteaseApiClient {
         dataMap["e_r"] = false
 
         var headers = [String: String]()
-        if let realIP = queryParams["realIP"], !realIP.isEmpty {
-            headers["X-Real-IP"] = realIP
-            headers["X-Forwarded-For"] = realIP
-        }
+        let explicitRealIP = (queryParams["realIP"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRealIP = explicitRealIP.isEmpty ? "116.25.146.177" : explicitRealIP
+        headers["X-Real-IP"] = effectiveRealIP
+        headers["X-Forwarded-For"] = effectiveRealIP
 
         let targetUrl: String
         let formParams: [String: String]

@@ -525,37 +525,41 @@ export const useSongDetail = () => {
           playMusic.playMusicUrl = undefined;
         }
       }
-      const playMusicUrl =
-        playMusic.playMusicUrl || (await getSongUrl(playMusic.id, playMusic, false, requestId));
+      const urlPromise = playMusic.playMusicUrl
+        ? Promise.resolve(playMusic.playMusicUrl)
+        : getSongUrl(playMusic.id, playMusic, false, requestId);
+      const colorPromise =
+        playMusic.backgroundColor && playMusic.primaryColor
+          ? Promise.resolve({
+              backgroundColor: playMusic.backgroundColor,
+              primaryColor: playMusic.primaryColor
+            })
+          : getImageLinearBackground(getImgUrl(playMusic?.picUrl, '30y30'));
+
+      const [playMusicUrl, { backgroundColor, primaryColor }] = await Promise.all([
+        urlPromise,
+        colorPromise
+      ]);
 
       // 验证请求
       if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
-        console.log(`[getSongDetail] URL获取后请求已失效: ${requestId}`);
+        console.log(`[getSongDetail] 详情解析后请求已失效: ${requestId}`);
         throw new Error('Request cancelled');
       }
 
       playMusic.createdAt = Date.now();
       // 半小时后过期
       playMusic.expiredAt = playMusic.createdAt + 1800000;
-      const { backgroundColor, primaryColor } =
-        playMusic.backgroundColor && playMusic.primaryColor
-          ? playMusic
-          : await getImageLinearBackground(getImgUrl(playMusic?.picUrl, '30y30'));
 
-      // 验证请求
-      if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
-        console.log(`[getSongDetail] 背景色获取后请求已失效: ${requestId}`);
-        throw new Error('Request cancelled');
-      }
-
-      playMusic.playLoading = false;
       return { ...playMusic, playMusicUrl, discardPartialAudioCache, backgroundColor, primaryColor } as SongResult;
     } catch (error) {
       if ((error as Error).message === 'Request cancelled') {
         throw error;
       }
       console.error('获取音频URL失败:', error);
-      playMusic.playLoading = false;
+      if (!requestId || playbackRequestManager.isRequestValid(requestId)) {
+        playMusic.playLoading = false;
+      }
       throw error;
     }
   };
