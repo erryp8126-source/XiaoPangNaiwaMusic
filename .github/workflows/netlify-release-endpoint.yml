@@ -1,0 +1,73 @@
+name: Verify and deploy Netlify version endpoint
+on:
+  push:
+    branches: [codex/netlify-latest-release]
+    paths: [.github/workflows/netlify-release-endpoint.yml]
+permissions:
+  contents: read
+concurrency:
+  group: netlify-release-endpoint
+  cancel-in-progress: false
+jobs:
+  verify-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install API dependencies and test Lambda compatibility
+        run: |
+          npm ci --no-audit --no-fund
+          node --no-experimental-require-module --input-type=module -e "const {default:handler}=await import('./netlify/functions/music-api.mts'); const res=await handler(new Request('https://example.test/api/health',{headers:{Origin:'https://erryp8126-source.github.io'}}),{}); if(!res.ok) throw new Error(await res.text());"
+          npm run test:security
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build PWA for Netlify
+        run: |
+          cd upstream
+          ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts --legacy-peer-deps
+          npx vite build --outDir "$GITHUB_WORKSPACE/dist-pwa" --emptyOutDir
+      - name: Verify isolated deploy, then publish production
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          COMMIT_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          base=https://xiaopang-naiwa-music.netlify.app
+          site_api="https://api.netlify.com/api/v1/sites/$NETLIFY_SITE_ID"
+          site() { curl -fsS --max-time 15 -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" "$site_api"; }
+          before="$(site)"
+          test "$(jq -r .name <<<"$before")" = xiaopang-naiwa-music
+          previous="$(jq -er '.published_deploy.id // .deploy_id' <<<"$before")"
+          deploy() {
+            npx --yes netlify-cli@27.20.1 deploy --dir=dist-pwa --functions=netlify/functions --site="$NETLIFY_SITE_ID" --auth="$NETLIFY_AUTH_TOKEN" --message="latest-release: ${GITHUB_SHA:0:7}" --json "$@"
+          }
+          verify() {
+            local url="$1" health release
+            health="$(curl -fsS --max-time 10 --retry 2 --retry-all-errors -H 'Origin: https://erryp8126-source.github.io' "$url/api/health")" || return 1
+            jq -e '.ok == true and .version == "1.1.1"' <<<"$health" >/dev/null || return 1
+            release="$(curl -fsS --max-time 10 --retry 2 --retry-all-errors -H 'Origin: http://127.0.0.1:30488' "$url/api/app/latest-release")" || return 1
+            jq -e '(.version | test("^[0-9]+[.][0-9]+[.][0-9]+")) and (.releaseUrl | startswith("https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/"))' <<<"$release" >/dev/null
+          }
+          deploy >/tmp/netlify-preview.json
+          preview="$(jq -er '.deploy_ssl_url // .deploy_url' /tmp/netlify-preview.json)"
+          [[ "$preview" =~ ^https://[a-zA-Z0-9-]+--xiaopang-naiwa-music[.]netlify[.]app$ ]]
+          verify "$preview"
+          echo "Preview health and version checks passed."
+          if [ "$(site | jq -er '.published_deploy.id // .deploy_id')" != "$previous" ]; then
+            echo "Production changed during preview verification."
+            exit 1
+          fi
+          deploy --prod >/tmp/netlify-production.json
+          if ! verify "$base"; then
+            current="$(site | jq -er '.published_deploy.id // .deploy_id')"
+            deployed="$(jq -er .deploy_id /tmp/netlify-production.json)"
+            if [ "$current" = "$deployed" ]; then
+              curl -fsS --max-time 25 -X POST -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" "$site_api/deploys/$previous/restore" -o /dev/null
+            fi
+            exit 1
+          fi
+          echo "Production health and version checks passed."
