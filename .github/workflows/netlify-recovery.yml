@@ -1,0 +1,27 @@
+name: Restore Netlify after version endpoint deployment
+on:
+  push:
+    branches: [codex/netlify-latest-release]
+    paths: [.github/workflows/netlify-recovery.yml]
+permissions:
+  contents: read
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore previous production deployment
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://xiaopang-naiwa-music.netlify.app
+          site_api="https://api.netlify.com/api/v1/sites/$NETLIFY_SITE_ID"
+          test "$(curl -fsS --max-time 15 -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" "$site_api" | jq -r .name)" = xiaopang-naiwa-music
+          status="$(curl -sS --max-time 15 -w '%{http_code}' -o /tmp/netlify-health.json -H 'Origin: https://erryp8126-source.github.io' "$base/api/health")"
+          if [ "$status" = 200 ]; then exit 0; fi
+          test "$status" = 502
+          grep -q 'music-metadata/package.json' /tmp/netlify-health.json
+          curl -fsS --max-time 25 -X PUT -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" "$site_api/rollback" -o /dev/null
+          curl -fsS --max-time 12 --retry 6 --retry-all-errors -H 'Origin: https://erryp8126-source.github.io' "$base/api/health"
