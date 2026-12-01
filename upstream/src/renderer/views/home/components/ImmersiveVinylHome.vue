@@ -381,12 +381,14 @@ import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
 import {
   allTime,
   artistList,
+  correctionTime,
   getLrcIndex,
   lrcArray,
   lrcTimeArray,
   nowIndex,
   nowTime,
   playMusic,
+  refreshLyricPosition,
   setAudioTime,
   setUserSeeking
 } from '@/hooks/MusicHook';
@@ -640,8 +642,12 @@ const handleLyricLineTap = (idx: number, startTime?: number) => {
   if (typeof startTime === 'number' && startTime !== -1) {
     triggerHaptic('selection');
     if (isRealAndroid) {
-      const target = lrcTimeArray.value[idx];
-      if (Number.isFinite(target)) requestSeek(target, true);
+      const lyricTime = lrcTimeArray.value[idx];
+      if (Number.isFinite(lyricTime)) {
+        const audioTime = Math.max(0, lyricTime - correctionTime.value);
+        const target = allTime.value > 0 ? Math.min(audioTime, allTime.value) : audioTime;
+        requestSeek(target, true);
+      }
     } else {
       setAudioTime(idx);
     }
@@ -873,12 +879,18 @@ const requestSeek = (target: number, resume = false) => {
 
 const onSeekReady = (position: number, confirmedTarget: number) => {
   const target = pendingSeek.value;
-  if (target === null || confirmedTarget !== target ||
-      seekSound !== audioService.getCurrentSound() ||
-      !Number.isFinite(position) || Math.abs(position - target) > 1.5) return;
+  if (
+    target === null ||
+    confirmedTarget !== target ||
+    seekSound !== audioService.getCurrentSound() ||
+    !Number.isFinite(position) ||
+    position < 0
+  ) {
+    return;
+  }
   clearPendingSeek();
   nowTime.value = position;
-  nowIndex.value = getLrcIndex(position);
+  refreshLyricPosition();
 };
 
 const onSeekFailed = () => {

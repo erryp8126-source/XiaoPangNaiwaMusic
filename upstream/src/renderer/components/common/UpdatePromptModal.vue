@@ -102,6 +102,18 @@ async function check() {
   pending = null;
   if (release?.notice && !read(noticeKey(release.notice.id))) {
     save(noticeKey(release.notice.id), '1');
+    if (
+      release.version &&
+      shouldPromptUpdate({
+        remote: release.version,
+        local: config.version,
+        ignoredThrough: read(IGNORED),
+        remindAt: 0,
+        now: Date.now()
+      })
+    ) {
+      pending = { ...release, notice: undefined };
+    }
     prompt.value = release;
     return;
   }

@@ -62,6 +62,12 @@ class AudioCacheManagerTest {
         assertTrue(MusicPlaybackService.isStableAfterRecovery(3_000L, 1_500L))
         assertTrue(MusicPlaybackService.requiresFrontendAudioResolution("bilibili"))
         assertFalse(MusicPlaybackService.requiresFrontendAudioResolution("netease"))
+        assertTrue(MusicPlaybackService.isUsableNetworkCapabilities(hasInternet = true, hasCaptivePortal = false, isNotSuspended = true))
+        assertFalse(MusicPlaybackService.isUsableNetworkCapabilities(hasInternet = true, hasCaptivePortal = true, isNotSuspended = true))
+        assertFalse(MusicPlaybackService.isUsableNetworkCapabilities(hasInternet = true, hasCaptivePortal = false, isNotSuspended = false))
+        assertFalse(MusicPlaybackService.isUsableNetworkCapabilities(hasInternet = false, hasCaptivePortal = false, isNotSuspended = true))
+        assertFalse(MusicPlaybackService.hasExhaustedShortAudioRetries(0))
+        assertTrue(MusicPlaybackService.hasExhaustedShortAudioRetries(1))
     }
     @Test
     fun exposesAllowedTiersAndDefault500MbLimit() {

@@ -157,7 +157,11 @@ const moveDockDrag = (event: PointerEvent) => {
       return;
     }
     if (dx <= 6) return;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    } catch {
+      /* Ignore WebView pointer release race */
+    }
     suppressPointerClick = true;
   }
   const position = (event.clientX - gesture.firstCenter) / gesture.width;

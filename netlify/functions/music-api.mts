@@ -788,11 +788,36 @@ export function selectReleaseApkMirror(
   }
 }
 
+export function selectReleaseApkAssetUrl(
+  version: string,
+  assets: { name?: unknown; browser_download_url?: unknown }[],
+): string | null {
+  const candidates = assets
+    .filter((asset) => typeof asset?.name === "string" && /\.apk$/i.test(asset.name))
+    .map((asset) => ({
+      name: String(asset.name),
+      url: releaseLink(asset.browser_download_url, "download"),
+    }))
+    .filter((candidate) => Boolean(candidate.url));
+  if (!candidates.length) return null;
+  const canonicalName = `xiaopangnaiwamusic-v${version.toLowerCase()}.apk`;
+  return (
+    candidates.find((c) => c.name.toLowerCase() === canonicalName)?.url ||
+    candidates.find((c) => !/debug|-[0-9a-f]{7,}\.apk$/i.test(c.name))?.url ||
+    candidates[0].url
+  );
+}
+
 async function loadLatestRelease() {
+  const githubToken = (process.env.GITHUB_RELEASE_TOKEN || process.env.GITHUB_TOKEN || "").trim();
   const response = await safeFetchWithRedirects(
     `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`,
     {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "XiaoPangNaiwaMusic" },
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "XiaoPangNaiwaMusic",
+        ...(githubToken ? { Authorization: `Bearer ${githubToken}` } : {}),
+      },
       signal: AbortSignal.timeout(6000),
     },
     { allowedSuffixes: new Set(["api.github.com"]), requireHttps: true }
@@ -802,10 +827,7 @@ async function loadLatestRelease() {
   const version = releaseText(data.tag_name, 100).replace(/^v/i, "");
   if (!/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) throw new Error("Invalid release version");
   const assets = Array.isArray(data.assets) ? data.assets : [];
-  const apkUrl = assets
-    .filter((asset) => typeof asset?.name === "string" && /\.apk$/i.test(asset.name))
-    .map((asset) => releaseLink(asset.browser_download_url, "download"))
-    .find(Boolean) || null;
+  const apkUrl = selectReleaseApkAssetUrl(version, assets);
   return {
     version,
     publishedAt: releaseText(data.published_at, 40),
@@ -819,6 +841,12 @@ async function loadLatestRelease() {
 let releaseCache: Awaited<ReturnType<typeof loadLatestRelease>> | undefined;
 let releaseRetryAt = 0;
 let releaseRequest: Promise<void> | undefined;
+
+export function resetLatestReleaseCacheForTests(): void {
+  releaseCache = undefined;
+  releaseRetryAt = 0;
+  releaseRequest = undefined;
+}
 
 async function latestReleaseResponse(headers: Record<string, string>): Promise<Response> {
   if (Date.now() >= releaseRetryAt) {
@@ -850,7 +878,10 @@ async function latestReleaseResponse(headers: Record<string, string>): Promise<R
     version: "", publishedAt: "", notes: "", apkUrl: null, releaseUrl: `${RELEASE_PAGE}/latest`,
   };
   return Response.json({ ...release, notice }, {
-    headers: { ...headers, "Cache-Control": "public, max-age=600, s-maxage=600" },
+    headers: {
+      ...headers,
+      "Cache-Control": releaseCache ? "public, max-age=600, s-maxage=600" : "no-store",
+    },
   });
 }
 

@@ -11035,3 +11035,78 @@ test("MusicFullMobile mini two-line lyrics: primary line strictly shows lrcArray
   assert.doesNotMatch(iosLayoutStyleMatch[0], /&:nth-child\(2\)/, "mini lyrics must not highlight 2nd child");
 });
 
+test("review fixes: release APK selection & CDN Cache-Control, notice+update queueing, MV back priority, vinyl lyric tap offset & Android recovery safety", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+  // 1. musicApiMod.selectReleaseApkAssetUrl prefers canonical release APK and rejects external domains
+  assert.equal(typeof musicApiMod.selectReleaseApkAssetUrl, "function");
+  const baseDownload = "https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/download";
+  assert.equal(
+    musicApiMod.selectReleaseApkAssetUrl("1.1.2", [
+      { name: "XiaoPangNaiwaMusic-v1.1.0-cache-recovery-eea0b5a.apk", browser_download_url: `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-v1.1.0-cache-recovery-eea0b5a.apk` },
+      { name: "XiaoPangNaiwaMusic-v1.1.2.apk", browser_download_url: `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-v1.1.2.apk` },
+    ]),
+    `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-v1.1.2.apk`
+  );
+  assert.equal(
+    musicApiMod.selectReleaseApkAssetUrl("1.1.2", [
+      { name: "XiaoPangNaiwaMusic-v1.1.2-debug.apk", browser_download_url: `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-v1.1.2-debug.apk` },
+      { name: "XiaoPangNaiwaMusic-universal.apk", browser_download_url: `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-universal.apk` },
+    ]),
+    `${baseDownload}/v1.1.2/XiaoPangNaiwaMusic-universal.apk`
+  );
+  assert.equal(
+    musicApiMod.selectReleaseApkAssetUrl("1.1.2", [
+      { name: "XiaoPangNaiwaMusic-v1.1.2.apk", browser_download_url: "https://evil.example/XiaoPangNaiwaMusic-v1.1.2.apk" },
+    ]),
+    null
+  );
+
+  // Also check music-api.mts does not public-cache empty fallback releaseCache
+  const musicApiSrc = read("netlify/functions/music-api.mts");
+  assert.match(musicApiSrc, /"Cache-Control":\s*releaseCache\s*\?\s*"public, max-age=600, s-maxage=600"\s*:\s*"no-store"/);
+  assert.match(musicApiSrc, /GITHUB_RELEASE_TOKEN/);
+
+  // 2. UpdatePromptModal preserves eligible version update in pending when displaying an unread remote notice
+  const updateModalSrc = read("upstream/src/renderer/components/common/UpdatePromptModal.vue");
+  const noticeBlockMatch = updateModalSrc.match(/if\s*\(release\?\.notice\s*&&\s*!read\(noticeKey\(release\.notice\.id\)\)\)\s*\{[\s\S]*?prompt\.value\s*=\s*release;\s*return;\s*\}/);
+  assert.ok(noticeBlockMatch, "Unread notice handling block must exist");
+  assert.match(noticeBlockMatch[0], /pending\s*=\s*\{\s*\.\.\.release,\s*notice:\s*undefined\s*\}/);
+
+  // 3. MvPlayer back handler exits fullscreen first before closing MV overlay
+  const mvPlayerSrc = read("upstream/src/renderer/components/MvPlayer.vue");
+  const mvBackMatch = mvPlayerSrc.match(/registerAndroidBackHandler\(\(\)\s*=>\s*\{[\s\S]*?\},\s*150\)/);
+  assert.ok(mvBackMatch, "MvPlayer Android back handler must exist");
+  assert.match(mvBackMatch[0], /if\s*\(isFullscreen\.value\)\s*\{\s*leaveFullscreen\(\);\s*return true;\s*\}/);
+
+  // 4. ImmersiveVinylHome subtracts correctionTime and does not drop seek-ready confirmation on 1.5s VBR drift
+  const vinylHomeSrc = read("upstream/src/renderer/views/home/components/ImmersiveVinylHome.vue");
+  const tapMatch = vinylHomeSrc.match(/const handleLyricLineTap[\s\S]*?\n\};/);
+  assert.ok(tapMatch, "handleLyricLineTap must exist");
+  assert.match(tapMatch[0], /lyricTime\s*-\s*correctionTime\.value/);
+  const seekReadyMatch = vinylHomeSrc.match(/const onSeekReady[\s\S]*?\n\};/);
+  assert.ok(seekReadyMatch, "onSeekReady must exist");
+  assert.doesNotMatch(seekReadyMatch[0], /Math\.abs\(position\s*-\s*target\)\s*>\s*1\.5/);
+  assert.match(seekReadyMatch[0], /refreshLyricPosition\(\)/);
+
+  // 5. MusicPlaybackService connectivity probe & off-main-thread eviction & pause-then-play recovery
+  const playbackServiceSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/player/MusicPlaybackService.kt");
+  const hasOnlineMatch = playbackServiceSrc.match(/private fun hasOnlineNetwork\(\):\s*Boolean\s*\{[\s\S]*?\n    \}/);
+  assert.ok(hasOnlineMatch, "hasOnlineNetwork must exist");
+  assert.match(hasOnlineMatch[0], /NET_CAPABILITY_INTERNET/);
+  assert.match(hasOnlineMatch[0], /NET_CAPABILITY_CAPTIVE_PORTAL/);
+  assert.doesNotMatch(hasOnlineMatch[0], /NET_CAPABILITY_VALIDATED/);
+
+  const recoverFnMatch = playbackServiceSrc.match(/private fun recoverRemoteAudio\([\s\S]*?\n    private fun defaultRemoteCacheKey/);
+  assert.ok(recoverFnMatch, "recoverRemoteAudio block must exist");
+  const uiPostIdx = recoverFnMatch[0].indexOf("uiHandler.post {");
+  const evictIdx = recoverFnMatch[0].indexOf("AudioCacheManager.evictCacheKey(");
+  assert.ok(uiPostIdx > 0 && evictIdx > 0 && evictIdx < uiPostIdx, "recoverRemoteAudio must evict cache before uiHandler.post");
+  assert.match(playbackServiceSrc, /private data class PausedRecoveryState/);
+  assert.match(playbackServiceSrc, /hasExhaustedShortAudioRetries\(shortAudioRetryCount\)/);
+
+  // 6. AppMenu wraps setPointerCapture in try/catch
+  const appMenuSrc = read("upstream/src/renderer/layout/components/AppMenu.vue");
+  assert.match(appMenuSrc, /try\s*\{\s*\(event\.currentTarget as HTMLElement\)\.setPointerCapture\(event\.pointerId\);\s*\}\s*catch/);
+});
+

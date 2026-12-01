@@ -27,30 +27,51 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
     version: '1.1.2',
     date: '',
     period: 'v1.1.2',
-    title: '播放续接、歌词微调与更新提醒',
-    subtitle: '改善 Android 播放稳定性，并让歌词校准和版本更新更容易找到。',
+    title: '播放续接、迷你歌词修复与更新提醒',
+    subtitle: '改善 Android 恢复与缓存稳定性，修复迷你双行歌词并优化歌词校准与版本更新体验。',
     sections: [
       {
         id: 'playback',
-        title: '播放与缓存',
+        title: '播放恢复与切歌隔离',
         icon: 'ri-play-circle-line',
         accent: 'amber',
         items: [
-          { title: '拦截 VIP 试听片段', detail: '识别约 52 秒的无损试听片段，避免写入完整歌曲缓存。' },
-          { title: '断流原位续播', detail: '识别不完整缓存，换取新音源后从原进度继续播放。' },
-          { title: '切歌与蓝牙', detail: '隔离上一首歌的进度事件，刷新蓝牙连接变化后的音频路由。' }
+          {
+            title: '兼容弱校验网络与暂停续恢复',
+            detail: '弱校验网络也能正常恢复断流，恢复中途暂停再播放可继续原进度，且断流拿到试听片段时仍可回退备用音源。'
+          },
+          {
+            title: '后台清理缓存与切歌进度隔离',
+            detail: '将残缺缓存驱逐移至后台 IO 线程避免卡顿，并隔离切歌时上一首曲目的残留进度事件。'
+          }
         ]
       },
       {
         id: 'mobile',
-        title: '歌词与移动端',
+        title: '歌词、交互与更新',
         icon: 'ri-smartphone-line',
         accent: 'sky',
         items: [
-          { title: '歌词微调', detail: '按歌保存提前或延后时间，拖动进度后立即更新高亮。' },
-          { title: 'MV 全屏返回', detail: '系统返回键优先关闭 MV 全屏或视频浮层。' },
-          { title: '玻璃底栏', detail: '横拖高亮并松手切页，迷你播控与底栏保留 12 px 间距。' },
-          { title: '应用内更新提醒', detail: '在首页静默检查新版本，支持稍后提醒或忽略当前版本。' }
+          {
+            title: '修复封面/黑胶页迷你双行歌词',
+            detail: '主行严格展示当前正在唱的一句，次行展示当前句翻译或下一句，不再跳过当前句。'
+          },
+          {
+            title: '歌词微调与即时定位',
+            detail: '按歌保存提前或延后时间，拖动进度条与黑胶页点按歌词均按偏移即时更新高亮。'
+          },
+          {
+            title: 'MV 全屏优先返回',
+            detail: '系统返回键在 MV 全屏时优先退出全屏，再次返回再关闭视频浮层。'
+          },
+          {
+            title: '玻璃底栏与横拖切页',
+            detail: '横拖高亮并松手切页，迷你播控与底栏保留 12 px 间距。'
+          },
+          {
+            title: '应用内更新与远程通知衔接',
+            detail: '在首页静默检查新版本，支持稍后提醒或忽略版本，阅读远程通知后仍可衔接新版本提醒。'
+          }
         ]
       }
     ]
@@ -61,7 +82,7 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
     date: '2026-12-01',
     period: 'v1.1.1',
     title: '播放续播校验、移动端交互打磨与安全同步修复',
-    subtitle: '提升 Android 音频与缓存可靠性，修复封面页迷你双行歌词并优化账号与云同步恢复体验。',
+    subtitle: '提升 Android 音频与缓存可靠性，优化移动端交互细节及账号与云同步恢复体验。',
     sections: [
       {
         id: 'playback-cache',
@@ -71,7 +92,7 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
         items: [
           {
             title: '拦截 VIP 试听与校验缓存完整性',
-            detail: 'Android 音频播放自动识别并拦截 VIP 试听片段，校验缓存是否完整，避免残缺音频影响播放。'
+            detail: 'Android 音频播放自动识别并拦截约 52 秒 VIP 试听片段，校验缓存完整性，避免残缺音频影响播放。'
           },
           {
             title: '断网恢复原进度续播与播客队列播放',
@@ -81,14 +102,10 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
       },
       {
         id: 'mobile-lyric-ui',
-        title: '移动端交互与歌词修复',
+        title: '移动端交互与布局优化',
         icon: 'ri-smartphone-line',
         accent: 'sky',
         items: [
-          {
-            title: '修复封面/黑胶页迷你双行歌词显示异常',
-            detail: '主行严格展示当前正在唱的歌词，次行展示下一句或当前句翻译，不再跳过当前句。'
-          },
           {
             title: '歌词页「返回封面」与底栏精简',
             detail: '移动端歌词页新增「返回封面」按钮，精简底栏入口，并统一「随心听」和「我喜欢的歌曲」文案。'

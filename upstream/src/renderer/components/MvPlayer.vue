@@ -580,6 +580,10 @@ watch(
     if (show) {
       if (!unregisterBack) {
         unregisterBack = registerAndroidBackHandler(() => {
+          if (isFullscreen.value) {
+            leaveFullscreen();
+            return true;
+          }
           handleClose();
           return true;
         }, 150);
