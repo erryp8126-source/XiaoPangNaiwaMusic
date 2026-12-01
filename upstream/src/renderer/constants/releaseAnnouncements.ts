@@ -56,6 +56,68 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
     ]
   },
   {
+    id: '2026-12-01-v1.1.1',
+    version: '1.1.1',
+    date: '2026-12-01',
+    period: 'v1.1.1',
+    title: '播放续播校验、移动端交互打磨与安全同步修复',
+    subtitle: '提升 Android 音频与缓存可靠性，修复封面页迷你双行歌词并优化账号与云同步恢复体验。',
+    sections: [
+      {
+        id: 'playback-cache',
+        title: '播放拦截与断点续播',
+        icon: 'ri-play-circle-line',
+        accent: 'amber',
+        items: [
+          {
+            title: '拦截 VIP 试听与校验缓存完整性',
+            detail: 'Android 音频播放自动识别并拦截 VIP 试听片段，校验缓存是否完整，避免残缺音频影响播放。'
+          },
+          {
+            title: '断网恢复原进度续播与播客队列播放',
+            detail: '支持断网恢复后从原进度继续播放，播客支持从选中的单集开始按队列连续播放。'
+          }
+        ]
+      },
+      {
+        id: 'mobile-lyric-ui',
+        title: '移动端交互与歌词修复',
+        icon: 'ri-smartphone-line',
+        accent: 'sky',
+        items: [
+          {
+            title: '修复封面/黑胶页迷你双行歌词显示异常',
+            detail: '主行严格展示当前正在唱的歌词，次行展示下一句或当前句翻译，不再跳过当前句。'
+          },
+          {
+            title: '歌词页「返回封面」与底栏精简',
+            detail: '移动端歌词页新增「返回封面」按钮，精简底栏入口，并统一「随心听」和「我喜欢的歌曲」文案。'
+          },
+          {
+            title: '修复 MV 返回键、控件与 Android 横屏行为',
+            detail: '修复 MV 返回键处理、播放器控件响应与 Android 横屏页面布局体验。'
+          }
+        ]
+      },
+      {
+        id: 'account-cloud-sync',
+        title: '平台绑定与云同步修复',
+        icon: 'ri-shield-check-fill',
+        accent: 'indigo',
+        items: [
+          {
+            title: '平台绑定与云同步恢复更易找到',
+            detail: '优化音乐平台绑定和云同步恢复入口展示，日常切换与恢复数据更直观。'
+          },
+          {
+            title: '修复同步口令升级待迁移状态处理',
+            detail: '强化待迁移新口令与原旧口令的绑定校验与恢复清理逻辑，防止状态残留或误复用。'
+          }
+        ]
+      }
+    ]
+  },
+  {
     id: '2026-11-27-update',
     version: '1.1.0',
     date: '2026-11-28',

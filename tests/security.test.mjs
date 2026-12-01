@@ -4146,15 +4146,24 @@ test("release announcements: structured changelog, independent ID gating, anti-s
     fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/components/common/ReleaseAnnouncementModal.vue"), "utf-8"),
     /compareSemver\(announcement\.version, config\.version\) <= 0/
   );
-  assert.equal(latest.id, "2026-11-27-update");
-  assert.equal(latest.version, "1.1.0");
-  assert.equal(latest.date, "2026-11-28");
-  assert.equal(latest.sections.length, 4);
+  assert.equal(latest.id, "2026-12-01-v1.1.1");
+  assert.equal(latest.version, "1.1.1");
+  assert.equal(latest.date, "2026-12-01");
+  assert.equal(latest.sections.length, 3);
   assert.deepEqual(
     latest.sections.map((s) => s.id),
+    ["playback-cache", "mobile-lyric-ui", "account-cloud-sync"]
+  );
+  const v110 = published.find((entry) => entry.id === "2026-11-27-update");
+  assert.ok(v110, "v1.1.0 announcement must remain in history");
+  assert.equal(v110.version, "1.1.0");
+  assert.equal(v110.date, "2026-11-28");
+  assert.equal(v110.sections.length, 4);
+  assert.deepEqual(
+    v110.sections.map((s) => s.id),
     ["playback-sources", "mobile-system", "ui-ux", "stability-security"]
   );
-  const totalItems = latest.sections.reduce((acc, s) => acc + s.items.length, 0);
+  const totalItems = v110.sections.reduce((acc, s) => acc + s.items.length, 0);
   assert.ok(totalItems >= 18, `expected comprehensive post-2026-11-23 items, got ${totalItems}`);
 
   // 2. Runtime tests on anti-stacking & independent-ID gating policy
@@ -4231,7 +4240,7 @@ test("release announcements: structured changelog, independent ID gating, anti-s
       disclaimerAgreed: true,
       isOnboardingActive: false,
       justCompletedFreshOnboarding: false,
-      seenAnnouncementId: "2026-11-23-update",
+      seenAnnouncementId: "2026-11-27-update",
       latestAnnouncementId: latest.id,
     }),
     {
@@ -4284,11 +4293,12 @@ test("release announcements: structured changelog, independent ID gating, anti-s
     },
     latest
   );
-  assert.equal(store.get("alger_seen_announcement_id"), "2026-11-27-update");
-  assert.equal(store.get("alger_seen_announcement_version"), "1.1.0");
+  assert.equal(store.get("alger_seen_announcement_id"), "2026-12-01-v1.1.1");
+  assert.equal(store.get("alger_seen_announcement_version"), "1.1.1");
 
   // 3. Root CHANGELOG.md & UI wiring verification
   const changelog = fs.readFileSync(path.join(repoRoot, "CHANGELOG.md"), "utf-8");
+  assert.match(changelog, /2026-12-01-v1\.1\.1/);
   assert.match(changelog, /2026-11-27-update/);
   assert.match(changelog, /播放与音源升级/);
   assert.match(changelog, /移动端与系统级增强/);
@@ -10942,5 +10952,86 @@ test("Review3 Item 3 repro/fix: restoring with pendingMigrationCode via enableQu
   assert.match(conflictMatch[0], /clearPendingMigrationIfRestoredCode/);
 });
 
+test("MusicFullMobile mini two-line lyrics: primary line strictly shows lrcArray[nowIndex], secondary shows next line or translation (never nowIndex - 1)", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const helperPath = path.join(repoRoot, "upstream/src/renderer/utils/miniLyricLines.ts");
+  assert.ok(fs.existsSync(helperPath), "miniLyricLines.ts must exist");
+  const mod = await import(pathToFileURL(helperPath).href);
+  assert.equal(typeof mod.getMobileMiniLyricLines, "function", "must export getMobileMiniLyricLines");
 
+  const lrcArray = [
+    { text: "第0句", trText: "" },
+    { text: "第1句", trText: "" },
+    {
+      text: "第2句",
+      trText: "第2句翻译",
+      hasWordByWord: true,
+      words: [
+        { text: "第2", startTime: 2000, duration: 500, space: false },
+        { text: "句", startTime: 2500, duration: 500, space: false },
+      ],
+    },
+    { text: "第3句", trText: "第3句翻译" },
+    { text: "第4句", trText: "" },
+  ];
+
+  // 1. nowIndex = 2, showTranslation = false -> primary is index 2 ('第2句'), secondary is index 3 ('第3句'), NEVER index 1 ('第1句')
+  const withoutTranslation = mod.getMobileMiniLyricLines(lrcArray, 2, { showTranslation: false });
+  assert.equal(withoutTranslation.length, 2);
+  assert.equal(withoutTranslation[0].role, "current");
+  assert.equal(withoutTranslation[0].originalIndex, 2);
+  assert.equal(withoutTranslation[0].text, "第2句");
+  assert.equal(withoutTranslation[0].hasWordByWord, true);
+  assert.equal(withoutTranslation[1].role, "next");
+  assert.equal(withoutTranslation[1].originalIndex, 3);
+  assert.equal(withoutTranslation[1].text, "第3句");
+  assert.ok(!withoutTranslation.some((l) => l.originalIndex === 1), "must never render nowIndex - 1");
+
+  // 2. nowIndex = 2, showTranslation = true -> primary is index 2 ('第2句'), secondary is current line translation
+  const withTranslation = mod.getMobileMiniLyricLines(lrcArray, 2, { showTranslation: true });
+  assert.equal(withTranslation.length, 2);
+  assert.equal(withTranslation[0].role, "current");
+  assert.equal(withTranslation[0].originalIndex, 2);
+  assert.equal(withTranslation[0].text, "第2句");
+  assert.equal(withTranslation[1].role, "translation");
+  assert.equal(withTranslation[1].originalIndex, 2);
+  assert.equal(withTranslation[1].text, "第2句翻译");
+
+  // 3. Boundary: nowIndex = 0 -> primary index 0, secondary index 1
+  const atStart = mod.getMobileMiniLyricLines(lrcArray, 0, { showTranslation: false });
+  assert.equal(atStart.length, 2);
+  assert.equal(atStart[0].originalIndex, 0);
+  assert.equal(atStart[0].text, "第0句");
+  assert.equal(atStart[1].originalIndex, 1);
+  assert.equal(atStart[1].text, "第1句");
+
+  // 4. Boundary: nowIndex = -1 -> clamped to 0 & 1
+  const beforeStart = mod.getMobileMiniLyricLines(lrcArray, -1, { showTranslation: false });
+  assert.equal(beforeStart.length, 2);
+  assert.equal(beforeStart[0].originalIndex, 0);
+  assert.equal(beforeStart[0].text, "第0句");
+  assert.equal(beforeStart[1].originalIndex, 1);
+  assert.equal(beforeStart[1].text, "第1句");
+
+  // 5. Boundary: nowIndex = 4 (last line, no translation) -> only index 4
+  const atEnd = mod.getMobileMiniLyricLines(lrcArray, 4, { showTranslation: true });
+  assert.equal(atEnd.length, 1);
+  assert.equal(atEnd[0].role, "current");
+  assert.equal(atEnd[0].originalIndex, 4);
+  assert.equal(atEnd[0].text, "第4句");
+
+  // 6. Boundary: empty array
+  assert.deepEqual(mod.getMobileMiniLyricLines([], 0), []);
+
+  // 7. MusicFullMobile.vue wiring & CSS check (must not rely on nth-child(2) or 3-line slice)
+  const mobileVue = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/lyric/MusicFullMobile.vue"),
+    "utf-8"
+  );
+  assert.match(mobileVue, /getMobileMiniLyricLines/);
+  assert.match(mobileVue, /is-current/);
+  const iosLayoutStyleMatch = mobileVue.match(/\.ios-layout-container\s*\{[\s\S]*?\.no-lyrics/);
+  assert.ok(iosLayoutStyleMatch, ".ios-layout-container .lyrics-container style block must exist");
+  assert.doesNotMatch(iosLayoutStyleMatch[0], /&:nth-child\(2\)/, "mini lyrics must not highlight 2nd child");
+});
 

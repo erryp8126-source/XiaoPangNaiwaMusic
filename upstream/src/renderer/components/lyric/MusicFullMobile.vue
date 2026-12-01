@@ -243,13 +243,22 @@
               </div>
             </div>
 
-            <!-- 歌词区域 -->
+            <!-- 歌词区域（主行展示当前正在唱的一句，次行展示下一句或当前句翻译） -->
             <div class="lyrics-container" v-if="!config.hideLyrics" @click="showFullLyricScreen">
-              <div v-if="lrcArray.length > 0" class="lyrics-wrapper">
-                <div v-for="(line, idx) in visibleLyrics" :key="idx" class="lyric-line">
-                  <!-- 逐字歌词显示 -->
+              <div v-if="visibleLyrics.length > 0" class="lyrics-wrapper">
+                <div
+                  v-for="line in visibleLyrics"
+                  :key="line.key"
+                  class="lyric-line mini-lyric-line"
+                  :class="{
+                    'is-current': line.role === 'current',
+                    'is-secondary': line.role !== 'current',
+                    'is-translation': line.role === 'translation'
+                  }"
+                >
+                  <!-- 逐字歌词显示（仅当前句生效） -->
                   <div
-                    v-if="line.hasWordByWord && line.words && line.words.length > 0"
+                    v-if="line.role === 'current' && line.hasWordByWord && line.words && line.words.length > 0"
                     class="word-by-word-lyric"
                   >
                     <template v-for="(word, wordIndex) in line.words" :key="wordIndex">
@@ -261,8 +270,8 @@
                       ><span v-if="word.space">&nbsp;</span></template
                     >
                   </div>
-                  <!-- 普通歌词显示 -->
-                  <span v-else>{{ line.text }}</span>
+                  <!-- 普通歌词或次行（下一句 / 翻译）显示 -->
+                  <span v-else class="mini-lyric-text">{{ line.text }}</span>
                 </div>
               </div>
               <div v-else class="no-lyrics">
@@ -558,6 +567,7 @@ import {
   extractCoverPalette
 } from '@/utils/coverColorExtractor';
 import { animateGradient, getHoverBackgroundColor, getTextColors } from '@/utils/linearColor';
+import { getMobileMiniLyricLines } from '@/utils/miniLyricLines';
 import { formatPlaybackBadgeText, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { isCoverImagePreloaded } from '@/utils/playerUtils';
 import { showBottomToast } from '@/utils/shortcutToast';
@@ -1135,37 +1145,12 @@ const animationFrame = ref<number | null>(null);
 const isDark = ref(false);
 const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
 
-// 可见歌词计算
-const visibleLyrics = computed(() => {
-  const centerIndex = nowIndex.value;
-  const numLines = 3;
-  const halfLines = Math.floor(numLines / 2);
-
-  let startIdx = centerIndex - halfLines;
-  let endIdx = centerIndex + halfLines;
-
-  // 处理奇偶数行数的情况
-  if (numLines % 2 === 0) {
-    endIdx -= 1;
-  }
-
-  // 处理边界情况
-  if (startIdx < 0) {
-    startIdx = 0;
-    endIdx = Math.min(numLines - 1, lrcArray.value.length - 1);
-  }
-
-  if (endIdx >= lrcArray.value.length) {
-    endIdx = lrcArray.value.length - 1;
-    startIdx = Math.max(0, endIdx - numLines + 1);
-  }
-
-  // 返回带有原始索引的歌词数组
-  return lrcArray.value.slice(startIdx, endIdx + 1).map((item, idx) => ({
-    ...item,
-    originalIndex: startIdx + idx
-  }));
-});
+// 可见歌词计算（封面/黑胶模式两行迷你歌词：主行=当前句，次行=当前翻译或下一句）
+const visibleLyrics = computed(() =>
+  getMobileMiniLyricLines(lrcArray.value, nowIndex.value, {
+    showTranslation: config.value.showTranslation
+  })
+);
 
 const props = defineProps({
   modelValue: {
@@ -1444,34 +1429,38 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   const currentTime = (nowTime.value + correctionTime.value) * 1000; // 转换为毫秒，确保与word时间单位一致
 
   // 直接使用绝对时间比较
-  const wordStartTime = word.startTime; // 单词开始的绝对时间（毫秒）
-  const wordEndTime = word.startTime + word.duration;
+  const wordStartTime = Number(word?.startTime) || 0; // 单词开始的绝对时间（毫秒）
+  const wordDuration = Number(word?.duration) || 0;
+  const wordEndTime = wordStartTime + Math.max(0, wordDuration);
 
-  if (currentTime >= wordStartTime && currentTime < wordEndTime) {
+  if (wordDuration > 0 && currentTime >= wordStartTime && currentTime < wordEndTime) {
     // 当前正在播放的单词 - 使用渐变进度效果
-    const progress = Math.min((currentTime - wordStartTime) / word.duration, 1);
+    const progress = Math.min(Math.max((currentTime - wordStartTime) / wordDuration, 0), 1);
     const progressPercent = Math.round(progress * 100);
 
     return {
       backgroundImage: `linear-gradient(to right, ${colors.active} 0%, ${colors.active} ${progressPercent}%, ${colors.primary} ${progressPercent}%, ${colors.primary} 100%)`,
       backgroundClip: 'text',
       WebkitBackgroundClip: 'text',
+      color: 'transparent',
       WebkitTextFillColor: 'transparent',
       textShadow: `0 0 8px ${colors.active}40`,
       transition: 'all 0.1s ease'
     };
-  } else if (currentTime >= wordEndTime) {
+  } else if (currentTime >= wordEndTime && (wordDuration > 0 || currentTime > wordStartTime)) {
     // 已经播放过的单词 - 纯色显示
     return {
       color: colors.active,
-      WebkitTextFillColor: 'initial',
+      backgroundImage: 'none',
+      WebkitTextFillColor: colors.active,
       transition: 'none'
     };
   } else {
     // 还未播放的单词 - 普通状态
     return {
       color: colors.primary,
-      WebkitTextFillColor: 'initial',
+      backgroundImage: 'none',
+      WebkitTextFillColor: colors.primary,
       transition: 'none'
     };
   }
@@ -2474,21 +2463,42 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
   .ios-layout-container {
     .lyrics-container {
-      @apply w-full flex-grow flex flex-col items-center justify-center mb-6 overflow-hidden cursor-pointer;
+      @apply w-full flex-grow flex flex-col items-center justify-center mb-4 overflow-hidden cursor-pointer;
+      min-height: 58px;
 
       .lyrics-wrapper {
-        @apply w-full flex flex-col items-center justify-center;
+        @apply w-full flex flex-col items-center justify-center gap-1;
 
-        .lyric-line {
-          @apply text-center py-1 transition-all duration-300 opacity-70;
+        .lyric-line.mini-lyric-line {
+          @apply w-full max-w-full text-center px-1 py-0 transition-all duration-200;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          transform: none;
 
-          &:nth-child(2) {
-            @apply text-lg font-medium opacity-100;
+          &.is-current {
+            @apply text-[17px] font-semibold opacity-100;
             color: var(--text-color-active);
+            line-height: 1.45;
+            min-height: 25px;
           }
 
-          .translation {
-            @apply text-sm opacity-60 mt-1;
+          &.is-secondary {
+            @apply text-[14px] font-normal opacity-70;
+            color: var(--text-color-primary);
+            line-height: 1.4;
+            min-height: 20px;
+          }
+
+          .mini-lyric-text {
+            background-clip: border-box !important;
+            -webkit-background-clip: border-box !important;
+            -webkit-text-fill-color: currentColor;
+          }
+
+          .word-by-word-lyric {
+            flex-wrap: nowrap;
+            overflow: hidden;
           }
         }
       }
