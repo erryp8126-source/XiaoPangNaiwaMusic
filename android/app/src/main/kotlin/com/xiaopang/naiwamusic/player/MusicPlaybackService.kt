@@ -249,7 +249,9 @@ class MusicPlaybackService : MediaSessionService() {
             elapsedPlayingMs >= 3_000L && advancedMs >= 1_000L
 
         internal fun requiresFrontendAudioResolution(source: String): Boolean =
-            source.isNotBlank() && !source.equals("netease", ignoreCase = true)
+            source.isNotBlank() &&
+                !source.equals("netease", ignoreCase = true) &&
+                !source.equals("external", ignoreCase = true)
 
         internal fun isUsableNetworkCapabilities(
             hasInternet: Boolean,
@@ -2242,9 +2244,10 @@ class MusicPlaybackService : MediaSessionService() {
             }
         }
 
-        // 3. 网易云音源：优先官方直连接口 /song/url/v1，试听/无链接时回退多平台解锁引擎
-        if (item.source.isBlank() || item.source == "netease") {
-            if (item.id.isNotBlank()) {
+        // 3. 网易云 / 全网曲库（external）：网易云数字 ID 先试官方直连，external 直接走多平台解锁引擎
+        val isExternalSource = item.source.equals("external", ignoreCase = true)
+        if (item.source.isBlank() || item.source == "netease" || isExternalSource) {
+            if (!isExternalSource && item.id.isNotBlank() && item.id.all { it.isDigit() }) {
                 val params = mutableMapOf(
                     "id" to item.id,
                     "level" to nativeMusicQuality,

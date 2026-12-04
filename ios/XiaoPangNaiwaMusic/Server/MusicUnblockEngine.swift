@@ -20,6 +20,21 @@ final class MusicUnblockEngine {
     static let rejectCandidateScore = Int.min
     private static let maxSearchCandidates = 8
     private static let maxProbingCandidates = 3
+
+    static func decodeExternalTrackId(_ songId: String) -> (provider: String, rawId: String)? {
+        let trimmed = songId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("ext_") else { return nil }
+        let parts = trimmed.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        let provider = String(parts[1])
+        guard provider == "joox" || provider == "migu" || provider == "qq" || provider == "generic" else { return nil }
+        var b64 = String(parts[2]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let decoded = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !decoded.isEmpty else { return nil }
+        return (provider, decoded)
+    }
     private static let headFallbackCodes: Set<Int> = [400, 403, 405, 501]
     private static let disallowedAudioContentTypes: Set<String> = [
         "text/html",
@@ -55,7 +70,19 @@ final class MusicUnblockEngine {
         let durationMs: Int64
     }
 
-    private static func normalizeTrackText(_ raw: String?) -> String {
+    private static let tradChineseChars =
+        "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇"
+    private static let simpChineseChars =
+        "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧"
+    private static let tradToSimpMap: [UnicodeScalar: UnicodeScalar] = {
+        var map = [UnicodeScalar: UnicodeScalar]()
+        for (t, s) in zip(tradChineseChars.unicodeScalars, simpChineseChars.unicodeScalars) {
+            map[t] = s
+        }
+        return map
+    }()
+
+    static func normalizeTrackText(_ raw: String?) -> String {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return ""
         }
@@ -79,7 +106,7 @@ final class MusicUnblockEngine {
             } else if s.value == 0x300A || s.value == 0x300B { // 《 》
                 out.append(Unicode.Scalar(0x20))
             } else {
-                out.append(s)
+                out.append(tradToSimpMap[s] ?? s)
             }
         }
         return String(out)
@@ -88,7 +115,7 @@ final class MusicUnblockEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func stripBracketSuffixes(_ normalized: String) -> String {
+    static func stripBracketSuffixes(_ normalized: String) -> String {
         guard !normalized.isEmpty else { return "" }
         let noBrackets = normalized.replacingOccurrences(
             of: #"\([^)]*\)|\[[^\]]*\]|\{[^\}]*\}"#,
@@ -325,12 +352,20 @@ final class MusicUnblockEngine {
         let keyword = "\(songName) \(artists)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty || !songId.isEmpty else { return nil }
 
+        if let decodedExt = Self.decodeExternalTrackId(songId), decodedExt.provider == "joox" {
+            if let directExt = resolveDirectExternalUrl(provider: "joox", externalId: decodedExt.rawId, expectedDurationMs: expectedDurationMs),
+               directExt.url.hasPrefix("http") {
+                return directExt
+            }
+        }
+
+        let isNumericSongId = !songId.isEmpty && songId.allSatisfy { $0.isNumber }
         let ordered = enabledSources.isEmpty ? Self.defaultEnabledSources : enabledSources
         for src in ordered {
             let res: UnblockResult?
             switch src.lowercased() {
             case "pyncmd":
-                res = songId.isEmpty ? nil : searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs)
+                res = isNumericSongId ? searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs) : nil
             case "kuwo":
                 res = keyword.isEmpty ? nil : searchKuwo(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
             case "kugou":
@@ -347,7 +382,7 @@ final class MusicUnblockEngine {
             }
         }
 
-        if !ordered.contains(where: { $0.lowercased() == "pyncmd" }), !songId.isEmpty {
+        if !ordered.contains(where: { $0.lowercased() == "pyncmd" }), isNumericSongId {
             if let pyncmdFallback = searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs),
                pyncmdFallback.url.hasPrefix("http") {
                 return pyncmdFallback
@@ -369,7 +404,7 @@ final class MusicUnblockEngine {
         let baseUrl = "https://music-api.gdstudio.xyz/api.php"
         for br in ["999", "320"] {
             let urlEndpoint = "\(baseUrl)?types=url&source=netease&id=\(cleanId)&br=\(br)"
-            guard let urlBody = httpGetText(urlEndpoint, headers: ["User-Agent": Self.defaultUA]),
+            guard let urlBody = httpGetGdText(urlEndpoint),
                   let urlObj = parseJsonObject(urlBody),
                   let rawUrl = urlObj["url"] as? String else { continue }
             let cleaned = rawUrl.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -633,11 +668,11 @@ final class MusicUnblockEngine {
         artists: String,
         expectedDurationMs: Int64 = 0
     ) -> UnblockResult? {
-        let sources = ["joox", "netease", "kugou", "tidal", "kuwo"]
+        let sources = ["joox", "netease", "tidal"]
         let baseUrl = "https://music-api.gdstudio.xyz/api.php"
         for source in sources {
             let searchUrl = "\(baseUrl)?types=search&source=\(source)&name=\(enc(keyword))&count=\(Self.maxSearchCandidates)&pages=1"
-            guard let body = httpGetText(searchUrl, headers: ["User-Agent": Self.defaultUA]),
+            guard let body = httpGetGdText(searchUrl),
                   let data = body.data(using: .utf8),
                   let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { continue }
             let ranked = Self.rankCandidates(arr, targetTitle: songName, targetArtists: artists, expectedDurationMs: expectedDurationMs) { item in
@@ -658,7 +693,7 @@ final class MusicUnblockEngine {
                 if trackId.isEmpty { continue }
                 let trackSource = (item["source"] as? String) ?? source
                 let urlEndpoint = "\(baseUrl)?types=url&source=\(trackSource)&id=\(trackId)&br=999"
-                guard let urlBody = httpGetText(urlEndpoint, headers: ["User-Agent": Self.defaultUA]),
+                guard let urlBody = httpGetGdText(urlEndpoint),
                       let urlObj = parseJsonObject(urlBody),
                       let rawUrl = urlObj["url"] as? String else { continue }
                 let playUrl = rawUrl.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -924,6 +959,37 @@ final class MusicUnblockEngine {
         return rangeOk
     }
 
+    private func httpGetGdText(_ url: String) -> String? {
+        guard let u = URL(string: url), Self.isSafePublicHttpUrl(u) else { return nil }
+        let headers = gdHeaders()
+        for attempt in 0..<2 {
+            var req = URLRequest(url: u, timeoutInterval: 10)
+            req.httpMethod = "GET"
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            let sem = DispatchSemaphore(value: 0)
+            var result: String?
+            var retryableStatus = false
+            session.dataTask(with: req) { data, resp, _ in
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 503 || http.statusCode == 429 {
+                        retryableStatus = true
+                    } else if (200...299).contains(http.statusCode), let d = data {
+                        result = String(data: d, encoding: .utf8)
+                    }
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 12)
+            if let text = result { return text }
+            if retryableStatus && attempt == 0 {
+                Thread.sleep(forTimeInterval: 0.45)
+                continue
+            }
+            return nil
+        }
+        return nil
+    }
+
     private func httpGetText(_ url: String, headers: [String: String]) -> String? {
         guard let u = URL(string: url), Self.isSafePublicHttpUrl(u) else { return nil }
         var req = URLRequest(url: u, timeoutInterval: 10)
@@ -945,6 +1011,168 @@ final class MusicUnblockEngine {
     private func parseJsonObject(_ text: String) -> [String: Any]? {
         guard let d = text.data(using: .utf8) else { return nil }
         return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
+    private func gdHeaders() -> [String: String] {
+        return [
+            "User-Agent": Self.defaultUA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": "https://music.gdstudio.xyz/",
+            "Origin": "https://music.gdstudio.xyz"
+        ]
+    }
+
+    private func resolveDirectExternalUrl(provider: String, externalId: String, expectedDurationMs: Int64 = 0) -> UnblockResult? {
+        guard provider == "joox", !externalId.isEmpty else { return nil }
+        let baseUrl = "https://music-api.gdstudio.xyz/api.php"
+        for br in ["999", "320"] {
+            let urlEndpoint = "\(baseUrl)?types=url&source=joox&id=\(enc(externalId))&br=\(br)"
+            guard let urlBody = httpGetGdText(urlEndpoint),
+                  let urlObj = parseJsonObject(urlBody),
+                  let rawUrl = urlObj["url"] as? String else { continue }
+            let cleaned = rawUrl.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("http"), checkAudioUrlReachable(cleaned, expectedDurationMs: expectedDurationMs) {
+                let resolvedBr = ((urlObj["br"] as? Int) ?? 320) * 1000
+                let size = (urlObj["size"] as? NSNumber)?.int64Value ?? 0
+                return UnblockResult(url: cleaned, br: resolvedBr, size: size, platform: "gdmusic:joox")
+            }
+        }
+        return nil
+    }
+
+    func searchMiguCatalog(keywords: String, page: Int = 1, limit: Int = 30) -> [[String: Any]] {
+        let cleanKeywords = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !cleanKeywords.isEmpty else { return [] }
+        let safePage = max(1, min(10, page))
+        let safeLimit = max(1, min(50, limit))
+        let searchUrl = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=\(enc(cleanKeywords))&pageNo=\(safePage)&pageSize=\(safeLimit)&searchSwitch=\(enc("{\"song\":1}"))"
+        guard let body = httpGetText(searchUrl, headers: ["User-Agent": Self.defaultUA, "Accept": "application/json, text/plain, */*"]),
+              let root = parseJsonObject(body),
+              let songResultData = root["songResultData"] as? [String: Any],
+              let list = songResultData["result"] as? [[String: Any]] else {
+            return []
+        }
+        var out = [[String: Any]]()
+        for s in list {
+            let rawTrackId = ((s["copyrightId"] as? String) ?? (s["contentId"] as? String) ?? (s["id"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let trackId = String(rawTrackId.prefix(160))
+            let name = String(((s["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            if trackId.isEmpty || name.isEmpty { continue }
+            let singers = (s["singers"] as? [[String: Any]]) ?? []
+            let artistItems: [[String: Any]] = singers.compactMap { a in
+                let an = ((a["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return an.isEmpty ? nil : ["id": 0, "name": String(an.prefix(60))]
+            }
+            let artists = artistItems.isEmpty ? [["id": 0, "name": "未知歌手"]] : artistItems
+            let imgItems = (s["imgItems"] as? [[String: Any]]) ?? []
+            let rawImg = ((imgItems.first?["img"] as? String) ?? (imgItems.last?["img"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let picUrl = rawImg.lowercased().hasPrefix("http://") ? "https://" + rawImg.dropFirst(7) : rawImg
+            let albumName = String((((s["albums"] as? [[String: Any]])?.first?["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            out.append([
+                "provider": "migu",
+                "trackId": trackId,
+                "picUrl": picUrl,
+                "name": name,
+                "artists": artists,
+                "album": albumName,
+                "dt": 0
+            ])
+        }
+        return out
+    }
+
+    func searchExternalCatalog(keywords: String, page: Int = 1, limit: Int = 30) -> [[String: Any]] {
+        let cleanKeywords = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !cleanKeywords.isEmpty else { return [] }
+        let safePage = max(1, min(10, page))
+        let safeLimit = max(1, min(50, limit))
+        let searchUrl = "https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=\(enc(cleanKeywords))&count=\(safeLimit)&pages=\(safePage)"
+        guard let body = httpGetGdText(searchUrl),
+              let data = body.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+            return []
+        }
+        var out = [[String: Any]]()
+        let picHexSet = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        for item in arr {
+            let rawTrackId = ((item["url_id"] as? String) ?? (item["id"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let trackId = String(rawTrackId.prefix(160))
+            let name = String(((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            if trackId.isEmpty || name.isEmpty { continue }
+
+            var artistNames = [String]()
+            if let strArr = item["artist"] as? [String] {
+                artistNames = strArr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else if let objArr = item["artist"] as? [[String: Any]] {
+                artistNames = objArr.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else if let s = item["artist"] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                artistNames = [s.trimmingCharacters(in: .whitespacesAndNewlines)]
+            }
+            let artists: [[String: Any]] = artistNames.isEmpty
+                ? [["id": 0, "name": "未知歌手"]]
+                : artistNames.map { ["id": 0, "name": String($0.prefix(60))] }
+
+            let picId = String(((item["pic_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            let lyricId = String(((item["lyric_id"] as? String) ?? (item["id"] as? String) ?? trackId).trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+            let isHexPic = picId.count >= 8 && picId.count <= 40 && picId.unicodeScalars.allSatisfy { picHexSet.contains($0) }
+            let picUrl = isHexPic ? "https://image.joox.com/JOOXcover/0/\(picId)/500" : ""
+            let album = String(((item["album"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let dt = Self.parseDurationToMs(item["duration"] ?? item["dt"] ?? item["time"])
+
+            out.append([
+                "provider": "joox",
+                "trackId": trackId,
+                "picId": picId,
+                "lyricId": lyricId,
+                "picUrl": picUrl,
+                "name": name,
+                "artists": artists,
+                "album": album,
+                "dt": dt
+            ])
+        }
+        return out
+    }
+
+    func fetchExternalLyric(provider: String, lyricId: String, songName: String, artist: String) -> (lyric: String, tlyric: String) {
+        func fetchJooxById(_ idVal: String) -> (String, String)? {
+            guard !idVal.isEmpty else { return nil }
+            let url = "https://music-api.gdstudio.xyz/api.php?types=lyric&source=joox&id=\(enc(idVal))"
+            guard let body = httpGetGdText(url),
+                  let obj = parseJsonObject(body) else { return nil }
+            let lrc = (obj["lyric"] as? String) ?? ""
+            let tLrc = (obj["tlyric"] as? String) ?? ""
+            return lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : (lrc, tLrc)
+        }
+
+        if provider.lowercased() == "joox", !lyricId.isEmpty, let direct = fetchJooxById(lyricId) {
+            return direct
+        }
+        if !songName.isEmpty {
+            let query = "\(songName) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidates = searchExternalCatalog(keywords: query, page: 1, limit: 5)
+            if !candidates.isEmpty {
+                let ranked = Self.rankCandidates(candidates, targetTitle: songName, targetArtists: artist, expectedDurationMs: 0) { c in
+                    let ar = (c["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " ") ?? ""
+                    return TrackCandidateInfo(
+                        title: (c["name"] as? String) ?? "",
+                        artists: ar,
+                        durationMs: (c["dt"] as? Int64) ?? 0
+                    )
+                }
+                let top = ranked.first ?? candidates[0]
+                let topId = ((top["lyricId"] as? String)?.isEmpty == false ? (top["lyricId"] as? String) : (top["trackId"] as? String)) ?? ""
+                if let fallback = fetchJooxById(topId) {
+                    return fallback
+                }
+            }
+        }
+        return ("", "")
     }
 
     private func enc(_ value: String) -> String {

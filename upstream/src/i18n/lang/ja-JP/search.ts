@@ -20,6 +20,7 @@ export default {
   },
   search: {
     single: '楽曲',
+    external: '全曲庫',
     album: 'アルバム',
     playlist: 'プレイリスト',
     mv: 'MV',

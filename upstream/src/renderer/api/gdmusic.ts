@@ -109,7 +109,7 @@ export const parseFromGDMusic = async (
                     gain: 0
                   },
                   params: {
-                    id: parseInt(String(id), 10),
+                    id: /^\d+$/.test(String(id)) ? parseInt(String(id), 10) : (id as any),
                     type: 'song'
                   }
                 }

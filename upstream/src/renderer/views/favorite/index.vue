@@ -154,11 +154,15 @@ import PlayBottom from '@/components/common/PlayBottom.vue';
 import SongItem from '@/components/common/SongItem.vue';
 import { useDownload } from '@/hooks/useDownload';
 import { usePlayerStore } from '@/store';
+import { useFavoriteStore } from '@/store/modules/favorite';
+import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import type { SongResult } from '@/types/music';
 import { isElectron, setAnimationClass, setAnimationDelay } from '@/utils';
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
+const favoriteStore = useFavoriteStore();
+const playHistoryStore = usePlayHistoryStore();
 const favoriteList = computed(() => playerStore.favoriteList);
 const favoriteSongs = ref<SongResult[]>([]);
 const loading = ref(false);
@@ -262,7 +266,9 @@ const getFavoriteSongs = async () => {
   try {
     const currentIds = getCurrentPageIds();
 
-    const musicIds = currentIds.filter((id) => typeof id === 'number') as number[];
+    const musicIds = currentIds.filter(
+      (id) => (typeof id === 'number' && Number.isSafeInteger(id)) || (typeof id === 'string' && /^\d+$/.test(id))
+    ).map((id) => Number(id));
 
     // 处理音乐数据
     let neteaseSongs: SongResult[] = [];
@@ -281,14 +287,15 @@ const getFavoriteSongs = async () => {
       neteaseSongs: neteaseSongs.length
     });
 
-    // 合并数据，保持原有顺序
+    // 合并数据（含网易云曲目与外部全网曲库快照），保持原有顺序
     const newSongs = currentIds
       .map((id) => {
         const strId = String(id);
-
-        // 查找音乐
         const found = neteaseSongs.find((song) => String(song.id) === strId);
-        return found;
+        if (found) return found;
+        const snapshot = favoriteStore.getFavoriteTrackSnapshot(strId);
+        if (snapshot) return snapshot;
+        return playHistoryStore.playHistory.find((song) => String(song.id) === strId);
       })
       .filter((song): song is SongResult => !!song);
 

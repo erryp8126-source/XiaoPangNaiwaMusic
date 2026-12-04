@@ -306,8 +306,14 @@
                     <i class="ri-music-line"></i>
                   </div>
                   <div class="min-w-0 flex-1">
-                    <div class="text-xs font-semibold text-slate-900 dark:text-[#FAFAFA] truncate">
-                      {{ item.song.name }}
+                    <div class="text-xs font-semibold text-slate-900 dark:text-[#FAFAFA] truncate flex items-center gap-1.5">
+                      <span class="truncate">{{ item.song.name }}</span>
+                      <span
+                        v-if="item.matchSource === 'external'"
+                        class="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-[#FFC533]"
+                      >
+                        全网曲库
+                      </span>
                     </div>
                     <div class="text-[11px] text-slate-500 dark:text-[#A1A1AA] truncate mt-0.5">
                       {{ formatSongArtists(item.song) }}
@@ -342,6 +348,14 @@
                   <span>复制未找到清单</span>
                 </button>
               </div>
+              <label class="flex items-center gap-2 text-[11px] font-medium text-amber-700 dark:text-[#FFC533] cursor-pointer select-none">
+                <input
+                  v-model="keepUnmatchedFallback"
+                  type="checkbox"
+                  class="w-3.5 h-3.5 rounded accent-amber-500 flex-shrink-0"
+                />
+                <span>同时保留未找到的 {{ unmatchedItems.length }} 首曲目（播放时实时多源解析）</span>
+              </label>
               <div class="max-h-24 overflow-y-auto space-y-1 text-[11px] text-slate-500 dark:text-[#A1A1AA] pr-1">
                 <div
                   v-for="(u, i) in unmatchedItems"
@@ -408,12 +422,12 @@
             </button>
             <button
               type="button"
-              :disabled="selectedKeys.size === 0"
+              :disabled="totalConfirmCount === 0"
               class="px-5 py-2 rounded-full text-xs font-extrabold text-white shadow-sm disabled:opacity-50 active:scale-95 transition-all"
               style="background: linear-gradient(135deg, #ffc21c 0%, #eb8f00 100%)"
               @click="handleConfirmImport"
             >
-              确认导入（{{ selectedKeys.size }} 首）
+              确认导入（{{ totalConfirmCount }} 首）
             </button>
           </template>
         </div>
@@ -427,6 +441,7 @@ import { useMessage } from 'naive-ui';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 
 import {
+  createFallbackImportItem,
   type MatchBatchProgress,
   type MatchedImportItem,
   matchImportedTracksBatch,
@@ -481,6 +496,11 @@ const sourcePlatformLabel = ref('');
 const matchedItems = ref<MatchedImportItem[]>([]);
 const unmatchedItems = ref<ImportedRawTrack[]>([]);
 const selectedKeys = ref<Set<string>>(new Set());
+const keepUnmatchedFallback = ref(true);
+
+const totalConfirmCount = computed(
+  () => selectedKeys.value.size + (keepUnmatchedFallback.value ? unmatchedItems.value.length : 0)
+);
 
 const matchProgress = ref<MatchBatchProgress>({
   done: 0,
@@ -538,6 +558,7 @@ const resetState = () => {
   plainTextInput.value = '';
   confirmPlaylistName.value = '导入外部歌单';
   sourcePlatformLabel.value = '';
+  keepUnmatchedFallback.value = true;
   matchedItems.value = [];
   unmatchedItems.value = [];
   selectedKeys.value = new Set();
@@ -706,13 +727,17 @@ const handleConfirmImport = () => {
   const selectedSongs = matchedItems.value
     .filter((m) => selectedKeys.value.has(m.key))
     .map((m) => m.song);
-  if (selectedSongs.length === 0) {
+  const fallbackSongs = keepUnmatchedFallback.value
+    ? unmatchedItems.value.map((u, idx) => createFallbackImportItem(u, idx).song)
+    : [];
+  const combinedSongs = [...selectedSongs, ...fallbackSongs];
+  if (combinedSongs.length === 0) {
     message.warning('请至少勾选一首歌曲后再导入');
     return;
   }
 
   const finalName = confirmPlaylistName.value.trim() || '导入外部歌单';
-  const saved = playerStore.saveCustomPlaylist(finalName, selectedSongs);
+  const saved = playerStore.saveCustomPlaylist(finalName, combinedSongs);
   if (!saved.ok || !saved.id) {
     message.error('保存本地歌单失败，请检查存储空间');
     return;

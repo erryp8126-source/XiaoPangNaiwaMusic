@@ -248,20 +248,20 @@ const handleVolumeWheel = (e: WheelEvent) => {
 
 // 收藏相关
 const isFavorite = computed(() => {
-  return playerStore.favoriteList.includes(playMusic.value.id);
+  return playerStore.favoriteList.some((x) => String(x) === String(playMusic.value.id));
 });
 
 const toggleFavorite = async (e: Event) => {
   e.stopPropagation();
 
-  let favoriteId = playMusic.value.id;
+  const favoriteId = playMusic.value.id;
 
   if (isFavorite.value) {
     triggerHaptic('selection');
     playerStore.removeFromFavorite(favoriteId);
   } else {
     triggerHaptic('success');
-    playerStore.addToFavorite(favoriteId);
+    playerStore.addToFavorite(favoriteId, playMusic.value);
   }
 };
 

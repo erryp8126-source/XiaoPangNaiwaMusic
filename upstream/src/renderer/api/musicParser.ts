@@ -5,6 +5,7 @@ import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
+import { decodeExternalTrackId, isExternalSong } from '@/utils/externalTrack';
 import type { SongResult } from '@/types/music';
 import { isNative } from '@/utils';
 import requestMusic from '@/utils/request_music';
@@ -60,11 +61,12 @@ export class CacheManager {
    * 获取缓存的音乐URL
    */
   static async getCachedMusicUrl(
-    id: number,
+    id: number | string,
     musicSources?: string[]
   ): Promise<MusicParseResult | null> {
+    if (typeof id === 'number' && !Number.isFinite(id)) return null;
     try {
-      const cached = await getData('music_url_cache', id);
+      const cached = await getData('music_url_cache', id as any);
       if (
         cached?.createTime &&
         Date.now() - cached.createTime < CACHE_CONFIG.MUSIC_URL_CACHE_TIME
@@ -97,14 +99,15 @@ export class CacheManager {
    * 缓存音乐URL
    */
   static async setCachedMusicUrl(
-    id: number,
+    id: number | string,
     result: MusicParseResult,
     musicSources?: string[]
   ): Promise<void> {
+    if (typeof id === 'number' && !Number.isFinite(id)) return;
     try {
       // 深度克隆数据，确保可以被 IndexedDB 存储
       await saveData('music_url_cache', {
-        id,
+        id: id as any,
         data: cloneDeep(result),
         musicSources: cloneDeep(musicSources || []),
         createTime: Date.now()
@@ -118,7 +121,7 @@ export class CacheManager {
   /**
    * 检查是否在失败缓存期内（使用内存缓存）
    */
-  static isInFailedCache(id: number, strategyName: string): boolean {
+  static isInFailedCache(id: number | string, strategyName: string): boolean {
     const cacheKey = `${id}_${strategyName}`;
     const cachedTime = failedCacheMap.get(cacheKey);
     if (cachedTime && Date.now() - cachedTime < CACHE_CONFIG.FAILED_CACHE_TIME) {
@@ -135,7 +138,7 @@ export class CacheManager {
   /**
    * 添加失败缓存（使用内存缓存）
    */
-  static addFailedCache(id: number, strategyName: string): void {
+  static addFailedCache(id: number | string, strategyName: string): void {
     const cacheKey = `${id}_${strategyName}`;
     failedCacheMap.set(cacheKey, Date.now());
     console.log(
@@ -223,9 +226,12 @@ class RetryHelper {
  * @param data 歌曲数据
  * @returns 解析结果，失败时返回null
  */
-const getGDMusicAudio = async (id: number, data: SongResult): Promise<ParsedMusicResult | null> => {
+const getGDMusicAudio = async (
+  id: number | string,
+  data: SongResult
+): Promise<ParsedMusicResult | null> => {
   try {
-    const gdResult = await parseFromGDMusic(id, data, '999');
+    const gdResult = await parseFromGDMusic(id as any, data, '999');
     if (gdResult) {
       return gdResult;
     }
@@ -242,10 +248,10 @@ const getGDMusicAudio = async (id: number, data: SongResult): Promise<ParsedMusi
  * @param sources 音源列表
  * @returns 解析结果
  */
-const getUnblockMusicAudio = (id: number, data: SongResult, sources: any[]) => {
+const getUnblockMusicAudio = (id: number | string, data: SongResult, sources: any[]) => {
   const filteredSources = sources.filter((source) => source !== 'gdmusic');
   console.log(`使用unblockMusic解析，音源:`, filteredSources);
-  return window.api.unblockMusic(id, cloneDeep(data), cloneDeep(filteredSources));
+  return window.api.unblockMusic(id as any, cloneDeep(data), cloneDeep(filteredSources));
 };
 
 /**
@@ -298,12 +304,32 @@ interface MusicSourceStrategy {
   priority: number;
   canHandle: (sources: string[], settingsStore?: any) => boolean;
   parse: (
-    id: number,
+    id: number | string,
     data: SongResult,
     quality?: string,
     sources?: string[]
   ) => Promise<MusicParseResult | null>;
 }
+
+const buildUnblockQueryParams = (id: number | string, data: SongResult) => {
+  const artistName = Array.isArray((data as any)?.ar)
+    ? (data as any).ar.map((a: any) => a?.name).filter(Boolean).join(' ')
+    : Array.isArray((data as any)?.song?.artists)
+      ? (data as any).song.artists.map((a: any) => a?.name).filter(Boolean).join(' ')
+      : '';
+  const decoded = decodeExternalTrackId(id);
+  const externalSource = data?.externalTrack?.provider || decoded?.provider || '';
+  const externalId = data?.externalTrack?.trackId || decoded?.rawId || '';
+  const dt = Number(data?.dt || data?.duration || data?.song?.duration || 0) || 0;
+  return {
+    id: String(id),
+    name: (data as any)?.name || '',
+    artist: artistName,
+    ...(dt > 0 ? { dt } : {}),
+    ...(externalSource ? { externalSource } : {}),
+    ...(externalId ? { externalId } : {})
+  };
+};
 
 /**
  * 自定义API解析策略
@@ -316,7 +342,7 @@ class CustomApiStrategy implements MusicSourceStrategy {
     return sources.includes('custom') && Boolean(settingsStore?.setData?.customApiPlugin);
   }
 
-  async parse(id: number, data: SongResult, quality = 'higher'): Promise<MusicParseResult | null> {
+  async parse(id: number | string, data: SongResult, quality = 'higher'): Promise<MusicParseResult | null> {
     // 检查失败缓存
     if (CacheManager.isInFailedCache(id, this.name)) {
       return null;
@@ -325,7 +351,7 @@ class CustomApiStrategy implements MusicSourceStrategy {
     try {
       console.log('尝试使用自定义API解析...');
       const result = await RetryHelper.withRetry(async () => {
-        return await parseFromCustomApi(id, data, quality);
+        return await parseFromCustomApi(id as any, data, quality);
       });
 
       const adaptedResult = adaptParseResult(result);
@@ -356,7 +382,7 @@ class GDMusicStrategy implements MusicSourceStrategy {
     return sources.includes('gdmusic');
   }
 
-  async parse(id: number, data: SongResult): Promise<MusicParseResult | null> {
+  async parse(id: number | string, data: SongResult): Promise<MusicParseResult | null> {
     // 检查失败缓存
     if (CacheManager.isInFailedCache(id, this.name)) {
       return null;
@@ -400,7 +426,7 @@ class UnblockMusicStrategy implements MusicSourceStrategy {
   }
 
   async parse(
-    id: number,
+    id: number | string,
     data: SongResult,
     _quality?: string,
     sources?: string[]
@@ -453,7 +479,7 @@ class BoundQqMusicStrategy implements MusicSourceStrategy {
     }
   }
 
-  async parse(id: number, data: SongResult): Promise<MusicParseResult | null> {
+  async parse(id: number | string, data: SongResult): Promise<MusicParseResult | null> {
     if (CacheManager.isInFailedCache(id, this.name)) {
       return null;
     }
@@ -528,7 +554,7 @@ class MusicSourceStrategyFactory {
  * @param settingsStore 设置存储
  * @returns 音源列表和音质设置
  */
-const getMusicConfig = (id: number, settingsStore?: any) => {
+const getMusicConfig = (id: number | string, settingsStore?: any) => {
   let musicSources: string[] = [];
   let quality = 'higher';
 
@@ -566,9 +592,11 @@ export class MusicParser {
    * @param data 歌曲数据
    * @returns 解析结果
    */
-  static async parseMusic(id: number, data: SongResult): Promise<MusicParseResult> {
+  static async parseMusic(id: number | string, data: SongResult): Promise<MusicParseResult> {
     const startTime = performance.now();
     const expectedMs = Number(data?.dt || data?.duration || data?.song?.duration || 0);
+    const unblockParams = buildUnblockQueryParams(id, data);
+    const isNumericNeteaseId = /^\d+$/.test(String(id || '').trim());
     const isPreview = (result: MusicParseResult) =>
       isRestrictedAudioPreview(result?.data?.data, expectedMs);
     const withoutPreview = (result: MusicParseResult): MusicParseResult =>
@@ -584,18 +612,7 @@ export class MusicParser {
             return boundRes;
           }
         }
-        const artistName = Array.isArray((data as any)?.ar)
-          ? (data as any).ar.map((a: any) => a.name).join(' ')
-          : Array.isArray((data as any)?.song?.artists)
-            ? (data as any).song.artists.map((a: any) => a.name).join(' ')
-            : '';
-        return withoutPreview(await requestMusic.get<any>('/music', {
-          params: {
-            id,
-            name: (data as any)?.name || '',
-            artist: artistName
-          }
-        }));
+        return withoutPreview(await requestMusic.get<any>('/music', { params: unblockParams }));
       }
 
       // 获取设置存储
@@ -604,11 +621,15 @@ export class MusicParser {
         settingsStore = useSettingsStore();
       } catch (error) {
         console.error('无法获取设置存储，使用后备方案:', error);
-        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
+        return withoutPreview(await requestMusic.get<any>('/music', { params: unblockParams }));
       }
 
-      // 获取音源配置
-      const { musicSources, quality } = getMusicConfig(id, settingsStore);
+      // 获取音源配置（非网易云数字 ID 自动剔除 pyncmd 避免无效查询）
+      const rawConfig = getMusicConfig(id, settingsStore);
+      const quality = rawConfig.quality;
+      const musicSources = isNumericNeteaseId && !isExternalSong(data)
+        ? rawConfig.musicSources
+        : rawConfig.musicSources.filter((s) => s !== 'pyncmd');
 
       // 检查缓存（传入音源配置用于验证缓存有效性）
       console.log(`检查歌曲 ${id} 的缓存...`);
@@ -634,7 +655,7 @@ export class MusicParser {
 
       if (musicSources.length === 0) {
         console.warn('没有配置可用的音源，使用后备方案');
-        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
+        return withoutPreview(await requestMusic.get<any>('/music', { params: unblockParams }));
       }
 
       // 获取可用的解析策略
@@ -645,7 +666,7 @@ export class MusicParser {
 
       if (availableStrategies.length === 0) {
         console.warn('没有可用的解析策略，使用后备方案');
-        return withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
+        return withoutPreview(await requestMusic.get<any>('/music', { params: unblockParams }));
       }
 
       console.log(
@@ -684,7 +705,7 @@ export class MusicParser {
     // 后备方案：使用API请求
     try {
       console.log('使用后备方案：API请求');
-      const result = withoutPreview(await requestMusic.get<any>('/music', { params: { id } }));
+      const result = withoutPreview(await requestMusic.get<any>('/music', { params: unblockParams }));
 
       // 如果后备方案成功，也进行缓存
       if (result?.data?.data?.url) {

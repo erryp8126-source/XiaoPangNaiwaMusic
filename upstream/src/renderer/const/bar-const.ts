@@ -27,6 +27,10 @@ export const SEARCH_TYPES = [
     key: 1
   },
   {
+    label: 'search.search.external', // 全网曲库
+    key: 9001
+  },
+  {
     label: 'search.search.album', // 专辑
     key: 10
   },
@@ -46,6 +50,7 @@ export const SEARCH_TYPES = [
 
 export const SEARCH_TYPE = {
   MUSIC: 1, // 单曲
+  EXTERNAL: 9001, // 全网曲库（含周杰伦等版权扩展曲目）
   ALBUM: 10, // 专辑
   ARTIST: 100, // 歌手
   PLAYLIST: 1000, // 歌单

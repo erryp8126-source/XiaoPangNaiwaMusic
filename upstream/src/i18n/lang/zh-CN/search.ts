@@ -20,6 +20,7 @@ export default {
   },
   search: {
     single: '单曲',
+    external: '全网曲库',
     album: '专辑',
     playlist: '歌单',
     mv: 'MV',

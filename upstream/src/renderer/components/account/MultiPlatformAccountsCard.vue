@@ -408,6 +408,7 @@ import {
 import PlatformBindModal from '@/components/account/PlatformBindModal.vue';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
+import { encodeExternalTrackId } from '@/utils/externalTrack';
 import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
@@ -643,22 +644,41 @@ const openQqPlaylists = async () => {
 
 const toQqSongResult = (track: QqBoundPlaylistTrack, playlistName: string, idx: number): SongResult => {
   const safeCover = getImgUrl(track.picUrl);
+  const trackMid = String(track.mid || track.id || idx);
+  const id = encodeExternalTrackId('qq', trackMid);
+  const artists =
+    Array.isArray(track.artists) && track.artists.length > 0
+      ? (track.artists as any)
+      : ([{ id: 0, name: '未知歌手' }] as any);
+  const album = {
+    id: 0,
+    name: track.albumName || playlistName,
+    picUrl: safeCover
+  } as any;
   return {
-    id: `qq-${track.mid || track.id || idx}`,
+    id,
     name: track.name || '未知曲目',
     picUrl: safeCover,
-    ar:
-      Array.isArray(track.artists) && track.artists.length > 0
-        ? (track.artists as any)
-        : ([{ id: 0, name: '未知歌手' }] as any),
-    al: {
-      id: 0,
-      name: track.albumName || playlistName,
-      picUrl: safeCover
-    } as any,
+    ar: artists,
+    artists,
+    al: album,
+    album,
     dt: Number(track.durationMs) || 0,
+    duration: Number(track.durationMs) || 0,
     count: 0,
-    source: 'netease'
+    source: 'external',
+    externalTrack: {
+      provider: 'qq',
+      trackId: trackMid,
+      ...(track.albumMid ? { picId: track.albumMid } : {})
+    },
+    song: {
+      id,
+      name: track.name || '未知曲目',
+      artists,
+      album,
+      duration: Number(track.durationMs) || 0
+    }
   };
 };
 

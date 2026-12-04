@@ -11205,4 +11205,279 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
   }
 });
 
+test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, favorites & playlist import fallback", async () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const extMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/externalTrack.ts")).href
+  );
+
+  // 1. External ID encode/decode round-trip & safety invariants
+  const jooxRaw = "boNzgrt_gYV99EjfVOfw8Q==";
+  const jooxEncoded = extMod.encodeExternalTrackId("joox", jooxRaw);
+  assert.match(jooxEncoded, /^ext_joox_[A-Za-z0-9_-]{1,160}$/);
+  assert.ok(!jooxEncoded.includes("--"), "must never collide with bilibili -- id separator");
+  assert.ok(!jooxEncoded.includes("/") && !jooxEncoded.includes("+") && !jooxEncoded.includes("="));
+  assert.deepEqual(extMod.decodeExternalTrackId(jooxEncoded), { provider: "joox", rawId: jooxRaw });
+  assert.equal(extMod.isExternalTrackId(jooxEncoded), true);
+  assert.equal(extMod.isExternalTrackId("123456"), false);
+  const miguEncoded = extMod.encodeExternalTrackId("migu", "60054701925");
+  assert.match(miguEncoded, /^ext_migu_[A-Za-z0-9_-]+$/);
+  assert.deepEqual(extMod.decodeExternalTrackId(miguEncoded), { provider: "migu", rawId: "60054701925" });
+
+  assert.equal(extMod.normalizeFavoriteTrackId("12345"), 12345);
+  assert.equal(extMod.normalizeFavoriteTrackId(jooxEncoded), jooxEncoded);
+  assert.equal(
+    extMod.resolveExternalCoverUrl("joox", "18a2185321f7c37e"),
+    "https://image.joox.com/JOOXcover/0/18a2185321f7c37e/500"
+  );
+  assert.equal(
+    extMod.resolveExternalCoverUrl("qq", "0039MnYb0qxYhV"),
+    "https://y.qq.com/music/photo_new/T002R300x300M0000039MnYb0qxYhV.jpg"
+  );
+
+  const mappedSong = extMod.toExternalSongResult({
+    provider: "joox",
+    trackId: jooxRaw,
+    picId: "18a2185321f7c37e",
+    name: "蒲公英的约定",
+    artists: [{ id: 0, name: "周杰伦" }],
+    album: "我很忙",
+    dt: 247000,
+  });
+  assert.equal(mappedSong.id, jooxEncoded);
+  assert.equal(mappedSong.source, "external");
+  assert.equal(mappedSong.externalTrack.provider, "joox");
+  assert.equal(mappedSong.picUrl, "https://image.joox.com/JOOXcover/0/18a2185321f7c37e/500");
+
+  const genericSong = extMod.buildGenericExternalSongResult({ title: "七里香", artist: "周杰伦", durationMs: 299000 }, 0);
+  assert.match(genericSong.id, /^ext_generic_[A-Za-z0-9_-]+$/);
+  assert.equal(genericSong.source, "external");
+  assert.equal(extMod.isExternalSong(genericSong), true);
+
+  // 2. Backend /search/external, /external/lyric & /music validation + security boundaries
+  const musicApiMod = await import(
+    pathToFileURL(path.join(repoRoot, "netlify/functions/music-api.mts")).href
+  );
+  const musicApiHandler = musicApiMod.default;
+  assert.ok(musicApiMod.EXTERNAL_CATALOG_ROUTES.has("/search/external"));
+  assert.ok(musicApiMod.EXTERNAL_CATALOG_ROUTES.has("/external/lyric"));
+  assert.deepEqual(musicApiMod.decodeExternalTrackIdServer(jooxEncoded), { provider: "joox", rawId: jooxRaw });
+  const tradSimpScore = musicApiMod.scoreCandidateMatch({
+    targetTitle: "我的地盘",
+    targetArtists: "周杰伦",
+    candidateTitle: "我的地盤",
+    candidateArtists: "周杰倫",
+  });
+  assert.ok(
+    tradSimpScore >= musicApiMod.MIN_CANDIDATE_PASS_SCORE,
+    `Expected Trad-Simp score >= ${musicApiMod.MIN_CANDIDATE_PASS_SCORE}, got ${tradSimpScore}`
+  );
+  assert.equal(musicApiMod.normalizeTrackText("聖誕星"), "圣诞星");
+  assert.equal(musicApiMod.normalizeTrackText("東風破"), "东风破");
+  assert.equal(musicApiMod.normalizeTrackText("説好的幸福呢"), "说好的幸福呢");
+
+  const TRUSTED_ORIGIN = "https://xiaopang-naiwa-music.netlify.app";
+  const emptyKwResp = await musicApiHandler(
+    new Request(`${TRUSTED_ORIGIN}/api/search/external`, {
+      method: "POST",
+      headers: { Origin: TRUSTED_ORIGIN, "Content-Type": "application/json", "x-nf-client-connection-ip": "198.51.100.240" },
+      body: JSON.stringify({ keywords: "   " }),
+    }),
+    {}
+  );
+  assert.equal(emptyKwResp.status, 400);
+
+  const invalidUnblockResp = await musicApiHandler(
+    new Request(`${TRUSTED_ORIGIN}/api/music?id=not_numeric_or_external`, {
+      headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.241" },
+    }),
+    {}
+  );
+  assert.equal(invalidUnblockResp.status, 400);
+
+  const originalFetch = globalThis.fetch;
+  let sawQqSearchPost = false;
+  globalThis.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes("pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do")) {
+      return new Response(
+        JSON.stringify({
+          songResultData: {
+            result: [
+              {
+                copyrightId: "60054701925",
+                name: "晴天",
+                singers: [{ name: "周杰伦" }],
+                albums: [{ name: "叶惠美" }],
+                imgItems: [{ img: "https://d.musicapp.migu.cn/prod/file-service/file-down/qingtian.jpg" }],
+              },
+              {
+                copyrightId: "60054701926",
+                name: "我的地盘",
+                singers: [{ name: "周杰伦" }],
+                albums: [{ name: "七里香" }],
+                imgItems: [{ img: "https://d.musicapp.migu.cn/prod/file-service/file-down/dipan.jpg" }],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (urlStr.includes("music-api.gdstudio.xyz/api.php") && urlStr.includes("types=search")) {
+      return new Response(
+        JSON.stringify([
+          { id: jooxRaw, url_id: jooxRaw, lyric_id: jooxRaw, name: "晴天", artist: ["周杰伦"], album: "叶惠美", pic_id: "18a2185321f7c37e", duration: 269 },
+          { id: "dup_id", url_id: "dup_id", name: "七里香", artist: ["周杰伦"], album: "七里香", pic_id: "18a2185321f7c37f", duration: 299 },
+          { id: "karaoke_id", url_id: "karaoke_id", name: "晴天 (Original Karaoke)", artist: ["周杰伦"], album: "KTV", pic_id: "18a2185321f7c37a", duration: 269 },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (urlStr.includes("music-api.gdstudio.xyz/api.php") && urlStr.includes("types=lyric")) {
+      return new Response(
+        JSON.stringify({ lyric: "[00:00.00]故事的小黄花", tlyric: "" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (urlStr.includes("u.y.qq.com/cgi-bin/musicu.fcg")) {
+      sawQqSearchPost = true;
+      return new Response(
+        JSON.stringify({
+          req_0: {
+            data: {
+              body: {
+                song: {
+                  list: [
+                    { mid: "0039MnYb0qxYhV", name: "晴天", singer: [{ name: "周杰伦" }], album: { mid: "000MkMNI19ClKG", name: "叶惠美" }, interval: 269 },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return originalFetch(url, init);
+  };
+
+  try {
+    // GET query qqCookie must be ignored (no QQ auth call on GET URL)
+    const getWithCookieResp = await musicApiHandler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external?keywords=${encodeURIComponent("周杰伦")}&qqCookie=${encodeURIComponent("uin=123456; qm_keyst=secret")}`, {
+        method: "GET",
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.242" },
+      }),
+      {}
+    );
+    assert.equal(getWithCookieResp.status, 200);
+    assert.equal(sawQqSearchPost, false, "GET /search/external must ignore qqCookie query param");
+
+    const getWithCookieJson = await getWithCookieResp.json();
+    assert.equal(getWithCookieJson.result.songs[0].provider, "joox", "JOOX must rank ahead of Migu for direct playability");
+    assert.equal(
+      getWithCookieJson.result.songs[0].picUrl,
+      "https://d.musicapp.migu.cn/prod/file-service/file-down/qingtian.jpg",
+      "JOOX song must receive faster Migu cover when matched"
+    );
+    assert.ok(
+      getWithCookieJson.result.songs.every((s) => !/Karaoke/i.test(s.name)),
+      "Karaoke versions must be filtered out for normal queries"
+    );
+    assert.ok(
+      getWithCookieJson.result.songs.some((s) => s.provider === "migu" && s.name === "我的地盘"),
+      "Remaining Migu tracks must still be appended"
+    );
+
+    // POST qqCookie triggers merged deduplicated QQ + JOOX catalog with Cache-Control: no-store
+    const postWithCookieResp = await musicApiHandler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external`, {
+        method: "POST",
+        headers: { Origin: TRUSTED_ORIGIN, "Content-Type": "application/json", "x-nf-client-connection-ip": "198.51.100.243" },
+        body: JSON.stringify({ keywords: "周杰伦", page: 1, limit: 20, qqCookie: "uin=123456; qm_keyst=secret" }),
+      }),
+      {}
+    );
+    assert.equal(postWithCookieResp.status, 200);
+    assert.equal(postWithCookieResp.headers.get("cache-control"), "no-store");
+    assert.equal(sawQqSearchPost, true);
+    const postJson = await postWithCookieResp.json();
+    assert.equal(postJson.result.songs.length, 3, "duplicate '晴天 | 周杰伦' across QQ/JOOX/Migu must deduplicate cleanly");
+    assert.equal(postJson.result.songs[0].provider, "qq");
+
+    // /api/external/lyric resolves JOOX LRC cleanly
+    const lrcResp = await musicApiHandler(
+      new Request(`${TRUSTED_ORIGIN}/api/external/lyric?provider=joox&id=${encodeURIComponent(jooxRaw)}&name=${encodeURIComponent("晴天")}&artist=${encodeURIComponent("周杰伦")}`, {
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.244" },
+      }),
+      {}
+    );
+    assert.equal(lrcResp.status, 200);
+    const lrcJson = await lrcResp.json();
+    assert.match(lrcJson.lrc.lyric, /故事的小黄花/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. Frontend search tabs, playback routing, favorites & cross-platform fallback wiring
+  const barConstSrc = read("upstream/src/renderer/const/bar-const.ts");
+  assert.match(barConstSrc, /EXTERNAL:\s*9001/);
+
+  const searchResultSrc = read("upstream/src/renderer/views/search/SearchResult.vue");
+  assert.match(searchResultSrc, /SEARCH_TYPE\.EXTERNAL/);
+  assert.match(searchResultSrc, /searchExternalMusic/);
+  assert.match(searchResultSrc, /existingIds\.has\(String\(s\.id\)\)/);
+
+  const mobileSearchResultSrc = read("upstream/src/renderer/views/mobile-search-result/index.vue");
+  assert.match(mobileSearchResultSrc, /SEARCH_TYPE\.EXTERNAL/);
+  assert.match(mobileSearchResultSrc, /searchExternalMusic/);
+  assert.match(mobileSearchResultSrc, /existingIds\.has\(String\(s\.id\)\)/);
+
+  const hooksSrc = read("upstream/src/renderer/hooks/usePlayerHooks.ts");
+  assert.match(hooksSrc, /if\s*\(isExternalSong\(songData\)\s*\|\|\s*isExternalTrackId\(id\)\)/);
+  assert.match(hooksSrc, /getExternalLyric\(/);
+
+  const songItemSrc = read("upstream/src/renderer/hooks/useSongItem.ts");
+  assert.doesNotMatch(songItemSrc, /parseInt\(props\.item\.id,\s*10\)/);
+  assert.match(songItemSrc, /normalizeFavoriteTrackId\(props\.item\.id\)/);
+
+  const favoriteStoreSrc = read("upstream/src/renderer/store/modules/favorite.ts");
+  assert.match(favoriteStoreSrc, /favoriteTrackSnapshots_v1/);
+  assert.match(favoriteStoreSrc, /Number\.isSafeInteger\(normalizedId\)/);
+
+  const externalPlaylistSrc = read("upstream/src/renderer/api/externalPlaylist.ts");
+  assert.match(externalPlaylistSrc, /searchExternalMusic\(/);
+  assert.match(externalPlaylistSrc, /export function createFallbackImportItem\(/);
+
+  const importModalSrc = read("upstream/src/renderer/components/playlist/CrossPlatformImportModal.vue");
+  assert.match(importModalSrc, /keepUnmatchedFallback/);
+  assert.match(importModalSrc, /createFallbackImportItem/);
+
+  const musicApiSrc = read("netlify/functions/music-api.mts");
+  assert.match(musicApiSrc, /for \(const item of \[\.\.\.qqSongs, \.\.\.jooxFiltered, \.\.\.miguSongs\]\)/);
+  assert.match(musicApiSrc, /TRAD_TO_SIMP_MAP/);
+  assert.match(musicApiSrc, /async function fetchGdStudioJson\(/);
+  assert.match(musicApiSrc, /for \(const source of \["joox", "netease"\]\)/);
+
+  const androidUnblockSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
+  assert.match(androidUnblockSrc, /internal fun decodeExternalTrackId\(/);
+  assert.match(androidUnblockSrc, /fun searchMiguCatalog\(/);
+  assert.match(androidUnblockSrc, /TRAD_TO_SIMP_MAP/);
+  assert.match(androidUnblockSrc, /httpGetGdText\(searchUrl\)/);
+  assert.match(androidUnblockSrc, /"pyncmd"\s*->\s*songId\.isNotBlank\(\)\s*&&\s*songId\.all\s*\{\s*it\.isDigit\(\)\s*\}/);
+  const androidServerSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/EmbeddedHttpServer.kt");
+  assert.match(androidServerSrc, /internal fun readUtf8BodyBytes\(/);
+  assert.match(androidServerSrc, /searchMiguCatalog\(/);
+  assert.match(androidServerSrc, /qqList \+ jooxFiltered \+ miguList/);
+  const iosUnblockSrc = read("ios/XiaoPangNaiwaMusic/Server/MusicUnblockEngine.swift");
+  assert.match(iosUnblockSrc, /static func decodeExternalTrackId\(/);
+  assert.match(iosUnblockSrc, /func searchMiguCatalog\(/);
+  assert.match(iosUnblockSrc, /func searchExternalCatalog\(/);
+  assert.match(iosUnblockSrc, /tradToSimpMap/);
+  assert.match(iosUnblockSrc, /httpGetGdText\(searchUrl\)/);
+  const iosServerSrc = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
+  assert.match(iosServerSrc, /qqSongs \+ jooxFiltered \+ miguSongs/);
+});
+
 

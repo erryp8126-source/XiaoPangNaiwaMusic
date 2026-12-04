@@ -1080,6 +1080,82 @@ final class PlatformAuthProxy {
         ])
     }
 
+    func searchQqTracks(keywords: String, page: Int = 1, limit: Int = 30, rawCookie: String = "") -> [[String: Any]] {
+        let cleanQuery = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !cleanQuery.isEmpty, !rawCookie.isEmpty else { return [] }
+        let cookieMap = Self.extractQqCookieMap(setCookies: [], existingCookie: rawCookie)
+        let uid = Self.normalizeQqUin(cookieMap["uin"] ?? cookieMap["p_uin"])
+        let normalizedCookie = Self.formatCookieMap(cookieMap, orderedKeys: Self.qqCookieKeys)
+        guard !uid.isEmpty, !normalizedCookie.isEmpty else { return [] }
+
+        let safePage = max(1, min(10, page))
+        let safeLimit = max(1, min(50, limit))
+        let uinNum = Int64(uid) ?? 0
+        let payload: [String: Any] = [
+            "comm": ["uin": uinNum, "format": "json", "ct": 24, "cv": 0],
+            "req_0": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "query": cleanQuery,
+                    "page_num": safePage,
+                    "num_per_page": safeLimit,
+                    "search_type": 0
+                ]
+            ]
+        ]
+        let postHeaders = [
+            "Referer": Self.qqReferer,
+            "Origin": "https://y.qq.com",
+            "Cookie": normalizedCookie
+        ]
+        guard let raw = try? executePostJson(
+            urlStr: "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            jsonObject: payload,
+            headers: postHeaders,
+            session: qqSession,
+            allowedDomains: SafeHttpGuard.qqAuthAllowedDomains
+        ) else {
+            return []
+        }
+        let root = parseJsonDict(raw)
+        let req0 = root["req_0"] as? [String: Any]
+        guard let songList = (((req0?["data"] as? [String: Any])?["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] else {
+            return []
+        }
+
+        let alnumSet = CharacterSet.alphanumerics
+        var out = [[String: Any]]()
+        for s in songList {
+            let mid = String(((s["mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+            let name = String(((s["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            if mid.isEmpty || name.isEmpty { continue }
+            let singers = (s["singer"] as? [[String: Any]]) ?? []
+            let artistItems: [[String: Any]] = singers.compactMap { a in
+                let an = ((a["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return an.isEmpty ? nil : ["id": 0, "name": String(an.prefix(60))]
+            }
+            let artists = artistItems.isEmpty ? [["id": 0, "name": "未知歌手"]] : artistItems
+            let albumObj = s["album"] as? [String: Any]
+            let albumMid = ((albumObj?["mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let albumName = String(((albumObj?["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let validAlbumMid = albumMid.count >= 6 && albumMid.count <= 32 && albumMid.unicodeScalars.allSatisfy { alnumSet.contains($0) }
+            let picUrl = validAlbumMid ? "https://y.qq.com/music/photo_new/T002R300x300M000\(albumMid).jpg" : ""
+            let intervalSec = (s["interval"] as? NSNumber)?.int64Value ?? 0
+            out.append([
+                "provider": "qq",
+                "trackId": mid,
+                "picId": albumMid,
+                "picUrl": picUrl,
+                "name": name,
+                "artists": artists,
+                "album": albumName,
+                "dt": intervalSec * 1000
+            ])
+        }
+        return out
+    }
+
     // MARK: - JSON Helpers
 
     private func parseJsonDict(_ text: String) -> [String: Any] {

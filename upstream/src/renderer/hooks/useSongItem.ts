@@ -7,6 +7,7 @@ import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
+import { normalizeFavoriteTrackId } from '@/utils/externalTrack';
 import { getImageBackground } from '@/utils/linearColor';
 
 import { dislikeRecommendedSong } from '../api/music';
@@ -44,15 +45,13 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
 
   // 收藏与不喜欢状态
   const isFavorite = computed(() => {
-    const numericId =
-      typeof props.item.id === 'string' ? parseInt(props.item.id, 10) : props.item.id;
-    return playerStore.favoriteList.includes(numericId);
+    const favId = normalizeFavoriteTrackId(props.item.id);
+    return playerStore.favoriteList.some((existingId) => String(existingId) === String(favId));
   });
 
   const isDislike = computed(() => {
-    const numericId =
-      typeof props.item.id === 'string' ? parseInt(props.item.id, 10) : props.item.id;
-    return playerStore.dislikeList.includes(numericId);
+    const favId = normalizeFavoriteTrackId(props.item.id);
+    return playerStore.dislikeList.some((existingId) => String(existingId) === String(favId));
   });
 
   // 获取艺术家列表
@@ -86,15 +85,14 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
   // 切换收藏状态
   const toggleFavorite = async (e: Event) => {
     e && e.stopPropagation();
-    const numericId =
-      typeof props.item.id === 'string' ? parseInt(props.item.id, 10) : props.item.id;
+    const favId = normalizeFavoriteTrackId(props.item.id);
 
     if (isFavorite.value) {
       triggerHaptic('selection');
-      playerStore.removeFromFavorite(numericId);
+      playerStore.removeFromFavorite(favId);
     } else {
       triggerHaptic('success');
-      playerStore.addToFavorite(numericId);
+      playerStore.addToFavorite(favId, props.item);
     }
   };
 

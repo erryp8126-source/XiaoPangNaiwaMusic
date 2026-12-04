@@ -14,6 +14,67 @@ export const getSearch = (params: IParams) => {
   });
 };
 
+export interface IExternalSearchParams {
+  keywords: string;
+  page?: number;
+  limit?: number;
+  qqCookie?: string;
+}
+
+/**
+ * 全网曲库搜索（通过后端 /search/external 路由，支持可选 POST qqCookie）
+ */
+export const searchExternalMusic = (params: IExternalSearchParams) => {
+  if (!params.qqCookie) {
+    return request.get<any>('/search/external', {
+      params: {
+        keywords: params.keywords,
+        page: params.page ?? 1,
+        limit: params.limit ?? 30,
+        noLogin: true,
+        noCookie: true
+      },
+      noRetry: true,
+      timeout: 15000
+    } as any);
+  }
+  const body: Record<string, any> = {
+    keywords: params.keywords,
+    page: params.page ?? 1,
+    limit: params.limit ?? 30,
+    qqCookie: params.qqCookie
+  };
+  return request.post<any>('/search/external', body, {
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    params: { noLogin: true, noCookie: true },
+    noRetry: true,
+    timeout: 15000
+  } as any);
+};
+
+/**
+ * 获取外部曲库（全网曲库）歌词
+ */
+export const getExternalLyric = (params: {
+  provider?: string;
+  id?: string;
+  name?: string;
+  artist?: string;
+}) => {
+  return request.get<any>('/external/lyric', {
+    params: {
+      provider: params.provider || 'joox',
+      id: params.id || '',
+      name: params.name || '',
+      artist: params.artist || '',
+      noLogin: true,
+      noCookie: true
+    },
+    noRetry: true,
+    timeout: 10000
+  } as any);
+};
+
 /**
  * 搜索建议接口返回的数据结构
  */

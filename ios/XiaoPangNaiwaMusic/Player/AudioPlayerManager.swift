@@ -1259,8 +1259,9 @@ final class AudioPlayerManager: NSObject {
             return item.url
         }
 
-        if item.source.isEmpty || item.source == "netease" {
-            if !item.id.isEmpty {
+        let isExternalSource = item.source.lowercased() == "external"
+        if item.source.isEmpty || item.source == "netease" || isExternalSource {
+            if !isExternalSource, !item.id.isEmpty, item.id.allSatisfy({ $0.isNumber }) {
                 var params: [String: String] = ["id": item.id, "level": quality]
                 if !cookie.isEmpty { params["cookie"] = cookie }
                 let res = ncmClient.dispatch(path: "/song/url/v1", params: params)

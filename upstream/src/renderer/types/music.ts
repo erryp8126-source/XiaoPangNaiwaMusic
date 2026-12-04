@@ -67,7 +67,13 @@ export interface SongResult {
   lyric?: ILyric;
   backgroundColor?: string;
   primaryColor?: string;
-  source?: 'netease';
+  source?: 'netease' | 'bilibili' | 'external' | 'local';
+  externalTrack?: {
+    provider: 'joox' | 'migu' | 'qq' | 'generic';
+    trackId: string;
+    picId?: string;
+    lyricId?: string;
+  };
   // 过期时间
   expiredAt?: number;
   // 获取时间

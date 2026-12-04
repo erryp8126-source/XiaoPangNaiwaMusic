@@ -25,7 +25,7 @@
         {{ type.label }}
       </div>
       <div
-        v-if="searchType === SEARCH_TYPE.MUSIC"
+        v-if="searchType === SEARCH_TYPE.MUSIC || searchType === SEARCH_TYPE.EXTERNAL"
         class="type-tag offline-filter-tag"
         :class="{ 'offline-active': onlyOfflinePlayable }"
         @click="toggleOnlyOffline"
@@ -36,6 +36,17 @@
 
     <!-- 搜索结果列表 -->
     <div class="result-content" @scroll="handleScroll">
+      <div
+        v-if="searchType === SEARCH_TYPE.MUSIC && !loading"
+        class="mx-0 mb-3 flex items-center justify-between gap-2 rounded-2xl border border-amber-200/70 dark:border-amber-500/20 bg-amber-50/85 dark:bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+        @click="selectType(SEARCH_TYPE.EXTERNAL)"
+      >
+        <span class="truncate">搜不到原曲（如周杰伦）？点此切到「全网曲库」</span>
+        <span class="flex-shrink-0 rounded-full bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-white">
+          全网曲库
+        </span>
+      </div>
+
       <!-- 加载中 -->
       <div v-if="loading && !results.length" class="loading-state">
         <n-spin size="medium" />
@@ -45,7 +56,7 @@
       <!-- 搜索结果 -->
       <div v-else-if="displayedResults.length" class="result-list">
         <!-- 歌曲搜索 -->
-        <template v-if="searchType === SEARCH_TYPE.MUSIC">
+        <template v-if="searchType === SEARCH_TYPE.MUSIC || searchType === SEARCH_TYPE.EXTERNAL">
           <song-item
             v-for="item in displayedResults"
             :key="item.id"
@@ -88,19 +99,22 @@ import { computed, inject, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
-import { getSearch } from '@/api/search';
+import { getSearch, searchExternalMusic } from '@/api/search';
 import SearchItem from '@/components/common/SearchItem.vue';
 import SongItem from '@/components/common/SongItem.vue';
 import { SEARCH_TYPE, SEARCH_TYPES } from '@/const/bar-const';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
+import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSearchStore } from '@/store/modules/search';
 import { triggerHaptic } from '@/utils/androidBridge';
+import { toExternalSongResult } from '@/utils/externalTrack';
 
 const { t, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const playerStore = usePlayerStore();
+const platformAccountsStore = usePlatformAccountsStore();
 const searchStore = useSearchStore();
 const offlineStore = useOfflineAvailabilityStore();
 offlineStore.ensureInitialized();
@@ -135,7 +149,10 @@ const results = ref<any[]>([]);
 const loading = ref(false);
 
 const displayedResults = computed(() => {
-  if (searchType.value !== SEARCH_TYPE.MUSIC || !onlyOfflinePlayable.value) {
+  if (
+    (searchType.value !== SEARCH_TYPE.MUSIC && searchType.value !== SEARCH_TYPE.EXTERNAL) ||
+    !onlyOfflinePlayable.value
+  ) {
     return results.value;
   }
   return results.value.filter((item) => offlineStore.isOfflinePlayable(item));
@@ -162,8 +179,29 @@ const performSearch = async (isLoadMore = false) => {
   }
 
   try {
+    // 全网曲库搜索
+    if (searchType.value === SEARCH_TYPE.EXTERNAL) {
+      const { data } = await searchExternalMusic({
+        keywords: keyword.value,
+        page: page.value,
+        limit: ITEMS_PER_PAGE,
+        qqCookie: platformAccountsStore.isQqBound ? platformAccountsStore.getQqCookie() : undefined
+      });
+      const rawSongs: any[] = Array.isArray(data?.result?.songs) ? data.result.songs : [];
+      const mappedSongs = rawSongs.map((s) => toExternalSongResult(s));
+      const existingIds = new Set(results.value.map((s: any) => String(s.id)));
+      const newUniqueSongs = mappedSongs.filter((s) => !existingIds.has(String(s.id)));
+
+      if (isLoadMore) {
+        results.value = [...results.value, ...newUniqueSongs];
+      } else {
+        results.value = newUniqueSongs;
+      }
+
+      hasMore.value = newUniqueSongs.length > 0 && Boolean(data?.result?.hasMore);
+    }
     // 歌曲搜索
-    if (searchType.value === SEARCH_TYPE.MUSIC) {
+    else if (searchType.value === SEARCH_TYPE.MUSIC) {
       const { data } = await getSearch({
         keywords: keyword.value,
         type: searchType.value,
@@ -299,7 +337,10 @@ const handleScroll = (e: Event) => {
 
 // 播放音乐：将当前搜索歌曲列表设为播放队列，保证播完自动连播下一首
 const handlePlay = (item: any) => {
-  if (searchType.value === SEARCH_TYPE.MUSIC && results.value.length > 0) {
+  if (
+    (searchType.value === SEARCH_TYPE.MUSIC || searchType.value === SEARCH_TYPE.EXTERNAL) &&
+    results.value.length > 0
+  ) {
     playerStore.setPlayList(results.value);
   } else {
     playerStore.addToNextPlay(item);

@@ -2,9 +2,50 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 
 import { getLikedList, likeSong } from '@/api/music';
+import type { SongResult } from '@/types/music';
 import { hasPermission } from '@/utils/auth';
+import { normalizeFavoriteTrackId } from '@/utils/externalTrack';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
+
+const FAVORITE_SNAPSHOTS_STORAGE_KEY = 'favoriteTrackSnapshots_v1';
+
+function sanitizeFavoriteSnapshot(track: SongResult): SongResult {
+  const safeId = normalizeFavoriteTrackId(track.id);
+  const artists = track.ar || track.artists || track.song?.artists || [];
+  const album = track.al || track.album || track.song?.album || { id: 0, name: '', picUrl: '' };
+  return {
+    id: safeId,
+    name: String(track.name || '未知歌曲'),
+    picUrl: String(track.picUrl || album?.picUrl || ''),
+    ar: artists,
+    artists,
+    al: album,
+    album,
+    dt: Number(track.dt || track.duration || track.song?.duration || 0) || 0,
+    duration: Number(track.duration || track.dt || track.song?.duration || 0) || 0,
+    count: Number(track.count) || 0,
+    source: track.source,
+    ...(track.externalTrack ? { externalTrack: { ...track.externalTrack } } : {}),
+    ...((track as any).bvid ? { bvid: (track as any).bvid } : {}),
+    ...((track as any).cid ? { cid: (track as any).cid } : {}),
+    song: {
+      id: safeId,
+      name: String(track.name || '未知歌曲'),
+      artists,
+      album,
+      duration: Number(track.dt || track.duration || track.song?.duration || 0) || 0
+    }
+  } as SongResult;
+}
+
+function readFavoriteSnapshots(): Record<string, SongResult> {
+  return getLocalStorageItem<Record<string, SongResult>>(FAVORITE_SNAPSHOTS_STORAGE_KEY, {});
+}
+
+function writeFavoriteSnapshots(map: Record<string, SongResult>): void {
+  setLocalStorageItem(FAVORITE_SNAPSHOTS_STORAGE_KEY, map);
+}
 
 /**
  * 收藏管理 Store
@@ -17,30 +58,42 @@ export const useFavoriteStore = defineStore('favorite', () => {
 
   // ==================== Actions ====================
 
+  const getFavoriteTrackSnapshot = (id: string | number): SongResult | null => {
+    const snapshots = readFavoriteSnapshots();
+    return snapshots[String(normalizeFavoriteTrackId(id))] || null;
+  };
+
   /**
    * 添加到收藏列表
    */
-  const addToFavorite = async (id: number | string) => {
+  const addToFavorite = async (id: number | string, track?: SongResult) => {
+    const normalizedId = normalizeFavoriteTrackId(id);
+    if (track && typeof normalizedId === 'string') {
+      const snapshots = readFavoriteSnapshots();
+      snapshots[normalizedId] = sanitizeFavoriteSnapshot(track);
+      writeFavoriteSnapshots(snapshots);
+    }
+
     // 检查是否已存在
     const isAlreadyInList = favoriteList.value.some((existingId) =>
-      typeof id === 'string' && id.includes('--')
-        ? isBilibiliIdMatch(existingId, id)
-        : existingId === id
+      typeof normalizedId === 'string' && normalizedId.includes('--')
+        ? isBilibiliIdMatch(existingId, normalizedId)
+        : existingId === normalizedId || String(existingId) === String(normalizedId)
     );
 
     if (!isAlreadyInList) {
-      favoriteList.value.push(id);
+      favoriteList.value.push(normalizedId);
       setLocalStorageItem('favoriteList', favoriteList.value);
-      syncTombstoneStore.recordFavoriteAdd(id);
+      syncTombstoneStore.recordFavoriteAdd(normalizedId);
 
-      // 只有在有真实登录权限时才调用API
-      if (typeof id === 'number') {
+      // 只有在有真实登录权限时才调用网易云云端 API（绝不对外部/B站非数字 ID 发请求）
+      if (typeof normalizedId === 'number' && Number.isSafeInteger(normalizedId)) {
         const { useUserStore } = await import('./user');
         const userStore = useUserStore();
 
         if (userStore.user && hasPermission(true)) {
           try {
-            await likeSong(id, true);
+            await likeSong(normalizedId, true);
           } catch (error) {
             console.error('收藏歌曲API调用失败:', error);
           }
@@ -53,31 +106,45 @@ export const useFavoriteStore = defineStore('favorite', () => {
    * 从收藏列表移除
    */
   const removeFromFavorite = async (id: number | string) => {
-    const removedIds: Array<number | string> = [id];
+    const normalizedId = normalizeFavoriteTrackId(id);
+    const removedIds: Array<number | string> = [normalizedId];
     // 对于B站视频，需要根据bvid和cid来匹配
-    if (typeof id === 'string' && id.includes('--')) {
+    if (typeof normalizedId === 'string' && normalizedId.includes('--')) {
       for (const existingId of favoriteList.value) {
-        if (isBilibiliIdMatch(existingId, id)) removedIds.push(existingId);
+        if (isBilibiliIdMatch(existingId, normalizedId)) removedIds.push(existingId);
       }
       favoriteList.value = favoriteList.value.filter(
-        (existingId) => !isBilibiliIdMatch(existingId, id)
+        (existingId) => !isBilibiliIdMatch(existingId, normalizedId)
       );
     } else {
-      favoriteList.value = favoriteList.value.filter((existingId) => existingId !== id);
+      favoriteList.value = favoriteList.value.filter(
+        (existingId) => existingId !== normalizedId && String(existingId) !== String(normalizedId)
+      );
 
       // 只有在有真实登录权限时才调用API
-      if (typeof id === 'number') {
+      if (typeof normalizedId === 'number' && Number.isSafeInteger(normalizedId)) {
         const { useUserStore } = await import('./user');
         const userStore = useUserStore();
 
         if (userStore.user && hasPermission(true)) {
           try {
-            await likeSong(id, false);
+            await likeSong(normalizedId, false);
           } catch (error) {
             console.error('取消收藏歌曲API调用失败:', error);
           }
         }
       }
+    }
+    const snapshots = readFavoriteSnapshots();
+    let snapshotsChanged = false;
+    for (const rid of removedIds) {
+      if (Object.prototype.hasOwnProperty.call(snapshots, String(rid))) {
+        delete snapshots[String(rid)];
+        snapshotsChanged = true;
+      }
+    }
+    if (snapshotsChanged) {
+      writeFavoriteSnapshots(snapshots);
     }
     setLocalStorageItem('favoriteList', favoriteList.value);
     syncTombstoneStore.recordFavoriteDelete(removedIds);
@@ -220,6 +287,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
 
     // Actions
     addToFavorite,
+    getFavoriteTrackSnapshot,
     removeFromFavorite,
     setFavoriteStateLocal,
     addToDislikeList,

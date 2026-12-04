@@ -1,5 +1,7 @@
-import { getSearch } from '@/api/search';
+import { getSearch, searchExternalMusic } from '@/api/search';
+import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import type { SongResult } from '@/types/music';
+import { buildGenericExternalSongResult, toExternalSongResult } from '@/utils/externalTrack';
 import { upgradeExternalHttpToHttps } from '@/utils/imageUrl';
 import {
   FALLBACK_TO_TEXT_MESSAGE,
@@ -27,6 +29,17 @@ export interface MatchedImportItem {
   raw: ImportedRawTrack;
   song: SongResult;
   score: number;
+  matchSource?: 'netease' | 'external' | 'generic';
+}
+
+export function createFallbackImportItem(raw: ImportedRawTrack, idx: number): MatchedImportItem {
+  return {
+    key: `imp-fallback-${idx}`,
+    raw,
+    song: buildGenericExternalSongResult(raw, idx),
+    score: 0,
+    matchSource: 'generic'
+  };
 }
 
 export interface MatchBatchProgress {
@@ -250,11 +263,68 @@ export async function matchImportedTracksBatch(
               key: `imp-${idx}-${song.id}`,
               raw: track,
               song,
-              score: picked.score
+              score: picked.score,
+              matchSource: 'netease'
             };
             matchedCount++;
             return slotResults[idx];
           }
+
+          // 网易云未搜到（如周杰伦等受限曲目）：自动回退「全网曲库」二次匹配
+          if (!options.signal?.aborted) {
+            let qqCookie: string | undefined;
+            try {
+              const paStore = usePlatformAccountsStore();
+              if (paStore.isQqBound) {
+                qqCookie = paStore.getQqCookie() || undefined;
+              }
+            } catch {
+              // ignore store access outside Vue setup
+            }
+            try {
+              const extRes: any = await searchExternalMusic({
+                keywords,
+                page: 1,
+                limit: 8,
+                qqCookie
+              });
+              if (!options.signal?.aborted) {
+                const extSongs: any[] = Array.isArray(extRes?.data?.result?.songs)
+                  ? extRes.data.result.songs
+                  : [];
+                const extPicked = pickBestImportCandidate(
+                  extSongs,
+                  (s: any) => ({
+                    title: String(s?.name || ''),
+                    artists: Array.isArray(s?.artists)
+                      ? s.artists.map((a: any) => a?.name).filter(Boolean).join(' ')
+                      : '',
+                    durationMs: Number(s?.dt || 0)
+                  }),
+                  {
+                    targetTitle: track.title,
+                    targetArtists: track.artist,
+                    expectedDurationMs: track.durationMs
+                  }
+                );
+                if (extPicked) {
+                  const extSong = toExternalSongResult(extPicked.item);
+                  slotResults[idx] = {
+                    key: `imp-${idx}-${extSong.id}`,
+                    raw: track,
+                    song: extSong,
+                    score: extPicked.score,
+                    matchSource: 'external'
+                  };
+                  matchedCount++;
+                  return slotResults[idx];
+                }
+              }
+            } catch {
+              // fall through to unmatched
+            }
+          }
+
           unmatchedCount++;
           return null;
         } catch {

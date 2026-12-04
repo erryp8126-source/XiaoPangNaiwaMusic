@@ -20,6 +20,7 @@ export default {
   },
   search: {
     single: 'Single',
+    external: 'All Sources',
     album: 'Album',
     playlist: 'Playlist',
     mv: 'MV',

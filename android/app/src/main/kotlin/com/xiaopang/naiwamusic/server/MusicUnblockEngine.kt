@@ -132,10 +132,22 @@ class MusicUnblockEngine internal constructor(
 
         internal fun isSourceApplicable(sourceKey: String, songId: String, keyword: String): Boolean {
             return when (SourceHealthTracker.normalizeSourceKey(sourceKey)) {
-                "pyncmd" -> songId.isNotBlank()
+                "pyncmd" -> songId.isNotBlank() && songId.all { it.isDigit() }
                 "kuwo", "kugou", "migu", "gdmusic" -> keyword.isNotBlank()
                 else -> false
             }
+        }
+
+        private val EXTERNAL_ID_REGEX = Regex("^ext_(joox|migu|qq|generic)_([A-Za-z0-9_-]{1,160})$")
+
+        internal fun decodeExternalTrackId(songId: String): Pair<String, String>? {
+            val match = EXTERNAL_ID_REGEX.matchEntire(songId.trim()) ?: return null
+            val provider = match.groupValues[1]
+            val encoded = match.groupValues[2]
+            return runCatching {
+                val decoded = String(java.util.Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8).trim()
+                if (decoded.isEmpty()) null else provider to decoded
+            }.getOrNull()
         }
 
         internal class SourceHealthTracker(
@@ -488,6 +500,18 @@ class MusicUnblockEngine internal constructor(
             return tokens
         }
 
+        private const val TRAD_CHINESE_CHARS =
+            "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇"
+        private const val SIMP_CHINESE_CHARS =
+            "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧"
+        private val TRAD_TO_SIMP_MAP: Map<Char, Char> = buildMap(TRAD_CHINESE_CHARS.length) {
+            for (i in TRAD_CHINESE_CHARS.indices) {
+                if (i < SIMP_CHINESE_CHARS.length) {
+                    put(TRAD_CHINESE_CHARS[i], SIMP_CHINESE_CHARS[i])
+                }
+            }
+        }
+
         internal fun normalizeTrackText(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
             val decoded = raw
@@ -504,7 +528,7 @@ class MusicUnblockEngine internal constructor(
                     ch == '【' || ch == '「' -> '['
                     ch == '】' || ch == '」' -> ']'
                     ch == '《' || ch == '》' -> ' '
-                    else -> ch
+                    else -> TRAD_TO_SIMP_MAP[ch] ?: ch
                 }
                 sb.append(mapped)
             }
@@ -735,14 +759,24 @@ class MusicUnblockEngine internal constructor(
         isCancelled: (() -> Boolean)? = null
     ): UnblockResult? {
         val keyword = "$songName $artists".trim()
+        val decodedExternal = decodeExternalTrackId(songId)
         if (keyword.isBlank() && songId.isBlank()) return null
         if (isCancelled?.invoke() == true) return null
+
+        if (decodedExternal?.first == "joox" && decodedExternal.second.isNotBlank()) {
+            resolveDirectExternalUrl("joox", decodedExternal.second, expectedDurationMs)?.let { direct ->
+                safeLogD("Unblocked [$keyword/$songId] directly via ${direct.platform}")
+                return direct
+            }
+            if (isCancelled?.invoke() == true) return null
+        }
 
         val configured = if (enabledSources.isEmpty()) DEFAULT_ENABLED_SOURCES else enabledSources
         val rawCandidates = ArrayList<String>(configured.size + 2)
         rawCandidates.addAll(configured)
         if (customSourceRunner == null) {
-            if (songId.isNotBlank() && rawCandidates.none { it.equals("pyncmd", ignoreCase = true) }) {
+            val isNumericSongId = songId.isNotBlank() && songId.all { it.isDigit() }
+            if (isNumericSongId && rawCandidates.none { it.equals("pyncmd", ignoreCase = true) }) {
                 rawCandidates.add("pyncmd")
             }
             if (keyword.isNotBlank() && rawCandidates.none {
@@ -1016,7 +1050,7 @@ class MusicUnblockEngine internal constructor(
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
         for (br in listOf("999", "320")) {
             val urlEndpoint = "$baseUrl?types=url&source=netease&id=$cleanId&br=$br"
-            val urlBody = httpGetText(urlEndpoint, mapOf("User-Agent" to DEFAULT_UA)) ?: continue
+            val urlBody = httpGetGdText(urlEndpoint) ?: continue
             val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
             val rawUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
             if (!rawUrl.isNullOrBlank() && rawUrl.startsWith("http")) {
@@ -1241,11 +1275,11 @@ class MusicUnblockEngine internal constructor(
         artists: String,
         expectedDurationMs: Long = 0L
     ): UnblockResult? {
-        val sources = listOf("joox", "netease", "kugou", "tidal", "kuwo")
+        val sources = listOf("joox", "netease", "tidal")
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
         for (source in sources) {
             val searchUrl = "$baseUrl?types=search&source=$source&name=${enc(keyword)}&count=$MAX_SEARCH_CANDIDATES&pages=1"
-            val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: continue
+            val body = httpGetGdText(searchUrl) ?: continue
             val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: continue
             if (arr.size() == 0) continue
             val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, arr.size())).mapNotNull { idx ->
@@ -1262,7 +1296,7 @@ class MusicUnblockEngine internal constructor(
                 val trackId = item.get("id")?.takeIf { !it.isJsonNull }?.asString ?: continue
                 val trackSource = item.get("source")?.takeIf { !it.isJsonNull }?.asString ?: source
                 val urlEndpoint = "$baseUrl?types=url&source=$trackSource&id=$trackId&br=999"
-                val urlBody = httpGetText(urlEndpoint, mapOf("User-Agent" to DEFAULT_UA)) ?: continue
+                val urlBody = httpGetGdText(urlEndpoint) ?: continue
                 val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
                 val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
                 if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && checkAudioUrlReachable(playUrl, expectedDurationMs)) {
@@ -1273,6 +1307,204 @@ class MusicUnblockEngine internal constructor(
             }
         }
         return null
+    }
+
+    private fun gdHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to DEFAULT_UA,
+        "Accept" to "application/json, text/plain, */*",
+        "Accept-Language" to "zh-CN,zh;q=0.9",
+        "Referer" to "https://music.gdstudio.xyz/",
+        "Origin" to "https://music.gdstudio.xyz"
+    )
+
+    private fun resolveDirectExternalUrl(
+        provider: String,
+        externalId: String,
+        expectedDurationMs: Long = 0L
+    ): UnblockResult? {
+        if (provider != "joox" || externalId.isBlank()) return null
+        val baseUrl = "https://music-api.gdstudio.xyz/api.php"
+        for (br in listOf("999", "320")) {
+            val urlEndpoint = "$baseUrl?types=url&source=joox&id=${enc(externalId)}&br=$br"
+            val urlBody = httpGetGdText(urlEndpoint) ?: continue
+            val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
+            val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
+            if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && checkAudioUrlReachable(playUrl, expectedDurationMs)) {
+                val resolvedBr = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
+                val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+                return UnblockResult(url = playUrl, br = resolvedBr, size = size, platform = "gdmusic:joox")
+            }
+        }
+        return null
+    }
+
+    fun searchMiguCatalog(
+        keywords: String,
+        page: Int = 1,
+        limit: Int = 30
+    ): List<Map<String, Any?>> {
+        val cleanKeywords = keywords.trim().take(80)
+        if (cleanKeywords.isEmpty()) return emptyList()
+        val safePage = page.coerceIn(1, 10)
+        val safeLimit = limit.coerceIn(1, 50)
+        val searchUrl =
+            "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc(cleanKeywords)}&pageNo=$safePage&pageSize=$safeLimit&searchSwitch=${enc("{\"song\":1}")}"
+        val body = httpGetText(
+            searchUrl,
+            mapOf("User-Agent" to DEFAULT_UA, "Accept" to "application/json, text/plain, */*")
+        ) ?: return emptyList()
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return emptyList()
+        val list = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: return emptyList()
+        val out = ArrayList<Map<String, Any?>>(list.size())
+        for (el in list) {
+            val s = runCatching { el.asJsonObject }.getOrNull() ?: continue
+            val trackId = (s.get("copyrightId")?.takeIf { !it.isJsonNull }?.asString
+                ?: s.get("contentId")?.takeIf { !it.isJsonNull }?.asString
+                ?: s.get("id")?.takeIf { !it.isJsonNull }?.asString
+                ?: "").trim().take(160)
+            val name = s.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            if (trackId.isEmpty() || name.isEmpty()) continue
+            val singers = s.getAsJsonArray("singers")
+            val artists = singers?.mapNotNull { a ->
+                a.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(60)
+            }?.filter { it.isNotEmpty() }?.map { mapOf("id" to 0, "name" to it) }
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf(mapOf("id" to 0, "name" to "未知歌手"))
+            val imgItems = s.getAsJsonArray("imgItems")
+            val rawImg = if (imgItems != null && imgItems.size() > 0) {
+                (imgItems[0].asJsonObject.get("img")?.takeIf { !it.isJsonNull }?.asString
+                    ?: imgItems[imgItems.size() - 1].asJsonObject.get("img")?.takeIf { !it.isJsonNull }?.asString
+                    ?: "").trim()
+            } else ""
+            val picUrl = if (rawImg.startsWith("http://", ignoreCase = true)) {
+                "https://" + rawImg.substring(7)
+            } else rawImg
+            val albums = s.getAsJsonArray("albums")
+            val albumName = if (albums != null && albums.size() > 0) {
+                albums[0].asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            } else ""
+            out.add(
+                mapOf(
+                    "provider" to "migu",
+                    "trackId" to trackId,
+                    "picUrl" to picUrl,
+                    "name" to name,
+                    "artists" to artists,
+                    "album" to albumName,
+                    "dt" to 0L
+                )
+            )
+        }
+        return out
+    }
+
+    fun searchExternalCatalog(
+        keywords: String,
+        page: Int = 1,
+        limit: Int = 30
+    ): List<Map<String, Any?>> {
+        val cleanKeywords = keywords.trim().take(80)
+        if (cleanKeywords.isEmpty()) return emptyList()
+        val safePage = page.coerceIn(1, 10)
+        val safeLimit = limit.coerceIn(1, 50)
+        val searchUrl =
+            "https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${enc(cleanKeywords)}&count=$safeLimit&pages=$safePage"
+        val body = httpGetGdText(searchUrl) ?: return emptyList()
+        val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Map<String, Any?>>(arr.size())
+        val jooxPicRegex = Regex("^[0-9a-fA-F]{8,40}$")
+        for (el in arr) {
+            val obj = runCatching { el.asJsonObject }.getOrNull() ?: continue
+            val trackId = (obj.get("url_id")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj.get("id")?.takeIf { !it.isJsonNull }?.asString
+                ?: "").trim().take(160)
+            val name = obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            if (trackId.isEmpty() || name.isEmpty()) continue
+            val artistList = extractGdArtistList(obj)
+            val picId = obj.get("pic_id")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(80).orEmpty()
+            val lyricId = (obj.get("lyric_id")?.takeIf { !it.isJsonNull }?.asString
+                ?: obj.get("id")?.takeIf { !it.isJsonNull }?.asString
+                ?: trackId).trim().take(160)
+            val picUrl = if (jooxPicRegex.matches(picId)) {
+                "https://image.joox.com/JOOXcover/0/$picId/500"
+            } else ""
+            val album = obj.get("album")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            val dt = parseDurationFromJson(obj, "duration", "dt", "time")
+            out.add(
+                mapOf(
+                    "provider" to "joox",
+                    "trackId" to trackId,
+                    "picId" to picId,
+                    "lyricId" to lyricId,
+                    "picUrl" to picUrl,
+                    "name" to name,
+                    "artists" to artistList,
+                    "album" to album,
+                    "dt" to dt
+                )
+            )
+        }
+        return out
+    }
+
+    fun fetchExternalLyric(
+        provider: String,
+        lyricId: String,
+        songName: String,
+        artist: String
+    ): Pair<String, String> {
+        fun fetchJooxLyricById(idVal: String): Pair<String, String>? {
+            if (idVal.isBlank()) return null
+            val url = "https://music-api.gdstudio.xyz/api.php?types=lyric&source=joox&id=${enc(idVal)}"
+            val body = httpGetGdText(url) ?: return null
+            val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return null
+            val lrc = obj.get("lyric")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            val tLrc = obj.get("tlyric")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            return if (lrc.isNotBlank()) lrc to tLrc else null
+        }
+
+        if (provider.equals("joox", ignoreCase = true) && lyricId.isNotBlank()) {
+            fetchJooxLyricById(lyricId)?.let { return it }
+        }
+        if (songName.isNotBlank()) {
+            val query = "$songName $artist".trim()
+            val candidates = searchExternalCatalog(query, 1, 5)
+            if (candidates.isNotEmpty()) {
+                val ranked = rankCandidates(candidates, songName, artist, 0L) { c ->
+                    val artistNames = (c["artists"] as? List<*>)
+                        ?.mapNotNull { (it as? Map<*, *>)?.get("name") as? String }
+                        ?.joinToString(" ")
+                        .orEmpty()
+                    TrackCandidate(
+                        title = (c["name"] as? String).orEmpty(),
+                        artists = artistNames,
+                        durationMs = (c["dt"] as? Long) ?: 0L
+                    )
+                }
+                val top = ranked.firstOrNull()?.item ?: candidates.first()
+                val topId = ((top["lyricId"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: (top["trackId"] as? String).orEmpty())
+                fetchJooxLyricById(topId)?.let { return it }
+            }
+        }
+        return "" to ""
+    }
+
+    private fun extractGdArtistList(obj: JsonObject): List<Map<String, Any>> {
+        val el = obj.get("artist") ?: return listOf(mapOf("id" to 0, "name" to "未知歌手"))
+        val names = when {
+            el.isJsonArray -> el.asJsonArray.mapNotNull { item ->
+                when {
+                    item.isJsonPrimitive -> item.asString.trim().takeIf { it.isNotEmpty() }
+                    item.isJsonObject -> item.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+            }
+            el.isJsonPrimitive -> listOf(el.asString.trim()).filter { it.isNotEmpty() }
+            else -> emptyList()
+        }
+        return if (names.isEmpty()) listOf(mapOf("id" to 0, "name" to "未知歌手"))
+        else names.map { mapOf("id" to 0, "name" to it.take(60)) }
     }
 
     internal fun resolveMinValidAudioBytes(expectedDurationMs: Long): Long {
@@ -1409,6 +1641,50 @@ class MusicUnblockEngine internal constructor(
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             false
         }
+    }
+
+    private fun httpGetGdText(url: String): String? {
+        val headers = gdHeaders()
+        for (attempt in 0 until 2) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
+            var retryableStatus = false
+            val text = try {
+                val builder = Request.Builder().url(url).get()
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                SafeHttpGuard.executeWithSafeRedirects(
+                    searchClient,
+                    builder.build(),
+                    SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
+                    onCallCreated = ::registerActiveCall
+                ).use { resp ->
+                    if (resp.code == 503 || resp.code == 429) {
+                        retryableStatus = true
+                        null
+                    } else if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
+                    }
+                }
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: InterruptedIOException) {
+                if (isCurrentWorkerCancelled()) throw InterruptedException()
+                retryableStatus = attempt == 0
+                null
+            } catch (_: Exception) {
+                if (isCurrentWorkerCancelled()) throw InterruptedException()
+                retryableStatus = attempt == 0
+                null
+            }
+            if (text != null) return text
+            if (retryableStatus && attempt == 0) {
+                Thread.sleep(450L)
+                continue
+            }
+            return null
+        }
+        return null
     }
 
     private fun httpGetText(url: String, headers: Map<String, String>): String? {

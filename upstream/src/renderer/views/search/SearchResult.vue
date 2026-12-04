@@ -40,7 +40,7 @@
 
         <!-- Action Bar (Sticky) -->
         <section
-          v-if="searchDetail?.songs?.length && searchType === SEARCH_TYPE.MUSIC"
+          v-if="searchDetail?.songs?.length && (searchType === SEARCH_TYPE.MUSIC || searchType === SEARCH_TYPE.EXTERNAL)"
           class="action-bar sticky top-0 z-20 page-padding-x py-3 bg-white/80 dark:bg-black/80 backdrop-blur-xl border-b border-neutral-100 dark:border-neutral-800/50"
         >
           <div class="flex items-center justify-between gap-4">
@@ -139,8 +139,22 @@
             </div>
 
             <template v-else>
+              <div
+                v-if="searchType === SEARCH_TYPE.MUSIC"
+                class="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-200/70 dark:border-amber-500/20 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+              >
+                <span>部分歌曲受网易云版权限制（如周杰伦）？切换到「全网曲库」搜索完整原曲</span>
+                <button
+                  type="button"
+                  class="flex-shrink-0 rounded-full bg-amber-500 px-3 py-1 font-semibold text-white hover:bg-amber-600 transition-colors"
+                  @click="handleTypeChange(SEARCH_TYPE.EXTERNAL)"
+                >
+                  切到全网曲库
+                </button>
+              </div>
+
               <!-- Music List Style (Songs) -->
-              <div v-if="searchType === SEARCH_TYPE.MUSIC" class="song-results-list">
+              <div v-if="searchType === SEARCH_TYPE.MUSIC || searchType === SEARCH_TYPE.EXTERNAL" class="song-results-list">
                 <div
                   v-if="onlyOfflinePlayable && filteredSearchSongs.length === 0"
                   class="flex flex-col items-center justify-center py-16 text-neutral-400"
@@ -262,7 +276,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
-import { getSearch } from '@/api/search';
+import { getSearch, searchExternalMusic } from '@/api/search';
 import PlayBottom from '@/components/common/PlayBottom.vue';
 import SearchItem from '@/components/common/SearchItem.vue';
 import SongItem from '@/components/common/SongItem.vue';
@@ -270,11 +284,13 @@ import { SEARCH_TYPE, SEARCH_TYPES } from '@/const/bar-const';
 import { useDownload } from '@/hooks/useDownload';
 import { useScrollTitle } from '@/hooks/useScrollTitle';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
+import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSearchStore } from '@/store/modules/search';
 import type { SongResult } from '@/types/music';
 import { calculateAnimationDelay, isElectron, isMobile } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
+import { toExternalSongResult } from '@/utils/externalTrack';
 
 defineOptions({
   name: 'SearchResult'
@@ -284,6 +300,7 @@ const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const playerStore = usePlayerStore();
+const platformAccountsStore = usePlatformAccountsStore();
 const searchStore = useSearchStore();
 const offlineStore = useOfflineAvailabilityStore();
 offlineStore.ensureInitialized();
@@ -415,6 +432,30 @@ const loadSearch = async (isLoadMore = false) => {
   }
 
   try {
+    if (type === SEARCH_TYPE.EXTERNAL) {
+      const { data } = await searchExternalMusic({
+        keywords,
+        page: page.value + 1,
+        limit: ITEMS_PER_PAGE,
+        qqCookie: platformAccountsStore.isQqBound ? platformAccountsStore.getQqCookie() : undefined
+      });
+      const rawSongs: any[] = Array.isArray(data?.result?.songs) ? data.result.songs : [];
+      const mappedSongs = rawSongs.map((s) => toExternalSongResult(s));
+      const existingSongs: any[] = isLoadMore && searchDetail.value?.songs ? searchDetail.value.songs : [];
+      const existingIds = new Set(existingSongs.map((s: any) => String(s.id)));
+      const newUniqueSongs = mappedSongs.filter((s) => !existingIds.has(String(s.id)));
+
+      if (isLoadMore && searchDetail.value) {
+        searchDetail.value.songs = [...existingSongs, ...newUniqueSongs];
+      } else {
+        searchDetail.value = { songs: newUniqueSongs, albums: [], mvs: [], playlists: [], djRadios: [] };
+      }
+
+      hasMore.value = newUniqueSongs.length > 0 && Boolean(data?.result?.hasMore);
+      page.value++;
+      return;
+    }
+
     const { data } = await getSearch({
       keywords,
       type,
@@ -503,7 +544,7 @@ const handleScroll = (e: any) => {
 const dateFormat = (time: any) => useDateFormat(time, 'YYYY.MM.DD').value;
 
 const handlePlay = (item: any) => {
-  if (searchType.value === SEARCH_TYPE.MUSIC && searchDetail.value?.songs?.length) {
+  if ((searchType.value === SEARCH_TYPE.MUSIC || searchType.value === SEARCH_TYPE.EXTERNAL) && searchDetail.value?.songs?.length) {
     playerStore.setPlayList(searchDetail.value.songs.map(formatSong));
   } else {
     playerStore.addToNextPlay(item);

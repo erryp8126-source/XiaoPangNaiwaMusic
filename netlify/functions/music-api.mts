@@ -511,6 +511,8 @@ export const PLATFORM_BIND_ROUTES = new Set([
 
 export const EXTERNAL_PLAYLIST_ROUTES = new Set(["/playlist/import/external"]);
 
+export const EXTERNAL_CATALOG_ROUTES = new Set(["/search/external", "/external/lyric"]);
+
 export const AUTH_COOKIE_ROUTES = new Set([
   "/login/qr/check",
   "/login/cellphone",
@@ -1183,7 +1185,15 @@ const SEVERE_VERSION_PATTERNS = [
   /高潮版/,
 ];
 
-function normalizeTrackText(raw: string): string {
+const TRAD_CHINESE_CHARS =
+  "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇";
+const SIMP_CHINESE_CHARS =
+  "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧";
+const TRAD_TO_SIMP_MAP = new Map<string, string>(
+  Array.from(TRAD_CHINESE_CHARS).map((ch, idx) => [ch, SIMP_CHINESE_CHARS[idx] ?? ch])
+);
+
+export function normalizeTrackText(raw: string): string {
   if (!raw || !raw.trim()) return "";
   const decoded = raw
     .replace(/&amp;/gi, "&")
@@ -1202,7 +1212,7 @@ function normalizeTrackText(raw: string): string {
     } else if (ch === "】" || ch === "」") {
       mapped += "]";
     } else {
-      mapped += ch;
+      mapped += TRAD_TO_SIMP_MAP.get(ch) ?? ch;
     }
   }
   return mapped.toLowerCase().replace(/\s+/g, " ").trim();
@@ -1375,9 +1385,74 @@ export function rankCandidates<T>(
     .map(({ item, score }) => ({ item, score }));
 }
 
+export function decodeExternalTrackIdServer(
+  rawId: string
+): { provider: "joox" | "migu" | "qq" | "generic"; rawId: string } | null {
+  const match = /^ext_(joox|migu|qq|generic)_([A-Za-z0-9_-]{1,160})$/.exec(String(rawId || "").trim());
+  if (!match) return null;
+  const provider = match[1] as "joox" | "migu" | "qq" | "generic";
+  try {
+    let b64 = match[2].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4 !== 0) b64 += "=";
+    const decoded = Buffer.from(b64, "base64").toString("utf8");
+    return decoded ? { provider, rawId: decoded } : null;
+  } catch {
+    return null;
+  }
+}
+
+const GDSTUDIO_REQUEST_HEADERS: Record<string, string> = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+  Accept: "application/json, text/plain, */*",
+  "Accept-Language": "zh-CN,zh;q=0.9",
+  Referer: "https://music.gdstudio.xyz/",
+  Origin: "https://music.gdstudio.xyz",
+};
+
+async function fetchGdStudioJson(url: string, timeoutMs: number): Promise<any | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await safeFetchWithRedirects(
+        url,
+        { headers: GDSTUDIO_REQUEST_HEADERS, signal: AbortSignal.timeout(timeoutMs) },
+        { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
+      );
+      if ((resp.status === 503 || resp.status === 429) && attempt === 0) {
+        await resp.body?.cancel?.().catch(() => {});
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      if (!resp.ok) return null;
+      return await resp.json().catch(() => null);
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Record<string, string>): Promise<Response> {
   const id = String(params.id || "").trim();
-  if (!/^\d{1,16}$/.test(id)) {
+  const isNumericId = /^\d{1,16}$/.test(id);
+  const decodedExt = decodeExternalTrackIdServer(id);
+  const externalSourceParam = String(params.externalSource || "").trim().toLowerCase();
+  const externalSource =
+    externalSourceParam === "joox" ||
+    externalSourceParam === "migu" ||
+    externalSourceParam === "qq" ||
+    externalSourceParam === "generic"
+      ? externalSourceParam
+      : decodedExt?.provider || "";
+  const externalId = String(params.externalId || "").trim().slice(0, 160) || decodedExt?.rawId || "";
+  const hasExternalRequest =
+    Boolean(externalSource) && (Boolean(externalId) || Boolean(String(params.name || "").trim()));
+
+  if (!isNumericId && !hasExternalRequest) {
     return Response.json(
       { code: 400, message: "Invalid song id", data: null },
       { status: 400, headers: corsHeaders }
@@ -1388,7 +1463,7 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
   let artistName = String(params.artist || "").trim().slice(0, 80);
   let expectedDurationMs = Number(params.dt || params.duration || 0) || 0;
 
-  if (!songName || expectedDurationMs <= 0) {
+  if (isNumericId && (!songName || expectedDurationMs <= 0)) {
     try {
       const anonCookie = await ensureAnonymousCookie();
       const detail = await ncmApi.song_detail({
@@ -1416,55 +1491,51 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
   }
 
   const tryGdMusic = async (source: string, trackId: string, br: string = "320"): Promise<string | null> => {
-    try {
-      const urlResp = await safeFetchWithRedirects(
-        `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(source)}&id=${encodeURIComponent(trackId)}&br=${encodeURIComponent(br)}`,
-        {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          },
-          signal: AbortSignal.timeout(7000),
-        }
-      );
-      if (!urlResp.ok) return null;
-      const json: any = await urlResp.json();
-      const rawAudioUrl = typeof json?.url === "string" ? json.url.trim() : "";
-      if (rawAudioUrl && rawAudioUrl.startsWith("http")) {
-        const audioUrl = rawAudioUrl.replace(/^http:\/\/([^/]*\.126\.net\/)/i, "https://$1");
-        if (await checkAudioUrlReachable(audioUrl, { expectedDurationMs })) {
-          return audioUrl;
-        }
+    const json: any = await fetchGdStudioJson(
+      `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(source)}&id=${encodeURIComponent(trackId)}&br=${encodeURIComponent(br)}`,
+      7000
+    );
+    const rawAudioUrl = typeof json?.url === "string" ? json.url.trim() : "";
+    if (rawAudioUrl && rawAudioUrl.startsWith("http")) {
+      const audioUrl = rawAudioUrl.replace(/^http:\/\/([^/]*\.126\.net\/)/i, "https://$1");
+      if (await checkAudioUrlReachable(audioUrl, { expectedDurationMs })) {
+        return audioUrl;
       }
-    } catch {
-      // ignore
     }
     return null;
   };
 
-  // 默认优先 pyncmd 通道（精准网易云 ID 无损 -> 320k）
-  const directUrl = (await tryGdMusic("netease", id, "999")) || (await tryGdMusic("netease", id, "320"));
-  if (directUrl) {
-    return Response.json(
-      { code: 200, message: "success", data: { url: directUrl, source: "pyncmd" } },
-      { status: 200, headers: corsHeaders }
-    );
+  // 默认优先 pyncmd 通道（仅针对有效网易云数字 ID）
+  if (isNumericId) {
+    const directUrl = (await tryGdMusic("netease", id, "999")) || (await tryGdMusic("netease", id, "320"));
+    if (directUrl) {
+      return Response.json(
+        { code: 200, message: "success", data: { url: directUrl, source: "pyncmd" } },
+        { status: 200, headers: corsHeaders }
+      );
+    }
+  }
+
+  // 来自全网曲库的 JOOX 曲目优先用精准 trackId 直连解析
+  if (externalSource === "joox" && externalId) {
+    const directExternalUrl =
+      (await tryGdMusic("joox", externalId, "999")) || (await tryGdMusic("joox", externalId, "320"));
+    if (directExternalUrl) {
+      return Response.json(
+        { code: 200, message: "success", data: { url: directExternalUrl, source: "gdmusic-joox" } },
+        { status: 200, headers: corsHeaders }
+      );
+    }
   }
 
   if (songName) {
     const keyword = `${songName} ${artistName}`.trim();
-    for (const source of ["joox", "netease", "kuwo"]) {
+    for (const source of ["joox", "netease"]) {
       try {
-        const searchResp = await safeFetchWithRedirects(
+        const list: any = await fetchGdStudioJson(
           `https://music-api.gdstudio.xyz/api.php?types=search&source=${source}&name=${encodeURIComponent(keyword)}&count=${MAX_SEARCH_CANDIDATES}&pages=1`,
-          {
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            },
-            signal: AbortSignal.timeout(6500),
-          }
+          6500
         );
-        if (!searchResp.ok) continue;
-        const list: any = await searchResp.json();
         if (!Array.isArray(list) || list.length === 0) continue;
         const ranked = rankCandidates(
           list,
@@ -2775,6 +2846,330 @@ async function handleExternalPlaylistImport(
   }
 }
 
+interface ExternalCatalogSongDto {
+  provider: "joox" | "migu" | "qq";
+  trackId: string;
+  picId?: string;
+  lyricId?: string;
+  picUrl: string;
+  name: string;
+  artists: Array<{ id: number; name: string }>;
+  album: string;
+  dt: number;
+}
+
+async function searchMiguCatalog(
+  keywords: string,
+  page: number,
+  limit: number
+): Promise<ExternalCatalogSongDto[]> {
+  try {
+    const searchUrl =
+      `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keywords)}&pageNo=${page}&pageSize=${limit}&searchSwitch=${encodeURIComponent('{"song":1}')}`;
+    const resp = await safeFetchWithRedirects(
+      searchUrl,
+      {
+        headers: {
+          "User-Agent": BIND_BROWSER_UA,
+          Accept: "application/json, text/plain, */*",
+        },
+        signal: AbortSignal.timeout(6500),
+      },
+      { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
+    );
+    if (!resp.ok) return [];
+    const json: any = await resp.json().catch(() => null);
+    const list = json?.songResultData?.result;
+    if (!Array.isArray(list)) return [];
+    const out: ExternalCatalogSongDto[] = [];
+    for (const s of list) {
+      const trackId = String(s?.copyrightId || s?.contentId || s?.id || "").trim().slice(0, 160);
+      const name = sanitizePlainDisplayText(s?.name || "", 120);
+      if (!trackId || !name) continue;
+      const singers = Array.isArray(s?.singers) ? s.singers : [];
+      const artists = singers
+        .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
+        .filter(Boolean)
+        .map((n: string) => ({ id: 0, name: n }));
+      const rawImg = s?.imgItems?.[0]?.img || s?.imgItems?.[s?.imgItems?.length - 1]?.img || "";
+      const picUrl = rawImg ? upgradeExternalHttps(String(rawImg)) : "";
+      const albumName = sanitizePlainDisplayText(s?.albums?.[0]?.name || "", 120);
+      out.push({
+        provider: "migu",
+        trackId,
+        picUrl,
+        name,
+        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+        album: albumName,
+        dt: 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function searchJooxCatalog(
+  keywords: string,
+  page: number,
+  limit: number
+): Promise<ExternalCatalogSongDto[]> {
+  try {
+    const list: any = await fetchGdStudioJson(
+      `https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${encodeURIComponent(keywords)}&count=${limit}&pages=${page}`,
+      7000
+    );
+    if (!Array.isArray(list)) return [];
+    const out: ExternalCatalogSongDto[] = [];
+    for (const item of list) {
+      const trackId = String(item?.url_id || item?.id || "").trim().slice(0, 160);
+      const name = sanitizePlainDisplayText(item?.name || "", 120);
+      if (!trackId || !name) continue;
+      const rawArtists = Array.isArray(item?.artist)
+        ? item.artist
+        : item?.artist
+          ? [item.artist]
+          : [];
+      const artists = rawArtists
+        .map((a: any) =>
+          sanitizePlainDisplayText(typeof a === "string" ? a : a?.name || "", 60)
+        )
+        .filter(Boolean)
+        .map((n: string) => ({ id: 0, name: n }));
+      const picId = String(item?.pic_id || "").trim().slice(0, 80);
+      const lyricId = String(item?.lyric_id || item?.id || trackId).trim().slice(0, 160);
+      const picUrl = /^[0-9a-f]{8,40}$/i.test(picId)
+        ? `https://image.joox.com/JOOXcover/0/${picId}/500`
+        : "";
+      out.push({
+        provider: "joox",
+        trackId,
+        ...(picId ? { picId } : {}),
+        ...(lyricId ? { lyricId } : {}),
+        picUrl,
+        name,
+        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+        album: sanitizePlainDisplayText(item?.album || "", 120),
+        dt: parseDurationToMs(item?.duration ?? item?.dt ?? item?.time),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function searchQqCatalogWithCookie(
+  keywords: string,
+  page: number,
+  limit: number,
+  uid: string,
+  normalizedCookie: string
+): Promise<ExternalCatalogSongDto[]> {
+  try {
+    const searchResp = await fetchQqAuthSafe("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+      method: "POST",
+      headers: {
+        "User-Agent": BIND_BROWSER_UA,
+        Referer: "https://y.qq.com/",
+        Origin: "https://y.qq.com",
+        "Content-Type": "application/json",
+        Cookie: normalizedCookie,
+      },
+      body: JSON.stringify({
+        comm: { uin: Number(uid) || 0, format: "json", ct: 24, cv: 0 },
+        req_0: {
+          module: "music.search.SearchCgiService",
+          method: "DoSearchForQQMusicDesktop",
+          param: { query: keywords, page_num: page, num_per_page: limit, search_type: 0 },
+        },
+      }),
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!searchResp.ok) return [];
+    const searchJson: any = await searchResp.json().catch(() => ({}));
+    const list = searchJson?.req_0?.data?.body?.song?.list;
+    if (!Array.isArray(list)) return [];
+    const out: ExternalCatalogSongDto[] = [];
+    for (const s of list) {
+      const mid = String(s?.mid || "").trim().slice(0, 64);
+      const name = sanitizePlainDisplayText(s?.name || "", 120);
+      if (!mid || !name) continue;
+      const singers = Array.isArray(s?.singer) ? s.singer : [];
+      const artists = singers
+        .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
+        .filter(Boolean)
+        .map((n: string) => ({ id: 0, name: n }));
+      const albumMid = String(s?.album?.mid || "").trim();
+      const picUrl = /^[A-Za-z0-9]{6,32}$/.test(albumMid)
+        ? upgradeExternalHttps(`https://y.qq.com/music/photo_new/T002R300x300M000${albumMid}.jpg`)
+        : "";
+      out.push({
+        provider: "qq",
+        trackId: mid,
+        ...(albumMid ? { picId: albumMid } : {}),
+        picUrl,
+        name,
+        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+        album: sanitizePlainDisplayText(s?.album?.name || "", 120),
+        dt: Number(s?.interval || 0) * 1000,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function handleExternalMusicSearch(
+  req: Request,
+  params: Record<string, any>,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const keywords = sanitizePlainDisplayText(params.keywords || "", 80);
+  if (!keywords) {
+    return Response.json(
+      { code: 400, msg: "Missing keywords", result: { songs: [], hasMore: false } },
+      { status: 400, headers: corsHeaders }
+    );
+  }
+  const page = Math.min(10, Math.max(1, Math.floor(Number(params.page) || 1)));
+  const limit = Math.min(50, Math.max(1, Math.floor(Number(params.limit) || 30)));
+
+  const hasPostQqCookie = req.method === "POST" && typeof params.qqCookie === "string" && params.qqCookie.trim().length > 0;
+  const respHeaders = hasPostQqCookie
+    ? { ...corsHeaders, "Cache-Control": "no-store" }
+    : corsHeaders;
+
+  let qqUid = "";
+  let qqCookie = "";
+  if (hasPostQqCookie) {
+    const jar = filterJarByKeys(parseRawCookiesIntoJar([], String(params.qqCookie || "")), QQ_COOKIE_WHITELIST);
+    qqUid = normalizeBindQqUin(jar.uin || jar.p_uin);
+    qqCookie = qqUid ? formatJarCookie(jar) : "";
+  }
+
+  const [qqSongs, miguSongs, jooxSongs] = await Promise.all([
+    qqUid && qqCookie
+      ? searchQqCatalogWithCookie(keywords, page, limit, qqUid, qqCookie)
+      : Promise.resolve([]),
+    searchMiguCatalog(keywords, page, limit),
+    searchJooxCatalog(keywords, page, limit),
+  ]);
+
+  const KARAOKE_FILTER_RE = /(?<![a-z])(karaoke|ktv|instrumental)(?![a-z])|伴奏/i;
+  const wantsKaraoke = KARAOKE_FILTER_RE.test(keywords) || /纯音乐/.test(keywords);
+  const jooxFiltered = wantsKaraoke
+    ? jooxSongs
+    : (() => {
+        const filtered = jooxSongs.filter((item) => !KARAOKE_FILTER_RE.test(item.name));
+        return filtered.length > 0 ? filtered : jooxSongs;
+      })();
+
+  const miguCoverExact = new Map<string, string>();
+  const miguCoverCore = new Map<string, string>();
+  for (const item of miguSongs) {
+    if (!item.picUrl) continue;
+    const normTitle = normalizeTrackText(item.name);
+    const normArtist = normalizeTrackText(item.artists[0]?.name || "");
+    const exactKey = `${normTitle}|${normArtist}`;
+    if (!miguCoverExact.has(exactKey)) {
+      miguCoverExact.set(exactKey, item.picUrl);
+    }
+    const coreKey = `${normalizeTrackText(stripBracketSuffixes(normTitle))}|${normArtist}`;
+    if (!miguCoverCore.has(coreKey)) {
+      miguCoverCore.set(coreKey, item.picUrl);
+    }
+  }
+
+  const seenKeys = new Set<string>();
+  const merged: ExternalCatalogSongDto[] = [];
+  for (const item of [...qqSongs, ...jooxFiltered, ...miguSongs]) {
+    const primaryArtist = item.artists[0]?.name || "";
+    const normTitle = normalizeTrackText(item.name);
+    const normArtist = normalizeTrackText(primaryArtist);
+    const dedupeKey = `${normTitle}|${normArtist}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    if (item.provider === "joox") {
+      const coreKey = `${normalizeTrackText(stripBracketSuffixes(normTitle))}|${normArtist}`;
+      const miguCover = miguCoverExact.get(dedupeKey) || miguCoverCore.get(coreKey);
+      if (miguCover) {
+        merged.push({ ...item, picUrl: miguCover });
+        continue;
+      }
+    }
+    merged.push(item);
+  }
+
+  return Response.json(
+    {
+      code: 200,
+      result: {
+        songs: merged,
+        hasMore: merged.length >= Math.min(limit, 20),
+      },
+    },
+    { status: 200, headers: respHeaders }
+  );
+}
+
+async function handleExternalLyric(
+  params: Record<string, any>,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const provider = String(params.provider || "joox").trim().toLowerCase();
+  const trackId = String(params.id || "").trim().slice(0, 160);
+  const name = sanitizePlainDisplayText(params.name || "", 80);
+  const artist = sanitizePlainDisplayText(params.artist || "", 80);
+
+  const fetchJooxLyricById = async (idValue: string): Promise<{ lyric: string; tlyric: string } | null> => {
+    if (!idValue) return null;
+    const json: any = await fetchGdStudioJson(
+      `https://music-api.gdstudio.xyz/api.php?types=lyric&source=joox&id=${encodeURIComponent(idValue)}`,
+      6000
+    );
+    const lyric = typeof json?.lyric === "string" ? json.lyric : "";
+    const tlyric = typeof json?.tlyric === "string" ? json.tlyric : "";
+    if (lyric.trim()) {
+      return { lyric, tlyric };
+    }
+    return null;
+  };
+
+  let resolved = provider === "joox" && trackId ? await fetchJooxLyricById(trackId) : null;
+  if (!resolved && name) {
+    const query = `${name} ${artist}`.trim();
+    const candidates = await searchJooxCatalog(query, 1, 5);
+    if (candidates.length > 0) {
+      const ranked = rankCandidates(
+        candidates,
+        (c) => ({
+          title: c.name,
+          artists: c.artists.map((a) => a.name).join(" "),
+          durationMs: c.dt,
+        }),
+        { targetTitle: name, targetArtists: artist }
+      );
+      const top = ranked[0]?.item || candidates[0];
+      const topId = top.lyricId || top.trackId;
+      if (topId) {
+        resolved = await fetchJooxLyricById(topId);
+      }
+    }
+  }
+
+  return Response.json(
+    {
+      code: 200,
+      lrc: { lyric: resolved?.lyric || "" },
+      tlyric: { lyric: resolved?.tlyric || "" },
+    },
+    { status: 200, headers: corsHeaders }
+  );
+}
+
 const SPECIAL_ROUTES: Record<string, string> = {
   "/fm_trash": "fm_trash",
   "/personal_fm": "personal_fm",
@@ -2934,6 +3329,13 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
   if (EXTERNAL_PLAYLIST_ROUTES.has(apiPath)) {
     return handleExternalPlaylistImport(params, rateHeaders);
+  }
+
+  if (EXTERNAL_CATALOG_ROUTES.has(apiPath)) {
+    if (apiPath === "/search/external") {
+      return handleExternalMusicSearch(req, params, rateHeaders);
+    }
+    return handleExternalLyric(params, rateHeaders);
   }
 
   if (!ALLOWED_ROUTES.has(apiPath)) {

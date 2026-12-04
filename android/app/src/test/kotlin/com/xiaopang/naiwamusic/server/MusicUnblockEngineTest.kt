@@ -609,4 +609,33 @@ class MusicUnblockEngineTest {
         assertFalse("migu must not cool down when keyword was blank", trackingEngine.healthTracker.isCoolingDown("migu"))
         assertTrue("pyncmd actually ran and failed twice so it cools down", trackingEngine.healthTracker.isCoolingDown("pyncmd"))
     }
+
+    @Test
+    fun `rejects pyncmd for external non-numeric ids and decodes ext_joox tokens safely`() {
+        val rawJooxId = "boNzgrt_gYV99EjfVOfw8Q=="
+        val encodedB64 = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(rawJooxId.toByteArray(Charsets.UTF_8))
+        val extId = "ext_joox_$encodedB64"
+
+        assertFalse(MusicUnblockEngine.isSourceApplicable("pyncmd", extId, "蒲公英的约定 周杰伦"))
+        assertTrue(MusicUnblockEngine.isSourceApplicable("pyncmd", "186016", "晴天 周杰伦"))
+        assertEquals("joox" to rawJooxId, MusicUnblockEngine.decodeExternalTrackId(extId))
+        assertNull(MusicUnblockEngine.decodeExternalTrackId("ext_unknown_abc"))
+        assertNull(MusicUnblockEngine.decodeExternalTrackId("186016"))
+    }
+
+    @Test
+    fun `scoreCandidateMatch normalizes Traditional and Simplified Chinese characters`() {
+        val score = MusicUnblockEngine.scoreCandidateMatch(
+            targetTitle = "我的地盘",
+            targetArtists = "周杰伦",
+            expectedDurationMs = 0L,
+            candidateTitle = "我的地盤",
+            candidateArtists = "周杰倫"
+        )
+        assertTrue(
+            "Expected Trad/Simp match score >= ${MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE}, got $score",
+            score >= MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE
+        )
+    }
 }

@@ -63,6 +63,25 @@ class EmbeddedHttpServer(
         }
 
         internal fun extractRawLocalPath(params: Map<String, String>): String? = params["path"]
+
+        internal fun readUtf8BodyBytes(
+            input: InputStream,
+            contentLength: Int,
+            maxBytes: Int = 2 * 1024 * 1024
+        ): String? {
+            if (contentLength <= 0 || contentLength > maxBytes) return null
+            val buffer = ByteArray(minOf(contentLength, 8192))
+            val out = ByteArrayOutputStream(contentLength)
+            var remaining = contentLength
+            while (remaining > 0) {
+                val toRead = minOf(remaining, buffer.size)
+                val n = input.read(buffer, 0, toRead)
+                if (n <= 0) break
+                out.write(buffer, 0, n)
+                remaining -= n
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
     }
 
     private val gson = Gson()
@@ -98,6 +117,8 @@ class EmbeddedHttpServer(
                 uri == "/local-file" -> return handleLocalFile(session) // 本地音频流不开放 CORS
                 uri == "/local-cover" -> handleLocalCover(session)
                 uri == "/music" || uri == "/unblock" -> handleMusicUnblock(session)
+                uri == "/search/external" -> handleExternalSearch(session)
+                uri == "/external/lyric" -> handleExternalLyric(session)
                 uri == "/playlist/import/external" -> handleExternalPlaylistImport(session)
                 uri.startsWith("/bind/") -> handlePlatformBind(session, uri)
                 else -> handleNeteaseApi(session, uri)
@@ -192,6 +213,110 @@ class EmbeddedHttpServer(
         return newFixedLengthResponse(status, "application/json; charset=utf-8", body)
     }
 
+    private fun handleExternalSearch(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val keywords = params["keywords"]?.trim()?.take(80).orEmpty()
+        if (keywords.isEmpty()) {
+            val err = gson.toJson(mapOf("code" to 400, "msg" to "Missing keywords", "result" to mapOf("songs" to emptyList<Any>(), "hasMore" to false)))
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json; charset=utf-8", err)
+        }
+        val page = (params["page"]?.toIntOrNull() ?: 1).coerceIn(1, 10)
+        val limit = (params["limit"]?.toIntOrNull() ?: 30).coerceIn(1, 50)
+        val qqCookie = if (session.method == Method.POST) params["qqCookie"]?.trim().orEmpty() else ""
+
+        val qqFuture = if (qqCookie.isNotEmpty()) {
+            java.util.concurrent.CompletableFuture.supplyAsync {
+                platformAuthProxy.searchQqTracks(keywords, page, limit, qqCookie)
+            }
+        } else {
+            java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+        }
+        val miguFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+            unblockEngine.searchMiguCatalog(keywords, page, limit)
+        }
+        val jooxFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+            unblockEngine.searchExternalCatalog(keywords, page, limit)
+        }
+
+        val qqList = runCatching { qqFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
+        val miguList = runCatching { miguFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
+        val jooxList = runCatching { jooxFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
+
+        val karaokeRegex = Regex("(?<![a-z])(karaoke|ktv|instrumental)(?![a-z])|伴奏", RegexOption.IGNORE_CASE)
+        val wantsKaraoke = karaokeRegex.containsMatchIn(keywords) || keywords.contains("纯音乐")
+        val jooxFiltered = if (wantsKaraoke) {
+            jooxList
+        } else {
+            jooxList.filter { item ->
+                val title = (item["name"] as? String).orEmpty()
+                !karaokeRegex.containsMatchIn(title)
+            }.ifEmpty { jooxList }
+        }
+
+        val miguCoverExact = HashMap<String, String>()
+        val miguCoverCore = HashMap<String, String>()
+        for (item in miguList) {
+            val picUrl = (item["picUrl"] as? String).orEmpty()
+            if (picUrl.isEmpty()) continue
+            val normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
+            val normArtist = MusicUnblockEngine.normalizeTrackText(
+                ((item["artists"] as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("name")?.toString()
+            )
+            val exactKey = "$normTitle|$normArtist"
+            miguCoverExact.putIfAbsent(exactKey, picUrl)
+            val coreKey = "${MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle))}|$normArtist"
+            miguCoverCore.putIfAbsent(coreKey, picUrl)
+        }
+
+        val seen = HashSet<String>()
+        val merged = ArrayList<Map<String, Any?>>(qqList.size + jooxFiltered.size + miguList.size)
+        for (item in qqList + jooxFiltered + miguList) {
+            val normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
+            val normArtist = MusicUnblockEngine.normalizeTrackText(
+                ((item["artists"] as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("name")?.toString()
+            )
+            val key = "$normTitle|$normArtist"
+            if (seen.add(key)) {
+                if ((item["provider"] as? String) == "joox") {
+                    val coreKey = "${MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle))}|$normArtist"
+                    val miguCover = miguCoverExact[key] ?: miguCoverCore[coreKey]
+                    if (!miguCover.isNullOrEmpty()) {
+                        merged.add(item.toMutableMap().apply { put("picUrl", miguCover) })
+                        continue
+                    }
+                }
+                merged.add(item)
+            }
+        }
+        val json = gson.toJson(
+            mapOf(
+                "code" to 200,
+                "result" to mapOf(
+                    "songs" to merged,
+                    "hasMore" to (merged.size >= minOf(limit, 20))
+                )
+            )
+        )
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+    }
+
+    private fun handleExternalLyric(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val provider = params["provider"]?.trim()?.lowercase().orEmpty().ifEmpty { "joox" }
+        val lyricId = params["id"]?.trim()?.take(160).orEmpty()
+        val name = params["name"]?.trim()?.take(80).orEmpty()
+        val artist = params["artist"]?.trim()?.take(80).orEmpty()
+        val (lyric, tlyric) = unblockEngine.fetchExternalLyric(provider, lyricId, name, artist)
+        val json = gson.toJson(
+            mapOf(
+                "code" to 200,
+                "lrc" to mapOf("lyric" to lyric),
+                "tlyric" to mapOf("lyric" to tlyric)
+            )
+        )
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+    }
+
     private fun handleNeteaseApi(session: IHTTPSession, uri: String): Response {
         val params = collectParams(session)
         params.remove("token")
@@ -212,12 +337,15 @@ class EmbeddedHttpServer(
 
     private fun handleMusicUnblock(session: IHTTPSession): Response {
         val params = collectParams(session)
-        val songId = params["id"] ?: ""
+        var songId = params["id"] ?: ""
+        val externalSource = params["externalSource"]?.trim()?.lowercase().orEmpty()
+        val externalId = params["externalId"]?.trim()?.take(160).orEmpty()
         var songName = params["name"] ?: ""
         var artists = params["artist"] ?: ""
         var durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
+        val isNumericSongId = songId.isNotBlank() && songId.all { it.isDigit() }
 
-        if ((songName.isBlank() || durationMs <= 0L) && songId.isNotBlank()) {
+        if ((songName.isBlank() || durationMs <= 0L) && isNumericSongId) {
             val detailRes = ncmClient.dispatch("/song/detail", mapOf("ids" to songId))
             runCatching {
                 val root = JsonParser.parseString(detailRes.body).asJsonObject
@@ -242,6 +370,12 @@ class EmbeddedHttpServer(
 
         val sources = params["sources"]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
             ?: listOf("pyncmd", "gdmusic", "migu", "kugou", "kuwo")
+
+        if (externalSource == "joox" && externalId.isNotBlank() && MusicUnblockEngine.decodeExternalTrackId(songId) == null) {
+            val encoded = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(externalId.toByteArray(Charsets.UTF_8))
+            songId = "ext_joox_$encoded"
+        }
 
         val result = unblockEngine.unblock(songId, songName, artists, sources, durationMs)
         return if (result != null) {
@@ -406,9 +540,17 @@ class EmbeddedHttpServer(
         }
 
         if (session.method == Method.POST || session.method == Method.PUT) {
-            val bodyMap = HashMap<String, String>()
-            runCatching { session.parseBody(bodyMap) }
-            val postData = bodyMap["postData"]
+            val contentType = session.headers["content-type"].orEmpty().lowercase()
+            val contentLength = session.headers["content-length"]?.trim()?.toIntOrNull() ?: 0
+            var postData: String? = null
+            if (!contentType.startsWith("multipart/") && contentLength > 0) {
+                postData = runCatching { readUtf8BodyBytes(session.inputStream, contentLength) }.getOrNull()
+            }
+            if (postData == null) {
+                val bodyMap = HashMap<String, String>()
+                runCatching { session.parseBody(bodyMap) }
+                postData = bodyMap["postData"]
+            }
             if (!postData.isNullOrBlank()) {
                 val trimmed = postData.trim()
                 if (trimmed.startsWith("{")) {

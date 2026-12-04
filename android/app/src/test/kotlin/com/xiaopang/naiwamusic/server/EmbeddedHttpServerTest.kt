@@ -34,4 +34,12 @@ class EmbeddedHttpServerTest {
         val extracted = EmbeddedHttpServer.extractRawLocalPath(mapOf("path" to path))
         assertEquals(path, extracted)
     }
+
+    @Test
+    fun readUtf8BodyBytesPreservesChineseJsonWithoutAsciiCorruption() {
+        val json = """{"keywords":"周杰伦","page":1,"limit":30}"""
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        val decoded = EmbeddedHttpServer.readUtf8BodyBytes(java.io.ByteArrayInputStream(bytes), bytes.size)
+        assertEquals(json, decoded)
+    }
 }

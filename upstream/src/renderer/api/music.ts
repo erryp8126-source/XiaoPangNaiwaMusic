@@ -99,7 +99,7 @@ export const getMusicLrc = async (id: number) => {
  * @returns 解析结果
  */
 export const getParsingMusicUrl = async (
-  id: number,
+  id: number | string,
   data: SongResult
 ): Promise<MusicParseResult> => {
   return await MusicParser.parseMusic(id, data);

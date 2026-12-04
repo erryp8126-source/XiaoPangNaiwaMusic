@@ -497,7 +497,7 @@ export const usePlayerCoreStore = defineStore(
 
       // 更新标题
       let title = music.name;
-      if (music.source === 'netease' && music?.song?.artists) {
+      if ((music.source === 'netease' || music.source === 'external') && music?.song?.artists) {
         title += ` - ${music.song.artists.reduce(
           (prev: string, curr: any) => `${prev}${curr.name}/`,
           ''
@@ -565,7 +565,7 @@ export const usePlayerCoreStore = defineStore(
         const lyricPromise = existingLyric
           ? null
           : Promise.resolve()
-              .then(() => loadLrc(originalMusic.id))
+              .then(() => loadLrc(originalMusic.id, originalMusic))
               .then((lrc) => {
                 resolvedLyric = lrc;
                 return lrc;

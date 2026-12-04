@@ -1,12 +1,15 @@
 import { cloneDeep } from 'lodash';
 
 import { getMusicLrc, getMusicUrl, getParsingMusicUrl } from '@/api/music';
+import { getExternalLyric } from '@/api/search';
+import { musicDB } from '@/hooks/musicDB';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
 import { getImgUrl, isElectron } from '@/utils';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
+import { decodeExternalTrackId, isExternalSong, isExternalTrackId } from '@/utils/externalTrack';
 import { getImageLinearBackground } from '@/utils/linearColor';
 import { notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
@@ -174,6 +177,20 @@ export const getSongUrl = async (
         }
       }
       throw new Error('未能解析该 B 站音频播放地址');
+    }
+
+    // 来自全网曲库或 QQ 绑定歌单的扩展曲目：直接走多源解析（绝不向网易云请求 /song/url/v1）
+    if (isExternalSong(songData) || isExternalTrackId(id)) {
+      const res = await getParsingMusicUrl(String(id), cloneDeep(songData));
+      if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+        throw new Error('Request cancelled');
+      }
+      if (res?.data?.data?.url) {
+        applyParsedMeta(res.data.data, 'external');
+        if (isDownloaded) return res.data.data as any;
+        return await resolveCachedPlaybackUrl(res.data.data.url, songData);
+      }
+      return null;
     }
 
     // ==================== 自定义API最优先 ====================
@@ -379,35 +396,79 @@ const parseLyrics = (lyricsString: string): { lyrics: ILyricText[]; times: numbe
 /**
  * 加载歌词（独立函数）
  */
-export const loadLrc = async (id: string | number): Promise<ILyric> => {
+export const loadLrc = async (id: string | number, songData?: SongResult): Promise<ILyric> => {
   try {
     const idStr = String(id || '');
     const numericId = typeof id === 'string' ? parseInt(id, 10) : id;
-    if (!Number.isFinite(numericId) || numericId <= 0 || idStr.startsWith('BV')) {
-      return {
-        lrcTimeArray: [],
-        lrcArray: [],
-        hasWordByWord: false
-      };
-    }
+    const isExtTrack = isExternalSong(songData) || isExternalTrackId(idStr);
     let lyricData: any;
 
-    if (isElectron) {
+    if (isExtTrack) {
+      const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
+      const cacheKey = idStr;
       try {
-        lyricData = await window.electron.ipcRenderer.invoke('get-cached-lyric', numericId);
-      } catch (error) {
-        console.warn('读取磁盘歌词缓存失败:', error);
+        const cached = await musicDB.getData('music_lyric', cacheKey as any);
+        if (cached?.createTime && Date.now() - cached.createTime < TEN_DAYS_MS) {
+          lyricData = cached.data;
+        }
+      } catch {
+        // ignore cache read errors
       }
-    }
+      if (!lyricData) {
+        const decoded = decodeExternalTrackId(idStr);
+        const provider = songData?.externalTrack?.provider || decoded?.provider || 'joox';
+        const lyricTrackId =
+          songData?.externalTrack?.lyricId ||
+          songData?.externalTrack?.trackId ||
+          decoded?.rawId ||
+          '';
+        const artist = songData ? getSongArtistText(songData).replace(/\s*\/\s*/g, ' ').trim() : '';
+        const resp = await getExternalLyric({
+          provider,
+          id: lyricTrackId,
+          name: songData?.name || '',
+          artist
+        });
+        lyricData = resp?.data ?? {};
+        if (lyricData?.lrc?.lyric) {
+          try {
+            await musicDB.deleteData('music_lyric', cacheKey as any).catch(() => {});
+            await musicDB.addData('music_lyric', {
+              id: cacheKey as any,
+              data: lyricData,
+              createTime: Date.now()
+            });
+          } catch {
+            // ignore cache write errors
+          }
+        }
+      }
+    } else {
+      if (!/^\d+$/.test(idStr) || !Number.isFinite(numericId) || numericId <= 0 || idStr.startsWith('BV')) {
+        return {
+          lrcTimeArray: [],
+          lrcArray: [],
+          hasWordByWord: false
+        };
+      }
 
-    if (!lyricData) {
-      const { data } = await getMusicLrc(numericId);
-      lyricData = data;
+      if (isElectron) {
+        try {
+          lyricData = await window.electron.ipcRenderer.invoke('get-cached-lyric', numericId);
+        } catch (error) {
+          console.warn('读取磁盘歌词缓存失败:', error);
+        }
+      }
 
-      if (isElectron && lyricData) {
-        void window.electron.ipcRenderer
-          .invoke('cache-lyric', numericId, lyricData)
-          .catch((error) => console.warn('写入磁盘歌词缓存失败:', error));
+      if (!lyricData) {
+        const { data } = await getMusicLrc(numericId);
+        lyricData = data;
+
+        if (isElectron && lyricData) {
+          void window.electron.ipcRenderer
+            .invoke('cache-lyric', numericId, lyricData)
+            .catch((error) => console.warn('写入磁盘歌词缓存失败:', error));
+        }
       }
     }
 
