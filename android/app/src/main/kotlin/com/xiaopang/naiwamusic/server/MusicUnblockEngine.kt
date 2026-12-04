@@ -8,11 +8,16 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -26,6 +31,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,6 +59,45 @@ class MusicUnblockEngine internal constructor(
     )
 
     internal val healthTracker = SourceHealthTracker(clockMs = clockMs)
+
+    private data class WorkerCancelContext(
+        val cancelCallbacks: CopyOnWriteArrayList<() -> Unit> = CopyOnWriteArrayList(),
+        val cancelled: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private class RaceWorkerHandle(
+        val job: Job,
+        val ctx: WorkerCancelContext
+    ) {
+        fun cancelAll() {
+            if (ctx.cancelled.compareAndSet(false, true)) {
+                ctx.cancelCallbacks.forEach { cb -> runCatching { cb.invoke() } }
+            }
+            job.cancel()
+        }
+    }
+
+    private val raceWorkerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeWorkerContext = ThreadLocal<WorkerCancelContext?>()
+
+    internal fun registerWorkerCancelCallback(onCancel: () -> Unit) {
+        val ctx = activeWorkerContext.get()
+        if (ctx != null) {
+            ctx.cancelCallbacks.add(onCancel)
+            if (ctx.cancelled.get() || Thread.currentThread().isInterrupted) {
+                runCatching { onCancel.invoke() }
+            }
+        } else if (Thread.currentThread().isInterrupted) {
+            runCatching { onCancel.invoke() }
+        }
+    }
+
+    private fun registerActiveCall(call: Call) {
+        registerWorkerCancelCallback { call.cancel() }
+    }
+
+    private fun isCurrentWorkerCancelled(): Boolean =
+        activeWorkerContext.get()?.cancelled?.get() == true || Thread.currentThread().isInterrupted
 
     @Volatile
     private var syncHostsProvider: () -> Set<String> = { emptySet() }
@@ -84,6 +129,14 @@ class MusicUnblockEngine internal constructor(
 
         internal fun clampProxyTimeoutMs(timeoutMs: Long): Long =
             timeoutMs.coerceIn(MIN_PROXY_TIMEOUT_MS, MAX_PROXY_TIMEOUT_MS)
+
+        internal fun isSourceApplicable(sourceKey: String, songId: String, keyword: String): Boolean {
+            return when (SourceHealthTracker.normalizeSourceKey(sourceKey)) {
+                "pyncmd" -> songId.isNotBlank()
+                "kuwo", "kugou", "migu", "gdmusic" -> keyword.isNotBlank()
+                else -> false
+            }
+        }
 
         internal class SourceHealthTracker(
             private val failureThreshold: Int = SOURCE_FAILURE_THRESHOLD,
@@ -678,26 +731,31 @@ class MusicUnblockEngine internal constructor(
         songName: String,
         artists: String,
         enabledSources: List<String> = DEFAULT_ENABLED_SOURCES,
-        expectedDurationMs: Long = 0L
+        expectedDurationMs: Long = 0L,
+        isCancelled: (() -> Boolean)? = null
     ): UnblockResult? {
         val keyword = "$songName $artists".trim()
         if (keyword.isBlank() && songId.isBlank()) return null
+        if (isCancelled?.invoke() == true) return null
 
         val configured = if (enabledSources.isEmpty()) DEFAULT_ENABLED_SOURCES else enabledSources
-        val allCandidates = ArrayList<String>(configured.size + 2)
-        allCandidates.addAll(configured)
+        val rawCandidates = ArrayList<String>(configured.size + 2)
+        rawCandidates.addAll(configured)
         if (customSourceRunner == null) {
-            if (songId.isNotBlank() && allCandidates.none { it.equals("pyncmd", ignoreCase = true) }) {
-                allCandidates.add("pyncmd")
+            if (songId.isNotBlank() && rawCandidates.none { it.equals("pyncmd", ignoreCase = true) }) {
+                rawCandidates.add("pyncmd")
             }
-            if (keyword.isNotBlank() && allCandidates.none {
+            if (keyword.isNotBlank() && rawCandidates.none {
                     val low = it.lowercase(Locale.ROOT)
                     low == "gdmusic" || low == "qq" || low == "joox"
                 }
             ) {
-                allCandidates.add("gdmusic")
+                rawCandidates.add("gdmusic")
             }
         }
+
+        val allCandidates = rawCandidates.filter { isSourceApplicable(it, songId, keyword) }
+        if (allCandidates.isEmpty()) return null
 
         val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
         val deadlineMs = clockMs() + TOTAL_UNBLOCK_TIMEOUT_MS
@@ -709,8 +767,9 @@ class MusicUnblockEngine internal constructor(
             if (tier1Healthy.isNotEmpty()) {
                 val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
                 val racedWinner = raceConcurrentSources(
-                    tier1Healthy, songId, keyword, songName, artists, expectedDurationMs, raceBudgetMs
+                    tier1Healthy, songId, keyword, songName, artists, expectedDurationMs, raceBudgetMs, isCancelled
                 )
+                if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
                     safeLogD("Unblocked [$keyword/$songId] via ${racedWinner.platform} (race): ${racedWinner.url.take(80)}")
                     return racedWinner
@@ -718,10 +777,11 @@ class MusicUnblockEngine internal constructor(
             }
 
             for (src in remainingHealthy) {
+                if (isCancelled?.invoke() == true) return null
                 val remainingMs = deadlineMs - clockMs()
                 if (remainingMs <= 0L) break
                 val res = runSourceWithTimeout(
-                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs
+                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs, isCancelled
                 )
                 if (res != null && res.url.startsWith("http")) {
                     safeLogD("Unblocked [$keyword/$songId] via ${res.platform}: ${res.url.take(80)}")
@@ -731,10 +791,11 @@ class MusicUnblockEngine internal constructor(
         } else if (cooledSources.isNotEmpty()) {
             // 若所有源均处于冷却期（如短暂断网后恢复），保留末位保底尝试避免彻底无声
             for (src in cooledSources.take(2)) {
+                if (isCancelled?.invoke() == true) return null
                 val remainingMs = deadlineMs - clockMs()
                 if (remainingMs <= 0L) break
                 val res = runSourceWithTimeout(
-                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs
+                    src, songId, keyword, songName, artists, expectedDurationMs, remainingMs, isCancelled
                 )
                 if (res != null && res.url.startsWith("http")) {
                     safeLogD("Unblocked [$keyword/$songId] via cooled fallback ${res.platform}")
@@ -753,7 +814,7 @@ class MusicUnblockEngine internal constructor(
         artists: String,
         expectedDurationMs: Long
     ): UnblockResult? {
-        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        if (isCurrentWorkerCancelled()) throw InterruptedException()
         customSourceRunner?.let { runner ->
             return runner.invoke(sourceKey)
         }
@@ -774,39 +835,51 @@ class MusicUnblockEngine internal constructor(
         songName: String,
         artists: String,
         expectedDurationMs: Long,
-        timeoutMs: Long
+        timeoutMs: Long,
+        isCancelled: (() -> Boolean)? = null
     ): UnblockResult? {
-        if (sources.isEmpty() || timeoutMs <= 0L) return null
+        if (sources.isEmpty() || timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         if (sources.size == 1) {
-            return runSourceWithTimeout(sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs)
+            return runSourceWithTimeout(
+                sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs, isCancelled
+            )
         }
         return runBlocking {
             val winner = CompletableDeferred<UnblockResult?>()
             val winnerClaimed = AtomicBoolean(false)
+            val externalCancelled = AtomicBoolean(false)
             val completed = AtomicInteger(0)
             val pendingSources = ConcurrentHashMap.newKeySet<String>()
             pendingSources.addAll(sources)
 
-            val jobs = sources.map { src ->
-                launch(Dispatchers.IO) {
+            val handles = sources.map { src ->
+                val ctx = WorkerCancelContext()
+                val job = raceWorkerScope.launch {
                     try {
                         val res = runInterruptible {
-                            executeSourceSearch(src, songId, keyword, songName, artists, expectedDurationMs)
+                            activeWorkerContext.set(ctx)
+                            try {
+                                executeSourceSearch(src, songId, keyword, songName, artists, expectedDurationMs)
+                            } finally {
+                                activeWorkerContext.remove()
+                            }
                         }
                         if (res != null && res.url.startsWith("http")) {
-                            if (winnerClaimed.compareAndSet(false, true)) {
+                            if (!ctx.cancelled.get() && !externalCancelled.get() &&
+                                winnerClaimed.compareAndSet(false, true)
+                            ) {
                                 healthTracker.recordSuccess(src)
                                 winner.complete(res)
                             }
-                        } else if (!winnerClaimed.get()) {
+                        } else if (!winnerClaimed.get() && !ctx.cancelled.get() && !externalCancelled.get()) {
                             healthTracker.recordFailure(src)
                         }
                     } catch (_: CancellationException) {
-                        // 被更快的胜出源取消时，绝不计为失败
+                        // 被胜出源或切歌取消时不计为失败
                     } catch (_: InterruptedException) {
                         // 被中断取消时不计为失败
                     } catch (_: Throwable) {
-                        if (!winnerClaimed.get()) {
+                        if (!winnerClaimed.get() && !ctx.cancelled.get() && !externalCancelled.get()) {
                             healthTracker.recordFailure(src)
                         }
                     } finally {
@@ -816,20 +889,38 @@ class MusicUnblockEngine internal constructor(
                         }
                     }
                 }
+                RaceWorkerHandle(job, ctx)
             }
 
+            val cancelMonitorJob = if (isCancelled != null) {
+                launch {
+                    while (!winner.isCompleted) {
+                        if (isCancelled.invoke()) {
+                            externalCancelled.set(true)
+                            winner.complete(null)
+                            break
+                        }
+                        delay(40L)
+                    }
+                }
+            } else null
+
+            var timedOutSources: List<String> = emptyList()
             val raced = try {
-                withTimeoutOrNull(timeoutMs) {
+                val res = withTimeoutOrNull(timeoutMs) {
                     winner.await()
                 }
+                if (res == null && !winnerClaimed.get() && !externalCancelled.get()) {
+                    timedOutSources = pendingSources.toList()
+                }
+                res
             } finally {
-                jobs.forEach { it.cancel() }
+                cancelMonitorJob?.cancel()
+                handles.forEach { it.cancelAll() }
             }
 
-            if (raced == null && !winnerClaimed.get()) {
-                pendingSources.forEach { timedOutSrc ->
-                    healthTracker.recordFailure(timedOutSrc)
-                }
+            timedOutSources.forEach { timedOutSrc ->
+                healthTracker.recordFailure(timedOutSrc)
             }
             raced
         }
@@ -842,28 +933,68 @@ class MusicUnblockEngine internal constructor(
         songName: String,
         artists: String,
         expectedDurationMs: Long,
-        timeoutMs: Long
+        timeoutMs: Long,
+        isCancelled: (() -> Boolean)? = null
     ): UnblockResult? {
-        if (timeoutMs <= 0L) return null
+        if (timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         return runBlocking {
             val completedNormal = AtomicBoolean(false)
-            val res = withTimeoutOrNull(timeoutMs) {
+            val externalCancelled = AtomicBoolean(false)
+            val deferred = CompletableDeferred<UnblockResult?>()
+            val ctx = WorkerCancelContext()
+            val workerJob = raceWorkerScope.launch {
                 try {
-                    val out = runInterruptible(Dispatchers.IO) {
-                        executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs)
+                    val out = runInterruptible {
+                        activeWorkerContext.set(ctx)
+                        try {
+                            executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs)
+                        } finally {
+                            activeWorkerContext.remove()
+                        }
                     }
-                    completedNormal.set(true)
-                    out
+                    if (!ctx.cancelled.get() && !externalCancelled.get()) {
+                        completedNormal.set(true)
+                        deferred.complete(out)
+                    } else {
+                        deferred.complete(null)
+                    }
                 } catch (_: CancellationException) {
-                    null
+                    deferred.complete(null)
                 } catch (_: InterruptedException) {
-                    null
+                    deferred.complete(null)
                 } catch (_: Throwable) {
-                    completedNormal.set(true)
-                    null
+                    if (!ctx.cancelled.get() && !externalCancelled.get()) {
+                        completedNormal.set(true)
+                    }
+                    deferred.complete(null)
                 }
             }
-            if (res != null && res.url.startsWith("http")) {
+            val handle = RaceWorkerHandle(workerJob, ctx)
+            val cancelMonitorJob = if (isCancelled != null) {
+                launch {
+                    while (!deferred.isCompleted) {
+                        if (isCancelled.invoke()) {
+                            externalCancelled.set(true)
+                            deferred.complete(null)
+                            break
+                        }
+                        delay(40L)
+                    }
+                }
+            } else null
+
+            val res = try {
+                withTimeoutOrNull(timeoutMs) {
+                    deferred.await()
+                }
+            } finally {
+                cancelMonitorJob?.cancel()
+                handle.cancelAll()
+            }
+
+            if (externalCancelled.get()) {
+                null
+            } else if (res != null && res.url.startsWith("http")) {
                 healthTracker.recordSuccess(sourceKey)
                 res
             } else {
@@ -1206,7 +1337,11 @@ class MusicUnblockEngine internal constructor(
         val minValidBytes = resolveMinValidAudioBytes(expectedDurationMs)
         val runProbe: (Request) -> Response = { req ->
             customProbeExecutor?.invoke(req)
-                ?: SafeHttpGuard.executePublicMediaWithSafeRedirects(mediaProbeClient, req)
+                ?: SafeHttpGuard.executePublicMediaWithSafeRedirects(
+                    mediaProbeClient,
+                    req,
+                    onCallCreated = ::registerActiveCall
+                )
         }
         return try {
             val headReq = Request.Builder().url(url).head().header("User-Agent", DEFAULT_UA).build()
@@ -1268,9 +1403,10 @@ class MusicUnblockEngine internal constructor(
         } catch (e: InterruptedException) {
             throw e
         } catch (e: InterruptedIOException) {
-            if (Thread.currentThread().isInterrupted) throw e
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
             false
         } catch (_: Exception) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
             false
         }
     }
@@ -1282,7 +1418,8 @@ class MusicUnblockEngine internal constructor(
             SafeHttpGuard.executeWithSafeRedirects(
                 searchClient,
                 builder.build(),
-                SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
+                SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
+                onCallCreated = ::registerActiveCall
             ).use { resp ->
                 if (!resp.isSuccessful) return null
                 readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
@@ -1290,9 +1427,10 @@ class MusicUnblockEngine internal constructor(
         } catch (e: InterruptedException) {
             throw e
         } catch (e: InterruptedIOException) {
-            if (Thread.currentThread().isInterrupted) throw e
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
             null
         } catch (_: Exception) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
             null
         }
     }

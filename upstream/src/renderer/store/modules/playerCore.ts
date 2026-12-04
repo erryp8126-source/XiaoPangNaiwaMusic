@@ -10,7 +10,6 @@ import { preloadService } from '@/services/preloadService';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { AudioOutputDevice } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
 import {
   isAndroid,
   isAndroidAudioCached,
@@ -21,7 +20,6 @@ import {
   isAutoplayBlockedError,
   shouldAutoPlayOnLaunch
 } from '@/utils/launchPolicy';
-import { getImageLinearBackground } from '@/utils/linearColor';
 import {
   classifyPlaybackFailure,
   MAX_SINGLE_TRACK_RETRIES,
@@ -484,9 +482,9 @@ export const usePlayerCoreStore = defineStore(
 
       const originalMusic = { ...music };
 
-      // 切歌请求一旦激活立即点亮加载状态，使迷你播控条播放按钮即时呈现旋转加载圈
-      music.playLoading = true;
-      playMusic.value = music;
+      // 切歌请求一旦激活立即点亮加载状态，使迷你播控条播放按钮即时呈现旋转加载圈（不原地修改列表项）
+      const loadingMusic = { ...music, playLoading: true };
+      playMusic.value = loadingMusic;
       play.value = shouldPlay;
       isPlay.value = shouldPlay;
       userPlayIntent.value = shouldPlay;
@@ -558,16 +556,26 @@ export const usePlayerCoreStore = defineStore(
           }, 30000);
         }
 
-        // 并行加载歌词与歌曲详情（音源 URL + 封面主色调），避免串行等待叠加延迟
-        const [lyrics, updatedPlayMusic] = await Promise.all([
-          (async () => {
-            if (originalMusic.lyric && originalMusic.lyric.lrcTimeArray.length > 0) {
-              return originalMusic.lyric;
-            }
-            return await loadLrc(originalMusic.id);
-          })(),
-          getSongDetail(originalMusic, requestId)
-        ]);
+        // 异步并发拉取歌词（绝不阻塞音频 URL 就绪后的立即起播），就绪后按 requestId 安全回填
+        const existingLyric =
+          originalMusic.lyric && originalMusic.lyric.lrcTimeArray.length > 0
+            ? originalMusic.lyric
+            : null;
+        let resolvedLyric: any = existingLyric;
+        const lyricPromise = existingLyric
+          ? null
+          : Promise.resolve()
+              .then(() => loadLrc(originalMusic.id))
+              .then((lrc) => {
+                resolvedLyric = lrc;
+                return lrc;
+              })
+              .catch((err) => {
+                console.warn('[handlePlayMusic] 异步加载歌词失败:', err);
+                return null;
+              });
+
+        const updatedPlayMusic = await getSongDetail(originalMusic, requestId);
 
         // 在获取详情后再次验证请求
         if (!playbackRequestManager.isRequestValid(requestId)) {
@@ -576,7 +584,19 @@ export const usePlayerCoreStore = defineStore(
           return 'cancelled';
         }
 
-        updatedPlayMusic.lyric = lyrics;
+        if (resolvedLyric) {
+          updatedPlayMusic.lyric = resolvedLyric;
+        } else if (lyricPromise) {
+          void lyricPromise.then((loadedLyric) => {
+            if (
+              loadedLyric &&
+              playbackRequestManager.isRequestValid(requestId) &&
+              String(playMusic.value?.id) === String(updatedPlayMusic.id)
+            ) {
+              playMusic.value = { ...playMusic.value, lyric: loadedLyric };
+            }
+          });
+        }
         updatedPlayMusic.playLoading = true;
 
         // 若所有音源均未能返回有效播放地址，立即结束 loading 并给出清晰原因，杜绝无限转圈

@@ -182,15 +182,22 @@ class MusicPlaybackService : MediaSessionService() {
         internal const val MAX_SHORT_AUDIO_RETRIES_PER_TRACK = 1
         internal const val RESOLVED_URL_CACHE_TTL_MS = 15L * 60L * 1000L
         internal const val RESOLVED_URL_CACHE_MAX_ENTRIES = 256
+        internal const val LOCAL_CACHE_SYNTHETIC_URL_PREFIX = "https://cache-hit.naiwamusic.invalid/song/"
         private const val AUDIO_BUFFER_TIMEOUT_MS = 10_000L
+
+        internal fun sanitizeSyncUrl(rawUrl: String): String =
+            if (rawUrl.startsWith(LOCAL_CACHE_SYNTHETIC_URL_PREFIX)) "" else rawUrl
 
         internal fun isRemoteCacheableHttpUrl(rawUrl: String): Boolean {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank()) return false
             val lower = trimmed.lowercase()
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+            if (lower.startsWith(LOCAL_CACHE_SYNTHETIC_URL_PREFIX.lowercase())) return false
             val hostPart = lower.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore(':')
-            return hostPart.isNotBlank() && hostPart != "127.0.0.1" && hostPart != "localhost"
+            return hostPart.isNotBlank() &&
+                hostPart != "127.0.0.1" &&
+                hostPart != "localhost"
         }
 
         internal fun shouldInvalidateResolvedUrlOnResponseCode(responseCode: Int): Boolean =
@@ -419,6 +426,9 @@ class MusicPlaybackService : MediaSessionService() {
     @Volatile
     private var audioRecoveryGeneration = 0
     private var currentArtworkBitmap: Bitmap? = null
+    private var currentArtworkBytes: ByteArray? = null
+    @Volatile
+    private var suppressDiscontinuitySeekEvent: Boolean = false
     private var hasNotifiedLoaded: Boolean = false
     private var isForegroundStarted: Boolean = false
     private var isNativeManagedTrack: Boolean = false
@@ -829,7 +839,7 @@ class MusicPlaybackService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK && !suppressDiscontinuitySeekEvent) {
                     snapshotPlayerState()
                     emitAudioEvent("seek")
                     pushWidgetState()
@@ -957,6 +967,10 @@ class MusicPlaybackService : MediaSessionService() {
 
             override fun play() {
                 userPaused = false
+                if (currentPlayUrl.isBlank() && !isTransitioningTrack && nativeQueue.isNotEmpty()) {
+                    advanceNativeQueue(delta = 0, fromEnded = false)
+                    return
+                }
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
                     exoPlayer.seekTo(0L)
                 } else if (exoPlayer.playbackState == Player.STATE_IDLE &&
@@ -981,6 +995,10 @@ class MusicPlaybackService : MediaSessionService() {
             override fun setPlayWhenReady(playWhenReady: Boolean) {
                 if (playWhenReady) {
                     userPaused = false
+                    if (currentPlayUrl.isBlank() && !isTransitioningTrack && nativeQueue.isNotEmpty()) {
+                        advanceNativeQueue(delta = 0, fromEnded = false)
+                        return
+                    }
                 } else {
                     userPaused = true
                     isTransitioningTrack = false
@@ -1547,7 +1565,8 @@ class MusicPlaybackService : MediaSessionService() {
         url: String,
         queueIndex: Int,
         isFm: Boolean,
-        customCacheKey: String? = defaultRemoteCacheKey(item.id, url)
+        customCacheKey: String? = defaultRemoteCacheKey(item.id, url),
+        artworkBytes: ByteArray? = null
     ): MediaItem {
         val extras = Bundle().apply {
             putString("songId", item.id)
@@ -1562,12 +1581,15 @@ class MusicPlaybackService : MediaSessionService() {
             putBoolean("isPodcast", item.isPodcast)
             putBoolean("isFm", isFm)
         }
-        val metadata = MediaMetadata.Builder()
+        val metaBuilder = MediaMetadata.Builder()
             .setTitle(item.name.ifBlank { "未知歌曲" })
             .setArtist(item.artist)
             .setAlbumTitle(item.album)
             .setExtras(extras)
-            .build()
+        if (artworkBytes != null && artworkBytes.isNotEmpty()) {
+            metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+        val metadata = metaBuilder.build()
         val playableUri = resolvePlayableUri(url)
         val builder = MediaItem.Builder()
             .setMediaId(item.id)
@@ -1738,10 +1760,12 @@ class MusicPlaybackService : MediaSessionService() {
         currentAlbum = album
         currentCoverUrl = cover
         currentArtworkBitmap = null
+        currentArtworkBytes = null
         currentPlayUrl = url
         nativeQueueIndex = queueIndex
         isNativeManagedTrack = true
         isTransitioningTrack = false
+        releaseTransitionWakeLock()
         userPaused = false
         hasNotifiedLoaded = true
         nativeConsecutiveFails = 0
@@ -1787,7 +1811,7 @@ class MusicPlaybackService : MediaSessionService() {
                 "instanceId" to currentInstanceId,
                 "index" to queueIndex,
                 "songId" to songId,
-                "url" to url,
+                "url" to sanitizeSyncUrl(url),
                 "title" to currentTitle,
                 "artist" to currentArtist,
                 "album" to currentAlbum,
@@ -1994,7 +2018,12 @@ class MusicPlaybackService : MediaSessionService() {
                     prequeuedForInstanceId == currentInstanceId
                 ) {
                     Log.i(TAG, "Fast-switching to pre-queued next track: [$nextSongId]")
-                    exoPlayer.seekToNextMediaItem()
+                    suppressDiscontinuitySeekEvent = true
+                    try {
+                        exoPlayer.seekToNextMediaItem()
+                    } finally {
+                        suppressDiscontinuitySeekEvent = false
+                    }
                     exoPlayer.playWhenReady = true
                     exoPlayer.play()
                     handleGaplessAutoTransition(nextExtras)
@@ -2031,6 +2060,7 @@ class MusicPlaybackService : MediaSessionService() {
             currentAlbum = candidate.album
             currentCoverUrl = candidate.cover
             currentArtworkBitmap = null
+            currentArtworkBytes = null
             currentPlayUrl = ""
             cachedPositionSec = 0.0
             cachedDurationSec = 0.0
@@ -2071,7 +2101,7 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 for (item in fmItems.take(MAX_NATIVE_SKIP_FAILS)) {
                     if (advanceSeq != nativeAdvanceSeq) return@launch
-                    val resolvedUrl = resolveItemUrlNatively(item)
+                    val resolvedUrl = resolveItemUrlNatively(item, expectedAdvanceSeq = advanceSeq)
                     if (!resolvedUrl.isNullOrBlank()) {
                         uiHandler.post {
                             if (userPaused || currentInstanceId != requestToken || advanceSeq != nativeAdvanceSeq) return@post
@@ -2139,7 +2169,7 @@ class MusicPlaybackService : MediaSessionService() {
                     val idx = ((startIdx + attempt * step) % size + size) % size
                     val item = workingQueue[idx]
                     if (recoveryFailure != null && item.id == snapshotSongId) continue
-                    val resolvedUrl = resolveItemUrlNatively(item)
+                    val resolvedUrl = resolveItemUrlNatively(item, expectedAdvanceSeq = advanceSeq)
                     if (!resolvedUrl.isNullOrBlank()) {
                         uiHandler.post {
                             if (userPaused || currentInstanceId != requestToken || advanceSeq != nativeAdvanceSeq) {
@@ -2185,11 +2215,20 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    private fun resolveItemUrlNatively(item: NativeQueueItem, ignoreCaches: Boolean = false): String? {
+    private fun resolveItemUrlNatively(
+        item: NativeQueueItem,
+        ignoreCaches: Boolean = false,
+        expectedAdvanceSeq: Int? = null
+    ): String? {
         // 1. 本地音乐直接使用
         if (item.url.startsWith("local:///")) {
             return item.url
         }
+
+        val cancelCheck: (() -> Boolean)? = if (expectedAdvanceSeq != null) {
+            { expectedAdvanceSeq != nativeAdvanceSeq || userPaused }
+        } else null
+        if (cancelCheck?.invoke() == true) return null
 
         // 2. 优先命中内存 URL 缓存（15 分钟 TTL）或完整本地音频缓存（零探测秒切）
         if (!ignoreCaches && item.id.isNotBlank()) {
@@ -2199,7 +2238,7 @@ class MusicPlaybackService : MediaSessionService() {
             val completeCacheKey = "song_${item.id}_${nativeMusicQuality}"
             if (AudioCacheManager.isCached(this, completeCacheKey)) {
                 return item.url.takeIf { isRemoteCacheableHttpUrl(it) }
-                    ?: "https://music.163.com/song/media/outer/url?id=${item.id}.mp3"
+                    ?: "${LOCAL_CACHE_SYNTHETIC_URL_PREFIX}${item.id}"
             }
         }
 
@@ -2226,6 +2265,7 @@ class MusicPlaybackService : MediaSessionService() {
                     } else null
                 }.getOrNull()
 
+                if (cancelCheck?.invoke() == true) return null
                 if (!ncmUrl.isNullOrBlank()) {
                     resolvedUrlCache.put(item.id, nativeMusicQuality, ncmUrl)
                     return ncmUrl
@@ -2240,9 +2280,11 @@ class MusicPlaybackService : MediaSessionService() {
                     item.name,
                     item.artist,
                     nativeUnblockSources,
-                    item.dt
+                    item.dt,
+                    cancelCheck
                 )
             }.getOrNull()
+            if (cancelCheck?.invoke() == true) return null
             if (unblocked != null && unblocked.url.startsWith("http")) {
                 resolvedUrlCache.put(item.id, nativeMusicQuality, unblocked.url)
                 return unblocked.url
@@ -2266,7 +2308,9 @@ class MusicPlaybackService : MediaSessionService() {
             nativeInstanceSeq -= 1
             currentInstanceId = nativeInstanceSeq
             currentArtworkBitmap = null
+            currentArtworkBytes = null
         }
+        val preservedArtworkBytes = if (reuseOptimisticState) currentArtworkBytes else null
         nativeQueueIndex = index
         currentSongId = item.id
         isNativeManagedTrack = true
@@ -2298,7 +2342,12 @@ class MusicPlaybackService : MediaSessionService() {
                     return@post
                 }
                 val mediaItem = buildMediaItemWithMeta(
-                    item, url, index, nativeIsFm, customCacheKey = resolvedCacheKey
+                    item,
+                    url,
+                    index,
+                    nativeIsFm,
+                    customCacheKey = resolvedCacheKey,
+                    artworkBytes = preservedArtworkBytes ?: currentArtworkBytes
                 )
                 exoPlayer.setMediaItem(mediaItem)
                 syncExoPlayerRepeatMode()
@@ -2335,7 +2384,7 @@ class MusicPlaybackService : MediaSessionService() {
                 "instanceId" to currentInstanceId,
                 "index" to index,
                 "songId" to item.id,
-                "url" to url,
+                "url" to sanitizeSyncUrl(url),
                 "title" to currentTitle,
                 "artist" to currentArtist,
                 "album" to currentAlbum,
@@ -2368,8 +2417,11 @@ class MusicPlaybackService : MediaSessionService() {
                 nativeMusicQuality = payload.get("musicQuality")?.asString?.ifBlank { "higher" } ?: "higher"
                 nativeIsFm = payload.get("isFm")?.asBoolean ?: false
                 stopAfterCurrent = payload.get("stopAfterCurrent")?.asBoolean ?: false
-                payload.get("cookie")?.takeIf { !it.isJsonNull }?.asString?.let {
-                    nativeUserCookie = it
+                payload.get("cookie")?.takeIf { !it.isJsonNull }?.asString?.let { incomingCookie ->
+                    if (incomingCookie != nativeUserCookie) {
+                        nativeUserCookie = incomingCookie
+                        resolvedUrlCache.clear()
+                    }
                 }
                 payload.getAsJsonArray("unblockSources")?.let { arr ->
                     val srcs = arr.mapNotNull { el -> el.takeIf { !it.isJsonNull }?.asString?.trim() }
@@ -2505,6 +2557,7 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.asString
                     ?: ""
                 currentArtworkBitmap = null
+                currentArtworkBytes = null
                 currentPlayUrl = url
                 if (currentSongId.isNotBlank()) {
                     resolvedUrlCache.put(currentSongId, nativeMusicQuality, url)
@@ -2919,7 +2972,7 @@ class MusicPlaybackService : MediaSessionService() {
                 "instanceId" to currentInstanceId,
                 "index" to nativeQueueIndex,
                 "songId" to currentSongId,
-                "url" to currentPlayUrl,
+                "url" to sanitizeSyncUrl(currentPlayUrl),
                 "title" to currentTitle,
                 "artist" to currentArtist,
                 "album" to currentAlbum,
@@ -3062,6 +3115,7 @@ class MusicPlaybackService : MediaSessionService() {
     private fun fetchCoverArtworkAsync(coverUrl: String, instanceId: Int) {
         if (coverUrl.isBlank() || coverUrl.startsWith("/images/")) {
             currentArtworkBitmap = null
+            currentArtworkBytes = null
             return
         }
         serviceScope.launch {
@@ -3086,6 +3140,7 @@ class MusicPlaybackService : MediaSessionService() {
                 uiHandler.post {
                     if (instanceId != currentInstanceId) return@post
                     currentArtworkBitmap = bmp
+                    currentArtworkBytes = artBytes
                     if (::exoPlayer.isInitialized && exoPlayer.currentMediaItem != null) {
                         val currentItem = exoPlayer.currentMediaItem!!
                         val updatedMeta = currentItem.mediaMetadata.buildUpon()

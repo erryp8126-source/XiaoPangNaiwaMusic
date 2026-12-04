@@ -247,7 +247,6 @@ watch(
   --mini-artist: #334155;
   @apply fixed left-0 w-full flex flex-col;
   z-index: 9500;
-  animation-duration: 0.28s !important;
   transition: bottom 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 
   &.is-menu-show {

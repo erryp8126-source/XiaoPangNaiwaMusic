@@ -11115,12 +11115,20 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
   const playbackServiceSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/player/MusicPlaybackService.kt");
   assert.match(playbackServiceSrc, /internal class ResolvedUrlCache/);
   assert.match(playbackServiceSrc, /RESOLVED_URL_CACHE_TTL_MS\s*=\s*15L\s*\*\s*60L\s*\*\s*1000L/);
+  assert.match(playbackServiceSrc, /LOCAL_CACHE_SYNTHETIC_URL_PREFIX\s*=\s*"https:\/\/cache-hit\.naiwamusic\.invalid\/song\/"/);
+  assert.match(playbackServiceSrc, /sanitizeSyncUrl\(/);
   assert.match(playbackServiceSrc, /shouldInvalidateResolvedUrlOnError/);
   assert.match(playbackServiceSrc, /resolvedUrlCache\.invalidateSong\(currentSongId\)/);
   assert.match(playbackServiceSrc, /AudioCacheManager\.isCached\(this,\s*completeCacheKey\)/);
   assert.match(playbackServiceSrc, /val advanceSeq = \+\+nativeAdvanceSeq/);
+  assert.match(playbackServiceSrc, /suppressDiscontinuitySeekEvent/);
+  assert.match(playbackServiceSrc, /currentArtworkBytes/);
   assert.match(playbackServiceSrc, /exoPlayer\.seekToNextMediaItem\(\)/);
   assert.match(playbackServiceSrc, /reuseOptimisticState:\s*Boolean\s*=\s*false/);
+  assert.match(playbackServiceSrc, /if \(incomingCookie != nativeUserCookie\)[\s\S]{0,160}resolvedUrlCache\.clear\(\)/);
+
+  const safeHttpGuardSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/SafeHttpGuard.kt");
+  assert.match(safeHttpGuardSrc, /onCallCreated:\s*\(\(Call\)\s*->\s*Unit\)\?\s*=\s*null/);
 
   const ncmKtSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/NeteaseApiClient.kt");
   assert.match(ncmKtSrc, /internal const val DEFAULT_CN_REAL_IP\s*=\s*"116\.25\.146\.177"/);
@@ -11134,12 +11142,19 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
   assert.match(unblockSrc, /PROBE_HTTP_TIMEOUT_MS\s*=\s*2_500L/);
   assert.match(unblockSrc, /TOTAL_UNBLOCK_TIMEOUT_MS\s*=\s*6_000L/);
   assert.match(unblockSrc, /internal class SourceHealthTracker/);
+  assert.match(unblockSrc, /private val raceWorkerScope\s*=\s*CoroutineScope\(SupervisorJob\(\)\s*\+\s*Dispatchers\.IO\)/);
+  assert.match(unblockSrc, /internal fun isSourceApplicable\(/);
   assert.match(unblockSrc, /private fun raceConcurrentSources\(/);
 
   const playerCoreSrc = read("upstream/src/renderer/store/modules/playerCore.ts");
-  const playLoadingIdx = playerCoreSrc.indexOf("music.playLoading = true;");
-  const promiseAllIdx = playerCoreSrc.indexOf("const [lyrics, updatedPlayMusic] = await Promise.all([");
-  assert.ok(playLoadingIdx > 0 && promiseAllIdx > playLoadingIdx, "playLoading must activate before awaiting lyrics/detail");
+  assert.doesNotMatch(playerCoreSrc, /import\s*\{\s*getImgUrl\s*\}\s*from\s*'@\/utils'/);
+  assert.doesNotMatch(playerCoreSrc, /import\s*\{\s*getImageLinearBackground\s*\}\s*from\s*'@\/utils\/linearColor'/);
+  const playLoadingIdx = playerCoreSrc.indexOf("const loadingMusic = { ...music, playLoading: true };");
+  const detailAwaitIdx = playerCoreSrc.indexOf("const updatedPlayMusic = await getSongDetail(originalMusic, requestId);");
+  assert.ok(playLoadingIdx > 0 && detailAwaitIdx > playLoadingIdx, "playLoading must activate before awaiting detail, and loadLrc must not block getSongDetail");
+
+  const musicHookSrc = read("upstream/src/renderer/hooks/MusicHook.ts");
+  assert.match(musicHookSrc, /\(\)\s*=>\s*\[store\.playMusic\.id,\s*store\.playMusic\.lyric\]\s*as\s*const/);
 
   const playerHooksSrc = read("upstream/src/renderer/hooks/usePlayerHooks.ts");
   assert.match(playerHooksSrc, /const \[playMusicUrl,\s*\{\s*backgroundColor,\s*primaryColor\s*\}\]\s*=\s*await Promise\.all\(\[/);
@@ -11151,10 +11166,13 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
 
   const mobilePlayBarSrc = read("upstream/src/renderer/components/player/MobilePlayBar.vue");
   assert.doesNotMatch(mobilePlayBarSrc, /animate__fadeInUp/);
+  assert.doesNotMatch(mobilePlayBarSrc, /animation-duration:\s*0\.28s/);
   assert.match(mobilePlayBarSrc, /backdrop-filter:\s*blur\(28px\)\s*saturate\(180%\)/);
   assert.match(mobilePlayBarSrc, /-webkit-backdrop-filter:\s*blur\(28px\)\s*saturate\(180%\)/);
 
   const indexCssSrc = read("upstream/src/renderer/index.css");
+  assert.doesNotMatch(indexCssSrc, /html\.reduced-motion\s+\.mobile-mini-controls/);
+  assert.match(indexCssSrc, /html\.power-saving\s+\.mobile-mini-controls/);
   const reducedMotionMediaBlock = indexCssSrc.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) || [];
   for (const block of reducedMotionMediaBlock) {
     assert.doesNotMatch(block, /\.mobile-mini-controls\b/);

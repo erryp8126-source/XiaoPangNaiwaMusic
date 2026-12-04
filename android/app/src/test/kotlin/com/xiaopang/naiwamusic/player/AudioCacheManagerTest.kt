@@ -257,12 +257,20 @@ class AudioCacheManagerTest {
         cache.put("1002", "higher", "local:///storage/emulated/0/Music/a.mp3")
         cache.put("1003", "higher", "http://127.0.0.1:8888/proxy/a.mp3")
         cache.put("1004", "higher", "http://localhost:8888/proxy/b.mp3")
+        val syntheticCacheUrl = "${MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX}1005"
+        cache.put("1005", "higher", syntheticCacheUrl)
 
         assertEquals("https://cdn.example.invalid/song-1001-higher.mp3", cache.get("1001", "higher"))
         assertEquals("https://cdn.example.invalid/song-1001-flac.flac", cache.get("1001", "lossless"))
         assertNull(cache.get("1002", "higher"))
         assertNull(cache.get("1003", "higher"))
         assertNull(cache.get("1004", "higher"))
+        assertNull(cache.get("1005", "higher"))
+        assertEquals("", MusicPlaybackService.sanitizeSyncUrl(syntheticCacheUrl))
+        assertEquals(
+            "https://cdn.example.invalid/song-1001-higher.mp3",
+            MusicPlaybackService.sanitizeSyncUrl("https://cdn.example.invalid/song-1001-higher.mp3")
+        )
 
         // 2. 15 分钟内仍有效，超过 15 分钟自动过期
         nowMs += MusicPlaybackService.RESOLVED_URL_CACHE_TTL_MS - 1L

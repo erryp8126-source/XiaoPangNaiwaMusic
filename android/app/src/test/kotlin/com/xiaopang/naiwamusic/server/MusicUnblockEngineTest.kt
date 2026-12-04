@@ -13,6 +13,9 @@ import org.junit.Test
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MusicUnblockEngineTest {
     private lateinit var server: HttpServer
@@ -521,5 +524,89 @@ class MusicUnblockEngineTest {
         assertNotNull(afterCooldown)
         assertEquals("pyncmd", afterCooldown!!.platform)
         assertTrue(invoked.contains("pyncmd"))
+    }
+
+    @Test
+    fun `cancels active call hooks immediately and returns without waiting on uninterruptible slow siblings`() {
+        val callCancelFired = AtomicBoolean(false)
+        val callLatch = CountDownLatch(1)
+        lateinit var engineRef: MusicUnblockEngine
+        engineRef = MusicUnblockEngine(
+            customSourceRunner = { src ->
+                when (src) {
+                    "pyncmd" -> {
+                        engineRef.registerWorkerCancelCallback {
+                            callCancelFired.set(true)
+                            callLatch.countDown()
+                        }
+                        // Simulate blocking OkHttp socket read that only wakes on Call.cancel(), ignoring Thread.interrupt()
+                        val end = System.currentTimeMillis() + 3_000L
+                        while (!callCancelFired.get() && System.currentTimeMillis() < end) {
+                            try {
+                                callLatch.await(50L, TimeUnit.MILLISECONDS)
+                            } catch (_: InterruptedException) {
+                                // Ignore interrupt like blocking socket read
+                            }
+                        }
+                        null
+                    }
+                    "kugou" -> {
+                        // Simulate stuck native DNS lookup ignoring both interrupt and Call.cancel() for 2s
+                        val end = System.currentTimeMillis() + 2_000L
+                        while (System.currentTimeMillis() < end) {
+                            try {
+                                Thread.sleep(50L)
+                            } catch (_: InterruptedException) {
+                                // Ignore interrupt
+                            }
+                        }
+                        null
+                    }
+                    "gdmusic" -> {
+                        Thread.sleep(40L)
+                        MusicUnblockEngine.UnblockResult(
+                            url = "https://cdn.example.invalid/gd-fast-win.mp3",
+                            platform = "gdmusic"
+                        )
+                    }
+                    else -> null
+                }
+            }
+        )
+
+        val t0 = System.currentTimeMillis()
+        val winner = engineRef.unblock(
+            songId = "99",
+            songName = "Fast Song",
+            artists = "Singer",
+            enabledSources = listOf("pyncmd", "gdmusic", "kugou")
+        )
+        val elapsedMs = System.currentTimeMillis() - t0
+
+        assertNotNull(winner)
+        assertEquals("gdmusic", winner!!.platform)
+        assertTrue("Expected race to return immediately (<800ms) despite 2s uninterruptible sibling, took ${elapsedMs}ms", elapsedMs < 800L)
+        assertTrue("Expected losing sibling's active Call cancel callback to fire immediately", callCancelFired.get())
+        assertFalse(engineRef.healthTracker.isCoolingDown("pyncmd"))
+        assertFalse(engineRef.healthTracker.isCoolingDown("kugou"))
+    }
+
+    @Test
+    fun `skips inapplicable sources without recording bogus failures`() {
+        val trackingEngine = MusicUnblockEngine(
+            customSourceRunner = { null }
+        )
+
+        // Blank songId -> pyncmd is inapplicable and must NOT accumulate failure strikes
+        assertNull(trackingEngine.unblock("", "Only Keyword", "Artist", listOf("pyncmd", "gdmusic")))
+        assertNull(trackingEngine.unblock("", "Only Keyword", "Artist", listOf("pyncmd", "gdmusic")))
+        assertFalse("pyncmd must not cool down when songId was blank", trackingEngine.healthTracker.isCoolingDown("pyncmd"))
+        assertTrue("gdmusic actually ran and failed twice so it cools down", trackingEngine.healthTracker.isCoolingDown("gdmusic"))
+
+        // Blank keyword -> keyword sources are inapplicable and must NOT accumulate failure strikes
+        assertNull(trackingEngine.unblock("12345", "", "", listOf("migu", "pyncmd")))
+        assertNull(trackingEngine.unblock("12345", "", "", listOf("migu", "pyncmd")))
+        assertFalse("migu must not cool down when keyword was blank", trackingEngine.healthTracker.isCoolingDown("migu"))
+        assertTrue("pyncmd actually ran and failed twice so it cools down", trackingEngine.healthTracker.isCoolingDown("pyncmd"))
     }
 }

@@ -1,5 +1,6 @@
 package com.xiaopang.naiwamusic.server
 
+import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -450,7 +451,8 @@ object SafeHttpGuard {
         allowedSuffixes: Set<String>,
         maxRedirects: Int = MAX_REDIRECTS,
         requireHttps: Boolean = false,
-        onHopResponse: ((Response) -> Unit)? = null
+        onHopResponse: ((Response) -> Unit)? = null,
+        onCallCreated: ((Call) -> Unit)? = null
     ): Response {
         return executeRedirectsInternal(
             client,
@@ -459,7 +461,8 @@ object SafeHttpGuard {
             null,
             maxRedirects,
             requireHttps,
-            onHopResponse
+            onHopResponse,
+            onCallCreated = onCallCreated
         )
     }
 
@@ -507,9 +510,19 @@ object SafeHttpGuard {
     fun executePublicMediaWithSafeRedirects(
         client: OkHttpClient,
         initialRequest: Request,
-        maxRedirects: Int = MAX_REDIRECTS
+        maxRedirects: Int = MAX_REDIRECTS,
+        onCallCreated: ((Call) -> Unit)? = null
     ): Response {
-        return executeRedirectsInternal(client, initialRequest, null, null, maxRedirects, false, null)
+        return executeRedirectsInternal(
+            client,
+            initialRequest,
+            null,
+            null,
+            maxRedirects,
+            false,
+            null,
+            onCallCreated = onCallCreated
+        )
     }
 
     private fun isUrlAllowedForRedirect(
@@ -541,7 +554,8 @@ object SafeHttpGuard {
         requireHttps: Boolean,
         onHopResponse: ((Response) -> Unit)?,
         exactSyncHosts: Set<String>? = null,
-        syncDnsResolver: ((String) -> List<InetAddress>)? = null
+        syncDnsResolver: ((String) -> List<InetAddress>)? = null,
+        onCallCreated: ((Call) -> Unit)? = null
     ): Response {
         var currentReq = initialRequest
         var hop = 0
@@ -551,7 +565,9 @@ object SafeHttpGuard {
                 throw SecurityException("Blocked unsafe or non-allowlisted URL: ${currentReq.url.host}")
             }
 
-            val resp = client.newCall(currentReq).execute()
+            val call = client.newCall(currentReq)
+            onCallCreated?.invoke(call)
+            val resp = call.execute()
             onHopResponse?.invoke(resp)
             val code = resp.code
             val location = resp.header("Location")?.trim()

@@ -669,10 +669,12 @@ const setupMusicWatchers = () => {
     { flush: 'sync' }
   );
 
-  // 监听 playerStore.playMusic 的变化以更新歌词数据
+  // 监听 playerStore.playMusic 的 ID 与异步回填歌词变化以更新歌词数据
   watch(
-    () => store.playMusic.id,
-    async (newId, oldId) => {
+    () => [store.playMusic.id, store.playMusic.lyric] as const,
+    async ([newId, newLyric], prev) => {
+      const oldId = prev?.[0];
+      const oldLyric = prev?.[1];
       // 如果没有歌曲ID，清空歌词
       if (!newId) {
         lrcArray.value = [];
@@ -681,15 +683,29 @@ const setupMusicWatchers = () => {
         return;
       }
 
-      // 避免相同ID的重复执行(但允许初始化时执行)
-      if (newId === oldId && lrcArray.value.length > 0) return;
-
       // 歌曲切换时重置歌词索引
       if (newId !== oldId) {
         nowIndex.value = 0;
       }
 
+      const hasUsableLyric =
+        typeof newLyric === 'string'
+          ? newLyric.trim().length > 0
+          : Boolean(newLyric && Array.isArray(newLyric.lrcArray) && newLyric.lrcArray.length > 0);
+      if (!hasUsableLyric) {
+        if (newId !== oldId || newLyric !== oldLyric) {
+          lrcArray.value = [];
+          lrcTimeArray.value = [];
+        }
+        return;
+      }
+
+      // 避免相同ID且歌词未变时的重复执行
+      if (newId === oldId && newLyric === oldLyric && lrcArray.value.length > 0) return;
+
+      const targetId = newId;
       await nextTick(async () => {
+        if (store.playMusic.id !== targetId) return;
         console.log('歌曲切换，更新歌词数据');
 
         // 检查是否有原始歌词字符串需要解析
@@ -701,6 +717,7 @@ const setupMusicWatchers = () => {
             lrcTimeArray: parsedTimeArray,
             hasWordByWord
           } = await parseLyricsString(lyricData);
+          if (store.playMusic.id !== targetId) return;
           lrcArray.value = parsedLrcArray;
           lrcTimeArray.value = parsedTimeArray;
 
@@ -711,13 +728,18 @@ const setupMusicWatchers = () => {
         } else {
           // 使用现有的歌词数据结构
           const rawLrc = lyricData?.lrcArray || [];
-          lrcTimeArray.value = lyricData?.lrcTimeArray || [];
+          const nextTimeArray = lyricData?.lrcTimeArray || [];
 
           try {
             const { translateLyrics } = await import('@/services/lyricTranslation');
-            lrcArray.value = await translateLyrics(rawLrc as any);
+            const translated = await translateLyrics(rawLrc as any);
+            if (store.playMusic.id !== targetId) return;
+            lrcTimeArray.value = nextTimeArray;
+            lrcArray.value = translated;
           } catch (e) {
+            if (store.playMusic.id !== targetId) return;
             console.error('翻译歌词失败，使用原始歌词：', e);
+            lrcTimeArray.value = nextTimeArray;
             lrcArray.value = rawLrc as any;
           }
         }

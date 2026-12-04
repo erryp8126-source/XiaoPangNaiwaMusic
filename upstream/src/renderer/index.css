@@ -282,7 +282,6 @@ html.reduced-motion .naiwa-glass-card,
 html.reduced-motion .playlist-panel,
 html.reduced-motion .fixed-overlay,
 html.reduced-motion .mobile .n-message,
-html.reduced-motion .mobile-mini-controls,
 html.reduced-motion .immersive-vinyl-home .top-search-btn,
 html.reduced-motion .immersive-vinyl-home .back-vinyl-pill,
 html.reduced-motion .settings-header-bar {
@@ -290,11 +289,13 @@ html.reduced-motion .settings-header-bar {
   -webkit-backdrop-filter: none !important;
 }
 
-html.reduced-motion .mobile-mini-controls {
+html.power-saving .mobile-mini-controls {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   background-color: rgba(255, 255, 255, 0.96) !important;
 }
 
-:root.dark.reduced-motion .mobile-mini-controls {
+:root.dark.power-saving .mobile-mini-controls {
   background-color: #131316 !important;
 }
 
