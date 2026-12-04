@@ -72,7 +72,7 @@ export function createCatalogSearch(now = Date.now, delay = (ms: number) =>
         if (!cached || cached.expiry <= now()) {
           const result = (async () => {
             try { return await loader(current); }
-            catch { await delay(250); return loader(current); }
+            catch { await delay(450); return loader(current); }
           })();
           cached = { expiry: now() + ttl, result };
           const entry = cached;

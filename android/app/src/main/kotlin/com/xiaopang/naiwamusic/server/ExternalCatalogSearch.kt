@@ -30,7 +30,7 @@ internal class ExternalCatalogSearch(
                     val result = cached?.value ?: try {
                         loader(current)
                     } catch (_: Exception) {
-                        pause(250)
+                        pause(450)
                         loader(current)
                     }
                     if (cached == null) synchronized(cache) {
@@ -59,8 +59,9 @@ internal class ExternalCatalogSearch(
         private val featured = Regex("(?:\\(feat ([^)]*)\\)| feat (.+))$")
         private val artistSeparator = Regex("\\s*(?:,|&|、|/|\\band\\b)\\s*")
         private val variant = Regex("\\b(live|cover|karaoke|instrumental|dj|ktv|feat)\\b|合唱|翻唱|伴奏|现场|現場|混音")
-        private fun normalize(text: String) = Normalizer.normalize(text, Normalizer.Form.NFKC)
-            .lowercase(Locale.ROOT).replace(feature, "feat ").replace(Regex("\\s*([()])\\s*"), "$1")
+        private fun normalize(text: String) = MusicUnblockEngine.foldTraditionalChinese(
+            Normalizer.normalize(text, Normalizer.Form.NFKC)
+        ).lowercase(Locale.ROOT).replace(feature, "feat ").replace(Regex("\\s*([()])\\s*"), "$1")
             .replace(Regex("\\s+"), " ").trim()
         private fun artists(song: CatalogSong) = (song["artists"] as? List<*>).orEmpty()
             .mapNotNull { ((it as? Map<*, *>)?.get("name") as? String)?.let(::normalize) }

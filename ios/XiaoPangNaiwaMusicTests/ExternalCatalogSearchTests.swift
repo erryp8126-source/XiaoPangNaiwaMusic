@@ -34,7 +34,7 @@ final class ExternalCatalogSearchTests: XCTestCase {
         let next = ["qq": 0, "joox": 1, "migu": 2]
         XCTAssertEqual(first["nextPages"] as? [String: Int], next)
         XCTAssertEqual(first["hasMore"] as? Bool, true)
-        XCTAssertEqual(delays, [0.25, 0.25])
+        XCTAssertEqual(delays, [0.45, 0.45])
         _ = engine.search(query: "Ada", page: 2, limit: 20, pages: next, account: "account", loaders: loaders)
         XCTAssertEqual(qqPages, [1])
         XCTAssertEqual(miguPages, [1, 1, 2])
@@ -83,5 +83,16 @@ final class ExternalCatalogSearchTests: XCTestCase {
         XCTAssertEqual(ranked.compactMap { $0["trackId"] as? String }, ["studio", "alternate", "long", "second-take"])
         XCTAssertEqual(ranked[0]["picUrl"] as? String, "https://migu.cn/studio.jpg")
         XCTAssertEqual(ranked[1]["picUrl"] as? String, "")
+    }
+
+    func testNormalizesTraditionalAndSimplifiedChineseForArtistBoostDedupeAndMiguCover() {
+        let ranked = ExternalCatalogSearch.rank([
+            ["provider": "joox", "trackId": "j_pgy", "name": "蒲公英的約定", "album": "我很忙", "dt": 247000, "artists": [["name": "周杰倫"]], "picId": "abcdef12", "picUrl": ""],
+            ["provider": "joox", "trackId": "j_qt", "name": "晴天", "album": "葉惠美", "dt": 269000, "artists": [["name": "周杰倫"]], "picId": "abcdef34", "picUrl": ""],
+            ["provider": "migu", "trackId": "m_qt", "name": "晴天", "album": "叶惠美", "dt": 269000, "artists": [["name": "周杰伦"]], "picUrl": "https://d.musicapp.migu.cn/qt.jpg"],
+            ["provider": "migu", "trackId": "m_dp", "name": "我的地盘", "album": "七里香", "dt": 242000, "artists": [["name": "周杰伦"]], "picUrl": "https://d.musicapp.migu.cn/dp.jpg"]
+        ], query: "周杰伦")
+        XCTAssertEqual(ranked.compactMap { $0["trackId"] as? String }, ["j_pgy", "j_qt", "m_dp"])
+        XCTAssertEqual(ranked[1]["picUrl"] as? String, "https://d.musicapp.migu.cn/qt.jpg")
     }
 }

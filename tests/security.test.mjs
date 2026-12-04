@@ -11464,6 +11464,8 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
   assert.match(androidUnblockSrc, /internal fun decodeExternalTrackId\(/);
   assert.match(androidUnblockSrc, /fun searchMiguCatalogPage\(/);
   assert.match(androidUnblockSrc, /TRAD_TO_SIMP_MAP/);
+  assert.match(androidUnblockSrc, /CATALOG_HTTP_TIMEOUT_MS\s*=\s*6_500L/);
+  assert.match(androidUnblockSrc, /val targetClient = if \(strict\) catalogClient else searchClient/);
   assert.match(androidUnblockSrc, /httpGetGdText\(searchUrl\)/);
   assert.match(androidUnblockSrc, /"pyncmd"\s*->\s*songId\.isNotBlank\(\)\s*&&\s*songId\.all\s*\{\s*it\.isDigit\(\)\s*\}/);
   const androidServerSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/EmbeddedHttpServer.kt");
@@ -11504,7 +11506,7 @@ test("external catalog retries failures, tracks independent cursors and expires 
     songs: [], providers: { qq: "ok", joox: "timeout", migu: "ok" },
     nextPages: { qq: 0, joox: 1, migu: 2 }, hasMore: true,
   });
-  assert.deepEqual(waits, [250, 250]);
+  assert.deepEqual(waits, [450, 450]);
   recover = true;
   await search("artist", 1, 20, null, "a", loaders);
   assert.deepEqual(calls, { qq: [1], joox: [1, 1, 1], migu: [1, 1] });
@@ -11562,6 +11564,29 @@ test("external catalog client distinguishes failure from empty and caches comple
   const before = { id: "m", name: "Moon （ft. Bob）", artists: [{ name: "Ada" }], externalTrack: { provider: "migu" } };
   const after = { id: "j", name: "Moon", artists: [{ name: "Bob" }, { name: "Ada" }], externalTrack: { provider: "joox" } };
   assert.deepEqual(mergeCatalogSongs([before], [after]), [after]);
+  const miguWithCover = {
+    id: "ext_migu_1",
+    name: "晴天",
+    artists: [{ name: "周杰伦" }],
+    album: { name: "叶惠美", picUrl: "https://d.musicapp.migu.cn/qingtian.jpg" },
+    al: { name: "叶惠美", picUrl: "https://d.musicapp.migu.cn/qingtian.jpg" },
+    picUrl: "https://d.musicapp.migu.cn/qingtian.jpg",
+    externalTrack: { provider: "migu" },
+  };
+  const jooxSlowCover = {
+    id: "ext_joox_1",
+    name: "晴天",
+    artists: [{ name: "周杰倫" }],
+    album: { name: "葉惠美", picUrl: "https://image.joox.com/JOOXcover/0/abcdef12/500" },
+    al: { name: "葉惠美", picUrl: "https://image.joox.com/JOOXcover/0/abcdef12/500" },
+    picUrl: "https://image.joox.com/JOOXcover/0/abcdef12/500",
+    externalTrack: { provider: "joox" },
+  };
+  const mergedClient = mergeCatalogSongs([miguWithCover], [jooxSlowCover]);
+  assert.equal(mergedClient.length, 1);
+  assert.equal(mergedClient[0].id, "ext_joox_1");
+  assert.equal(mergedClient[0].picUrl, "https://d.musicapp.migu.cn/qingtian.jpg");
+  assert.equal(mergedClient[0].al.picUrl, "https://d.musicapp.migu.cn/qingtian.jpg");
 });
 
 test("external favorite metadata survives merging and fresh-device restoration", async () => {
@@ -11641,6 +11666,17 @@ test("same-title recordings survive catalog and client merges with matching cove
   assert.equal(ranked[0].picUrl, "https://migu.cn/studio.jpg");
   assert.equal(ranked[1].picUrl, "");
   const client = tracks.map((song) => ({ ...song, id: song.trackId, externalTrack: { provider: song.provider } }));
-  assert.deepEqual(mergeCatalogSongs(client.slice(0, 2), client.slice(2)).map((song) => song.id),
-    ["studio", "alternate", "long", "second-take"]);
+  const mergedRecordings = mergeCatalogSongs([client[1]], [client[0], ...client.slice(2)]);
+  assert.deepEqual(mergedRecordings.map((song) => song.id), ["studio", "alternate", "long", "second-take"]);
+  assert.equal(mergedRecordings[0].picUrl, "https://migu.cn/studio.jpg");
+
+  // Traditional vs Simplified Chinese catalog ranking, dedupe & Migu cover enrichment
+  const jayRanked = rankCatalog([
+    { provider: "joox", trackId: "j_pgy", name: "蒲公英的約定", artists: [{ id: 0, name: "周杰倫" }], album: "我很忙", dt: 247000, picId: "abcdef12", picUrl: "" },
+    { provider: "joox", trackId: "j_qt", name: "晴天", artists: [{ id: 0, name: "周杰倫" }], album: "葉惠美", dt: 269000, picId: "abcdef34", picUrl: "" },
+    { provider: "migu", trackId: "m_qt", name: "晴天", artists: [{ id: 0, name: "周杰伦" }], album: "叶惠美", dt: 269000, picUrl: "https://d.musicapp.migu.cn/qt.jpg" },
+    { provider: "migu", trackId: "m_dp", name: "我的地盘", artists: [{ id: 0, name: "周杰伦" }], album: "七里香", dt: 242000, picUrl: "https://d.musicapp.migu.cn/dp.jpg" },
+  ], "周杰伦");
+  assert.deepEqual(jayRanked.map((s) => s.trackId), ["j_pgy", "j_qt", "m_dp"]);
+  assert.equal(jayRanked[1].picUrl, "https://d.musicapp.migu.cn/qt.jpg");
 });

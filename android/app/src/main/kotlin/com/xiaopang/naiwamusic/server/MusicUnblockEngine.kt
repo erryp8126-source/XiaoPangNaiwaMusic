@@ -113,6 +113,7 @@ class MusicUnblockEngine internal constructor(
         internal val DEFAULT_ENABLED_SOURCES = listOf("pyncmd", "gdmusic", "migu", "kugou", "kuwo")
         internal val PRIMARY_TIER_SOURCES = setOf("pyncmd", "gdmusic", "migu", "kugou")
         internal const val SEARCH_HTTP_TIMEOUT_MS = 3_500L
+        internal const val CATALOG_HTTP_TIMEOUT_MS = 6_500L
         internal const val PROBE_HTTP_TIMEOUT_MS = 2_500L
         internal const val TOTAL_UNBLOCK_TIMEOUT_MS = 6_000L
         internal const val SOURCE_FAILURE_THRESHOLD = 2
@@ -501,15 +502,24 @@ class MusicUnblockEngine internal constructor(
         }
 
         private const val TRAD_CHINESE_CHARS =
-            "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇"
+            "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇發蕭範絲臺檯颱藉儘衝嚮鬱豔甦臟齣妝掛灑淵潛灘爐爭牆猶獅獎環療眾礎禮禱稱穀競籌簽紀純紙級紛細紳紹絨莊蒼蓋蓮蔣蔭陳陸霧麵麪頃項頌預頒顆額顛島簡單蝸捲鳩鬥義綱術喬機塵棧廢課"
         private const val SIMP_CHINESE_CHARS =
-            "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧"
+            "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧发萧范丝台台台借尽冲向郁艳苏脏出妆挂洒渊潜滩炉争墙犹狮奖环疗众础礼祷称谷竞筹签纪纯纸级纷细绅绍绒庄苍盖莲蒋荫陈陆雾面面顷项颂预颁颗额颠岛简单蜗卷鸠斗义纲术乔机尘栈废课"
         private val TRAD_TO_SIMP_MAP: Map<Char, Char> = buildMap(TRAD_CHINESE_CHARS.length) {
             for (i in TRAD_CHINESE_CHARS.indices) {
                 if (i < SIMP_CHINESE_CHARS.length) {
                     put(TRAD_CHINESE_CHARS[i], SIMP_CHINESE_CHARS[i])
                 }
             }
+        }
+
+        internal fun foldTraditionalChinese(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                sb.append(TRAD_TO_SIMP_MAP[ch] ?: ch)
+            }
+            return sb.toString()
         }
 
         internal fun normalizeTrackText(raw: String?): String {
@@ -732,6 +742,14 @@ class MusicUnblockEngine internal constructor(
         .readTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .writeTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .callTimeout(SEARCH_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
+
+    // 全网目录搜索客户端（6.5s，对齐 Netlify/iOS/QQ 搜索超时）
+    private val catalogClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(CATALOG_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(CATALOG_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .writeTimeout(CATALOG_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .callTimeout(CATALOG_HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .build()
 
     // 音频流 CDN 探测客户端（2.5s）：仅约束公网 IP + 手动重定向校验，允许第三方公网音频 CDN
@@ -1275,7 +1293,7 @@ class MusicUnblockEngine internal constructor(
         artists: String,
         expectedDurationMs: Long = 0L
     ): UnblockResult? {
-        val sources = listOf("joox", "netease", "tidal")
+        val sources = listOf("joox", "netease")
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
         for (source in sources) {
             val searchUrl = "$baseUrl?types=search&source=$source&name=${enc(keyword)}&count=$MAX_SEARCH_CANDIDATES&pages=1"
@@ -1324,16 +1342,14 @@ class MusicUnblockEngine internal constructor(
     ): UnblockResult? {
         if (provider != "joox" || externalId.isBlank()) return null
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
-        for (br in listOf("999", "320")) {
-            val urlEndpoint = "$baseUrl?types=url&source=joox&id=${enc(externalId)}&br=$br"
-            val urlBody = httpGetGdText(urlEndpoint) ?: continue
-            val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
-            val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
-            if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && checkAudioUrlReachable(playUrl, expectedDurationMs)) {
-                val resolvedBr = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
-                val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
-                return UnblockResult(url = playUrl, br = resolvedBr, size = size, platform = "gdmusic:joox")
-            }
+        val urlEndpoint = "$baseUrl?types=url&source=joox&id=${enc(externalId)}&br=320"
+        val urlBody = httpGetGdText(urlEndpoint) ?: return null
+        val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: return null
+        val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
+        if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && checkAudioUrlReachable(playUrl, expectedDurationMs)) {
+            val resolvedBr = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
+            val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+            return UnblockResult(url = playUrl, br = resolvedBr, size = size, platform = "gdmusic:joox")
         }
         return null
     }
@@ -1692,8 +1708,9 @@ class MusicUnblockEngine internal constructor(
         return try {
             val builder = Request.Builder().url(url).get()
             headers.forEach { (k, v) -> builder.header(k, v) }
+            val targetClient = if (strict) catalogClient else searchClient
             SafeHttpGuard.executeWithSafeRedirects(
-                searchClient,
+                targetClient,
                 builder.build(),
                 SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
                 onCallCreated = ::registerActiveCall

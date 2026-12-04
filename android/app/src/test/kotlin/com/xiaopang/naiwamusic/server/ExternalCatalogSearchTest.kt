@@ -28,7 +28,7 @@ class ExternalCatalogSearchTest {
         val next = mapOf("qq" to 0, "joox" to 1, "migu" to 2)
         assertEquals(next, first["nextPages"])
         assertEquals(true, first["hasMore"])
-        assertEquals(listOf(250L, 250L), delays)
+        assertEquals(listOf(450L, 450L), delays)
         engine.search("Ada", 2, 20, next, "account", loaders)
         assertEquals(listOf(1), qqPages)
         assertEquals(listOf(1, 1, 2), miguPages)
@@ -78,5 +78,17 @@ class ExternalCatalogSearchTest {
         assertEquals(listOf("studio", "alternate", "long", "second-take"), ranked.map { it["trackId"] })
         assertEquals("https://migu.cn/studio.jpg", ranked[0]["picUrl"])
         assertEquals("", ranked[1]["picUrl"])
+    }
+
+    @Test
+    fun normalizesTraditionalAndSimplifiedChineseForArtistBoostDedupeAndMiguCover() {
+        val ranked = ExternalCatalogSearch.rank(listOf(
+            mapOf("provider" to "joox", "trackId" to "j_pgy", "name" to "蒲公英的約定", "album" to "我很忙", "dt" to 247000L, "artists" to listOf(mapOf("name" to "周杰倫")), "picId" to "abcdef12", "picUrl" to ""),
+            mapOf("provider" to "joox", "trackId" to "j_qt", "name" to "晴天", "album" to "葉惠美", "dt" to 269000L, "artists" to listOf(mapOf("name" to "周杰倫")), "picId" to "abcdef34", "picUrl" to ""),
+            mapOf("provider" to "migu", "trackId" to "m_qt", "name" to "晴天", "album" to "叶惠美", "dt" to 269000L, "artists" to listOf(mapOf("name" to "周杰伦")), "picUrl" to "https://d.musicapp.migu.cn/qt.jpg"),
+            mapOf("provider" to "migu", "trackId" to "m_dp", "name" to "我的地盘", "album" to "七里香", "dt" to 242000L, "artists" to listOf(mapOf("name" to "周杰伦")), "picUrl" to "https://d.musicapp.migu.cn/dp.jpg")
+        ), "周杰伦")
+        assertEquals(listOf("j_pgy", "j_qt", "m_dp"), ranked.map { it["trackId"] })
+        assertEquals("https://d.musicapp.migu.cn/qt.jpg", ranked[1]["picUrl"])
     }
 }

@@ -259,6 +259,15 @@ export const useFavoriteStore = defineStore('favorite', () => {
       const ids = mergeIdList(favoriteList.value, remoteFavorites);
       const local = readFavoriteSnapshots();
       let changed = false;
+      if (mode === 'replace') {
+        const keepSet = new Set(ids.filter((id): id is string => typeof id === 'string'));
+        for (const key of Object.keys(local)) {
+          if (!keepSet.has(key)) {
+            delete local[key];
+            changed = true;
+          }
+        }
+      }
       for (const id of ids) {
         if (typeof id !== 'string') continue;
         const snapshot = compactExternalFavorite(remoteSnapshots?.[id]);

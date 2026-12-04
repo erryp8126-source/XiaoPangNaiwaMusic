@@ -82,7 +82,7 @@ final class ExternalCatalogSearch {
                 do {
                     page = try loader(key.page)
                 } catch {
-                    pause(0.25)
+                    pause(0.45)
                     page = try loader(key.page)
                 }
                 lock.lock()
@@ -105,7 +105,7 @@ final class ExternalCatalogSearch {
         let artists: [String]
     }
     private static func normalize(_ value: String) -> String {
-        value.precomposedStringWithCompatibilityMapping.lowercased()
+        MusicUnblockEngine.foldTraditionalChinese(value.precomposedStringWithCompatibilityMapping).lowercased()
             .replacingOccurrences(of: #"\b(?:featuring|feat|ft)\b\.?\s*"#, with: "feat ", options: .regularExpression)
             .replacingOccurrences(of: #"\s*([()])\s*"#, with: "$1", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
