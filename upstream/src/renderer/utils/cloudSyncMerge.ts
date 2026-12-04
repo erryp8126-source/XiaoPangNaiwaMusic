@@ -8,6 +8,7 @@
  * - 配置项按较新修改时间戳保留最新一侧
  */
 
+import type { ExternalFavoriteSnapshot } from './externalTrack';
 import type {
   HistoryBucketKey,
   SyncItemTimestamps,
@@ -70,6 +71,7 @@ export interface CloudSyncSnapshot {
     podcastRadioHistory?: any[];
   };
   favoriteList?: Array<number | string>;
+  favoriteTrackSnapshots?: Record<string, ExternalFavoriteSnapshot>;
   dislikeList?: Array<number | string>;
   customPlaylists?: SyncCustomPlaylist[];
   listeningStats?: SyncListeningStatsData;
@@ -536,6 +538,22 @@ function canonicalizeTombstonesForDigest(t?: SyncTombstones | null) {
   return { favorites, dislikes, customPlaylists, playlistTracks, playHistory };
 }
 
+export function selectFavoriteTrackSnapshots(
+  ids: Array<number | string>,
+  preferred?: CloudSyncSnapshot['favoriteTrackSnapshots'],
+  fallback?: CloudSyncSnapshot['favoriteTrackSnapshots']
+): Record<string, ExternalFavoriteSnapshot> {
+  const snapshots: Record<string, ExternalFavoriteSnapshot> = {};
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id.startsWith('ext_')) continue;
+    const first = preferred?.[id];
+    const second = fallback?.[id];
+    if (first?.id === id) snapshots[id] = first;
+    else if (second?.id === id) snapshots[id] = second;
+  }
+  return snapshots;
+}
+
 /**
  * 计算快照核心数据指纹（忽略 revision/updatedAt 等易变元信息），用于判断本地是否有未同步改动
  */
@@ -561,7 +579,11 @@ export function computeSyncSnapshotDigest(snapshot: Partial<CloudSyncSnapshot> |
     : [];
   const statsTotal = Number(snapshot.listeningStats?.totalSeconds) || 0;
   const tombstones = canonicalizeTombstonesForDigest(snapshot.tombstones);
-  return JSON.stringify({ favs, dislikes, musicHist, playlists, prefEntries, statsTotal, tombstones });
+  const favorites = selectFavoriteTrackSnapshots(favs, snapshot.favoriteTrackSnapshots);
+  return JSON.stringify({
+    favs, dislikes, musicHist, playlists, prefEntries, statsTotal, tombstones,
+    ...(Object.keys(favorites).length ? { favoriteTrackSnapshots: favorites } : {})
+  });
 }
 
 function hasAnyTombstoneEntries(t?: SyncTombstones | null): boolean {
@@ -854,6 +876,12 @@ export function smartMergeCloudSnapshots(
     mergedPreferences = { updatedAt: remotePrefTs, data: { ...remote.preferences.data } };
   }
 
+  const localIsNewer = Number(local.clientUpdatedAt || local.updatedAt) >= Number(remote.clientUpdatedAt || remote.updatedAt || 0);
+  const favoriteTrackSnapshots = selectFavoriteTrackSnapshots(
+    favMerge.items,
+    localIsNewer ? local.favoriteTrackSnapshots : remote.favoriteTrackSnapshots,
+    localIsNewer ? remote.favoriteTrackSnapshots : local.favoriteTrackSnapshots
+  );
   return {
     schema: 'xiaopang-music-sync-v1',
     revision: nextRevision,
@@ -863,6 +891,7 @@ export function smartMergeCloudSnapshots(
     deviceName: local.deviceName,
     playHistory: mergedHistory,
     favoriteList: favMerge.items,
+    ...(Object.keys(favoriteTrackSnapshots).length ? { favoriteTrackSnapshots } : {}),
     dislikeList: dislikeMerge.items,
     customPlaylists: playlistMerge.playlists,
     listeningStats: mergeListeningStatsSnapshots(local.listeningStats, remote.listeningStats),
@@ -1803,6 +1832,7 @@ export function filterSnapshotBySyncCategories(
   }
   if (!syncFavorites) {
     delete next.favoriteList;
+    delete next.favoriteTrackSnapshots;
     delete next.dislikeList;
   }
   if (!syncListeningStats) {

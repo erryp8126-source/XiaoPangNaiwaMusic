@@ -67,4 +67,21 @@ final class ExternalCatalogSearchTests: XCTestCase {
         XCTAssertEqual(ExternalCatalogSearch.jooxCover("bad/path"), "")
         XCTAssertTrue(ExternalCatalogSearch.jooxCover("abcdef1234").hasSuffix("/abcdef1234/500"))
     }
+
+    func testPreservesDifferentRecordingsWithTheSameTitleAndArtists() {
+        func song(_ source: String, _ track: String, _ album: String, _ duration: Int, _ cover: String = "") -> [String: Any] {
+            ["provider": source, "trackId": track, "name": "Moon", "album": album, "dt": duration,
+             "artists": [["name": "Ada"]], "picUrl": cover]
+        }
+        let ranked = ExternalCatalogSearch.rank([
+            song("joox", "studio", "LP", 185000),
+            song("migu", "studio-copy", "LP", 186000, "https://migu.cn/studio.jpg"),
+            song("joox", "alternate", "Sessions", 185000),
+            song("qq", "long", "LP", 188000),
+            song("joox", "second-take", "LP", 185000)
+        ], query: "Ada")
+        XCTAssertEqual(ranked.compactMap { $0["trackId"] as? String }, ["studio", "alternate", "long", "second-take"])
+        XCTAssertEqual(ranked[0]["picUrl"] as? String, "https://migu.cn/studio.jpg")
+        XCTAssertEqual(ranked[1]["picUrl"] as? String, "")
+    }
 }

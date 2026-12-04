@@ -4,7 +4,7 @@ import { ref } from 'vue';
 import { getLikedList, likeSong } from '@/api/music';
 import type { SongResult } from '@/types/music';
 import { hasPermission } from '@/utils/auth';
-import { normalizeFavoriteTrackId } from '@/utils/externalTrack';
+import { compactExternalFavorite, normalizeFavoriteTrackId, toExternalSongResult, type ExternalFavoriteSnapshot } from '@/utils/externalTrack';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
@@ -55,6 +55,24 @@ export const useFavoriteStore = defineStore('favorite', () => {
   // ==================== 状态 ====================
   const favoriteList = ref<Array<number | string>>(getLocalStorageItem('favoriteList', []));
   const dislikeList = ref<Array<number | string>>(getLocalStorageItem('dislikeList', []));
+  const favoriteSnapshotRevision = ref(0);
+
+  const saveFavoriteSnapshots = (snapshots: Record<string, SongResult>) => {
+    writeFavoriteSnapshots(snapshots);
+    favoriteSnapshotRevision.value++;
+  };
+
+  const exportExternalFavoriteSnapshots = (history: SongResult[]) => {
+    const local = readFavoriteSnapshots();
+    const historyById = new Map(history.map((track) => [String(track.id), track]));
+    const result: Record<string, ExternalFavoriteSnapshot> = {};
+    for (const id of favoriteList.value) {
+      if (typeof id !== 'string') continue;
+      const item = compactExternalFavorite(local[id] || historyById.get(id));
+      if (item) result[id] = item;
+    }
+    return result;
+  };
 
   // ==================== Actions ====================
 
@@ -71,7 +89,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
     if (track && typeof normalizedId === 'string') {
       const snapshots = readFavoriteSnapshots();
       snapshots[normalizedId] = sanitizeFavoriteSnapshot(track);
-      writeFavoriteSnapshots(snapshots);
+      saveFavoriteSnapshots(snapshots);
     }
 
     // 检查是否已存在
@@ -144,7 +162,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
       }
     }
     if (snapshotsChanged) {
-      writeFavoriteSnapshots(snapshots);
+      saveFavoriteSnapshots(snapshots);
     }
     setLocalStorageItem('favoriteList', favoriteList.value);
     syncTombstoneStore.recordFavoriteDelete(removedIds);
@@ -176,25 +194,17 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const initializeFavoriteList = async () => {
     const { useUserStore } = await import('./user');
     const userStore = useUserStore();
-    const localFavoriteList = localStorage.getItem('favoriteList');
-    const localList: number[] = localFavoriteList ? JSON.parse(localFavoriteList) : [];
 
     if (userStore.user && userStore.user.userId) {
       try {
         const res = await getLikedList(userStore.user.userId);
         if (res.data?.ids) {
           const serverList = res.data.ids.reverse();
-          const mergedList = Array.from(new Set([...localList, ...serverList]));
-          favoriteList.value = mergedList;
-        } else {
-          favoriteList.value = localList;
+          favoriteList.value = Array.from(new Set([...favoriteList.value, ...serverList]));
         }
       } catch (error) {
         console.error('获取服务器收藏列表失败，使用本地数据:', error);
-        favoriteList.value = localList;
       }
-    } else {
-      favoriteList.value = localList;
     }
 
     setLocalStorageItem('favoriteList', favoriteList.value);
@@ -224,7 +234,8 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const mergeRemoteFavorites = (
     remoteFavorites?: Array<number | string>,
     remoteDislikes?: Array<number | string>,
-    mode: 'merge' | 'replace' = 'merge'
+    mode: 'merge' | 'replace' = 'merge',
+    remoteSnapshots?: Record<string, ExternalFavoriteSnapshot>
   ) => {
     const mergeIdList = (
       localArr: Array<number | string>,
@@ -245,7 +256,18 @@ export const useFavoriteStore = defineStore('favorite', () => {
     };
 
     if (Array.isArray(remoteFavorites)) {
-      favoriteList.value = mergeIdList(favoriteList.value, remoteFavorites);
+      const ids = mergeIdList(favoriteList.value, remoteFavorites);
+      const local = readFavoriteSnapshots();
+      let changed = false;
+      for (const id of ids) {
+        if (typeof id !== 'string') continue;
+        const snapshot = compactExternalFavorite(remoteSnapshots?.[id]);
+        if (snapshot?.id !== id) continue;
+        local[id] = toExternalSongResult(snapshot);
+        changed = true;
+      }
+      if (changed) saveFavoriteSnapshots(local);
+      favoriteList.value = ids;
       setLocalStorageItem('favoriteList', favoriteList.value);
     }
     if (Array.isArray(remoteDislikes)) {
@@ -288,6 +310,8 @@ export const useFavoriteStore = defineStore('favorite', () => {
     // Actions
     addToFavorite,
     getFavoriteTrackSnapshot,
+    favoriteSnapshotRevision,
+    exportExternalFavoriteSnapshots,
     removeFromFavorite,
     setFavoriteStateLocal,
     addToDislikeList,

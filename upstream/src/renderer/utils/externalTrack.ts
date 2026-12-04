@@ -148,6 +148,43 @@ export function resolveExternalCoverUrl(
   return '';
 }
 
+export interface ExternalFavoriteSnapshot {
+  id: string;
+  name: string;
+  artists: { name: string }[];
+  album: string;
+  dt: number;
+  picUrl: string;
+  externalTrack: ExternalTrackMeta;
+}
+
+export function compactExternalFavorite(track: any): ExternalFavoriteSnapshot | undefined {
+  const decoded = decodeExternalTrackId(track?.id);
+  if (!decoded) return;
+  const text = (value: unknown, max: number) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+  const name = text(track.name, 200);
+  if (!name) return;
+  const album = track.al || track.album || track.song?.album;
+  const people = track.ar || track.artists || track.song?.artists;
+  const duration = Number(track.dt || track.duration || track.song?.duration);
+  const picId = text(track.externalTrack?.picId, 160);
+  const lyricId = text(track.externalTrack?.lyricId, 160);
+  return {
+    id: track.id.trim(),
+    name,
+    artists: Array.isArray(people) ? people.slice(0, 16).map((person) => ({ name: text(person?.name, 120) })).filter((person) => person.name) : [],
+    album: text(typeof album === 'string' ? album : album?.name, 200),
+    dt: Number.isFinite(duration) && duration > 0 ? duration : 0,
+    picUrl: resolveExternalCoverUrl(decoded.provider, text(track.picUrl || album?.picUrl, 1024)),
+    externalTrack: {
+      provider: decoded.provider,
+      trackId: text(track.externalTrack?.trackId, 256) || decoded.rawId,
+      ...(picId ? { picId } : {}),
+      ...(lyricId ? { lyricId } : {})
+    }
+  };
+}
+
 export function toExternalSongResult(raw: any): any {
   const providerRaw = String(raw?.provider || raw?.externalTrack?.provider || 'joox')
     .trim()

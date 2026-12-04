@@ -112,7 +112,7 @@ import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSearchStore } from '@/store/modules/search';
 import { triggerHaptic } from '@/utils/androidBridge';
-import { catalogUnavailable, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
+import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 const { t, locale } = useI18n();
@@ -171,7 +171,7 @@ const isLoadingMore = ref(false);
 
 // 执行搜索
 const catalogFailed = ref(false);
-let searchRequestId = 0;
+const searchBatch = createSearchBatchGuard(() => [route.name, route.query.keyword, route.query.type, searchType.value]);
 let previousCatalogSongs: typeof results.value = [];
 let providerPages: CatalogPages | null = null;
 let lastCatalogRequest: { page: number; cursors: CatalogPages | null } = { page: 1, cursors: null };
@@ -199,8 +199,7 @@ const performSearch = async (isLoadMore = false, retry = false) => {
     hasMore.value = true;
   }
 
-  const requestId = ++searchRequestId;
-  const current = () => requestId === searchRequestId;
+  const current = searchBatch.start();
   try {
     // 全网曲库搜索
     if (type === SEARCH_TYPE.EXTERNAL) {
@@ -355,8 +354,6 @@ const selectType = (type: number) => {
       type: type.toString()
     }
   });
-
-  performSearch();
 };
 
 // 滚动加载更多
@@ -395,10 +392,20 @@ const openSearch = () => {
 watch(
   () => route.query,
   (query) => {
-    if (route.path === '/mobile-search-result' && query.keyword) {
-      keyword.value = query.keyword as string;
-      searchType.value = Number(query.type) || searchStore.searchType || 1;
-      performSearch();
+    if (route.path !== '/mobile-search-result') {
+      searchBatch.invalidate();
+      loading.value = isLoadingMore.value = false;
+      return;
+    }
+    keyword.value = typeof query.keyword === 'string' ? query.keyword : '';
+    searchType.value = Number(query.type) || searchStore.searchType || 1;
+    if (keyword.value) {
+      void performSearch();
+    } else {
+      searchBatch.invalidate();
+      loading.value = isLoadingMore.value = catalogFailed.value = false;
+      results.value = [];
+      hasMore.value = false;
     }
   }
 );

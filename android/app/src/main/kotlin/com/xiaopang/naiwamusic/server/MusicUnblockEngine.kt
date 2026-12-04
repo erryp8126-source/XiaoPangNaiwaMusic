@@ -1392,7 +1392,7 @@ class MusicUnblockEngine internal constructor(
                     "name" to name,
                     "artists" to artists,
                     "album" to albumName,
-                    "dt" to 0L
+                    "dt" to parseDurationFromJson(s, "duration", "length", "songTime")
                 )
             )
         }

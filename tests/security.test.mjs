@@ -11563,3 +11563,84 @@ test("external catalog client distinguishes failure from empty and caches comple
   const after = { id: "j", name: "Moon", artists: [{ name: "Bob" }, { name: "Ada" }], externalTrack: { provider: "joox" } };
   assert.deepEqual(mergeCatalogSongs([before], [after]), [after]);
 });
+
+test("external favorite metadata survives merging and fresh-device restoration", async () => {
+  const { compactExternalFavorite, toExternalSongResult, encodeExternalTrackId } =
+    await import("../upstream/src/renderer/utils/externalTrack.ts");
+  const { smartMergeCloudSnapshots, computeSyncSnapshotDigest, filterSnapshotBySyncCategories } =
+    await import("../upstream/src/renderer/utils/cloudSyncMerge.ts");
+  const id = encodeExternalTrackId("joox", "catalog-track");
+  const item = compactExternalFavorite({
+    id, name: "Moon", artists: [{ name: "Ada", extra: "discard" }], album: { name: "First LP" },
+    dt: 185000, picUrl: "https://image.joox.com/JOOXcover/0/abcdef1234/500",
+    externalTrack: { trackId: "catalog-track", lyricId: "catalog-lyric", cookie: "discard" }
+  });
+  const empty = { schema: "xiaopang-music-sync-v1", deviceName: "new", revision: 1, updatedAt: 100, clientUpdatedAt: 100 };
+  const legacy = { ...empty, favoriteList: [id] };
+  const remote = { ...legacy, favoriteTrackSnapshots: { [id]: item } };
+  assert.notEqual(computeSyncSnapshotDigest(legacy), computeSyncSnapshotDigest(remote));
+  const merged = smartMergeCloudSnapshots(legacy, remote, 200);
+  const restored = toExternalSongResult(JSON.parse(JSON.stringify(merged)).favoriteTrackSnapshots[id]);
+  assert.equal(restored.id, id);
+  assert.equal(restored.name, "Moon");
+  assert.equal(restored.artists[0].name, "Ada");
+  assert.equal(restored.album.name, "First LP");
+  assert.equal(restored.dt, 185000);
+  assert.equal(restored.externalTrack.trackId, "catalog-track");
+  assert.equal(restored.externalTrack.lyricId, "catalog-lyric");
+  assert.doesNotMatch(JSON.stringify(merged), /discard/);
+  assert.deepEqual(smartMergeCloudSnapshots(empty, legacy).favoriteList, [id]);
+  assert.equal(filterSnapshotBySyncCategories(merged, { syncFavorites: false }).favoriteTrackSnapshots, undefined);
+  const deleted = smartMergeCloudSnapshots({
+    ...empty, favoriteList: [], tombstones: { favorites: { [id]: 300 } },
+  }, remote, 400);
+  assert.deepEqual(deleted.favoriteList, []);
+  assert.equal(deleted.favoriteTrackSnapshots, undefined);
+});
+
+test("search batch guard rejects stale result, paging and loading changes", async () => {
+  const { createSearchBatchGuard } = await import("../upstream/src/renderer/utils/catalogSearchState.ts");
+  let context = ["searchResult", "Ada", 9001];
+  const guard = createSearchBatchGuard(() => context);
+  let state = null;
+  let resolveOld;
+  const request = async (response) => {
+    const current = guard.start();
+    const data = await response;
+    if (current()) state = data;
+  };
+  const pending = request(new Promise((resolve) => { resolveOld = resolve; }));
+  context = ["searchResult", "Bob", 1];
+  await request(Promise.resolve({ songs: ["current"], hasMore: false, loading: false }));
+  resolveOld({ songs: ["old"], hasMore: true, loading: true });
+  await pending;
+  assert.deepEqual(state, { songs: ["current"], hasMore: false, loading: false });
+  const current = guard.start();
+  context = ["home", undefined, 1];
+  assert.equal(current(), false);
+  guard.invalidate();
+  context = ["searchResult", "Bob", 1];
+  assert.equal(current(), false);
+});
+
+test("same-title recordings survive catalog and client merges with matching covers only", async () => {
+  const { rankCatalog } = await import("../netlify/lib/external-catalog.mts");
+  const { mergeCatalogSongs } = await import("../upstream/src/renderer/utils/catalogSearchState.ts");
+  const item = (provider, trackId, album, dt, picUrl = "") => ({
+    provider, trackId, album, dt, name: "Moon", artists: [{ name: "Ada" }], picUrl
+  });
+  const tracks = [
+    item("joox", "studio", "LP", 185000),
+    item("migu", "studio-copy", "LP", 186000, "https://migu.cn/studio.jpg"),
+    item("joox", "alternate", "Sessions", 185000),
+    item("qq", "long", "LP", 188000),
+    item("joox", "second-take", "LP", 185000),
+  ];
+  const ranked = rankCatalog(tracks, "Ada");
+  assert.deepEqual(ranked.map((song) => song.trackId), ["studio", "alternate", "long", "second-take"]);
+  assert.equal(ranked[0].picUrl, "https://migu.cn/studio.jpg");
+  assert.equal(ranked[1].picUrl, "");
+  const client = tracks.map((song) => ({ ...song, id: song.trackId, externalTrack: { provider: song.provider } }));
+  assert.deepEqual(mergeCatalogSongs(client.slice(0, 2), client.slice(2)).map((song) => song.id),
+    ["studio", "alternate", "long", "second-take"]);
+});

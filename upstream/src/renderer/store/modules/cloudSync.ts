@@ -1036,6 +1036,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }
     if (config.value.syncFavorites) {
       snapshot.favoriteList = [...favoriteStore.favoriteList];
+      const favoriteTrackSnapshots = favoriteStore.exportExternalFavoriteSnapshots(playHistoryStore.musicHistory);
+      if (Object.keys(favoriteTrackSnapshots).length) snapshot.favoriteTrackSnapshots = favoriteTrackSnapshots;
       snapshot.dislikeList = [...favoriteStore.dislikeList];
     }
     if (config.value.syncListeningStats) {
@@ -1116,7 +1118,9 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         playHistoryStore.mergeRemoteHistory(remote.playHistory, mode);
       }
       if (config.value.syncFavorites && (remote.favoriteList || remote.dislikeList)) {
-        favoriteStore.mergeRemoteFavorites(remote.favoriteList, remote.dislikeList, mode);
+        favoriteStore.mergeRemoteFavorites(
+          remote.favoriteList, remote.dislikeList, mode, remote.favoriteTrackSnapshots
+        );
       }
       if (Array.isArray(remote.customPlaylists)) {
         saveLocalCustomPlaylists(remote.customPlaylists);

@@ -2891,7 +2891,7 @@ async function searchMiguCatalog(
       name,
       artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
       album: albumName,
-      dt: 0,
+      dt: parseDurationToMs(s?.duration ?? s?.length ?? s?.songTime),
     });
   }
   return { songs: out, full: list.length >= limit };

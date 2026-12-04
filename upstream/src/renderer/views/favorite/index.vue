@@ -252,13 +252,14 @@ const getCurrentPageIds = () => {
 };
 
 // 获取收藏歌曲详情
+let favoriteRequestId = 0;
 const getFavoriteSongs = async () => {
+  if (props.isComponent && currentPage.value > 1 && favoriteSongs.value.length >= 16) return;
+
+  const requestId = ++favoriteRequestId;
   if (favoriteList.value.length === 0) {
     favoriteSongs.value = [];
-    return;
-  }
-
-  if (props.isComponent && favoriteSongs.value.length >= 16) {
+    loading.value = false;
     return;
   }
 
@@ -273,14 +274,19 @@ const getFavoriteSongs = async () => {
     // 处理音乐数据
     let neteaseSongs: SongResult[] = [];
     if (musicIds.length > 0) {
-      const res = await getMusicDetail(musicIds);
-      if (res.data.songs) {
-        neteaseSongs = res.data.songs.map((song: SongResult) => ({
-          ...song,
-          picUrl: song.al?.picUrl || '',
-          source: 'netease'
-        }));
+      try {
+        const res = await getMusicDetail(musicIds);
+        if (res.data.songs) {
+          neteaseSongs = res.data.songs.map((song: SongResult) => ({
+            ...song,
+            picUrl: song.al?.picUrl || '',
+            source: 'netease'
+          }));
+        }
+      } catch (error) {
+        console.error('获取网易云收藏详情失败:', error);
       }
+      if (requestId !== favoriteRequestId) return;
     }
 
     console.log('获取数据统计:', {
@@ -295,7 +301,7 @@ const getFavoriteSongs = async () => {
         if (found) return found;
         const snapshot = favoriteStore.getFavoriteTrackSnapshot(strId);
         if (snapshot) return snapshot;
-        return playHistoryStore.playHistory.find((song) => String(song.id) === strId);
+        return playHistoryStore.musicHistory.find((song) => String(song.id) === strId);
       })
       .filter((song): song is SongResult => !!song);
 
@@ -309,11 +315,11 @@ const getFavoriteSongs = async () => {
     }
 
     // 判断是否还有更多数据
-    noMore.value = favoriteSongs.value.length >= favoriteList.value.length;
+    noMore.value = currentPage.value * pageSize >= favoriteList.value.length;
   } catch (error) {
     console.error('获取收藏歌曲失败:', error);
   } finally {
-    loading.value = false;
+    if (requestId === favoriteRequestId) loading.value = false;
   }
 };
 
@@ -340,7 +346,7 @@ onMounted(async () => {
 
 // 监听收藏列表变化，变化时重置并重新加载
 watch(
-  favoriteList,
+  [favoriteList, () => favoriteStore.favoriteSnapshotRevision],
   async () => {
     hasLoaded.value = false;
     currentPage.value = 1;

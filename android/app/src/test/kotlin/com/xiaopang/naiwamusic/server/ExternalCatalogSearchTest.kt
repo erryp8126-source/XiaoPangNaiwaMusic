@@ -61,4 +61,22 @@ class ExternalCatalogSearchTest {
         assertEquals("", ExternalCatalogSearch.jooxCover("bad/path"))
         assertTrue(ExternalCatalogSearch.jooxCover("abcdef1234").endsWith("/abcdef1234/500"))
     }
+
+    @Test
+    fun preservesDifferentRecordingsWithTheSameTitleAndArtists() {
+        fun song(source: String, track: String, album: String, duration: Long, cover: String = "") = mapOf(
+            "provider" to source, "trackId" to track, "name" to "Moon", "album" to album, "dt" to duration,
+            "artists" to listOf(mapOf("name" to "Ada")), "picUrl" to cover
+        )
+        val ranked = ExternalCatalogSearch.rank(listOf(
+            song("joox", "studio", "LP", 185000),
+            song("migu", "studio-copy", "LP", 186000, "https://migu.cn/studio.jpg"),
+            song("joox", "alternate", "Sessions", 185000),
+            song("qq", "long", "LP", 188000),
+            song("joox", "second-take", "LP", 185000)
+        ), "Ada")
+        assertEquals(listOf("studio", "alternate", "long", "second-take"), ranked.map { it["trackId"] })
+        assertEquals("https://migu.cn/studio.jpg", ranked[0]["picUrl"])
+        assertEquals("", ranked[1]["picUrl"])
+    }
 }

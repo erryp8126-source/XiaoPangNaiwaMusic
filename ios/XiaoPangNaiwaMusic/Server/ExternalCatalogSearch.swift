@@ -136,27 +136,40 @@ final class ExternalCatalogSearch {
             "https://image.joox.com/JOOXcover/0/\(id)/500"
     }
     static func rank(_ songs: [[String: Any]], query: String) -> [[String: Any]] {
-        var covers: [Identity: String] = [:]
-        for song in songs where (song["provider"] as? String) == "migu" {
-            if let pic = song["picUrl"] as? String, !pic.isEmpty { covers[identity(song)] = pic }
+        func provider(_ song: [String: Any]) -> String { song["provider"] as? String ?? "" }
+        func trackId(_ song: [String: Any]) -> String { song["trackId"] as? String ?? "" }
+        func album(_ song: [String: Any]) -> String { normalize(song["album"] as? String ?? "") }
+        func duration(_ song: [String: Any]) -> Double { (song["dt"] as? NSNumber)?.doubleValue ?? 0 }
+        func compatible(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+            let aAlbum = album(a), bAlbum = album(b)
+            let aDuration = duration(a), bDuration = duration(b)
+            return (provider(a) != provider(b) || trackId(a).isEmpty || trackId(b).isEmpty || trackId(a) == trackId(b))
+                && (aAlbum.isEmpty || bAlbum.isEmpty || aAlbum == bAlbum)
+                && (aDuration <= 0 || bDuration <= 0 || abs(aDuration - bDuration) <= 2000)
         }
-        func direct(_ song: [String: Any]) -> Bool {
-            ["joox", "qq"].contains(song["provider"] as? String ?? "")
-        }
-        var indices: [Identity: Int] = [:]
-        var unique: [[String: Any]] = []
-        for var song in songs {
-            let key = identity(song)
-            if (song["provider"] as? String) == "joox" {
-                let pic = jooxCover(song["picId"] as? String ?? "")
-                song["picUrl"] = covers[key] ?? pic
-            }
-            if let index = indices[key] {
-                if direct(song) && !direct(unique[index]) { unique[index] = song }
+        var tracks: Set<[String]> = []
+        var byTitle: [Identity: [Int]] = [:]
+        var groups: [[[String: Any]]] = []
+        for song in songs {
+            let id = trackId(song)
+            if !id.isEmpty && !tracks.insert([provider(song), id]).inserted { continue }
+            let title = identity(song)
+            let matches = (byTitle[title] ?? []).filter { index in groups[index].allSatisfy { compatible(song, $0) } }
+            if matches.count == 1 {
+                groups[matches[0]].append(song)
             } else {
-                indices[key] = unique.count
-                unique.append(song)
+                byTitle[title, default: []].append(groups.count)
+                groups.append([song])
             }
+        }
+        let unique = groups.map { group -> [String: Any] in
+            var song = group.first { ["qq", "joox"].contains(provider($0)) } ?? group[0]
+            if provider(song) == "joox" {
+                let cover = group.lazy.filter { provider($0) == "migu" }
+                    .compactMap { ($0["picUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 } }.first
+                song["picUrl"] = cover ?? jooxCover(song["picId"] as? String ?? "")
+            }
+            return song
         }
         let keyword = normalize(query)
         let artistQuery = songs.contains { artists($0).contains(keyword) }

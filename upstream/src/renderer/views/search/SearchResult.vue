@@ -293,7 +293,7 @@ import { useSearchStore } from '@/store/modules/search';
 import type { SongResult } from '@/types/music';
 import { calculateAnimationDelay, isElectron, isMobile } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
-import { catalogUnavailable, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
+import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 defineOptions({
@@ -420,7 +420,7 @@ const toggleLayout = () => {
 };
 
 const catalogFailed = ref(false);
-let searchRequestId = 0;
+const searchBatch = createSearchBatchGuard(() => [route.name, route.query.keyword, route.query.type, searchType.value]);
 let previousCatalogSongs: SongResult[] = [];
 let providerPages: CatalogPages | null = null;
 let lastCatalogRequest: { page: number; cursors: CatalogPages | null } = { page: 1, cursors: null };
@@ -446,8 +446,7 @@ const loadSearch = async (isLoadMore = false, retry = false) => {
     isLoadingMore.value = true;
   }
 
-  const requestId = ++searchRequestId;
-  const current = () => requestId === searchRequestId;
+  const current = searchBatch.start();
   try {
     if (type === SEARCH_TYPE.EXTERNAL) {
       const requested = retry ? lastCatalogRequest : { page: page.value + 1, cursors: providerPages };
@@ -593,14 +592,17 @@ onMounted(() => {
 });
 
 watch(
-  () => [route.query.keyword, route.query.type],
+  () => [route.name, route.query.keyword, route.query.type],
   () => {
-    if (route.name === 'searchResult') {
-      if (route.query.type) {
-        searchStore.searchType = Number(route.query.type);
-      }
-      loadSearch();
+    if (route.name !== 'searchResult' || !currentKeyword.value) {
+      searchBatch.invalidate();
+      searchDetailLoading.value = isLoadingMore.value = catalogFailed.value = false;
+      searchDetail.value = undefined;
+      hasMore.value = false;
+      return;
     }
+    if (route.query.type) searchStore.searchType = Number(route.query.type);
+    void loadSearch();
   }
 );
 </script>

@@ -1104,7 +1104,7 @@ final class MusicUnblockEngine {
                 "name": name,
                 "artists": artists,
                 "album": albumName,
-                "dt": 0
+                "dt": Self.parseDurationToMs(s["duration"] ?? s["length"] ?? s["songTime"])
             ])
         }
         return CatalogPage(songs: out, full: list.count >= safeLimit)

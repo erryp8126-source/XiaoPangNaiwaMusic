@@ -75,20 +75,44 @@ internal class ExternalCatalogSearch(
         fun jooxCover(id: String) = if (id.matches(Regex("[a-fA-F0-9]{8,40}")))
             "https://image.joox.com/JOOXcover/0/$id/500" else ""
         fun rank(songs: List<CatalogSong>, query: String): List<CatalogSong> {
-            val covers = songs.filter { it["provider"] == "migu" && (it["picUrl"] as? String).orEmpty().isNotEmpty() }
-                .associate { identity(it) to it["picUrl"] }
             fun direct(song: CatalogSong) = song["provider"] == "joox" || song["provider"] == "qq"
-            val unique = LinkedHashMap<Pair<String, List<String>>, CatalogSong>()
-            for (item in songs) {
-                val key = identity(item)
-                val song = if (item["provider"] == "joox") item + ("picUrl" to
-                    (covers[key] as? String ?: jooxCover(item["picId"] as? String ?: ""))) else item
-                val old = unique[key]
-                if (old == null || (direct(song) && !direct(old))) unique[key] = song
+            fun album(song: CatalogSong) = normalize(song["album"] as? String ?: "")
+            fun duration(song: CatalogSong) = (song["dt"] as? Number)?.toLong() ?: 0L
+            fun trackId(song: CatalogSong) = song["trackId"] as? String ?: ""
+            fun compatible(a: CatalogSong, b: CatalogSong): Boolean {
+                val aAlbum = album(a)
+                val bAlbum = album(b)
+                val aDuration = duration(a)
+                val bDuration = duration(b)
+                return (a["provider"] != b["provider"] || trackId(a).isEmpty() || trackId(b).isEmpty() || trackId(a) == trackId(b)) &&
+                    (aAlbum.isEmpty() || bAlbum.isEmpty() || aAlbum == bAlbum) &&
+                    (aDuration <= 0 || bDuration <= 0 || kotlin.math.abs(aDuration - bDuration) <= 2000)
+            }
+            val tracks = mutableSetOf<Pair<Any?, String>>()
+            val byTitle = mutableMapOf<Pair<String, List<String>>, MutableList<MutableList<CatalogSong>>>()
+            val groups = mutableListOf<MutableList<CatalogSong>>()
+            for (song in songs) {
+                val id = trackId(song)
+                if (id.isNotEmpty() && !tracks.add(song["provider"] to id)) continue
+                val candidates = byTitle.getOrPut(identity(song)) { mutableListOf() }
+                val matching = candidates.filter { group -> group.all { compatible(song, it) } }.singleOrNull()
+                val group = matching ?: mutableListOf<CatalogSong>().also {
+                    candidates.add(it)
+                    groups.add(it)
+                }
+                group.add(song)
+            }
+            val unique = groups.map { group ->
+                val song = group.firstOrNull(::direct) ?: group.first()
+                val cover = group.firstNotNullOfOrNull {
+                    (it["picUrl"] as? String)?.takeIf { url -> it["provider"] == "migu" && url.isNotEmpty() }
+                }
+                if (song["provider"] == "joox") song + ("picUrl" to
+                    (cover ?: jooxCover(song["picId"] as? String ?: ""))) else song
             }
             val word = normalize(query)
             val artistQuery = songs.any { word in artists(it) }
-            return unique.values.sortedByDescending { song ->
+            return unique.sortedByDescending { song ->
                 val title = normalize(song["name"] as? String ?: "")
                 val names = artists(song)
                 (if (artistQuery && names.firstOrNull() == word) 8 else 0) +

@@ -1,3 +1,5 @@
+import { groupCatalogRecordings, normalizeCatalogText as normalize } from "../../upstream/src/renderer/utils/catalogSearchState.ts";
+
 export type Provider = "qq" | "joox" | "migu";
 type Status = "ok" | "timeout" | "error";
 export interface CatalogSong {
@@ -29,35 +31,19 @@ export function parseCatalogPages(raw: unknown): Pages | null {
   }
 }
 
-function normalize(value: string): string {
-  return value.normalize("NFKC").toLowerCase()
-    .replace(/\b(?:featuring|feat|ft)\b\.?\s*/g, "feat ")
-    .replace(/\s*([()])\s*/g, "$1").replace(/\s+/g, " ").trim();
-}
-
-function identity(song: CatalogSong): string {
-  const artists = song.artists.map(({name}) => normalize(name));
-  const title = normalize(song.name).replace(/(?:\(feat ([^)]*)\)| feat (.+))$/g, (_, a, b) => {
-    artists.push(...String(a || b).split(/\s*(?:,|&|、|\/|\band\b)\s*/).map(normalize));
-    return "";
-  });
-  return JSON.stringify([title, [...new Set(artists.filter(Boolean))].sort()]);
-}
-
 export function jooxCover(picId: string): string {
   return /^[a-f0-9]{8,40}$/i.test(picId) ? `https://image.joox.com/JOOXcover/0/${picId}/500` : "";
 }
 
 export function rankCatalog(songs: CatalogSong[], query: string): CatalogSong[] {
-  const covers = new Map(songs.filter((s) => s.provider === "migu" && s.picUrl).map((s) => [identity(s), s.picUrl]));
-  const unique = new Map<string, CatalogSong>();
   const direct = (s: CatalogSong) => s.provider === "joox" || s.provider === "qq";
-  for (const item of songs) {
-    const key = identity(item);
-    const song = item.provider === "joox" ? { ...item, picUrl: covers.get(key) || jooxCover(item.picId || "") } : item;
-    const old = unique.get(key);
-    if (!old || (direct(song) && !direct(old))) unique.set(key, song);
-  }
+  const unique = groupCatalogRecordings(songs, (s) => s.provider, (s) => s.trackId).map((group) => {
+    const song = group.find(direct) || group[0];
+    const migu = group.find((item) => item.provider === "migu" && item.picUrl);
+    return song.provider === "joox"
+      ? { ...song, picUrl: migu?.picUrl || jooxCover(song.picId || "") }
+      : song;
+  });
   const keyword = normalize(query);
   const artistQuery = songs.some((s) => s.artists.some((a) => normalize(a.name) === keyword));
   const rank = (song: CatalogSong) => {
@@ -68,7 +54,7 @@ export function rankCatalog(songs: CatalogSong[], query: string): CatalogSong[] 
     const titleScore = title === keyword ? 3 : title.startsWith(keyword) ? 2 : title.includes(keyword) ? 1 : 0;
     return Number(artistQuery && first) * 8 + Number(!variant) * 4 + titleScore;
   };
-  return [...unique.values()].sort((a, b) => rank(b) - rank(a));
+  return unique.sort((a, b) => rank(b) - rank(a));
 }
 
 export function createCatalogSearch(now = Date.now, delay = (ms: number) =>
