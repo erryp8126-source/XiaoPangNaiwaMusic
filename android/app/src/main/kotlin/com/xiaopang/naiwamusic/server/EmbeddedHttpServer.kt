@@ -213,6 +213,8 @@ class EmbeddedHttpServer(
         return newFixedLengthResponse(status, "application/json; charset=utf-8", body)
     }
 
+    private val externalCatalog = ExternalCatalogSearch()
+
     private fun handleExternalSearch(session: IHTTPSession): Response {
         val params = collectParams(session)
         val keywords = params["keywords"]?.trim()?.take(80).orEmpty()
@@ -224,80 +226,24 @@ class EmbeddedHttpServer(
         val limit = (params["limit"]?.toIntOrNull() ?: 30).coerceIn(1, 50)
         val qqCookie = if (session.method == Method.POST) params["qqCookie"]?.trim().orEmpty() else ""
 
-        val qqFuture = if (qqCookie.isNotEmpty()) {
-            java.util.concurrent.CompletableFuture.supplyAsync {
-                platformAuthProxy.searchQqTracks(keywords, page, limit, qqCookie)
-            }
-        } else {
-            java.util.concurrent.CompletableFuture.completedFuture(emptyList())
+        val pages = params["providerPages"]?.let { raw ->
+            runCatching {
+                JsonParser.parseString(raw).asJsonObject.entrySet().mapNotNull { (provider, value) ->
+                    val next = value.toString().toIntOrNull()
+                    if (next != null && next in 0..10) provider to next else null
+                }.toMap()
+            }.getOrNull()
         }
-        val miguFuture = java.util.concurrent.CompletableFuture.supplyAsync {
-            unblockEngine.searchMiguCatalog(keywords, page, limit)
+        val account = if (qqCookie.isEmpty()) "" else MessageDigest.getInstance("SHA-256")
+            .digest(qqCookie.toByteArray()).joinToString("") { "%02x".format(it) }
+        val loaders = buildMap<String, (Int) -> CatalogPage> {
+            if (qqCookie.isNotEmpty()) put("qq") { platformAuthProxy.searchQqCatalogPage(keywords, it, limit, qqCookie) }
+            put("migu") { unblockEngine.searchMiguCatalogPage(keywords, it, limit) }
+            put("joox") { unblockEngine.searchJooxCatalogPage(keywords, it, limit) }
         }
-        val jooxFuture = java.util.concurrent.CompletableFuture.supplyAsync {
-            unblockEngine.searchExternalCatalog(keywords, page, limit)
-        }
-
-        val qqList = runCatching { qqFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
-        val miguList = runCatching { miguFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
-        val jooxList = runCatching { jooxFuture.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
-
-        val karaokeRegex = Regex("(?<![a-z])(karaoke|ktv|instrumental)(?![a-z])|伴奏", RegexOption.IGNORE_CASE)
-        val wantsKaraoke = karaokeRegex.containsMatchIn(keywords) || keywords.contains("纯音乐")
-        val jooxFiltered = if (wantsKaraoke) {
-            jooxList
-        } else {
-            jooxList.filter { item ->
-                val title = (item["name"] as? String).orEmpty()
-                !karaokeRegex.containsMatchIn(title)
-            }.ifEmpty { jooxList }
-        }
-
-        val miguCoverExact = HashMap<String, String>()
-        val miguCoverCore = HashMap<String, String>()
-        for (item in miguList) {
-            val picUrl = (item["picUrl"] as? String).orEmpty()
-            if (picUrl.isEmpty()) continue
-            val normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
-            val normArtist = MusicUnblockEngine.normalizeTrackText(
-                ((item["artists"] as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("name")?.toString()
-            )
-            val exactKey = "$normTitle|$normArtist"
-            miguCoverExact.putIfAbsent(exactKey, picUrl)
-            val coreKey = "${MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle))}|$normArtist"
-            miguCoverCore.putIfAbsent(coreKey, picUrl)
-        }
-
-        val seen = HashSet<String>()
-        val merged = ArrayList<Map<String, Any?>>(qqList.size + jooxFiltered.size + miguList.size)
-        for (item in qqList + jooxFiltered + miguList) {
-            val normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
-            val normArtist = MusicUnblockEngine.normalizeTrackText(
-                ((item["artists"] as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("name")?.toString()
-            )
-            val key = "$normTitle|$normArtist"
-            if (seen.add(key)) {
-                if ((item["provider"] as? String) == "joox") {
-                    val coreKey = "${MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle))}|$normArtist"
-                    val miguCover = miguCoverExact[key] ?: miguCoverCore[coreKey]
-                    if (!miguCover.isNullOrEmpty()) {
-                        merged.add(item.toMutableMap().apply { put("picUrl", miguCover) })
-                        continue
-                    }
-                }
-                merged.add(item)
-            }
-        }
-        val json = gson.toJson(
-            mapOf(
-                "code" to 200,
-                "result" to mapOf(
-                    "songs" to merged,
-                    "hasMore" to (merged.size >= minOf(limit, 20))
-                )
-            )
-        )
-        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+        val result = externalCatalog.search(keywords, page, limit, pages, account, loaders)
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8",
+            gson.toJson(mapOf("code" to 200, "result" to result)))
     }
 
     private fun handleExternalLyric(session: IHTTPSession): Response {

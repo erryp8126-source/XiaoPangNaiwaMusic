@@ -1041,17 +1041,42 @@ final class MusicUnblockEngine {
         return nil
     }
 
-    func searchMiguCatalog(keywords: String, page: Int = 1, limit: Int = 30) -> [[String: Any]] {
+    private func getCatalogText(_ url: String, headers: [String: String]) throws -> String {
+        guard let address = URL(string: url), Self.isSafePublicHttpUrl(address) else {
+            throw CatalogSearchError.invalidResponse
+        }
+        var request = URLRequest(url: address, timeoutInterval: 6.5)
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<String, Error> = .failure(CatalogSearchError.invalidResponse)
+        let task = session.dataTask(with: request) { data, response, error in
+            if let error = error {
+                result = .failure(error)
+            } else if let status = (response as? HTTPURLResponse)?.statusCode,
+                      (200...299).contains(status), let data = data, let body = String(data: data, encoding: .utf8) {
+                result = .success(body)
+            }
+            done.signal()
+        }
+        task.resume()
+        if done.wait(timeout: .now() + 7) == .timedOut {
+            task.cancel()
+            throw URLError(.timedOut)
+        }
+        return try result.get()
+    }
+
+    func searchMiguCatalogPage(keywords: String, page: Int = 1, limit: Int = 30) throws -> CatalogPage {
         let cleanKeywords = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-        guard !cleanKeywords.isEmpty else { return [] }
+        guard !cleanKeywords.isEmpty else { throw CatalogSearchError.invalidResponse }
         let safePage = max(1, min(10, page))
         let safeLimit = max(1, min(50, limit))
         let searchUrl = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=\(enc(cleanKeywords))&pageNo=\(safePage)&pageSize=\(safeLimit)&searchSwitch=\(enc("{\"song\":1}"))"
-        guard let body = httpGetText(searchUrl, headers: ["User-Agent": Self.defaultUA, "Accept": "application/json, text/plain, */*"]),
-              let root = parseJsonObject(body),
+        let body = try getCatalogText(searchUrl, headers: ["User-Agent": Self.defaultUA, "Accept": "application/json, text/plain, */*"])
+        guard let root = parseJsonObject(body),
               let songResultData = root["songResultData"] as? [String: Any],
               let list = songResultData["result"] as? [[String: Any]] else {
-            return []
+            throw CatalogSearchError.invalidResponse
         }
         var out = [[String: Any]]()
         for s in list {
@@ -1082,19 +1107,19 @@ final class MusicUnblockEngine {
                 "dt": 0
             ])
         }
-        return out
+        return CatalogPage(songs: out, full: list.count >= safeLimit)
     }
 
-    func searchExternalCatalog(keywords: String, page: Int = 1, limit: Int = 30) -> [[String: Any]] {
+    func searchJooxCatalogPage(keywords: String, page: Int = 1, limit: Int = 30) throws -> CatalogPage {
         let cleanKeywords = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-        guard !cleanKeywords.isEmpty else { return [] }
+        guard !cleanKeywords.isEmpty else { throw CatalogSearchError.invalidResponse }
         let safePage = max(1, min(10, page))
         let safeLimit = max(1, min(50, limit))
         let searchUrl = "https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=\(enc(cleanKeywords))&count=\(safeLimit)&pages=\(safePage)"
-        guard let body = httpGetGdText(searchUrl),
-              let data = body.data(using: .utf8),
+        let body = try getCatalogText(searchUrl, headers: gdHeaders())
+        guard let data = body.data(using: .utf8),
               let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
-            return []
+            throw CatalogSearchError.invalidResponse
         }
         var out = [[String: Any]]()
         let picHexSet = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
@@ -1136,7 +1161,7 @@ final class MusicUnblockEngine {
                 "dt": dt
             ])
         }
-        return out
+        return CatalogPage(songs: out, full: arr.count >= safeLimit)
     }
 
     func fetchExternalLyric(provider: String, lyricId: String, songName: String, artist: String) -> (lyric: String, tlyric: String) {
@@ -1155,7 +1180,7 @@ final class MusicUnblockEngine {
         }
         if !songName.isEmpty {
             let query = "\(songName) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidates = searchExternalCatalog(keywords: query, page: 1, limit: 5)
+            let candidates = (try? searchJooxCatalogPage(keywords: query, page: 1, limit: 5).songs) ?? []
             if !candidates.isEmpty {
                 let ranked = Self.rankCandidates(candidates, targetTitle: songName, targetArtists: artist, expectedDurationMs: 0) { c in
                     let ar = (c["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " ") ?? ""

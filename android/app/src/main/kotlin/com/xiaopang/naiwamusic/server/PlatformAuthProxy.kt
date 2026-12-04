@@ -257,7 +257,8 @@ class PlatformAuthProxy {
         jsonBody: String,
         headers: Map<String, String>,
         targetClient: OkHttpClient,
-        allowedDomains: Set<String>
+        allowedDomains: Set<String>,
+        strict: Boolean = false
     ): String {
         val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
         val req = Request.Builder().url(url).post(body).apply {
@@ -270,6 +271,7 @@ class PlatformAuthProxy {
             allowedDomains,
             requireHttps = true
         ).use { resp ->
+            check(!strict || resp.isSuccessful) { "QQ catalog HTTP status: ${resp.code}" }
             return resp.body?.string() ?: "{}"
         }
     }
@@ -931,87 +933,86 @@ class PlatformAuthProxy {
         )
     }
 
-    fun searchQqTracks(
+    internal fun searchQqCatalogPage(
         keywords: String,
         page: Int = 1,
         limit: Int = 30,
         rawCookie: String = ""
-    ): List<Map<String, Any?>> {
+    ): CatalogPage {
         val cleanQuery = keywords.trim().take(80)
-        if (cleanQuery.isEmpty() || rawCookie.isBlank()) return emptyList()
+        if (cleanQuery.isEmpty() || rawCookie.isBlank()) throw IllegalStateException("Invalid QQ catalog response")
         val cookieMap = extractQqCookieMap(emptyList(), rawCookie)
         val uid = normalizeQqUin(cookieMap["uin"] ?: cookieMap["p_uin"])
         val normalizedCookie = formatCookieMap(cookieMap)
-        if (uid.isEmpty() || normalizedCookie.isEmpty()) return emptyList()
+        if (uid.isEmpty() || normalizedCookie.isEmpty()) throw IllegalStateException("Invalid QQ catalog response")
 
         val safePage = page.coerceIn(1, 10)
         val safeLimit = limit.coerceIn(1, 50)
-        return runCatching {
-            val payload = gson.toJson(
-                mapOf(
-                    "comm" to mapOf("uin" to (uid.toLongOrNull() ?: 0L), "format" to "json", "ct" to 24, "cv" to 0),
-                    "req_0" to mapOf(
-                        "module" to "music.search.SearchCgiService",
-                        "method" to "DoSearchForQQMusicDesktop",
-                        "param" to mapOf(
-                            "query" to cleanQuery,
-                            "page_num" to safePage,
-                            "num_per_page" to safeLimit,
-                            "search_type" to 0
-                        )
+        val payload = gson.toJson(
+            mapOf(
+                "comm" to mapOf("uin" to (uid.toLongOrNull() ?: 0L), "format" to "json", "ct" to 24, "cv" to 0),
+                "req_0" to mapOf(
+                    "module" to "music.search.SearchCgiService",
+                    "method" to "DoSearchForQQMusicDesktop",
+                    "param" to mapOf(
+                        "query" to cleanQuery,
+                        "page_num" to safePage,
+                        "num_per_page" to safeLimit,
+                        "search_type" to 0
                     )
                 )
             )
-            val raw = executePostJson(
-                "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                payload,
-                mapOf("Referer" to QQ_REFERER, "Origin" to "https://y.qq.com", "Cookie" to normalizedCookie),
-                qqClient,
-                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
-            )
-            val root = JsonParser.parseString(raw).asJsonObject
-            val list = root.getAsJsonObject("req_0")
-                ?.getAsJsonObject("data")
-                ?.getAsJsonObject("body")
-                ?.getAsJsonObject("song")
-                ?.getAsJsonArray("list")
-                ?: return emptyList()
+        )
+        val raw = executePostJson(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            payload,
+            mapOf("Referer" to QQ_REFERER, "Origin" to "https://y.qq.com", "Cookie" to normalizedCookie),
+            qqClient.newBuilder().callTimeout(6500, TimeUnit.MILLISECONDS).build(),
+            SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
+            strict = true
+        )
+        val root = JsonParser.parseString(raw).asJsonObject
+        val list = root.getAsJsonObject("req_0")
+            ?.getAsJsonObject("data")
+            ?.getAsJsonObject("body")
+            ?.getAsJsonObject("song")
+            ?.getAsJsonArray("list")
+            ?: throw IllegalStateException("Invalid QQ catalog response")
 
-            val albumMidRegex = Regex("^[A-Za-z0-9]{6,32}$")
-            val out = ArrayList<Map<String, Any?>>(list.size())
-            for (el in list) {
-                val s = runCatching { el.asJsonObject }.getOrNull() ?: continue
-                val mid = s.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(64).orEmpty()
-                val name = s.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
-                if (mid.isEmpty() || name.isEmpty()) continue
-                val singers = s.getAsJsonArray("singer")
-                val artists = singers?.mapNotNull { a ->
-                    a.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(60)
-                }?.filter { it.isNotEmpty() }?.map { mapOf("id" to 0, "name" to it) }
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: listOf(mapOf("id" to 0, "name" to "未知歌手"))
-                val albumObj = s.getAsJsonObject("album")
-                val albumMid = albumObj?.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val albumName = albumObj?.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
-                val picUrl = if (albumMidRegex.matches(albumMid)) {
-                    "https://y.qq.com/music/photo_new/T002R300x300M000$albumMid.jpg"
-                } else ""
-                val intervalSec = s.get("interval")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
-                out.add(
-                    mapOf(
-                        "provider" to "qq",
-                        "trackId" to mid,
-                        "picId" to albumMid,
-                        "picUrl" to picUrl,
-                        "name" to name,
-                        "artists" to artists,
-                        "album" to albumName,
-                        "dt" to intervalSec * 1000L
-                    )
+        val albumMidRegex = Regex("^[A-Za-z0-9]{6,32}$")
+        val out = ArrayList<Map<String, Any?>>(list.size())
+        for (el in list) {
+            val s = runCatching { el.asJsonObject }.getOrNull() ?: continue
+            val mid = s.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(64).orEmpty()
+            val name = s.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            if (mid.isEmpty() || name.isEmpty()) continue
+            val singers = s.getAsJsonArray("singer")
+            val artists = singers?.mapNotNull { a ->
+                a.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(60)
+            }?.filter { it.isNotEmpty() }?.map { mapOf("id" to 0, "name" to it) }
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf(mapOf("id" to 0, "name" to "未知歌手"))
+            val albumObj = s.getAsJsonObject("album")
+            val albumMid = albumObj?.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val albumName = albumObj?.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.take(120).orEmpty()
+            val picUrl = if (albumMidRegex.matches(albumMid)) {
+                "https://y.qq.com/music/photo_new/T002R300x300M000$albumMid.jpg"
+            } else ""
+            val intervalSec = s.get("interval")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+            out.add(
+                mapOf(
+                    "provider" to "qq",
+                    "trackId" to mid,
+                    "picId" to albumMid,
+                    "picUrl" to picUrl,
+                    "name" to name,
+                    "artists" to artists,
+                    "album" to albumName,
+                    "dt" to intervalSec * 1000L
                 )
-            }
-            out
-        }.getOrDefault(emptyList())
+            )
+        }
+        return CatalogPage(out, list.size() >= safeLimit)
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")

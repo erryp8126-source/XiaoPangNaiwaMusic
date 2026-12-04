@@ -47,6 +47,10 @@
         </span>
       </div>
 
+      <button v-if="searchType === SEARCH_TYPE.EXTERNAL && catalogFailed" type="button"
+        class="mb-3 rounded-xl bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+        :disabled="isLoadingMore" @click="performSearch(false, true)">部分来源暂时不可用，点击重试</button>
+
       <!-- 加载中 -->
       <div v-if="loading && !results.length" class="loading-state">
         <n-spin size="medium" />
@@ -78,13 +82,13 @@
         </div>
 
         <!-- 没有更多 -->
-        <div v-if="!hasMore && displayedResults.length" class="no-more">
+        <div v-if="!hasMore && displayedResults.length && !catalogFailed" class="no-more">
           {{ t('search.noMore') }}
         </div>
       </div>
 
       <!-- 无结果 -->
-      <div v-else-if="!loading" class="empty-state">
+      <div v-else-if="!loading && !catalogFailed" class="empty-state">
         <i :class="onlyOfflinePlayable ? 'ri-wifi-off-line' : 'ri-search-line'"></i>
         <span>{{
           onlyOfflinePlayable ? '当前搜索结果暂无离线可播歌曲' : t('comp.musicList.noSearchResults')
@@ -108,6 +112,7 @@ import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSearchStore } from '@/store/modules/search';
 import { triggerHaptic } from '@/utils/androidBridge';
+import { catalogUnavailable, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 const { t, locale } = useI18n();
@@ -165,11 +170,27 @@ const hasMore = ref(true);
 const isLoadingMore = ref(false);
 
 // 执行搜索
-const performSearch = async (isLoadMore = false) => {
-  if (!keyword.value) return;
+const catalogFailed = ref(false);
+let searchRequestId = 0;
+let previousCatalogSongs: typeof results.value = [];
+let providerPages: CatalogPages | null = null;
+let lastCatalogRequest: { page: number; cursors: CatalogPages | null } = { page: 1, cursors: null };
 
-  if (isLoadMore) {
-    if (!hasMore.value || isLoadingMore.value) return;
+const performSearch = async (isLoadMore = false, retry = false) => {
+  const keywords = keyword.value;
+  const type = searchType.value;
+  if (!keywords) return;
+
+  if (isLoadMore && !retry && loading.value) return;
+  if (retry && (loading.value || isLoadingMore.value)) return;
+  if (!isLoadMore && !retry) {
+    catalogFailed.value = false;
+    providerPages = null;
+    isLoadingMore.value = false;
+  }
+
+  if (isLoadMore || retry) {
+    if (!retry && (!hasMore.value || isLoadingMore.value)) return;
     isLoadingMore.value = true;
   } else {
     loading.value = true;
@@ -178,36 +199,42 @@ const performSearch = async (isLoadMore = false) => {
     hasMore.value = true;
   }
 
+  const requestId = ++searchRequestId;
+  const current = () => requestId === searchRequestId;
   try {
     // 全网曲库搜索
-    if (searchType.value === SEARCH_TYPE.EXTERNAL) {
+    if (type === SEARCH_TYPE.EXTERNAL) {
+      const requested = retry ? lastCatalogRequest : { page: page.value, cursors: providerPages };
+      if (!retry) previousCatalogSongs = results.value;
+      lastCatalogRequest = requested;
       const { data } = await searchExternalMusic({
-        keywords: keyword.value,
-        page: page.value,
+        keywords,
+        page: requested.page,
+        providerPages: requested.cursors,
         limit: ITEMS_PER_PAGE,
         qqCookie: platformAccountsStore.isQqBound ? platformAccountsStore.getQqCookie() : undefined
       });
+      if (!current()) return;
+      if (data?.code !== 200) throw new Error("Catalog search unavailable");
+      catalogFailed.value = catalogUnavailable(data.result?.providers);
+      providerPages = data.result?.nextPages ?? null;
       const rawSongs: any[] = Array.isArray(data?.result?.songs) ? data.result.songs : [];
-      const mappedSongs = rawSongs.map((s) => toExternalSongResult(s));
-      const existingIds = new Set(results.value.map((s: any) => String(s.id)));
-      const newUniqueSongs = mappedSongs.filter((s) => !existingIds.has(String(s.id)));
+      results.value = mergeCatalogSongs(previousCatalogSongs,
+        rawSongs.map((song) => toExternalSongResult(song)));
 
-      if (isLoadMore) {
-        results.value = [...results.value, ...newUniqueSongs];
-      } else {
-        results.value = newUniqueSongs;
-      }
-
-      hasMore.value = newUniqueSongs.length > 0 && Boolean(data?.result?.hasMore);
+      hasMore.value = Boolean(data?.result?.hasMore);
+      page.value = requested.page + 1;
+      return;
     }
     // 歌曲搜索
-    else if (searchType.value === SEARCH_TYPE.MUSIC) {
+    else if (type === SEARCH_TYPE.MUSIC) {
       const { data } = await getSearch({
-        keywords: keyword.value,
-        type: searchType.value,
+        keywords,
+        type,
         limit: ITEMS_PER_PAGE,
         offset: (page.value - 1) * ITEMS_PER_PAGE
       });
+      if (!current()) return;
 
       const songs = (data.result.songs || []).map((item: any) => ({
         ...item,
@@ -216,7 +243,7 @@ const performSearch = async (isLoadMore = false) => {
         source: 'netease'
       }));
 
-      if (isLoadMore) {
+      if (isLoadMore || retry) {
         results.value = [...results.value, ...songs];
       } else {
         results.value = songs;
@@ -225,13 +252,14 @@ const performSearch = async (isLoadMore = false) => {
       hasMore.value = songs.length === ITEMS_PER_PAGE;
     }
     // 专辑搜索
-    else if (searchType.value === SEARCH_TYPE.ALBUM) {
+    else if (type === SEARCH_TYPE.ALBUM) {
       const { data } = await getSearch({
-        keywords: keyword.value,
-        type: searchType.value,
+        keywords,
+        type,
         limit: ITEMS_PER_PAGE,
         offset: (page.value - 1) * ITEMS_PER_PAGE
       });
+      if (!current()) return;
 
       const albums = (data.result.albums || []).map((item: any) => ({
         ...item,
@@ -239,7 +267,7 @@ const performSearch = async (isLoadMore = false) => {
         type: 'album'
       }));
 
-      if (isLoadMore) {
+      if (isLoadMore || retry) {
         results.value = [...results.value, ...albums];
       } else {
         results.value = albums;
@@ -248,13 +276,14 @@ const performSearch = async (isLoadMore = false) => {
       hasMore.value = albums.length === ITEMS_PER_PAGE;
     }
     // 歌单搜索
-    else if (searchType.value === SEARCH_TYPE.PLAYLIST) {
+    else if (type === SEARCH_TYPE.PLAYLIST) {
       const { data } = await getSearch({
-        keywords: keyword.value,
-        type: searchType.value,
+        keywords,
+        type,
         limit: ITEMS_PER_PAGE,
         offset: (page.value - 1) * ITEMS_PER_PAGE
       });
+      if (!current()) return;
 
       const playlists = (data.result.playlists || []).map((item: any) => ({
         ...item,
@@ -264,7 +293,7 @@ const performSearch = async (isLoadMore = false) => {
         type: 'playlist'
       }));
 
-      if (isLoadMore) {
+      if (isLoadMore || retry) {
         results.value = [...results.value, ...playlists];
       } else {
         results.value = playlists;
@@ -273,13 +302,14 @@ const performSearch = async (isLoadMore = false) => {
       hasMore.value = playlists.length === ITEMS_PER_PAGE;
     }
     // MV 搜索
-    else if (searchType.value === SEARCH_TYPE.MV) {
+    else if (type === SEARCH_TYPE.MV) {
       const { data } = await getSearch({
-        keywords: keyword.value,
-        type: searchType.value,
+        keywords,
+        type,
         limit: ITEMS_PER_PAGE,
         offset: (page.value - 1) * ITEMS_PER_PAGE
       });
+      if (!current()) return;
 
       const mvs = (data.result.mvs || []).map((item: any) => ({
         ...item,
@@ -289,7 +319,7 @@ const performSearch = async (isLoadMore = false) => {
         type: 'mv'
       }));
 
-      if (isLoadMore) {
+      if (isLoadMore || retry) {
         results.value = [...results.value, ...mvs];
       } else {
         results.value = mvs;
@@ -300,10 +330,14 @@ const performSearch = async (isLoadMore = false) => {
 
     page.value++;
   } catch (error) {
+    if (!current()) return;
+    if (type === SEARCH_TYPE.EXTERNAL) catalogFailed.value = true;
     console.error('搜索失败:', error);
   } finally {
-    loading.value = false;
-    isLoadingMore.value = false;
+    if (current()) {
+      loading.value = false;
+      isLoadingMore.value = false;
+    }
   }
 };
 

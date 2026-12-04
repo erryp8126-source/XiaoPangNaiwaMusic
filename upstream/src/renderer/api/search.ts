@@ -1,5 +1,6 @@
 import { isElectron } from '@/utils';
-import request from '@/utils/request';
+import request, { resolveBaseURL } from '@/utils/request';
+import { createCatalogResponseCache, type CatalogPages } from '@/utils/catalogSearchState';
 
 interface IParams {
   keywords: string;
@@ -19,37 +20,51 @@ export interface IExternalSearchParams {
   page?: number;
   limit?: number;
   qqCookie?: string;
+  providerPages?: CatalogPages | null;
 }
 
 /**
  * 全网曲库搜索（通过后端 /search/external 路由，支持可选 POST qqCookie）
  */
-export const searchExternalMusic = (params: IExternalSearchParams) => {
+const catalogCache = createCatalogResponseCache<Awaited<ReturnType<typeof request.get<any>>>>();
+let cachedQqSession: string | undefined;
+let catalogSessionGeneration = 0;
+
+export const searchExternalMusic = async (params: IExternalSearchParams) => {
+  if (params.qqCookie !== cachedQqSession) {
+    cachedQqSession = params.qqCookie;
+    catalogSessionGeneration++;
+  }
+  const query = {
+    keywords: params.keywords.trim(),
+    page: params.page ?? 1,
+    limit: params.limit ?? 30,
+    ...(params.providerPages ? { providerPages: JSON.stringify(params.providerPages) } : {})
+  };
+  const key = JSON.stringify([resolveBaseURL(), catalogSessionGeneration, query]);
+  const cached = catalogCache.get(key);
+  if (cached) return cached;
+  let response;
   if (!params.qqCookie) {
-    return request.get<any>('/search/external', {
+    response = await request.get<any>('/search/external', {
       params: {
-        keywords: params.keywords,
-        page: params.page ?? 1,
-        limit: params.limit ?? 30,
+        ...query,
         noLogin: true,
         noCookie: true
       },
       noRetry: true,
-      timeout: 15000
+      timeout: 20000
+    } as any);
+  } else {
+    response = await request.post<any>('/search/external', { ...query, qqCookie: params.qqCookie }, {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      params: { noLogin: true, noCookie: true },
+      noRetry: true,
+      timeout: 20000
     } as any);
   }
-  const body: Record<string, any> = {
-    keywords: params.keywords,
-    page: params.page ?? 1,
-    limit: params.limit ?? 30,
-    qqCookie: params.qqCookie
-  };
-  return request.post<any>('/search/external', body, {
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
-    params: { noLogin: true, noCookie: true },
-    noRetry: true,
-    timeout: 15000
-  } as any);
+  if (response.data?.code === 200) catalogCache.save(key, response, response.data.result?.providers);
+  return response;
 };
 
 /**

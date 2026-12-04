@@ -127,6 +127,9 @@
 
         <!-- Results Section -->
         <section class="results-section page-padding-x mt-6">
+          <button v-if="searchType === SEARCH_TYPE.EXTERNAL && catalogFailed" type="button"
+            class="mb-3 rounded-xl bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+            :disabled="isLoadingMore" @click="loadSearch(false, true)">部分来源暂时不可用，点击重试</button>
           <n-spin :show="searchDetailLoading">
             <div
               v-if="searchDetailLoading && !isLoadingMore"
@@ -238,7 +241,7 @@
 
               <!-- Empty State -->
               <div
-                v-if="!searchDetailLoading && isResultEmpty"
+                v-if="!searchDetailLoading && isResultEmpty && !catalogFailed"
                 class="flex flex-col items-center justify-center py-20 text-neutral-400"
               >
                 <i class="ri-search-line text-6xl mb-4 opacity-20"></i>
@@ -253,7 +256,7 @@
                     {{ t('search.loading.more') }}
                   </span>
                 </div>
-                <div v-if="!hasMore && !isResultEmpty" class="text-center">
+                <div v-if="!hasMore && !isResultEmpty && !catalogFailed" class="text-center">
                   <span
                     class="text-xs text-neutral-400 font-medium tracking-widest uppercase opacity-50"
                   >
@@ -290,6 +293,7 @@ import { useSearchStore } from '@/store/modules/search';
 import type { SongResult } from '@/types/music';
 import { calculateAnimationDelay, isElectron, isMobile } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
+import { catalogUnavailable, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 defineOptions({
@@ -415,44 +419,58 @@ const toggleLayout = () => {
   localStorage.setItem('musicListLayout', isCompactLayout.value ? 'compact' : 'normal');
 };
 
-const loadSearch = async (isLoadMore = false) => {
+const catalogFailed = ref(false);
+let searchRequestId = 0;
+let previousCatalogSongs: SongResult[] = [];
+let providerPages: CatalogPages | null = null;
+let lastCatalogRequest: { page: number; cursors: CatalogPages | null } = { page: 1, cursors: null };
+
+const loadSearch = async (isLoadMore = false, retry = false) => {
   const keywords = currentKeyword.value;
   if (!keywords) return;
 
   const type = searchType.value;
 
-  if (!isLoadMore) {
+  if (isLoadMore && !retry && searchDetailLoading.value) return;
+  if (retry && (searchDetailLoading.value || isLoadingMore.value)) return;
+  if (!isLoadMore && !retry) {
+    catalogFailed.value = false;
+    providerPages = null;
+    isLoadingMore.value = false;
     searchDetail.value = undefined;
     page.value = 0;
     hasMore.value = true;
     searchDetailLoading.value = true;
   } else {
-    if (isLoadingMore.value || !hasMore.value) return;
+    if (!retry && (isLoadingMore.value || !hasMore.value)) return;
     isLoadingMore.value = true;
   }
 
+  const requestId = ++searchRequestId;
+  const current = () => requestId === searchRequestId;
   try {
     if (type === SEARCH_TYPE.EXTERNAL) {
+      const requested = retry ? lastCatalogRequest : { page: page.value + 1, cursors: providerPages };
+      if (!retry) previousCatalogSongs = searchDetail.value?.songs || [];
+      lastCatalogRequest = requested;
       const { data } = await searchExternalMusic({
         keywords,
-        page: page.value + 1,
+        page: requested.page,
+        providerPages: requested.cursors,
         limit: ITEMS_PER_PAGE,
         qqCookie: platformAccountsStore.isQqBound ? platformAccountsStore.getQqCookie() : undefined
       });
+      if (!current()) return;
+      if (data?.code !== 200) throw new Error("Catalog search unavailable");
+      catalogFailed.value = catalogUnavailable(data.result?.providers);
+      providerPages = data.result?.nextPages ?? null;
       const rawSongs: any[] = Array.isArray(data?.result?.songs) ? data.result.songs : [];
-      const mappedSongs = rawSongs.map((s) => toExternalSongResult(s));
-      const existingSongs: any[] = isLoadMore && searchDetail.value?.songs ? searchDetail.value.songs : [];
-      const existingIds = new Set(existingSongs.map((s: any) => String(s.id)));
-      const newUniqueSongs = mappedSongs.filter((s) => !existingIds.has(String(s.id)));
+      const existing = (isLoadMore || retry) ? searchDetail.value : undefined;
+      const songs = mergeCatalogSongs(previousCatalogSongs, rawSongs.map((song) => toExternalSongResult(song)));
+      searchDetail.value = existing ? { ...existing, songs } : { songs, albums: [], mvs: [], playlists: [], djRadios: [] };
 
-      if (isLoadMore && searchDetail.value) {
-        searchDetail.value.songs = [...existingSongs, ...newUniqueSongs];
-      } else {
-        searchDetail.value = { songs: newUniqueSongs, albums: [], mvs: [], playlists: [], djRadios: [] };
-      }
-
-      hasMore.value = newUniqueSongs.length > 0 && Boolean(data?.result?.hasMore);
-      page.value++;
+      hasMore.value = Boolean(data?.result?.hasMore);
+      page.value = requested.page;
       return;
     }
 
@@ -462,6 +480,7 @@ const loadSearch = async (isLoadMore = false) => {
       limit: ITEMS_PER_PAGE,
       offset: page.value * ITEMS_PER_PAGE
     });
+    if (!current()) return;
 
     const songs = data.result.songs || [];
     const albums = data.result.albums || [];
@@ -516,10 +535,14 @@ const loadSearch = async (isLoadMore = false) => {
 
     page.value++;
   } catch (error) {
+    if (!current()) return;
+    if (type === SEARCH_TYPE.EXTERNAL) catalogFailed.value = true;
     console.error(t('search.error.searchFailed'), error);
   } finally {
-    searchDetailLoading.value = false;
-    isLoadingMore.value = false;
+    if (current()) {
+      searchDetailLoading.value = false;
+      isLoadingMore.value = false;
+    }
   }
 };
 

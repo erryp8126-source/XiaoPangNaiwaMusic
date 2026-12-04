@@ -130,7 +130,14 @@ export function resolveExternalCoverUrl(
   const clean = String(picIdOrUrl || '').trim();
   if (!clean) return '';
   if (/^(https?:)?\/\//i.test(clean)) {
-    return upgradeCoverUrlHttps(clean);
+    try {
+      const url = new URL(upgradeCoverUrlHttps(clean));
+      if (url.hostname === 'image.joox.com' &&
+          !/^\/JOOXcover\/0\/[a-f0-9]{8,40}\/500$/i.test(url.pathname)) return '';
+      return url.href;
+    } catch {
+      return '';
+    }
   }
   if (provider === 'joox' && /^[0-9a-f]{8,40}$/i.test(clean)) {
     return `https://image.joox.com/JOOXcover/0/${clean}/500`;
@@ -165,7 +172,7 @@ export function toExternalSongResult(raw: any): any {
   ).trim();
 
   const picUrl =
-    upgradeCoverUrlHttps(raw?.picUrl) ||
+    resolveExternalCoverUrl(provider, raw?.picUrl) ||
     resolveExternalCoverUrl(provider, picId);
 
   const rawArtists = Array.isArray(raw?.artists)

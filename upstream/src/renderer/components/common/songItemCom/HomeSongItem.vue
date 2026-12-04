@@ -19,8 +19,9 @@
       class="cover relative h-[52px] w-[52px] md:h-14 md:w-14 flex-shrink-0 overflow-hidden rounded-xl bg-sky-100/70 dark:bg-slate-800 shadow-sm"
     >
       <n-image
-        v-if="item.picUrl"
-        :src="getImgUrl(item.picUrl, '200y200')"
+        v-if="item.picUrl || item.source === 'external'"
+        :fallback-src="coverPlaceholder"
+        :src="item.picUrl ? getImgUrl(item.picUrl, '200y200') : coverPlaceholder"
         class="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
         preview-disabled
         :img-props="{
@@ -97,6 +98,7 @@
 </template>
 
 <script lang="ts" setup>
+import coverPlaceholder from '@/assets/playlist-cover-light.jpg';
 import { NEllipsis, NImage } from 'naive-ui';
 
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';

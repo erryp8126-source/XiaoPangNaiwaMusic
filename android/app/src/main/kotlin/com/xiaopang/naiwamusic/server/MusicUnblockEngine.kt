@@ -1338,23 +1338,24 @@ class MusicUnblockEngine internal constructor(
         return null
     }
 
-    fun searchMiguCatalog(
+    internal fun searchMiguCatalogPage(
         keywords: String,
         page: Int = 1,
         limit: Int = 30
-    ): List<Map<String, Any?>> {
+    ): CatalogPage {
         val cleanKeywords = keywords.trim().take(80)
-        if (cleanKeywords.isEmpty()) return emptyList()
+        if (cleanKeywords.isEmpty()) throw IllegalStateException("Invalid catalog response")
         val safePage = page.coerceIn(1, 10)
         val safeLimit = limit.coerceIn(1, 50)
         val searchUrl =
             "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc(cleanKeywords)}&pageNo=$safePage&pageSize=$safeLimit&searchSwitch=${enc("{\"song\":1}")}"
         val body = httpGetText(
             searchUrl,
-            mapOf("User-Agent" to DEFAULT_UA, "Accept" to "application/json, text/plain, */*")
-        ) ?: return emptyList()
-        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return emptyList()
-        val list = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: return emptyList()
+            mapOf("User-Agent" to DEFAULT_UA, "Accept" to "application/json, text/plain, */*"),
+            strict = true
+        ) ?: throw IllegalStateException("Invalid catalog response")
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: throw IllegalStateException("Invalid catalog response")
+        val list = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: throw IllegalStateException("Invalid catalog response")
         val out = ArrayList<Map<String, Any?>>(list.size())
         for (el in list) {
             val s = runCatching { el.asJsonObject }.getOrNull() ?: continue
@@ -1395,22 +1396,22 @@ class MusicUnblockEngine internal constructor(
                 )
             )
         }
-        return out
+        return CatalogPage(out, list.size() >= safeLimit)
     }
 
-    fun searchExternalCatalog(
+    internal fun searchJooxCatalogPage(
         keywords: String,
         page: Int = 1,
         limit: Int = 30
-    ): List<Map<String, Any?>> {
+    ): CatalogPage {
         val cleanKeywords = keywords.trim().take(80)
-        if (cleanKeywords.isEmpty()) return emptyList()
+        if (cleanKeywords.isEmpty()) throw IllegalStateException("Invalid catalog response")
         val safePage = page.coerceIn(1, 10)
         val safeLimit = limit.coerceIn(1, 50)
         val searchUrl =
             "https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${enc(cleanKeywords)}&count=$safeLimit&pages=$safePage"
-        val body = httpGetGdText(searchUrl) ?: return emptyList()
-        val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: return emptyList()
+        val body = httpGetText(searchUrl, gdHeaders(), strict = true) ?: throw IllegalStateException("Invalid catalog response")
+        val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: throw IllegalStateException("Invalid catalog response")
         val out = ArrayList<Map<String, Any?>>(arr.size())
         val jooxPicRegex = Regex("^[0-9a-fA-F]{8,40}$")
         for (el in arr) {
@@ -1444,7 +1445,7 @@ class MusicUnblockEngine internal constructor(
                 )
             )
         }
-        return out
+        return CatalogPage(out, arr.size() >= safeLimit)
     }
 
     fun fetchExternalLyric(
@@ -1468,7 +1469,7 @@ class MusicUnblockEngine internal constructor(
         }
         if (songName.isNotBlank()) {
             val query = "$songName $artist".trim()
-            val candidates = searchExternalCatalog(query, 1, 5)
+            val candidates = runCatching { searchJooxCatalogPage(query, 1, 5).songs }.getOrDefault(emptyList())
             if (candidates.isNotEmpty()) {
                 val ranked = rankCandidates(candidates, songName, artist, 0L) { c ->
                     val artistNames = (c["artists"] as? List<*>)
@@ -1687,7 +1688,7 @@ class MusicUnblockEngine internal constructor(
         return null
     }
 
-    private fun httpGetText(url: String, headers: Map<String, String>): String? {
+    private fun httpGetText(url: String, headers: Map<String, String>, strict: Boolean = false): String? {
         return try {
             val builder = Request.Builder().url(url).get()
             headers.forEach { (k, v) -> builder.header(k, v) }
@@ -1697,16 +1698,21 @@ class MusicUnblockEngine internal constructor(
                 SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
                 onCallCreated = ::registerActiveCall
             ).use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    if (strict) throw java.io.IOException("Catalog HTTP ${resp.code}")
+                    return null
+                }
                 readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
             }
         } catch (e: InterruptedException) {
             throw e
         } catch (e: InterruptedIOException) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
+            if (strict) throw e
             null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
+            if (strict) throw e
             null
         }
     }

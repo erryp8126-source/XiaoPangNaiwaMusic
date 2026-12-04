@@ -40,7 +40,7 @@ export const getDefaultWebApiBaseUrl = (): string => {
   return DEFAULT_CLOUD_WEB_API;
 };
 
-const resolveBaseURL = () => {
+export const resolveBaseURL = () => {
   if (window.electron) {
     return `http://127.0.0.1:${setData?.musicApiPort}`;
   }

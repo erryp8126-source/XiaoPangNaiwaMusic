@@ -354,14 +354,15 @@ final class PlatformAuthProxy {
         headers: [String: String] = [:],
         bodyData: Data? = nil,
         session: URLSession,
-        allowedDomains: Set<String>
+        allowedDomains: Set<String>,
+        timeout: TimeInterval = 15
     ) throws -> (data: Data, setCookies: [String], statusCode: Int) {
         guard let url = URL(string: urlStr),
               SafeHttpGuard.validateUrlAndResolve(url, allowedSuffixes: allowedDomains, requireHttps: true) else {
             throw ProxyError.securityBlocked("Blocked unsafe platform auth request")
         }
 
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
@@ -401,7 +402,7 @@ final class PlatformAuthProxy {
         }
         task.resume()
 
-        if sem.wait(timeout: .now() + 25) == .timedOut {
+        if sem.wait(timeout: .now() + (timeout == 15 ? 25 : timeout + 0.5)) == .timedOut {
             task.cancel()
             throw ProxyError.transportFailed("Request timeout")
         }
@@ -1080,13 +1081,13 @@ final class PlatformAuthProxy {
         ])
     }
 
-    func searchQqTracks(keywords: String, page: Int = 1, limit: Int = 30, rawCookie: String = "") -> [[String: Any]] {
+    func searchQqCatalogPage(keywords: String, page: Int = 1, limit: Int = 30, rawCookie: String = "") throws -> CatalogPage {
         let cleanQuery = String(keywords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-        guard !cleanQuery.isEmpty, !rawCookie.isEmpty else { return [] }
+        guard !cleanQuery.isEmpty, !rawCookie.isEmpty else { throw CatalogSearchError.invalidResponse }
         let cookieMap = Self.extractQqCookieMap(setCookies: [], existingCookie: rawCookie)
         let uid = Self.normalizeQqUin(cookieMap["uin"] ?? cookieMap["p_uin"])
         let normalizedCookie = Self.formatCookieMap(cookieMap, orderedKeys: Self.qqCookieKeys)
-        guard !uid.isEmpty, !normalizedCookie.isEmpty else { return [] }
+        guard !uid.isEmpty, !normalizedCookie.isEmpty else { throw CatalogSearchError.invalidResponse }
 
         let safePage = max(1, min(10, page))
         let safeLimit = max(1, min(50, limit))
@@ -1109,19 +1110,20 @@ final class PlatformAuthProxy {
             "Origin": "https://y.qq.com",
             "Cookie": normalizedCookie
         ]
-        guard let raw = try? executePostJson(
-            urlStr: "https://u.y.qq.com/cgi-bin/musicu.fcg",
-            jsonObject: payload,
-            headers: postHeaders,
-            session: qqSession,
-            allowedDomains: SafeHttpGuard.qqAuthAllowedDomains
-        ) else {
-            return []
+        var headers = postHeaders
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        let response = try performRequest(
+            urlStr: "https://u.y.qq.com/cgi-bin/musicu.fcg", method: "POST", headers: headers,
+            bodyData: try JSONSerialization.data(withJSONObject: payload), session: qqSession,
+            allowedDomains: SafeHttpGuard.qqAuthAllowedDomains, timeout: 6.5
+        )
+        guard (200...299).contains(response.statusCode), let raw = String(data: response.data, encoding: .utf8) else {
+            throw CatalogSearchError.invalidResponse
         }
         let root = parseJsonDict(raw)
         let req0 = root["req_0"] as? [String: Any]
         guard let songList = (((req0?["data"] as? [String: Any])?["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] else {
-            return []
+            throw CatalogSearchError.invalidResponse
         }
 
         let alnumSet = CharacterSet.alphanumerics
@@ -1153,7 +1155,7 @@ final class PlatformAuthProxy {
                 "dt": intervalSec * 1000
             ])
         }
-        return out
+        return CatalogPage(songs: out, full: songList.count >= safeLimit)
     }
 
     // MARK: - JSON Helpers

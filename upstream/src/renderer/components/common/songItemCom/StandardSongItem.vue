@@ -23,8 +23,9 @@
     <!-- 图片插槽 -->
     <template #image>
       <n-image
-        v-if="item.picUrl"
-        :src="getImgUrl(item.picUrl, '100y100')"
+        v-if="item.picUrl || item.source === 'external'"
+        :fallback-src="coverPlaceholder"
+        :src="item.picUrl ? getImgUrl(item.picUrl, '100y100') : coverPlaceholder"
         class="song-item-img"
         preview-disabled
         :img-props="{
@@ -92,6 +93,7 @@
 </template>
 
 <script lang="ts" setup>
+import coverPlaceholder from '@/assets/playlist-cover-light.jpg';
 import { NCheckbox, NEllipsis, NImage, NTooltip } from 'naive-ui';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';

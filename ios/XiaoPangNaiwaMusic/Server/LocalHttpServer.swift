@@ -3,6 +3,7 @@ import Network
 import AVFoundation
 import Security
 import UIKit
+import CryptoKit
 
 /// iOS 内置回环 HTTP/1.1 服务器 (127.0.0.1:30488)
 /// 安全边界：
@@ -868,6 +869,8 @@ final class LocalHttpServer {
         )
     }
 
+    private let externalCatalog = ExternalCatalogSearch()
+
     private func handleExternalSearch(_ req: HttpRequest) -> HttpResponse {
         let params = collectParams(req)
         let keywords = String((params["keywords"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
@@ -880,79 +883,22 @@ final class LocalHttpServer {
             ? (params["qqCookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
 
-        let group = DispatchGroup()
-        var qqSongs = [[String: Any]]()
-        var miguSongs = [[String: Any]]()
-        var jooxSongs = [[String: Any]]()
-
+        let pages = params["providerPages"].flatMap { text -> [String: Int]? in
+            guard let data = text.data(using: .utf8),
+                  let values = (try? JSONSerialization.jsonObject(with: data)) as? [String: Int] else { return nil }
+            return values.filter { (0...10).contains($0.value) }
+        }
+        let account = qqCookie.isEmpty ? "" : SHA256.hash(data: Data(qqCookie.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        var loaders: [String: ExternalCatalogSearch.Loader] = [
+            "migu": { try self.unblockEngine.searchMiguCatalogPage(keywords: keywords, page: $0, limit: limit) },
+            "joox": { try self.unblockEngine.searchJooxCatalogPage(keywords: keywords, page: $0, limit: limit) }
+        ]
         if !qqCookie.isEmpty {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                qqSongs = self?.platformAuthProxy.searchQqTracks(keywords: keywords, page: page, limit: limit, rawCookie: qqCookie) ?? []
-                group.leave()
-            }
+            loaders["qq"] = { try self.platformAuthProxy.searchQqCatalogPage(keywords: keywords, page: $0, limit: limit, rawCookie: qqCookie) }
         }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            miguSongs = self?.unblockEngine.searchMiguCatalog(keywords: keywords, page: page, limit: limit) ?? []
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            jooxSongs = self?.unblockEngine.searchExternalCatalog(keywords: keywords, page: page, limit: limit) ?? []
-            group.leave()
-        }
-        _ = group.wait(timeout: .now() + 8.0)
-
-        let karaokePattern = #"(?<![a-z])(karaoke|ktv|instrumental)(?![a-z])|伴奏"#
-        let wantsKaraoke = keywords.range(of: karaokePattern, options: [.regularExpression, .caseInsensitive]) != nil || keywords.contains("纯音乐")
-        let jooxFiltered: [[String: Any]] = wantsKaraoke ? jooxSongs : {
-            let filtered = jooxSongs.filter { item in
-                let title = (item["name"] as? String) ?? ""
-                return title.range(of: karaokePattern, options: [.regularExpression, .caseInsensitive]) == nil
-            }
-            return filtered.isEmpty ? jooxSongs : filtered
-        }()
-
-        var miguCoverExact = [String: String]()
-        var miguCoverCore = [String: String]()
-        for item in miguSongs {
-            let picUrl = (item["picUrl"] as? String) ?? ""
-            if picUrl.isEmpty { continue }
-            let normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
-            let normArtist = MusicUnblockEngine.normalizeTrackText((item["artists"] as? [[String: Any]])?.first?["name"] as? String)
-            let exactKey = "\(normTitle)|\(normArtist)"
-            if miguCoverExact[exactKey] == nil { miguCoverExact[exactKey] = picUrl }
-            let coreKey = "\(MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle)))|\(normArtist)"
-            if miguCoverCore[coreKey] == nil { miguCoverCore[coreKey] = picUrl }
-        }
-
-        var seen = Set<String>()
-        var merged = [[String: Any]]()
-        for item in qqSongs + jooxFiltered + miguSongs {
-            let normTitle = MusicUnblockEngine.normalizeTrackText(item["name"] as? String)
-            let normArtist = MusicUnblockEngine.normalizeTrackText((item["artists"] as? [[String: Any]])?.first?["name"] as? String)
-            let dedupeKey = "\(normTitle)|\(normArtist)"
-            if seen.insert(dedupeKey).inserted {
-                if (item["provider"] as? String) == "joox" {
-                    let coreKey = "\(MusicUnblockEngine.normalizeTrackText(MusicUnblockEngine.stripBracketSuffixes(normTitle)))|\(normArtist)"
-                    if let miguCover = miguCoverExact[dedupeKey] ?? miguCoverCore[coreKey] {
-                        var enriched = item
-                        enriched["picUrl"] = miguCover
-                        merged.append(enriched)
-                        continue
-                    }
-                }
-                merged.append(item)
-            }
-        }
-        return jsonResponse(status: 200, obj: [
-            "code": 200,
-            "result": [
-                "songs": merged,
-                "hasMore": merged.count >= min(limit, 20)
-            ]
-        ])
+        let result = externalCatalog.search(query: keywords, page: page, limit: limit, pages: pages, account: account, loaders: loaders)
+        return jsonResponse(status: 200, obj: ["code": 200, "result": result])
     }
 
     private func handleExternalLyric(_ req: HttpRequest) -> HttpResponse {

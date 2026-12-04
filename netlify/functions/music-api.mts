@@ -1,3 +1,4 @@
+import { createCatalogSearch, jooxCover, parseCatalogPages, type CatalogPage, type CatalogSong as ExternalCatalogSongDto } from '../lib/external-catalog.mts';
 import type { Config, Context } from "@netlify/functions";
 import { getDeployStore } from "@netlify/blobs";
 import crypto from "node:crypto";
@@ -2846,118 +2847,101 @@ async function handleExternalPlaylistImport(
   }
 }
 
-interface ExternalCatalogSongDto {
-  provider: "joox" | "migu" | "qq";
-  trackId: string;
-  picId?: string;
-  lyricId?: string;
-  picUrl: string;
-  name: string;
-  artists: Array<{ id: number; name: string }>;
-  album: string;
-  dt: number;
-}
+const searchCatalog = createCatalogSearch();
 
 async function searchMiguCatalog(
   keywords: string,
   page: number,
   limit: number
-): Promise<ExternalCatalogSongDto[]> {
-  try {
-    const searchUrl =
-      `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keywords)}&pageNo=${page}&pageSize=${limit}&searchSwitch=${encodeURIComponent('{"song":1}')}`;
-    const resp = await safeFetchWithRedirects(
-      searchUrl,
-      {
-        headers: {
-          "User-Agent": BIND_BROWSER_UA,
-          Accept: "application/json, text/plain, */*",
-        },
-        signal: AbortSignal.timeout(6500),
+): Promise<CatalogPage> {
+  const searchUrl =
+    `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keywords)}&pageNo=${page}&pageSize=${limit}&searchSwitch=${encodeURIComponent('{"song":1}')}`;
+  const resp = await safeFetchWithRedirects(
+    searchUrl,
+    {
+      headers: {
+        "User-Agent": BIND_BROWSER_UA,
+        Accept: "application/json, text/plain, */*",
       },
-      { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
-    );
-    if (!resp.ok) return [];
-    const json: any = await resp.json().catch(() => null);
-    const list = json?.songResultData?.result;
-    if (!Array.isArray(list)) return [];
-    const out: ExternalCatalogSongDto[] = [];
-    for (const s of list) {
-      const trackId = String(s?.copyrightId || s?.contentId || s?.id || "").trim().slice(0, 160);
-      const name = sanitizePlainDisplayText(s?.name || "", 120);
-      if (!trackId || !name) continue;
-      const singers = Array.isArray(s?.singers) ? s.singers : [];
-      const artists = singers
-        .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
-        .filter(Boolean)
-        .map((n: string) => ({ id: 0, name: n }));
-      const rawImg = s?.imgItems?.[0]?.img || s?.imgItems?.[s?.imgItems?.length - 1]?.img || "";
-      const picUrl = rawImg ? upgradeExternalHttps(String(rawImg)) : "";
-      const albumName = sanitizePlainDisplayText(s?.albums?.[0]?.name || "", 120);
-      out.push({
-        provider: "migu",
-        trackId,
-        picUrl,
-        name,
-        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
-        album: albumName,
-        dt: 0,
-      });
-    }
-    return out;
-  } catch {
-    return [];
+      signal: AbortSignal.timeout(6500),
+    },
+    { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
+  );
+  if (!resp.ok) throw new Error("Invalid catalog response");
+  const json: any = await resp.json().catch(() => null);
+  const list = json?.songResultData?.result;
+  if (!Array.isArray(list)) throw new Error("Invalid catalog response");
+  const out: ExternalCatalogSongDto[] = [];
+  for (const s of list) {
+    const trackId = String(s?.copyrightId || s?.contentId || s?.id || "").trim().slice(0, 160);
+    const name = sanitizePlainDisplayText(s?.name || "", 120);
+    if (!trackId || !name) continue;
+    const singers = Array.isArray(s?.singers) ? s.singers : [];
+    const artists = singers
+      .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
+      .filter(Boolean)
+      .map((n: string) => ({ id: 0, name: n }));
+    const rawImg = s?.imgItems?.[0]?.img || s?.imgItems?.[s?.imgItems?.length - 1]?.img || "";
+    const picUrl = rawImg ? upgradeExternalHttps(String(rawImg)) : "";
+    const albumName = sanitizePlainDisplayText(s?.albums?.[0]?.name || "", 120);
+    out.push({
+      provider: "migu",
+      trackId,
+      picUrl,
+      name,
+      artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+      album: albumName,
+      dt: 0,
+    });
   }
+  return { songs: out, full: list.length >= limit };
 }
 
 async function searchJooxCatalog(
   keywords: string,
   page: number,
   limit: number
-): Promise<ExternalCatalogSongDto[]> {
-  try {
-    const list: any = await fetchGdStudioJson(
-      `https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${encodeURIComponent(keywords)}&count=${limit}&pages=${page}`,
-      7000
-    );
-    if (!Array.isArray(list)) return [];
-    const out: ExternalCatalogSongDto[] = [];
-    for (const item of list) {
-      const trackId = String(item?.url_id || item?.id || "").trim().slice(0, 160);
-      const name = sanitizePlainDisplayText(item?.name || "", 120);
-      if (!trackId || !name) continue;
-      const rawArtists = Array.isArray(item?.artist)
-        ? item.artist
-        : item?.artist
-          ? [item.artist]
-          : [];
-      const artists = rawArtists
-        .map((a: any) =>
-          sanitizePlainDisplayText(typeof a === "string" ? a : a?.name || "", 60)
-        )
-        .filter(Boolean)
-        .map((n: string) => ({ id: 0, name: n }));
-      const picId = String(item?.pic_id || "").trim().slice(0, 80);
-      const lyricId = String(item?.lyric_id || item?.id || trackId).trim().slice(0, 160);
-      const picUrl = /^[0-9a-f]{8,40}$/i.test(picId)
-        ? `https://image.joox.com/JOOXcover/0/${picId}/500`
-        : "";
-      out.push({
-        provider: "joox",
-        trackId,
-        ...(picId ? { picId } : {}),
-        ...(lyricId ? { lyricId } : {}),
-        picUrl,
-        name,
-        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
-        album: sanitizePlainDisplayText(item?.album || "", 120),
-        dt: parseDurationToMs(item?.duration ?? item?.dt ?? item?.time),
-      });
-    }
-    return out;
-  } catch {
-    return [];
+): Promise<CatalogPage> {
+  const response = await safeFetchWithRedirects(
+    `https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${encodeURIComponent(keywords)}&count=${limit}&pages=${page}`,
+    { headers: GDSTUDIO_REQUEST_HEADERS, signal: AbortSignal.timeout(6500) },
+    { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
+  );
+  if (!response.ok) throw new Error("JOOX search failed");
+  const list = await response.json();
+  if (!Array.isArray(list)) throw new Error("Invalid catalog response");
+  const out: ExternalCatalogSongDto[] = [];
+  for (const item of list) {
+    const trackId = String(item?.url_id || item?.id || "").trim().slice(0, 160);
+    const name = sanitizePlainDisplayText(item?.name || "", 120);
+    if (!trackId || !name) continue;
+    const rawArtists = Array.isArray(item?.artist)
+      ? item.artist
+      : item?.artist
+        ? [item.artist]
+        : [];
+    const artists = rawArtists
+      .map((a: any) =>
+        sanitizePlainDisplayText(typeof a === "string" ? a : a?.name || "", 60)
+      )
+      .filter(Boolean)
+      .map((n: string) => ({ id: 0, name: n }));
+    const picId = String(item?.pic_id || "").trim().slice(0, 80);
+    const lyricId = String(item?.lyric_id || item?.id || trackId).trim().slice(0, 160);
+    const picUrl = jooxCover(picId);
+    out.push({
+      provider: "joox",
+      trackId,
+      ...(picId ? { picId } : {}),
+      ...(lyricId ? { lyricId } : {}),
+      picUrl,
+      name,
+      artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+      album: sanitizePlainDisplayText(item?.album || "", 120),
+      dt: parseDurationToMs(item?.duration ?? item?.dt ?? item?.time),
+    });
   }
+  return { songs: out, full: list.length >= limit };
 }
 
 async function searchQqCatalogWithCookie(
@@ -2966,60 +2950,57 @@ async function searchQqCatalogWithCookie(
   limit: number,
   uid: string,
   normalizedCookie: string
-): Promise<ExternalCatalogSongDto[]> {
-  try {
-    const searchResp = await fetchQqAuthSafe("https://u.y.qq.com/cgi-bin/musicu.fcg", {
-      method: "POST",
-      headers: {
-        "User-Agent": BIND_BROWSER_UA,
-        Referer: "https://y.qq.com/",
-        Origin: "https://y.qq.com",
-        "Content-Type": "application/json",
-        Cookie: normalizedCookie,
+): Promise<CatalogPage> {
+  if (!uid || !normalizedCookie) throw new Error("Invalid QQ session");
+  const searchResp = await fetchQqAuthSafe("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+    method: "POST",
+    headers: {
+      "User-Agent": BIND_BROWSER_UA,
+      Referer: "https://y.qq.com/",
+      Origin: "https://y.qq.com",
+      "Content-Type": "application/json",
+      Cookie: normalizedCookie,
+    },
+    body: JSON.stringify({
+      comm: { uin: Number(uid) || 0, format: "json", ct: 24, cv: 0 },
+      req_0: {
+        module: "music.search.SearchCgiService",
+        method: "DoSearchForQQMusicDesktop",
+        param: { query: keywords, page_num: page, num_per_page: limit, search_type: 0 },
       },
-      body: JSON.stringify({
-        comm: { uin: Number(uid) || 0, format: "json", ct: 24, cv: 0 },
-        req_0: {
-          module: "music.search.SearchCgiService",
-          method: "DoSearchForQQMusicDesktop",
-          param: { query: keywords, page_num: page, num_per_page: limit, search_type: 0 },
-        },
-      }),
-      signal: AbortSignal.timeout(6500),
+    }),
+    signal: AbortSignal.timeout(6500),
+  });
+  if (!searchResp.ok) throw new Error("Invalid catalog response");
+  const searchJson: any = await searchResp.json().catch(() => ({}));
+  const list = searchJson?.req_0?.data?.body?.song?.list;
+  if (!Array.isArray(list)) throw new Error("Invalid catalog response");
+  const out: ExternalCatalogSongDto[] = [];
+  for (const s of list) {
+    const mid = String(s?.mid || "").trim().slice(0, 64);
+    const name = sanitizePlainDisplayText(s?.name || "", 120);
+    if (!mid || !name) continue;
+    const singers = Array.isArray(s?.singer) ? s.singer : [];
+    const artists = singers
+      .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
+      .filter(Boolean)
+      .map((n: string) => ({ id: 0, name: n }));
+    const albumMid = String(s?.album?.mid || "").trim();
+    const picUrl = /^[A-Za-z0-9]{6,32}$/.test(albumMid)
+      ? upgradeExternalHttps(`https://y.qq.com/music/photo_new/T002R300x300M000${albumMid}.jpg`)
+      : "";
+    out.push({
+      provider: "qq",
+      trackId: mid,
+      ...(albumMid ? { picId: albumMid } : {}),
+      picUrl,
+      name,
+      artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
+      album: sanitizePlainDisplayText(s?.album?.name || "", 120),
+      dt: Number(s?.interval || 0) * 1000,
     });
-    if (!searchResp.ok) return [];
-    const searchJson: any = await searchResp.json().catch(() => ({}));
-    const list = searchJson?.req_0?.data?.body?.song?.list;
-    if (!Array.isArray(list)) return [];
-    const out: ExternalCatalogSongDto[] = [];
-    for (const s of list) {
-      const mid = String(s?.mid || "").trim().slice(0, 64);
-      const name = sanitizePlainDisplayText(s?.name || "", 120);
-      if (!mid || !name) continue;
-      const singers = Array.isArray(s?.singer) ? s.singer : [];
-      const artists = singers
-        .map((a: any) => sanitizePlainDisplayText(a?.name || "", 60))
-        .filter(Boolean)
-        .map((n: string) => ({ id: 0, name: n }));
-      const albumMid = String(s?.album?.mid || "").trim();
-      const picUrl = /^[A-Za-z0-9]{6,32}$/.test(albumMid)
-        ? upgradeExternalHttps(`https://y.qq.com/music/photo_new/T002R300x300M000${albumMid}.jpg`)
-        : "";
-      out.push({
-        provider: "qq",
-        trackId: mid,
-        ...(albumMid ? { picId: albumMid } : {}),
-        picUrl,
-        name,
-        artists: artists.length > 0 ? artists : [{ id: 0, name: "未知歌手" }],
-        album: sanitizePlainDisplayText(s?.album?.name || "", 120),
-        dt: Number(s?.interval || 0) * 1000,
-      });
-    }
-    return out;
-  } catch {
-    return [];
   }
+  return { songs: out, full: list.length >= limit };
 }
 
 async function handleExternalMusicSearch(
@@ -3050,69 +3031,15 @@ async function handleExternalMusicSearch(
     qqCookie = qqUid ? formatJarCookie(jar) : "";
   }
 
-  const [qqSongs, miguSongs, jooxSongs] = await Promise.all([
-    qqUid && qqCookie
-      ? searchQqCatalogWithCookie(keywords, page, limit, qqUid, qqCookie)
-      : Promise.resolve([]),
-    searchMiguCatalog(keywords, page, limit),
-    searchJooxCatalog(keywords, page, limit),
-  ]);
-
-  const KARAOKE_FILTER_RE = /(?<![a-z])(karaoke|ktv|instrumental)(?![a-z])|伴奏/i;
-  const wantsKaraoke = KARAOKE_FILTER_RE.test(keywords) || /纯音乐/.test(keywords);
-  const jooxFiltered = wantsKaraoke
-    ? jooxSongs
-    : (() => {
-        const filtered = jooxSongs.filter((item) => !KARAOKE_FILTER_RE.test(item.name));
-        return filtered.length > 0 ? filtered : jooxSongs;
-      })();
-
-  const miguCoverExact = new Map<string, string>();
-  const miguCoverCore = new Map<string, string>();
-  for (const item of miguSongs) {
-    if (!item.picUrl) continue;
-    const normTitle = normalizeTrackText(item.name);
-    const normArtist = normalizeTrackText(item.artists[0]?.name || "");
-    const exactKey = `${normTitle}|${normArtist}`;
-    if (!miguCoverExact.has(exactKey)) {
-      miguCoverExact.set(exactKey, item.picUrl);
-    }
-    const coreKey = `${normalizeTrackText(stripBracketSuffixes(normTitle))}|${normArtist}`;
-    if (!miguCoverCore.has(coreKey)) {
-      miguCoverCore.set(coreKey, item.picUrl);
-    }
-  }
-
-  const seenKeys = new Set<string>();
-  const merged: ExternalCatalogSongDto[] = [];
-  for (const item of [...qqSongs, ...jooxFiltered, ...miguSongs]) {
-    const primaryArtist = item.artists[0]?.name || "";
-    const normTitle = normalizeTrackText(item.name);
-    const normArtist = normalizeTrackText(primaryArtist);
-    const dedupeKey = `${normTitle}|${normArtist}`;
-    if (seenKeys.has(dedupeKey)) continue;
-    seenKeys.add(dedupeKey);
-    if (item.provider === "joox") {
-      const coreKey = `${normalizeTrackText(stripBracketSuffixes(normTitle))}|${normArtist}`;
-      const miguCover = miguCoverExact.get(dedupeKey) || miguCoverCore.get(coreKey);
-      if (miguCover) {
-        merged.push({ ...item, picUrl: miguCover });
-        continue;
-      }
-    }
-    merged.push(item);
-  }
-
-  return Response.json(
-    {
-      code: 200,
-      result: {
-        songs: merged,
-        hasMore: merged.length >= Math.min(limit, 20),
-      },
-    },
-    { status: 200, headers: respHeaders }
-  );
+  const result = await searchCatalog(keywords, page, limit, parseCatalogPages(params.providerPages),
+    qqCookie ? crypto.createHash("sha256").update(qqCookie).digest("hex") : "", {
+      ...(hasPostQqCookie ? {
+        qq: (next) => searchQqCatalogWithCookie(keywords, next, limit, qqUid, qqCookie),
+      } : {}),
+      migu: (next) => searchMiguCatalog(keywords, next, limit),
+      joox: (next) => searchJooxCatalog(keywords, next, limit),
+    });
+  return Response.json({ code: 200, result }, { status: 200, headers: respHeaders });
 }
 
 async function handleExternalLyric(
@@ -3141,7 +3068,7 @@ async function handleExternalLyric(
   let resolved = provider === "joox" && trackId ? await fetchJooxLyricById(trackId) : null;
   if (!resolved && name) {
     const query = `${name} ${artist}`.trim();
-    const candidates = await searchJooxCatalog(query, 1, 5);
+    const { songs: candidates } = await searchJooxCatalog(query, 1, 5).catch(() => ({ songs: [] }));
     if (candidates.length > 0) {
       const ranked = rankCandidates(
         candidates,

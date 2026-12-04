@@ -11375,6 +11375,9 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
     assert.equal(sawQqSearchPost, false, "GET /search/external must ignore qqCookie query param");
 
     const getWithCookieJson = await getWithCookieResp.json();
+    assert.deepEqual(getWithCookieJson.result.providers, { joox: "ok", migu: "ok" });
+    assert.deepEqual(getWithCookieJson.result.nextPages, { joox: 0, migu: 0 });
+    assert.equal(getWithCookieJson.result.hasMore, false);
     assert.equal(getWithCookieJson.result.songs[0].provider, "joox", "JOOX must rank ahead of Migu for direct playability");
     assert.equal(
       getWithCookieJson.result.songs[0].picUrl,
@@ -11382,8 +11385,8 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
       "JOOX song must receive faster Migu cover when matched"
     );
     assert.ok(
-      getWithCookieJson.result.songs.every((s) => !/Karaoke/i.test(s.name)),
-      "Karaoke versions must be filtered out for normal queries"
+      getWithCookieJson.result.songs.slice(-1).some((s) => /Karaoke/i.test(s.name)),
+      "Karaoke versions remain after original recordings"
     );
     assert.ok(
       getWithCookieJson.result.songs.some((s) => s.provider === "migu" && s.name === "我的地盘"),
@@ -11403,7 +11406,7 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
     assert.equal(postWithCookieResp.headers.get("cache-control"), "no-store");
     assert.equal(sawQqSearchPost, true);
     const postJson = await postWithCookieResp.json();
-    assert.equal(postJson.result.songs.length, 3, "duplicate '晴天 | 周杰伦' across QQ/JOOX/Migu must deduplicate cleanly");
+    assert.equal(postJson.result.songs.length, 4, "duplicate '晴天 | 周杰伦' across QQ/JOOX/Migu must deduplicate cleanly");
     assert.equal(postJson.result.songs[0].provider, "qq");
 
     // /api/external/lyric resolves JOOX LRC cleanly
@@ -11427,12 +11430,10 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
   const searchResultSrc = read("upstream/src/renderer/views/search/SearchResult.vue");
   assert.match(searchResultSrc, /SEARCH_TYPE\.EXTERNAL/);
   assert.match(searchResultSrc, /searchExternalMusic/);
-  assert.match(searchResultSrc, /existingIds\.has\(String\(s\.id\)\)/);
 
   const mobileSearchResultSrc = read("upstream/src/renderer/views/mobile-search-result/index.vue");
   assert.match(mobileSearchResultSrc, /SEARCH_TYPE\.EXTERNAL/);
   assert.match(mobileSearchResultSrc, /searchExternalMusic/);
-  assert.match(mobileSearchResultSrc, /existingIds\.has\(String\(s\.id\)\)/);
 
   const hooksSrc = read("upstream/src/renderer/hooks/usePlayerHooks.ts");
   assert.match(hooksSrc, /if\s*\(isExternalSong\(songData\)\s*\|\|\s*isExternalTrackId\(id\)\)/);
@@ -11455,29 +11456,110 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
   assert.match(importModalSrc, /createFallbackImportItem/);
 
   const musicApiSrc = read("netlify/functions/music-api.mts");
-  assert.match(musicApiSrc, /for \(const item of \[\.\.\.qqSongs, \.\.\.jooxFiltered, \.\.\.miguSongs\]\)/);
   assert.match(musicApiSrc, /TRAD_TO_SIMP_MAP/);
   assert.match(musicApiSrc, /async function fetchGdStudioJson\(/);
   assert.match(musicApiSrc, /for \(const source of \["joox", "netease"\]\)/);
 
   const androidUnblockSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
   assert.match(androidUnblockSrc, /internal fun decodeExternalTrackId\(/);
-  assert.match(androidUnblockSrc, /fun searchMiguCatalog\(/);
+  assert.match(androidUnblockSrc, /fun searchMiguCatalogPage\(/);
   assert.match(androidUnblockSrc, /TRAD_TO_SIMP_MAP/);
   assert.match(androidUnblockSrc, /httpGetGdText\(searchUrl\)/);
   assert.match(androidUnblockSrc, /"pyncmd"\s*->\s*songId\.isNotBlank\(\)\s*&&\s*songId\.all\s*\{\s*it\.isDigit\(\)\s*\}/);
   const androidServerSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/EmbeddedHttpServer.kt");
   assert.match(androidServerSrc, /internal fun readUtf8BodyBytes\(/);
-  assert.match(androidServerSrc, /searchMiguCatalog\(/);
-  assert.match(androidServerSrc, /qqList \+ jooxFiltered \+ miguList/);
+  assert.match(androidServerSrc, /searchMiguCatalogPage\(/);
   const iosUnblockSrc = read("ios/XiaoPangNaiwaMusic/Server/MusicUnblockEngine.swift");
   assert.match(iosUnblockSrc, /static func decodeExternalTrackId\(/);
-  assert.match(iosUnblockSrc, /func searchMiguCatalog\(/);
-  assert.match(iosUnblockSrc, /func searchExternalCatalog\(/);
+  assert.match(iosUnblockSrc, /func searchMiguCatalogPage\(/);
   assert.match(iosUnblockSrc, /tradToSimpMap/);
   assert.match(iosUnblockSrc, /httpGetGdText\(searchUrl\)/);
   const iosServerSrc = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
-  assert.match(iosServerSrc, /qqSongs \+ jooxFiltered \+ miguSongs/);
 });
 
 
+
+test("external catalog retries failures, tracks independent cursors and expires successful pages", async () => {
+  const { createCatalogSearch } = await import("../netlify/lib/external-catalog.mts");
+  const calls = { qq: [], joox: [], migu: [] };
+  const waits = [];
+  let clock = 0;
+  let recover = false;
+  const search = createCatalogSearch(() => clock, async (ms) => { waits.push(ms); });
+  const loaders = {
+    qq: async (page) => { calls.qq.push(page); return { songs: [], full: false }; },
+    joox: async (page) => {
+      calls.joox.push(page);
+      if (!recover) throw new Error("upstream timed out");
+      return { songs: [], full: true };
+    },
+    migu: async (page) => {
+      calls.migu.push(page);
+      if (calls.migu.length === 1) throw new Error("HTTP 502");
+      return { songs: [], full: true };
+    },
+  };
+  const first = await search("artist", 1, 20, null, "a", loaders);
+  assert.deepEqual(first, {
+    songs: [], providers: { qq: "ok", joox: "timeout", migu: "ok" },
+    nextPages: { qq: 0, joox: 1, migu: 2 }, hasMore: true,
+  });
+  assert.deepEqual(waits, [250, 250]);
+  recover = true;
+  await search("artist", 1, 20, null, "a", loaders);
+  assert.deepEqual(calls, { qq: [1], joox: [1, 1, 1], migu: [1, 1] });
+  await search("artist", 2, 20, first.nextPages, "a", loaders);
+  assert.deepEqual(calls.migu, [1, 1, 2]);
+  assert.deepEqual(calls.qq, [1]);
+  clock = 300_000;
+  await search("artist", 1, 20, null, "a", loaders);
+  assert.deepEqual(calls.qq, [1, 1]);
+  const failed = await search("fail", 1, 20, null, "a", {
+    migu: async () => { throw new Error("HTTP 502"); },
+  });
+  assert.deepEqual(failed.providers, { migu: "error" });
+  assert.equal(failed.hasMore, false);
+});
+
+test("external catalog orders originals, normalizes duplicates and uses validated covers", async () => {
+  const { rankCatalog, jooxCover } = await import("../netlify/lib/external-catalog.mts");
+  const { resolveExternalCoverUrl } = await import("../upstream/src/renderer/utils/externalTrack.ts");
+  const song = (provider, name, artists, extras = {}) => ({
+    provider, name, artists: artists.map((name) => ({ name })), picUrl: "", ...extras,
+  });
+  const rows = rankCatalog([
+    song("joox", "Moon (Live)", ["Ada"]),
+    song("migu", "Moon （ Ft. Bob ）", ["Ada"], { picUrl: "https://migu.cn/art.jpg" }),
+    song("joox", "Moon", ["Bob", "Ada"], { picId: "invalid", trackId: "direct" }),
+    song("joox", "Ada", ["Bob", "Ada"]),
+    song("joox", "Moon", ["Ada"]),
+    song("joox", "Ada Sunrise", ["Ada"]),
+  ], "ada");
+  assert.deepEqual(rows.map((row) => row.name), ["Ada Sunrise", "Moon", "Moon (Live)", "Ada", "Moon"]);
+  assert.equal(rows.at(-1).trackId, "direct");
+  assert.equal(rows.at(-1).picUrl, "https://migu.cn/art.jpg");
+  assert.equal(rows[0].picUrl, "");
+  assert.equal(jooxCover("bad/path"), "");
+  assert.match(jooxCover("ABCDEF1234"), /ABCDEF1234\/500$/);
+  assert.equal(resolveExternalCoverUrl("joox", "https://image.joox.com/JOOXcover/0/invalid/500"), "");
+});
+
+test("external catalog client distinguishes failure from empty and caches complete pages only", async () => {
+  const { catalogUnavailable, createCatalogResponseCache, mergeCatalogSongs } =
+    await import("../upstream/src/renderer/utils/catalogSearchState.ts");
+  assert.equal(catalogUnavailable({ joox: "ok", migu: "ok" }), false);
+  assert.equal(catalogUnavailable({ joox: "timeout", migu: "ok" }), true);
+  assert.equal(catalogUnavailable({ joox: "error", migu: "timeout" }), true);
+  let clock = 0;
+  const cache = createCatalogResponseCache(() => clock);
+  cache.save("keyword/page1", [], { joox: "timeout" });
+  assert.equal(cache.get("keyword/page1"), undefined);
+  cache.save("keyword/page1", [], { joox: "ok" });
+  assert.deepEqual(cache.get("keyword/page1"), []);
+  assert.equal(cache.get("keyword/page2"), undefined);
+  clock = 300_000;
+  assert.equal(cache.get("keyword/page1"), undefined);
+  const before = { id: "m", name: "Moon （ft. Bob）", artists: [{ name: "Ada" }], externalTrack: { provider: "migu" } };
+  const after = { id: "j", name: "Moon", artists: [{ name: "Bob" }, { name: "Ada" }], externalTrack: { provider: "joox" } };
+  assert.deepEqual(mergeCatalogSongs([before], [after]), [after]);
+});
