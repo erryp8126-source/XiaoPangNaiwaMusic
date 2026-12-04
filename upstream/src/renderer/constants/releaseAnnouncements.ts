@@ -25,17 +25,25 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
   {
     id: 'v1.1.2-playback-and-updates',
     version: '1.1.2',
-    date: '',
+    date: '2026-12-04',
     period: 'v1.1.2',
-    title: '播放续接、迷你歌词修复与更新提醒',
-    subtitle: '改善 Android 恢复与缓存稳定性，修复迷你双行歌词并优化歌词校准与版本更新体验。',
+    title: '切歌提速、解封竞速、迷你歌词修复与更新提醒',
+    subtitle: '全面加速锁屏与后台切歌响应，优化海外线路解封、双行歌词同步、底栏动效及应用内更新机制。',
     sections: [
       {
         id: 'playback',
-        title: '播放恢复与切歌隔离',
+        title: '播放恢复与切歌提速',
         icon: 'ri-play-circle-line',
         accent: 'amber',
         items: [
+          {
+            title: '锁屏切歌提速与旧连接即时取消',
+            detail: '切歌时立即中断上一首的网络请求，异步派发播放状态与歌词解析，隔离旧曲进度、封面与临时缓存，显著降低切歌卡顿。'
+          },
+          {
+            title: '海外线路解封并发竞速',
+            detail: '自动注入国内节点 IP 并并发竞速拉取备用音源，过滤不适用音源，减少异常代理环境下拿到试听片段的问题。'
+          },
           {
             title: '兼容弱校验网络与暂停续恢复',
             detail: '弱校验网络也能正常恢复断流，恢复中途暂停再播放可继续原进度，且断流拿到试听片段时仍可回退备用音源。'
@@ -65,8 +73,8 @@ export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
             detail: '系统返回键在 MV 全屏时优先退出全屏，再次返回再关闭视频浮层。'
           },
           {
-            title: '玻璃底栏与横拖切页',
-            detail: '横拖高亮并松手切页，迷你播控与底栏保留 12 px 间距。'
+            title: '玻璃底栏、横拖切页与歌单按钮修复',
+            detail: '横拖高亮并松手切页，迷你播控与底栏保留 12 px 间距并在省电模式下维持毛玻璃质感，修复歌单按钮文字换行。'
           },
           {
             title: '应用内更新与远程通知衔接',

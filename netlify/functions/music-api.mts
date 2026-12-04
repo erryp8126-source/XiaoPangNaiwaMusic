@@ -22,7 +22,8 @@ const require = createRequire(import.meta.url);
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const ncmApi: Record<string, any> = require("netease-cloud-music-api-alger");
 
-export const FALLBACK_SERVICE_VERSION = "1.1.1";
+export const FALLBACK_SERVICE_VERSION = "1.1.2";
+export const FALLBACK_BUILD_COMMIT = "local";
 
 function resolveServiceVersion(): string {
   try {
@@ -2850,7 +2851,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (isReleaseRoute) return latestReleaseResponse(rateHeaders);
 
   if (apiPath === "/" || apiPath === "/health") {
-    const commit = (process.env.COMMIT_REF || "").trim().slice(0, 7) || "local";
+    const commit = (process.env.COMMIT_REF || "").trim().slice(0, 7) || FALLBACK_BUILD_COMMIT;
     return Response.json(
       {
         ok: true,

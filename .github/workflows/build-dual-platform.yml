@@ -255,6 +255,7 @@ jobs:
             npm ci --no-audit --no-fund
             (cd upstream && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts --legacy-peer-deps && npx vite build --outDir "${GITHUB_WORKSPACE}/dist-pwa" --emptyOutDir)
             test -f dist-pwa/index.html
+            node -e 'const fs = require("fs"); const p = "netlify/functions/music-api.mts"; const src = fs.readFileSync(p, "utf8"); const sha = (process.env.GITHUB_SHA || "").trim().slice(0, 7).toLowerCase(); if (!/^[0-9a-f]{7}$/.test(sha)) { throw new Error("Invalid GITHUB_SHA: " + sha); } const next = src.replace(/export const FALLBACK_BUILD_COMMIT = "[^"]+";/, `export const FALLBACK_BUILD_COMMIT = "${sha}";`); if (next === src) { throw new Error("Failed to stamp FALLBACK_BUILD_COMMIT"); } fs.writeFileSync(p, next);'
             npx --yes netlify-cli@27.20.1 deploy --prod --dir=dist-pwa --functions=netlify/functions --site="$NETLIFY_SITE_ID" --auth="$NETLIFY_AUTH_TOKEN" --message="ci: ${GITHUB_SHA::7}" --json > /tmp/netlify-deploy.json
             if [ -n "$NETLIFY_HEALTH_URL" ]; then
               echo "RESOLVED_NETLIFY_HEALTH_URL=$NETLIFY_HEALTH_URL" >> "$GITHUB_ENV"
