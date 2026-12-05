@@ -91,4 +91,40 @@ class ExternalCatalogSearchTest {
         assertEquals(listOf("j_pgy", "j_qt", "m_dp"), ranked.map { it["trackId"] })
         assertEquals("https://d.musicapp.migu.cn/qt.jpg", ranked[1]["picUrl"])
     }
+
+    @Test
+    fun paginationHasMoreUsesFullFlagAndDemotesVariantsWithoutDeletingOrBreakingCjkBrackets() {
+        val engine = ExternalCatalogSearch({ 0L }, {})
+        val twentyFiveNonFull = engine.search("周杰伦", 1, 30, null, "", mapOf(
+            "joox" to {
+                CatalogPage((1..13).map { i ->
+                    mapOf("provider" to "joox", "trackId" to "j_$i", "name" to "曲目$i", "artists" to listOf(mapOf("name" to "周杰伦")))
+                }, full = false)
+            },
+            "migu" to {
+                CatalogPage((1..12).map { i ->
+                    mapOf("provider" to "migu", "trackId" to "m_$i", "name" to "新曲$i", "artists" to listOf(mapOf("name" to "周杰伦")))
+                }, full = false)
+            }
+        ))
+        assertEquals(25, (twentyFiveNonFull["songs"] as List<*>).size)
+        assertEquals(false, twentyFiveNonFull["hasMore"])
+
+        val ranked = ExternalCatalogSearch.rank(listOf(
+            mapOf("provider" to "joox", "trackId" to "v_dj", "name" to "周杰伦 DJ版", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "v_inst", "name" to "晴天 (伴奏)", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "v_cover", "name" to "晴天 【翻唱】", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "v_duet", "name" to "珊瑚海 (合唱)", "artists" to listOf(mapOf("name" to "周杰伦"), mapOf("name" to "梁心颐"))),
+            mapOf("provider" to "migu", "trackId" to "m_feat", "name" to "圣诞星【feat.杨瑞代】", "album" to "最伟大的作品", "dt" to 200000L, "artists" to listOf(mapOf("name" to "周杰伦")), "picUrl" to "https://d.musicapp.migu.cn/xmas.jpg"),
+            mapOf("provider" to "joox", "trackId" to "j_feat", "name" to "聖誕星", "album" to "最偉大的作品", "dt" to 200500L, "artists" to listOf(mapOf("name" to "周杰倫"), mapOf("name" to "杨瑞代")), "picId" to "invalid"),
+            mapOf("provider" to "joox", "trackId" to "s_other", "name" to "七里香", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "s_inc", "name" to "听周杰伦的歌", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "s_pre", "name" to "周杰伦组曲", "artists" to listOf(mapOf("name" to "周杰伦"))),
+            mapOf("provider" to "joox", "trackId" to "s_exact", "name" to "周杰伦", "artists" to listOf(mapOf("name" to "周杰伦")))
+        ), "周杰伦")
+        assertEquals(9, ranked.size)
+        assertEquals(listOf("s_exact", "s_pre", "s_inc", "s_other"), ranked.take(4).map { it["trackId"] })
+        val mergedFeat = ranked.first { it["trackId"] == "j_feat" }
+        assertEquals("https://d.musicapp.migu.cn/xmas.jpg", mergedFeat["picUrl"])
+    }
 }

@@ -35,7 +35,8 @@
     <div class="play-bar-img-wrapper" @click="setMusicFull">
       <n-image
         :key="`${playMusic?.id ?? ''}|${playMusic?.picUrl ?? ''}`"
-        :src="getImgUrl(playMusic?.picUrl, '100y100')"
+        :src="playMusic?.picUrl ? getImgUrl(playMusic.picUrl, '100y100') : coverPlaceholder"
+        :fallback-src="coverPlaceholder"
         class="play-bar-img"
         lazy
         preview-disabled
@@ -165,6 +166,7 @@
 </template>
 
 <script lang="ts" setup>
+import coverPlaceholder from '@/assets/playlist-cover-light.jpg';
 import { useThrottleFn } from '@vueuse/core';
 import { useMessage } from 'naive-ui';
 import { storeToRefs } from 'pinia';

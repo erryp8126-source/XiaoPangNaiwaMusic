@@ -49,7 +49,7 @@ export function rankCatalog(songs: CatalogSong[], query: string): CatalogSong[] 
   const rank = (song: CatalogSong) => {
     const title = normalize(song.name);
     const variant = song.artists.length > 1 ||
-      /\b(live|cover|karaoke|instrumental|dj|ktv|feat)\b|合唱|翻唱|伴奏|现场|現場|混音/i.test(title);
+      /(?<![a-z])(live|cover|karaoke|instrumental|dj|ktv|feat|remix)(?![a-z])|合唱|翻唱|伴奏|现场|現場|混音/i.test(title);
     const first = normalize(song.artists[0]?.name || "") === keyword;
     const titleScore = title === keyword ? 3 : title.startsWith(keyword) ? 2 : title.includes(keyword) ? 1 : 0;
     return Number(artistQuery && first) * 8 + Number(!variant) * 4 + titleScore;
@@ -85,7 +85,8 @@ export function createCatalogSearch(now = Date.now, delay = (ms: number) =>
           const data = await cached.result;
           return { provider, status: "ok" as Status, songs: data.songs, next: data.full && current < 10 ? current + 1 : 0 };
         } catch (error) {
-          const status: Status = /timeout|timed out|abort/i.test(String(error)) ? "timeout" : "error";
+          const detail = `${String(error)} ${String((error as any)?.cause ?? "")} ${String((error as any)?.code ?? "")}`;
+          const status: Status = /timeout|timed out|abort|etimedout/i.test(detail) ? "timeout" : "error";
           return { provider, status, songs: [], next: current };
         }
       })()];

@@ -2,9 +2,9 @@ import { computed } from 'vue';
 
 import { useSettingsStore } from '@/store/modules/settings';
 
-import { normalizeImgUrl, upgradeExternalHttpToHttps } from './imageUrl';
+import { normalizeImgUrl, resolveCoverImgProps, supportsAnonymousCoverCors, upgradeExternalHttpToHttps } from './imageUrl';
 
-export { normalizeImgUrl, upgradeExternalHttpToHttps };
+export { normalizeImgUrl, resolveCoverImgProps, supportsAnonymousCoverCors, upgradeExternalHttpToHttps };
 
 // 设置歌手背景图片
 export const setBackgroundImg = (url: String) => {

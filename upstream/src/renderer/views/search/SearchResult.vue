@@ -127,9 +127,9 @@
 
         <!-- Results Section -->
         <section class="results-section page-padding-x mt-6">
-          <button v-if="searchType === SEARCH_TYPE.EXTERNAL && catalogFailed" type="button"
+          <button v-if="catalogViewState.showRetryBanner" type="button"
             class="mb-3 rounded-xl bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-            :disabled="isLoadingMore" @click="loadSearch(false, true)">部分来源暂时不可用，点击重试</button>
+            :disabled="searchDetailLoading || isLoadingMore" @click="loadSearch(false, true)">部分来源暂时不可用，点击重试</button>
           <n-spin :show="searchDetailLoading">
             <div
               v-if="searchDetailLoading && !isLoadingMore"
@@ -241,7 +241,7 @@
 
               <!-- Empty State -->
               <div
-                v-if="!searchDetailLoading && isResultEmpty && !catalogFailed"
+                v-if="catalogViewState.showEmptyState"
                 class="flex flex-col items-center justify-center py-20 text-neutral-400"
               >
                 <i class="ri-search-line text-6xl mb-4 opacity-20"></i>
@@ -256,7 +256,7 @@
                     {{ t('search.loading.more') }}
                   </span>
                 </div>
-                <div v-if="!hasMore && !isResultEmpty && !catalogFailed" class="text-center">
+                <div v-if="catalogViewState.showNoMore" class="text-center">
                   <span
                     class="text-xs text-neutral-400 font-medium tracking-widest uppercase opacity-50"
                   >
@@ -293,7 +293,7 @@ import { useSearchStore } from '@/store/modules/search';
 import type { SongResult } from '@/types/music';
 import { calculateAnimationDelay, isElectron, isMobile } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
-import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
+import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, resolveCatalogViewState, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 defineOptions({
@@ -420,6 +420,15 @@ const toggleLayout = () => {
 };
 
 const catalogFailed = ref(false);
+const catalogViewState = computed(() =>
+  resolveCatalogViewState({
+    isExternal: searchType.value === SEARCH_TYPE.EXTERNAL,
+    loading: searchDetailLoading.value,
+    isResultEmpty: isResultEmpty.value,
+    hasMore: hasMore.value,
+    catalogFailed: catalogFailed.value
+  })
+);
 const searchBatch = createSearchBatchGuard(() => [route.name, route.query.keyword, route.query.type, searchType.value]);
 let previousCatalogSongs: SongResult[] = [];
 let providerPages: CatalogPages | null = null;

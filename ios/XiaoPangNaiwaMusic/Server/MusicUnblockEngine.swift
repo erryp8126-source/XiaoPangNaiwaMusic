@@ -1079,7 +1079,8 @@ final class MusicUnblockEngine {
         guard !cleanKeywords.isEmpty else { throw CatalogSearchError.invalidResponse }
         let safePage = max(1, min(10, page))
         let safeLimit = max(1, min(50, limit))
-        let searchUrl = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=\(enc(cleanKeywords))&pageNo=\(safePage)&pageSize=\(safeLimit)&searchSwitch=\(enc("{\"song\":1}"))"
+        let effectiveLimit = min(safeLimit, 20)
+        let searchUrl = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=\(enc(cleanKeywords))&pageNo=\(safePage)&pageSize=\(effectiveLimit)&searchSwitch=\(enc("{\"song\":1}"))"
         let body = try getCatalogText(searchUrl, headers: ["User-Agent": Self.defaultUA, "Accept": "application/json, text/plain, */*"])
         guard let root = parseJsonObject(body),
               let songResultData = root["songResultData"] as? [String: Any],
@@ -1115,7 +1116,7 @@ final class MusicUnblockEngine {
                 "dt": Self.parseDurationToMs(s["duration"] ?? s["length"] ?? s["songTime"])
             ])
         }
-        return CatalogPage(songs: out, full: list.count >= safeLimit)
+        return CatalogPage(songs: out, full: list.count >= effectiveLimit)
     }
 
     func searchJooxCatalogPage(keywords: String, page: Int = 1, limit: Int = 30) throws -> CatalogPage {

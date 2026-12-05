@@ -95,4 +95,39 @@ final class ExternalCatalogSearchTests: XCTestCase {
         XCTAssertEqual(ranked.compactMap { $0["trackId"] as? String }, ["j_pgy", "j_qt", "m_dp"])
         XCTAssertEqual(ranked[1]["picUrl"] as? String, "https://d.musicapp.migu.cn/qt.jpg")
     }
+
+    func testPaginationHasMoreUsesFullFlagAndDemotesVariantsWithoutDeletingOrBreakingCjkBrackets() {
+        let engine = ExternalCatalogSearch(now: { 0 }, pause: { _ in })
+        let twentyFiveNonFull = engine.search(query: "周杰伦", page: 1, limit: 30, pages: nil, account: "", loaders: [
+            "joox": { _ in
+                CatalogPage(songs: (1...13).map { i in
+                    ["provider": "joox", "trackId": "j_\(i)", "name": "曲目\(i)", "artists": [["name": "周杰伦"]]]
+                }, full: false)
+            },
+            "migu": { _ in
+                CatalogPage(songs: (1...12).map { i in
+                    ["provider": "migu", "trackId": "m_\(i)", "name": "新曲\(i)", "artists": [["name": "周杰伦"]]]
+                }, full: false)
+            }
+        ])
+        XCTAssertEqual((twentyFiveNonFull["songs"] as? [[String: Any]])?.count, 25)
+        XCTAssertEqual(twentyFiveNonFull["hasMore"] as? Bool, false)
+
+        let ranked = ExternalCatalogSearch.rank([
+            ["provider": "joox", "trackId": "v_dj", "name": "周杰伦 DJ版", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "v_inst", "name": "晴天 (伴奏)", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "v_cover", "name": "晴天 【翻唱】", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "v_duet", "name": "珊瑚海 (合唱)", "artists": [["name": "周杰伦"], ["name": "梁心颐"]]],
+            ["provider": "migu", "trackId": "m_feat", "name": "圣诞星【feat.杨瑞代】", "album": "最伟大的作品", "dt": 200000, "artists": [["name": "周杰伦"]], "picUrl": "https://d.musicapp.migu.cn/xmas.jpg"],
+            ["provider": "joox", "trackId": "j_feat", "name": "聖誕星", "album": "最偉大的作品", "dt": 200500, "artists": [["name": "周杰倫"], ["name": "杨瑞代"]], "picId": "invalid"],
+            ["provider": "joox", "trackId": "s_other", "name": "七里香", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "s_inc", "name": "听周杰伦的歌", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "s_pre", "name": "周杰伦组曲", "artists": [["name": "周杰伦"]]],
+            ["provider": "joox", "trackId": "s_exact", "name": "周杰伦", "artists": [["name": "周杰伦"]]]
+        ], query: "周杰伦")
+        XCTAssertEqual(ranked.count, 9)
+        XCTAssertEqual(Array(ranked.prefix(4)).compactMap { $0["trackId"] as? String }, ["s_exact", "s_pre", "s_inc", "s_other"])
+        let mergedFeat = ranked.first { ($0["trackId"] as? String) == "j_feat" }
+        XCTAssertEqual(mergedFeat?["picUrl"] as? String, "https://d.musicapp.migu.cn/xmas.jpg")
+    }
 }

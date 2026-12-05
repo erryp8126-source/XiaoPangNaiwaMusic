@@ -24,11 +24,10 @@
         :src="item.picUrl ? getImgUrl(item.picUrl, '200y200') : coverPlaceholder"
         class="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
         preview-disabled
-        :img-props="{
-          crossorigin: 'anonymous',
+        :img-props="resolveCoverImgProps(item.picUrl, {
           loading: 'lazy',
           alt: item.name
-        }"
+        })"
       />
       <div
         class="absolute inset-0 flex items-center justify-center bg-slate-900/25 transition-opacity duration-200"
@@ -104,7 +103,7 @@ import { NEllipsis, NImage } from 'naive-ui';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import { useSongItem } from '@/hooks/useSongItem';
 import type { SongResult } from '@/types/music';
-import { getImgUrl, isNative } from '@/utils';
+import { getImgUrl, isNative, resolveCoverImgProps } from '@/utils';
 
 import SongItemDropdown from './SongItemDropdown.vue';
 

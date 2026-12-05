@@ -40,7 +40,10 @@ internal class ExternalCatalogSearch(
                     }
                     Result(provider, "ok", result.songs, if (result.full && current < 10) current + 1 else 0)
                 } catch (e: Exception) {
-                    val timedOut = e is InterruptedIOException || e.message.orEmpty().contains("timeout", true)
+                    val timedOut = e is InterruptedIOException ||
+                        e.cause is InterruptedIOException ||
+                        e.message.orEmpty().contains("timeout", true) ||
+                        e.cause?.message.orEmpty().contains("timeout", true)
                     Result(provider, if (timedOut) "timeout" else "error", emptyList(), current)
                 }
             }
@@ -55,13 +58,14 @@ internal class ExternalCatalogSearch(
     }
 
     companion object {
-        private val feature = Regex("\\b(?:featuring|feat|ft)\\b\\.?\\s*")
+        private val feature = Regex("(?<![a-z])(?:featuring|feat|ft)(?![a-z])\\.?\\s*")
         private val featured = Regex("(?:\\(feat ([^)]*)\\)| feat (.+))$")
         private val artistSeparator = Regex("\\s*(?:,|&|、|/|\\band\\b)\\s*")
-        private val variant = Regex("\\b(live|cover|karaoke|instrumental|dj|ktv|feat)\\b|合唱|翻唱|伴奏|现场|現場|混音")
+        private val variant = Regex("(?<![a-z])(live|cover|karaoke|instrumental|dj|ktv|feat|remix)(?![a-z])|合唱|翻唱|伴奏|现场|現場|混音")
         private fun normalize(text: String) = MusicUnblockEngine.foldTraditionalChinese(
             Normalizer.normalize(text, Normalizer.Form.NFKC)
-        ).lowercase(Locale.ROOT).replace(feature, "feat ").replace(Regex("\\s*([()])\\s*"), "$1")
+        ).replace(Regex("[【〔「\\[]"), "(").replace(Regex("[】〕」\\]]"), ")")
+            .lowercase(Locale.ROOT).replace(feature, "feat ").replace(Regex("\\s*([()])\\s*"), "$1")
             .replace(Regex("\\s+"), " ").trim()
         private fun artists(song: CatalogSong) = (song["artists"] as? List<*>).orEmpty()
             .mapNotNull { ((it as? Map<*, *>)?.get("name") as? String)?.let(::normalize) }

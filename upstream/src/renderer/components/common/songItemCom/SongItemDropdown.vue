@@ -14,13 +14,14 @@
 </template>
 
 <script lang="ts" setup>
+import coverPlaceholder from '@/assets/playlist-cover-light.jpg';
 import type { MenuOption } from 'naive-ui';
 import { NDropdown, NEllipsis, NImage } from 'naive-ui';
 import { computed, h, inject } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import type { SongResult } from '@/types/music';
-import { getImgUrl, isNative } from '@/utils';
+import { getImgUrl, isNative, resolveCoverImgProps } from '@/utils';
 import { hasPermission } from '@/utils/auth';
 
 const { t } = useI18n();
@@ -59,12 +60,13 @@ const renderSongPreview = () => {
     },
     [
       h(NImage, {
-        src: getImgUrl(props.item.picUrl || props.item.al?.picUrl, '100y100'),
+        src: (props.item.picUrl || props.item.al?.picUrl)
+          ? getImgUrl(props.item.picUrl || props.item.al?.picUrl, '100y100')
+          : coverPlaceholder,
+        fallbackSrc: coverPlaceholder,
         class: 'w-10 h-10 rounded-lg flex-shrink-0',
         previewDisabled: true,
-        imgProps: {
-          crossorigin: 'anonymous'
-        }
+        imgProps: resolveCoverImgProps(props.item.picUrl || props.item.al?.picUrl)
       }),
       h(
         'div',

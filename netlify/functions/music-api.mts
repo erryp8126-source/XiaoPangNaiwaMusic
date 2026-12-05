@@ -2853,8 +2853,9 @@ async function searchMiguCatalog(
   page: number,
   limit: number
 ): Promise<CatalogPage> {
+  const effectiveLimit = Math.min(limit, 20);
   const searchUrl =
-    `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keywords)}&pageNo=${page}&pageSize=${limit}&searchSwitch=${encodeURIComponent('{"song":1}')}`;
+    `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keywords)}&pageNo=${page}&pageSize=${effectiveLimit}&searchSwitch=${encodeURIComponent('{"song":1}')}`;
   const resp = await safeFetchWithRedirects(
     searchUrl,
     {
@@ -2893,7 +2894,7 @@ async function searchMiguCatalog(
       dt: parseDurationToMs(s?.duration ?? s?.length ?? s?.songTime),
     });
   }
-  return { songs: out, full: list.length >= limit };
+  return { songs: out, full: list.length >= effectiveLimit };
 }
 
 async function searchJooxCatalog(

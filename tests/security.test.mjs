@@ -11680,3 +11680,232 @@ test("same-title recordings survive catalog and client merges with matching cove
   assert.deepEqual(jayRanked.map((s) => s.trackId), ["j_pgy", "j_qt", "m_dp"]);
   assert.equal(jayRanked[1].picUrl, "https://d.musicapp.migu.cn/qt.jpg");
 });
+
+test("external catalog behavioral spec (items 1-6): mock timeout/error/empty UI states, non-20 hasMore, Migu 20-cap, bracket/feat dedupe, variant demotion & CORS-safe cover placeholders", async () => {
+  const { createCatalogSearch, rankCatalog } = await import("../netlify/lib/external-catalog.mts");
+  const {
+    catalogUnavailable,
+    resolveCatalogViewState,
+    normalizeCatalogText,
+  } = await import("../upstream/src/renderer/utils/catalogSearchState.ts");
+  const {
+    normalizeImgUrl,
+    resolveCoverImgProps,
+    supportsAnonymousCoverCors,
+  } = await import("../upstream/src/renderer/utils/imageUrl.ts");
+  const musicApiMod = await import(
+    pathToFileURL(path.join(repoRoot, "netlify/functions/music-api.mts")).href
+  );
+  const handler = musicApiMod.default;
+  const TRUSTED_ORIGIN = "https://xiaopang-naiwa-music.netlify.app";
+
+  // Item 1: Mock upstream timeout / error / empty end-to-end through /api/search/external & check UI states + fields
+  const origFetch = globalThis.fetch;
+  let scenario = "timeout";
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("music-api.gdstudio.xyz/api.php") && u.includes("types=search")) {
+      if (scenario === "timeout") {
+        const cause = Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" });
+        throw new TypeError("fetch failed", { cause });
+      }
+      if (scenario === "error") {
+        return new Response("<html>503 Service Unavailable</html>", { status: 503 });
+      }
+      if (scenario === "empty") {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      // migu-20-cap pagination check
+      return new Response(
+        JSON.stringify([{ id: "j1", url_id: "j1", name: "晴天", artist: ["周杰倫"], album: "葉惠美", pic_id: "0aac9a3d3fb9e2fb", duration: 269 }]),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.includes("pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do")) {
+      if (scenario === "timeout") {
+        return new Response(JSON.stringify({ songResultData: { result: [] } }), { status: 200 });
+      }
+      if (scenario === "error") {
+        return new Response("upstream bad gateway", { status: 502 });
+      }
+      if (scenario === "empty") {
+        return new Response(JSON.stringify({ songResultData: { result: [] } }), { status: 200 });
+      }
+      // Return 20 Migu items when caller requested limit=30 (Migu's hard cap per page)
+      const twenty = Array.from({ length: 20 }, (_, i) => ({
+        copyrightId: `m_${i}`,
+        name: i === 0 ? "晴天" : `咪咕独有曲_${i}`,
+        singers: [{ name: "周杰伦" }],
+        albums: [{ name: i === 0 ? "叶惠美" : `专辑_${i}` }],
+        imgItems: [{ img: `http://d.musicapp.migu.cn/cover_${i}.jpg` }],
+        duration: 269,
+      }));
+      return new Response(JSON.stringify({ songResultData: { result: twenty } }), { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+
+  try {
+    // 1A: Partial timeout (joox timeout, migu empty ok) -> retry banner shown, empty state HIDDEN
+    scenario = "timeout";
+    const timeoutResp = await handler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external?keywords=${encodeURIComponent("测试超时词")}&page=1&limit=30`, {
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.250" },
+      }),
+      {}
+    );
+    const timeoutBody = await timeoutResp.json();
+    assert.deepEqual(timeoutBody.result.providers, { migu: "ok", joox: "timeout" });
+    assert.deepEqual(timeoutBody.result.songs, []);
+    assert.equal(timeoutBody.result.hasMore, false);
+    const timeoutFailed = catalogUnavailable(timeoutBody.result.providers);
+    assert.equal(timeoutFailed, true);
+    assert.deepEqual(
+      resolveCatalogViewState({
+        isExternal: true,
+        loading: false,
+        isResultEmpty: timeoutBody.result.songs.length === 0,
+        hasMore: timeoutBody.result.hasMore,
+        catalogFailed: timeoutFailed,
+      }),
+      { showRetryBanner: true, showEmptyState: false, showNoMore: false }
+    );
+
+    // 1B: All upstreams error -> retry banner shown, empty state HIDDEN
+    scenario = "error";
+    const errorResp = await handler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external?keywords=${encodeURIComponent("测试报错词")}&page=1&limit=30`, {
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.251" },
+      }),
+      {}
+    );
+    const errorBody = await errorResp.json();
+    assert.deepEqual(errorBody.result.providers, { migu: "error", joox: "error" });
+    assert.deepEqual(errorBody.result.songs, []);
+    const errorFailed = catalogUnavailable(errorBody.result.providers);
+    assert.equal(errorFailed, true);
+    assert.deepEqual(
+      resolveCatalogViewState({
+        isExternal: true,
+        loading: false,
+        isResultEmpty: true,
+        hasMore: errorBody.result.hasMore,
+        catalogFailed: errorFailed,
+      }),
+      { showRetryBanner: true, showEmptyState: false, showNoMore: false }
+    );
+
+    // 1C: All upstreams ok with 0 songs -> retry banner HIDDEN, empty state SHOWN ("没有找到相关歌曲")
+    scenario = "empty";
+    const emptyResp = await handler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external?keywords=${encodeURIComponent("测试空结果词")}&page=1&limit=30`, {
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.252" },
+      }),
+      {}
+    );
+    const emptyBody = await emptyResp.json();
+    assert.deepEqual(emptyBody.result.providers, { migu: "ok", joox: "ok" });
+    assert.deepEqual(emptyBody.result.songs, []);
+    assert.equal(emptyBody.result.hasMore, false);
+    const emptyFailed = catalogUnavailable(emptyBody.result.providers);
+    assert.equal(emptyFailed, false);
+    assert.deepEqual(
+      resolveCatalogViewState({
+        isExternal: true,
+        loading: false,
+        isResultEmpty: true,
+        hasMore: emptyBody.result.hasMore,
+        catalogFailed: emptyFailed,
+      }),
+      { showRetryBanner: false, showEmptyState: true, showNoMore: false }
+    );
+
+    // Item 3: Migu 20-item hard cap still marks migu page full when limit=30 (nextPages.migu === 2, hasMore === true)
+    scenario = "migu20";
+    const miguCapResp = await handler(
+      new Request(`${TRUSTED_ORIGIN}/api/search/external?keywords=${encodeURIComponent("测试咪咕满额")}&page=1&limit=30`, {
+        headers: { Origin: TRUSTED_ORIGIN, "x-nf-client-connection-ip": "198.51.100.253" },
+      }),
+      {}
+    );
+    const miguCapBody = await miguCapResp.json();
+    assert.deepEqual(miguCapBody.result.providers, { migu: "ok", joox: "ok" });
+    assert.deepEqual(miguCapBody.result.nextPages, { migu: 2, joox: 0 });
+    assert.equal(miguCapBody.result.hasMore, true);
+    assert.equal(miguCapBody.result.songs[0].provider, "joox");
+    assert.equal(miguCapBody.result.songs[0].picUrl, "https://d.musicapp.migu.cn/cover_0.jpg");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Item 3: 25 merged songs with full=false on every provider MUST yield hasMore=false (never merged.length >= 20)
+  const searchEngine = createCatalogSearch(() => 0, async () => {});
+  const nonFull25 = await searchEngine("batch", 1, 30, null, "", {
+    joox: async () => ({
+      songs: Array.from({ length: 13 }, (_, i) => ({
+        provider: "joox", trackId: `j_${i}`, name: `Song ${i}`, artists: [{ id: 0, name: "Singer" }], album: "", dt: 0, picUrl: "",
+      })),
+      full: false,
+    }),
+    migu: async () => ({
+      songs: Array.from({ length: 12 }, (_, i) => ({
+        provider: "migu", trackId: `m_${i}`, name: `Other ${i}`, artists: [{ id: 0, name: "Singer" }], album: "", dt: 0, picUrl: "",
+      })),
+      full: false,
+    }),
+  });
+  assert.equal(nonFull25.songs.length, 25);
+  assert.equal(nonFull25.hasMore, false, "hasMore must be false when no provider returned a full page even with 25 songs");
+
+  // Item 4 & 5: All variant types (合唱, Live, 翻唱, 伴奏, DJ) demote without deletion + title similarity + CJK/square brackets & feat.
+  assert.equal(normalizeCatalogText("晴天 【 Feat. 杨瑞代 】"), "晴天(feat 杨瑞代)");
+  assert.equal(normalizeCatalogText("晴天 [ft.杨瑞代]"), "晴天(feat 杨瑞代)");
+  const variantAndSim = rankCatalog([
+    { provider: "joox", trackId: "v_dj", name: "周杰伦 DJ版", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "v_inst", name: "晴天 (伴奏)", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "v_cover", name: "晴天 【翻唱】", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "v_live", name: "晴天 (Live)", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "v_duet", name: "珊瑚海 (合唱)", artists: [{ id: 0, name: "周杰伦" }, { id: 0, name: "梁心颐" }], album: "", dt: 0, picUrl: "" },
+    { provider: "migu", trackId: "m_feat_dup", name: "圣诞星【feat.杨瑞代】", artists: [{ id: 0, name: "周杰伦" }], album: "最伟大的作品", dt: 200000, picUrl: "https://d.musicapp.migu.cn/xmas.jpg" },
+    { provider: "joox", trackId: "j_feat_direct", name: "聖誕星", artists: [{ id: 0, name: "周杰倫" }, { id: 0, name: "杨瑞代" }], album: "最偉大的作品", dt: 200500, picId: "bad", picUrl: "" },
+    { provider: "joox", trackId: "s_other", name: "七里香", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "s_inc", name: "听周杰伦的歌", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "s_pre", name: "周杰伦组曲", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+    { provider: "joox", trackId: "s_exact", name: "周杰伦", artists: [{ id: 0, name: "周杰伦" }], album: "", dt: 0, picUrl: "" },
+  ], "周杰伦");
+  // 11 inputs -> 10 unique outputs (m_feat_dup merged into j_feat_direct, ZERO variants deleted)
+  assert.equal(variantAndSim.length, 10);
+  assert.deepEqual(variantAndSim.slice(0, 4).map((s) => s.trackId), ["s_exact", "s_pre", "s_inc", "s_other"]);
+  const mergedFeat = variantAndSim.find((s) => s.trackId === "j_feat_direct");
+  assert.ok(mergedFeat);
+  assert.equal(mergedFeat.picUrl, "https://d.musicapp.migu.cn/xmas.jpg");
+
+  // Item 6: Cover CORS & placeholder safety (no CORS block on Migu/JOOX/QQ, no broken /placeholder.png)
+  assert.equal(supportsAnonymousCoverCors("https://p1.music.126.net/a/b.jpg"), true);
+  assert.equal(supportsAnonymousCoverCors("https://d.musicapp.migu.cn/data/oss/a.webp"), false);
+  assert.equal(supportsAnonymousCoverCors("https://image.joox.com/JOOXcover/0/abcdef12/500"), false);
+  assert.equal(supportsAnonymousCoverCors("https://y.qq.com/music/photo_new/T002R300x300M000abc123.jpg"), false);
+  assert.deepEqual(resolveCoverImgProps("https://d.musicapp.migu.cn/data/oss/a.webp", { loading: "lazy" }), { loading: "lazy" });
+  assert.deepEqual(resolveCoverImgProps("https://p1.music.126.net/a/b.jpg"), { crossorigin: "anonymous" });
+  assert.equal(
+    normalizeImgUrl("https://image.joox.com/JOOXcover/0/abcdef12/500", "100y100"),
+    "https://image.joox.com/JOOXcover/0/abcdef12/500"
+  );
+  assert.equal(
+    normalizeImgUrl("https://d.musicapp.migu.cn/data/oss/a.webp", "100y100"),
+    "https://d.musicapp.migu.cn/data/oss/a.webp"
+  );
+  for (const rel of [
+    "upstream/src/renderer/components/player/MiniPlayBar.vue",
+    "upstream/src/renderer/components/player/PlayBar.vue",
+    "upstream/src/renderer/components/common/songItemCom/SongItemDropdown.vue",
+    "upstream/src/renderer/components/common/songItemCom/StandardSongItem.vue",
+    "upstream/src/renderer/components/common/songItemCom/HomeSongItem.vue",
+    "upstream/src/renderer/components/common/songItemCom/ListSongItem.vue",
+    "upstream/src/renderer/components/common/songItemCom/MiniSongItem.vue",
+  ]) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.doesNotMatch(content, /placeholder\.png/, `${rel} must not reference non-existent /placeholder.png`);
+    assert.match(content, /coverPlaceholder/, `${rel} must wire valid coverPlaceholder fallback`);
+  }
+});

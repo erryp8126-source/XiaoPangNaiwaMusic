@@ -16,8 +16,8 @@
       <!-- 专辑封面 -->
       <div class="album-cover" @click="setMusicFull">
         <n-image
-          :src="getImgUrl(playMusic?.picUrl, '100y100')"
-          fallback-src="/placeholder.png"
+          :src="playMusic?.picUrl ? getImgUrl(playMusic.picUrl, '100y100') : coverPlaceholder"
+          :fallback-src="coverPlaceholder"
           class="cover-img"
           preview-disabled
         />
@@ -133,6 +133,7 @@
 </template>
 
 <script setup lang="ts">
+import coverPlaceholder from '@/assets/playlist-cover-light.jpg';
 import { computed, provide, ref, useTemplateRef, watch } from 'vue';
 
 import SongItem from '@/components/common/SongItem.vue';

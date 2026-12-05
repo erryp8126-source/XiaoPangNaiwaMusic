@@ -2,7 +2,29 @@ export type CatalogPages = Partial<Record<'qq' | 'joox' | 'migu', number>>;
 export type CatalogProviders = Partial<Record<keyof CatalogPages, 'ok' | 'timeout' | 'error'>>;
 
 export function catalogUnavailable(providers: CatalogProviders | undefined): boolean {
-  return Object.values(providers || {}).some((status) => status !== 'ok');
+  const statuses = Object.values(providers || {});
+  return statuses.length === 0 || statuses.some((status) => status !== 'ok');
+}
+
+export interface CatalogViewState {
+  showRetryBanner: boolean;
+  showEmptyState: boolean;
+  showNoMore: boolean;
+}
+
+export function resolveCatalogViewState(params: {
+  isExternal: boolean;
+  loading: boolean;
+  isResultEmpty: boolean;
+  hasMore: boolean;
+  catalogFailed: boolean;
+}): CatalogViewState {
+  const unavailable = params.isExternal && params.catalogFailed;
+  return {
+    showRetryBanner: unavailable,
+    showEmptyState: !params.loading && params.isResultEmpty && !unavailable,
+    showNoMore: !params.loading && !params.hasMore && !params.isResultEmpty && !unavailable,
+  };
 }
 
 const TRAD_CHINESE_CHARS =
@@ -24,8 +46,10 @@ export function foldTraditionalChinese(value: string): string {
 
 export function normalizeCatalogText(value: string): string {
   return foldTraditionalChinese(value.normalize('NFKC'))
+    .replace(/[【〔「[]/g, '(')
+    .replace(/[】〕」\]]/g, ')')
     .toLowerCase()
-    .replace(/\b(?:featuring|feat|ft)\b\.?\s*/g, 'feat ')
+    .replace(/(?<![a-z])(?:featuring|feat|ft)(?![a-z])\.?\s*/g, 'feat ')
     .replace(/\s*([()])\s*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();

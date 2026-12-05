@@ -94,7 +94,9 @@ final class ExternalCatalogSearch {
             }
             return Result(status: "ok", songs: page.songs, next: page.full && key.page < 10 ? key.page + 1 : 0)
         } catch {
+            let nsErr = error as NSError
             let timedOut = (error as? URLError)?.code == .timedOut ||
+                (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut) ||
                 String(describing: error).lowercased().contains("timeout")
             return Result(status: timedOut ? "timeout" : "error", songs: [], next: key.page)
         }
@@ -105,8 +107,11 @@ final class ExternalCatalogSearch {
         let artists: [String]
     }
     private static func normalize(_ value: String) -> String {
-        MusicUnblockEngine.foldTraditionalChinese(value.precomposedStringWithCompatibilityMapping).lowercased()
-            .replacingOccurrences(of: #"\b(?:featuring|feat|ft)\b\.?\s*"#, with: "feat ", options: .regularExpression)
+        MusicUnblockEngine.foldTraditionalChinese(value.precomposedStringWithCompatibilityMapping)
+            .replacingOccurrences(of: "[【〔「\\[]", with: "(", options: .regularExpression)
+            .replacingOccurrences(of: "[】〕」\\]]", with: ")", options: .regularExpression)
+            .lowercased()
+            .replacingOccurrences(of: #"(?<![a-z])(?:featuring|feat|ft)(?![a-z])\.?\s*"#, with: "feat ", options: .regularExpression)
             .replacingOccurrences(of: #"\s*([()])\s*"#, with: "$1", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -176,7 +181,7 @@ final class ExternalCatalogSearch {
         func score(_ song: [String: Any]) -> Int {
             let title = normalize(song["name"] as? String ?? "")
             let names = artists(song)
-            let variant = names.count > 1 || title.range(of: #"\b(live|cover|karaoke|instrumental|dj|ktv|feat)\b|合唱|翻唱|伴奏|现场|現場|混音"#, options: .regularExpression) != nil
+            let variant = names.count > 1 || title.range(of: #"(?<![a-z])(live|cover|karaoke|instrumental|dj|ktv|feat|remix)(?![a-z])|合唱|翻唱|伴奏|现场|現場|混音"#, options: .regularExpression) != nil
             return (artistQuery && names.first == keyword ? 8 : 0) + (variant ? 0 : 4) +
                 (title == keyword ? 3 : title.hasPrefix(keyword) ? 2 : title.contains(keyword) ? 1 : 0)
         }

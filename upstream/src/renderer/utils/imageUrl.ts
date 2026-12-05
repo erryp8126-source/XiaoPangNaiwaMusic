@@ -14,8 +14,44 @@ const SAFE_DIRECT_PREFIXES = [
   'http://localhost',
   'http://[::1]',
   'https://appassets.',
-  '/images/'
+  '/images/',
+  '/assets/',
+  'assets/'
 ];
+
+const NON_NETEASE_IMAGE_HOST_RE = /(?:^|\.)(?:joox\.com|migu\.cn|qq\.com|gtimg\.cn|hdslb\.com|bfs\.hdslb\.com)$/i;
+const CORS_CAPABLE_IMAGE_HOST_RE = /(?:^|\.)(?:126\.net|163\.com)$/i;
+
+export function supportsAnonymousCoverCors(rawUrl: string | undefined | null): boolean {
+  const safeUrl = upgradeExternalHttpToHttps(rawUrl);
+  if (!safeUrl) return false;
+  const lower = safeUrl.toLowerCase();
+  if (
+    lower.startsWith('data:') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('/') ||
+    lower.startsWith('assets/') ||
+    LOOPBACK_HTTP_RE.test(safeUrl)
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(safeUrl);
+    return CORS_CAPABLE_IMAGE_HOST_RE.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCoverImgProps(
+  rawUrl: string | undefined | null,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  if (supportsAnonymousCoverCors(rawUrl)) {
+    return { crossorigin: 'anonymous', ...extra };
+  }
+  return { ...extra };
+}
 
 export function upgradeExternalHttpToHttps(rawUrl: string | undefined | null): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -54,6 +90,15 @@ export function normalizeImgUrl(url: string | undefined, size: string = ''): str
 
   const lower = safeUrl.toLowerCase();
   if (SAFE_DIRECT_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return safeUrl;
+  }
+
+  try {
+    const parsed = new URL(safeUrl);
+    if (NON_NETEASE_IMAGE_HOST_RE.test(parsed.hostname)) {
+      return safeUrl;
+    }
+  } catch {
     return safeUrl;
   }
 

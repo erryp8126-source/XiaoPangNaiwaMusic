@@ -47,9 +47,9 @@
         </span>
       </div>
 
-      <button v-if="searchType === SEARCH_TYPE.EXTERNAL && catalogFailed" type="button"
+      <button v-if="catalogViewState.showRetryBanner" type="button"
         class="mb-3 rounded-xl bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-        :disabled="isLoadingMore" @click="performSearch(false, true)">部分来源暂时不可用，点击重试</button>
+        :disabled="loading || isLoadingMore" @click="performSearch(false, true)">部分来源暂时不可用，点击重试</button>
 
       <!-- 加载中 -->
       <div v-if="loading && !results.length" class="loading-state">
@@ -82,13 +82,13 @@
         </div>
 
         <!-- 没有更多 -->
-        <div v-if="!hasMore && displayedResults.length && !catalogFailed" class="no-more">
+        <div v-if="catalogViewState.showNoMore" class="no-more">
           {{ t('search.noMore') }}
         </div>
       </div>
 
       <!-- 无结果 -->
-      <div v-else-if="!loading && !catalogFailed" class="empty-state">
+      <div v-else-if="catalogViewState.showEmptyState || (!loading && onlyOfflinePlayable && !displayedResults.length && !(searchType === SEARCH_TYPE.EXTERNAL && catalogFailed))" class="empty-state">
         <i :class="onlyOfflinePlayable ? 'ri-wifi-off-line' : 'ri-search-line'"></i>
         <span>{{
           onlyOfflinePlayable ? '当前搜索结果暂无离线可播歌曲' : t('comp.musicList.noSearchResults')
@@ -112,7 +112,7 @@ import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSearchStore } from '@/store/modules/search';
 import { triggerHaptic } from '@/utils/androidBridge';
-import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, type CatalogPages } from '@/utils/catalogSearchState';
+import { catalogUnavailable, createSearchBatchGuard, mergeCatalogSongs, resolveCatalogViewState, type CatalogPages } from '@/utils/catalogSearchState';
 import { toExternalSongResult } from '@/utils/externalTrack';
 
 const { t, locale } = useI18n();
@@ -171,6 +171,15 @@ const isLoadingMore = ref(false);
 
 // 执行搜索
 const catalogFailed = ref(false);
+const catalogViewState = computed(() =>
+  resolveCatalogViewState({
+    isExternal: searchType.value === SEARCH_TYPE.EXTERNAL,
+    loading: loading.value,
+    isResultEmpty: displayedResults.value.length === 0,
+    hasMore: hasMore.value,
+    catalogFailed: catalogFailed.value
+  })
+);
 const searchBatch = createSearchBatchGuard(() => [route.name, route.query.keyword, route.query.type, searchType.value]);
 let previousCatalogSongs: typeof results.value = [];
 let providerPages: CatalogPages | null = null;

@@ -28,9 +28,7 @@
         :src="item.picUrl ? getImgUrl(item.picUrl, '100y100') : coverPlaceholder"
         class="song-item-img"
         preview-disabled
-        :img-props="{
-          crossorigin: 'anonymous'
-        }"
+        :img-props="resolveCoverImgProps(item.picUrl)"
         @load="onImageLoad"
       />
     </template>
@@ -101,7 +99,7 @@ import { useI18n } from 'vue-i18n';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import { usePlayerStore } from '@/store';
 import type { SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
+import { getImgUrl, resolveCoverImgProps } from '@/utils';
 
 import BaseSongItem from './BaseSongItem.vue';
 

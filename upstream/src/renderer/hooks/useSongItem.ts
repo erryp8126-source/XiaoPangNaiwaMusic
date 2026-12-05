@@ -59,9 +59,9 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
     return (props.item.ar || props.item.song?.artists)?.slice(0, 4) || [];
   });
 
-  // 处理图片加载
+  // 处理图片加载（仅对启用了 CORS 的同源/网易云封面提取背景色，避免第三方封面触发 Canvas SecurityError）
   const handleImageLoad = async (imageElement: HTMLImageElement) => {
-    if (!imageElement) return;
+    if (!imageElement || !imageElement.crossOrigin) return;
 
     const { backgroundColor, primaryColor } = await getImageBackground(imageElement);
     props.item.backgroundColor = backgroundColor;

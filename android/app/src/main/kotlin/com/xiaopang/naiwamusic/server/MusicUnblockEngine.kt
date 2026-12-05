@@ -1363,8 +1363,9 @@ class MusicUnblockEngine internal constructor(
         if (cleanKeywords.isEmpty()) throw IllegalStateException("Invalid catalog response")
         val safePage = page.coerceIn(1, 10)
         val safeLimit = limit.coerceIn(1, 50)
+        val effectiveLimit = minOf(safeLimit, 20)
         val searchUrl =
-            "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc(cleanKeywords)}&pageNo=$safePage&pageSize=$safeLimit&searchSwitch=${enc("{\"song\":1}")}"
+            "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc(cleanKeywords)}&pageNo=$safePage&pageSize=$effectiveLimit&searchSwitch=${enc("{\"song\":1}")}"
         val body = httpGetText(
             searchUrl,
             mapOf("User-Agent" to DEFAULT_UA, "Accept" to "application/json, text/plain, */*"),
@@ -1412,7 +1413,7 @@ class MusicUnblockEngine internal constructor(
                 )
             )
         }
-        return CatalogPage(out, list.size() >= safeLimit)
+        return CatalogPage(out, list.size() >= effectiveLimit)
     }
 
     internal fun searchJooxCatalogPage(
