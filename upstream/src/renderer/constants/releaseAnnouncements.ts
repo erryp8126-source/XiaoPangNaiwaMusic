@@ -23,6 +23,60 @@ export interface ReleaseAnnouncement {
 
 export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
   {
+    id: 'v1.1.3-catalog-and-favorite',
+    version: '1.1.3',
+    date: '2026-12-05',
+    period: 'v1.1.3',
+    title: '全网曲库聚合搜索、原唱智能排序与通知栏红心修复',
+    subtitle: '大幅扩充周杰伦等热门曲库覆盖与封面秒开体验，打通通知栏/锁屏收藏及跨设备云同步。',
+    sections: [
+      {
+        id: 'catalog-search',
+        title: '全网曲库与播放体验',
+        icon: 'ri-compass-discover-line',
+        accent: 'amber',
+        items: [
+          {
+            title: '新增「全网曲库」并发聚合检索与直连播放',
+            detail: '并发整合咪咕、JOOX 及已绑定 QQ 音乐曲库，补齐周杰伦等港台与华语热门正版曲目，支持原曲一键直连播放与外链歌词。'
+          },
+          {
+            title: '原唱优先排序与多版本智能去重',
+            detail: '自动统一繁简中文、括号与 feat. 标记去重，命中歌手时优先展示第一歌手原唱，对合唱、Live、翻唱、伴奏、DJ 版合理降权但不误删。'
+          },
+          {
+            title: '异常重试、5 分钟缓存与独立游标分页',
+            detail: '上游波动自动退避重试，异常时明确提示「点击重试」而非误报无结果；前后端短时缓存防切页跳变，多源独立游标翻页不漏页不重复。'
+          },
+          {
+            title: '国内高清封面自动补全与防破图兜底',
+            detail: '严格校验封面地址并优先使用咪咕国内 CDN 秒开高清封面补全，优化外部图床无跨域加载与统一占位图兜底，彻底告别破图图标。'
+          }
+        ]
+      },
+      {
+        id: 'favorite-sync',
+        title: '通知栏红心、云同步与歌单导入',
+        icon: 'ri-heart-3-line',
+        accent: 'emerald',
+        items: [
+          {
+            title: '修复通知栏与锁屏媒体卡片红心收藏',
+            detail: '全网曲库曲目与未登录网易云状态在通知栏/锁屏点按爱心均可直接收藏或取消（不再拦截弹登录提示），App 内、通知栏与云同步合并后实时同步红心状态。'
+          },
+          {
+            title: '全网曲目收藏跨设备加密云同步',
+            detail: '收藏全网曲库歌曲时自动保存精简曲目快照，换机或跨端云同步恢复后歌名、歌手、封面与播放信息完整保留。'
+          },
+          {
+            title: '繁简互通解灰与跨平台歌单导入兜底',
+            detail: '备用源解灰匹配支持繁简中文互通打分；外部歌单导入在网易云无条目时自动回退全网曲库匹配，并支持保留未匹配曲目。'
+          }
+        ]
+      }
+    ]
+  },
+  {
     id: 'v1.1.2-playback-and-updates',
     version: '1.1.2',
     date: '2026-12-04',

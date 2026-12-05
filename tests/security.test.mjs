@@ -2323,19 +2323,19 @@ test("v1.0.1 patch: VPN FakeIP (198.18.0.0/15) allowed, private SSRF still block
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf-8"));
   const upstreamPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "upstream/package.json"), "utf-8"));
-  assert.equal(rootPkg.version, "1.1.2");
-  assert.equal(upstreamPkg.version, "1.1.2");
+  assert.equal(rootPkg.version, "1.1.3");
+  assert.equal(upstreamPkg.version, "1.1.3");
 
   const gradleKts = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle.kts"), "utf-8");
-  assert.match(gradleKts, /versionCode\s*=\s*10102/);
-  assert.match(gradleKts, /versionName\s*=\s*"1\.1\.2"/);
+  assert.match(gradleKts, /versionCode\s*=\s*10103/);
+  assert.match(gradleKts, /versionName\s*=\s*"1\.1\.3"/);
 
   const projectYml = fs.readFileSync(path.join(repoRoot, "ios/project.yml"), "utf-8");
-  assert.match(projectYml, /MARKETING_VERSION:\s*"1\.1\.2"/);
-  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"10102"/);
+  assert.match(projectYml, /MARKETING_VERSION:\s*"1\.1\.3"/);
+  assert.match(projectYml, /CURRENT_PROJECT_VERSION:\s*"10103"/);
   const readmeMd = fs.readFileSync(path.join(repoRoot, "README.md"), "utf-8");
-  assert.match(readmeMd, /\(v1\.1\.2\)/);
-  assert.match(readmeMd, /XiaoPangNaiwaMusic-v1\.1\.2-unsigned\.ipa/);
+  assert.match(readmeMd, /\(v1\.1\.3\)/);
+  assert.match(readmeMd, /XiaoPangNaiwaMusic-v1\.1\.3-unsigned\.ipa/);
 });
 
 test("dark mode overhaul: zero :global(.dark) selectors, neutral charcoal tokens & warm gold SearchBar accents", () => {
@@ -4145,31 +4145,34 @@ test("release announcements: structured changelog, independent ID gating, anti-s
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/announcementPolicy.ts")).href
   );
 
-  const publishedV111 = announcementsMod.RELEASE_ANNOUNCEMENTS.filter(
-    (entry) => updatePolicy.compareSemver(entry.version, "1.1.1") <= 0
+  const publishedV112 = announcementsMod.RELEASE_ANNOUNCEMENTS.filter(
+    (entry) => updatePolicy.compareSemver(entry.version, "1.1.2") <= 0
   );
-  assert.ok(publishedV111[0], "1.1.1 should resolve a published announcement");
-  assert.equal(publishedV111[0].id, "2026-12-01-v1.1.1");
-  assert(!publishedV111.some((entry) => entry.version === "1.1.2"));
+  assert.ok(publishedV112[0], "1.1.2 should resolve a published announcement");
+  assert.equal(publishedV112[0].id, "v1.1.2-playback-and-updates");
+  assert(!publishedV112.some((entry) => entry.version === "1.1.3"));
 
   const published = announcementsMod.RELEASE_ANNOUNCEMENTS.filter(
-    (entry) => updatePolicy.compareSemver(entry.version, "1.1.2") <= 0
+    (entry) => updatePolicy.compareSemver(entry.version, "1.1.3") <= 0
   );
   const latest = published[0];
   assert.ok(latest, "the latest installed version should have an announcement");
-  assert.equal(announcementsMod.RELEASE_ANNOUNCEMENTS[0].version, "1.1.2");
+  assert.equal(announcementsMod.RELEASE_ANNOUNCEMENTS[0].version, "1.1.3");
   assert.match(
     fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/components/common/ReleaseAnnouncementModal.vue"), "utf-8"),
     /compareSemver\(announcement\.version, config\.version\) <= 0/
   );
-  assert.equal(latest.id, "v1.1.2-playback-and-updates");
-  assert.equal(latest.version, "1.1.2");
-  assert.equal(latest.date, "2026-12-04");
+  assert.equal(latest.id, "v1.1.3-catalog-and-favorite");
+  assert.equal(latest.version, "1.1.3");
+  assert.equal(latest.date, "2026-12-05");
   assert.equal(latest.sections.length, 2);
   assert.deepEqual(
     latest.sections.map((s) => s.id),
-    ["playback", "mobile"]
+    ["catalog-search", "favorite-sync"]
   );
+  const v112 = published.find((entry) => entry.id === "v1.1.2-playback-and-updates");
+  assert.ok(v112, "v1.1.2 announcement must remain in history");
+  assert.equal(v112.version, "1.1.2");
   const v111 = published.find((entry) => entry.id === "2026-12-01-v1.1.1");
   assert.ok(v111, "v1.1.1 announcement must remain in history");
   assert.equal(v111.version, "1.1.1");
@@ -4318,11 +4321,12 @@ test("release announcements: structured changelog, independent ID gating, anti-s
     },
     latest
   );
-  assert.equal(store.get("alger_seen_announcement_id"), "v1.1.2-playback-and-updates");
-  assert.equal(store.get("alger_seen_announcement_version"), "1.1.2");
+  assert.equal(store.get("alger_seen_announcement_id"), "v1.1.3-catalog-and-favorite");
+  assert.equal(store.get("alger_seen_announcement_version"), "1.1.3");
 
   // 3. Root CHANGELOG.md & UI wiring verification
   const changelog = fs.readFileSync(path.join(repoRoot, "CHANGELOG.md"), "utf-8");
+  assert.match(changelog, /v1\.1\.3-catalog-and-favorite/);
   assert.match(changelog, /v1\.1\.2-playback-and-updates/);
   assert.match(changelog, /2026-12-01-v1\.1\.1/);
   assert.match(changelog, /2026-11-27-update/);
