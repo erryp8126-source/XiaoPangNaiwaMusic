@@ -2641,8 +2641,8 @@ test("media session custom controls: monochrome vectors, lockscreen-safe lyric t
   );
   assert.match(audioServiceSrc, /cmd\s*===\s*'toggle_favorite'/);
   assert.match(audioServiceSrc, /handleNativeToggleFavorite/);
-  assert.match(audioServiceSrc, /setMediaFavoriteState\?\.\(songIdStr,\s*wasFavorite\)/);
-  assert.match(audioServiceSrc, /setMediaFavoriteState\?\.\(songIdStr,\s*false\)/);
+  assert.match(audioServiceSrc, /syncNativeMediaFavoriteState\(songIdStr,\s*nextFavorite\)/);
+  assert.match(audioServiceSrc, /syncNativeMediaFavoriteState\(songIdStr,\s*false\)/);
 
   const musicHookSrc = fs.readFileSync(
     path.join(repoRoot, "upstream/src/renderer/hooks/MusicHook.ts"),
@@ -11907,5 +11907,560 @@ test("external catalog behavioral spec (items 1-6): mock timeout/error/empty UI 
     const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.doesNotMatch(content, /placeholder\.png/, `${rel} must not reference non-existent /placeholder.png`);
     assert.match(content, /coverPlaceholder/, `${rel} must wire valid coverPlaceholder fallback`);
+  }
+});
+
+test("native media favorite behavioral spec: external tracks, logged-out NetEase, local files & MusicHook sync", async () => {
+  const { registerHooks } = await import("node:module");
+  const { pathToFileURL, fileURLToPath } = await import("node:url");
+
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const storageMap = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  const nativeFavCalls = [];
+  const likeSongCalls = [];
+  const toastCalls = [];
+
+  globalThis.__nativeFavTestEnv = {
+    likeSong: async (id, like = true) => {
+      likeSongCalls.push({ id, like });
+      return { data: { code: 200 } };
+    },
+    showBottomToast: (msg) => {
+      toastCalls.push(String(msg));
+    },
+    userState: { user: null, loginType: null },
+  };
+
+  globalThis.localStorage = {
+    getItem: (k) => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+    setItem: (k, v) => { storageMap.set(String(k), String(v)); },
+    removeItem: (k) => { storageMap.delete(String(k)); },
+    clear: () => { storageMap.clear(); },
+  };
+
+  globalThis.document = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    visibilityState: "visible",
+  };
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn, ms) => {
+      const t = setTimeout(fn, ms);
+      t.unref?.();
+      return t;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    setInterval: (fn, ms) => {
+      const t = setInterval(fn, ms);
+      t.unref?.();
+      return t;
+    },
+    clearInterval: (id) => clearInterval(id),
+    location: { hostname: "localhost", protocol: "https:" },
+    AlgerAndroid: {
+      setMediaFavoriteState: (songId, isFavorite) => {
+        nativeFavCalls.push({ songId: String(songId), isFavorite: Boolean(isFavorite) });
+      },
+      audioSyncQueue: () => {},
+      triggerHaptic: () => {},
+      audioSetAudioEnhancement: () => {},
+    },
+  };
+
+  const resolveTsPath = (basePath) => {
+    for (const candidate of [
+      basePath,
+      `${basePath}.ts`,
+      path.join(basePath, "index.ts"),
+    ]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+
+  const syntheticModules = new Map([
+    [
+      "virtual:vue",
+      `
+      const watchers = new Set();
+      let flushing = false;
+      function notifyWatchers() {
+        if (flushing) return;
+        flushing = true;
+        try {
+          for (const w of Array.from(watchers)) w();
+        } finally {
+          flushing = false;
+        }
+      }
+      function wrapArray(arr) {
+        if (!Array.isArray(arr) || arr.__reactiveWrapped) return arr;
+        const mutators = ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse'];
+        for (const m of mutators) {
+          const orig = Array.prototype[m];
+          Object.defineProperty(arr, m, {
+            configurable: true,
+            value(...args) {
+              const res = orig.apply(this, args);
+              notifyWatchers();
+              return res;
+            }
+          });
+        }
+        Object.defineProperty(arr, '__reactiveWrapped', { value: true });
+        return arr;
+      }
+      export function ref(initial) {
+        let _val = wrapArray(initial);
+        return {
+          get value() { return _val; },
+          set value(next) {
+            _val = wrapArray(next);
+            notifyWatchers();
+          }
+        };
+      }
+      export function computed(getter) {
+        const fn = typeof getter === 'function' ? getter : getter.get;
+        return { get value() { return fn(); } };
+      }
+      export function watch(source, cb, options = {}) {
+        let prevSerialized;
+        let prevVal;
+        const unwrapOne = (s) => {
+          if (typeof s === 'function') return s();
+          return s && typeof s === 'object' && 'value' in s ? s.value : s;
+        };
+        const evaluate = () => (Array.isArray(source) ? source.map(unwrapOne) : unwrapOne(source));
+        const cloneSafe = (s) => (s === undefined ? undefined : JSON.parse(s));
+        const step = () => {
+          const curVal = evaluate();
+          const cur = JSON.stringify(curVal);
+          if (cur !== prevSerialized) {
+            const oldVal = prevVal;
+            prevSerialized = cur;
+            prevVal = cloneSafe(cur);
+            cb(curVal, oldVal);
+          }
+        };
+        const initVal = evaluate();
+        prevSerialized = JSON.stringify(initVal);
+        prevVal = cloneSafe(prevSerialized);
+        if (options.immediate) cb(initVal, undefined);
+        watchers.add(step);
+        return () => watchers.delete(step);
+      }
+      export const nextTick = (fn) => Promise.resolve().then(fn);
+      export const onUnmounted = () => {};
+      `,
+    ],
+    [
+      "virtual:pinia",
+      `
+      const instances = new Map();
+      export function defineStore(id, setup) {
+        return function useStore() {
+          if (!instances.has(id)) {
+            const raw = setup();
+            const proxy = new Proxy(raw, {
+              get(target, prop) {
+                const v = target[prop];
+                return v && typeof v === 'object' && 'value' in v ? v.value : v;
+              },
+              set(target, prop, next) {
+                const v = target[prop];
+                if (v && typeof v === 'object' && 'value' in v) {
+                  v.value = next;
+                  return true;
+                }
+                target[prop] = next;
+                return true;
+              }
+            });
+            instances.set(id, proxy);
+          }
+          return instances.get(id);
+        };
+      }
+      `,
+    ],
+    [
+      "virtual:howler",
+      `export class Howl {} export const Howler = { ctx: null, volume: () => {} };`,
+    ],
+    [
+      "virtual:naive-ui",
+      `export const createDiscreteApi = () => ({ message: { info() {}, warning() {}, error() {}, success() {} } });`,
+    ],
+    [
+      "virtual:lodash",
+      `export const cloneDeep = (v) => structuredClone(v); export default { cloneDeep };`,
+    ],
+    [
+      "virtual:api-music",
+      `export const likeSong = (...args) => globalThis.__nativeFavTestEnv.likeSong(...args);
+       export const getLikedList = async () => ({ data: { ids: [] } });`,
+    ],
+    [
+      "virtual:toast",
+      `export const showBottomToast = (msg) => globalThis.__nativeFavTestEnv.showBottomToast(msg);
+       export const showShortcutToast = (msg) => globalThis.__nativeFavTestEnv.showBottomToast(msg);
+       export const showFloatingToast = (msg) => globalThis.__nativeFavTestEnv.showBottomToast(msg);`,
+    ],
+    [
+      "virtual:user-store",
+      `export const useUserStore = () => globalThis.__nativeFavTestEnv.userState;`,
+    ],
+    [
+      "virtual:player-store",
+      `import { ref } from 'vue';
+       import { useFavoriteStore } from '@/store/modules/favorite';
+       const playMusicRef = ref({ id: '', name: '' });
+       const playListRef = ref([]);
+       const isPlayRef = ref(false);
+       export const __playMusicRef = playMusicRef;
+       export function usePlayerStore() {
+         const fav = useFavoriteStore();
+         return {
+           get playMusic() { return playMusicRef.value; },
+           set playMusic(v) { playMusicRef.value = v; },
+           get playList() { return playListRef.value; },
+           set playList(v) { playListRef.value = v; },
+           playListIndex: 0,
+           playMode: 0,
+           isFmPlaying: false,
+           stopAfterCurrent: false,
+           play: false,
+           userPlayIntent: false,
+           setIsPlay(v) { isPlayRef.value = Boolean(v); },
+           get favoriteList() { return fav.favoriteList; },
+           addToFavorite: (...args) => fav.addToFavorite(...args),
+           removeFromFavorite: (...args) => fav.removeFromFavorite(...args),
+           nextPlay() {},
+           prevPlay() {},
+           setPlay: async () => {},
+         };
+       }`,
+    ],
+    [
+      "virtual:utils-index",
+      `export const isElectron = false;
+       export const isMobile = true;
+       export const isAndroid = true;
+       export const getImgUrl = (u) => u || '';
+       export const getSetData = () => ({});`,
+    ],
+    [
+      "virtual:noop-helpers",
+      `export const isAutoplayBlockedError = () => false;
+       export const isOfflineQuietError = () => false;
+       export const notifyPlaybackBufferingRetry = () => {};
+       export const notifyPlaybackUnavailable = () => {};
+       export const getTextColors = () => ({ primary: '#000', theme: 'light' });
+       export const parseLyrics = () => ({ lrc: [], yrc: [] });
+       export const playbackRequestManager = { newRequest: () => 1, isCurrent: () => true };
+       export const assertSafeLxRequestUrl = (u) => u;`,
+    ],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (syntheticModules.has(specifier)) {
+        return { url: specifier, shortCircuit: true };
+      }
+      if (specifier === "vue") return { url: "virtual:vue", shortCircuit: true };
+      if (specifier === "pinia") return { url: "virtual:pinia", shortCircuit: true };
+      if (specifier === "howler") return { url: "virtual:howler", shortCircuit: true };
+      if (specifier === "naive-ui") return { url: "virtual:naive-ui", shortCircuit: true };
+      if (specifier === "lodash") return { url: "virtual:lodash", shortCircuit: true };
+      if (specifier === "@/api/music") return { url: "virtual:api-music", shortCircuit: true };
+      if (specifier === "@/utils/shortcutToast") return { url: "virtual:toast", shortCircuit: true };
+      if (specifier === "@/store/modules/user") return { url: "virtual:user-store", shortCircuit: true };
+      if (specifier === "@/store/modules/player" || specifier === "@/store") {
+        return { url: "virtual:player-store", shortCircuit: true };
+      }
+      if (specifier === "@/utils") return { url: "virtual:utils-index", shortCircuit: true };
+      if (
+        specifier === "@/utils/launchPolicy" ||
+        specifier === "@/utils/playbackFeedback" ||
+        specifier === "@/utils/linearColor" ||
+        specifier === "@/utils/yrcParser" ||
+        specifier === "@/services/playbackRequestManager" ||
+        specifier.endsWith("LxMusicSourceRunner")
+      ) {
+        return { url: "virtual:noop-helpers", shortCircuit: true };
+      }
+      if (
+        specifier === "./user" &&
+        context.parentURL?.includes("/store/modules/")
+      ) {
+        return { url: "virtual:user-store", shortCircuit: true };
+      }
+      if (specifier.startsWith("@/")) {
+        const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+        if (target) return { url: target, shortCircuit: true };
+      }
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        context.parentURL?.startsWith("file:")
+      ) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const target = resolveTsPath(path.resolve(parentDir, specifier));
+        if (target) return { url: target, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (syntheticModules.has(url)) {
+        return {
+          format: "module",
+          source: syntheticModules.get(url),
+          shortCircuit: true,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const bridge = await import("../upstream/src/renderer/utils/androidBridge.ts");
+    const core = await import("../upstream/src/renderer/utils/bridge/core.ts");
+    const { encodeExternalTrackId, compactExternalFavorite } = await import(
+      "../upstream/src/renderer/utils/externalTrack.ts"
+    );
+    const { useFavoriteStore } = await import(
+      "../upstream/src/renderer/store/modules/favorite.ts"
+    );
+    const { usePlayerStore } = await import("virtual:player-store");
+    const { audioService } = await import(
+      "../upstream/src/renderer/services/audioService.ts"
+    );
+    const { initMusicHook, syncCurrentMediaFavorite } = await import(
+      "../upstream/src/renderer/hooks/MusicHook.ts"
+    );
+
+    // Item 3: Split semantics between local favorite support and NetEase cloud sync support
+    assert.equal("isCloudFavoriteSupportedSong" in bridge, false);
+    assert.equal("isCloudFavoriteSupportedSong" in core, false);
+    assert.equal(typeof bridge.isLocalFavoriteSupportedSong, "function");
+    assert.equal(typeof bridge.isNeteaseFavoriteSyncSupportedSong, "function");
+
+    const extId = encodeExternalTrackId("joox", "jay_qt_track_01");
+    const extTrack = {
+      id: extId,
+      name: "晴天",
+      picUrl: "https://d.musicapp.migu.cn/qt.jpg",
+      ar: [{ id: 0, name: "周杰伦" }],
+      artists: [{ id: 0, name: "周杰伦" }],
+      al: { id: 0, name: "叶惠美", picUrl: "https://d.musicapp.migu.cn/qt.jpg" },
+      album: { id: 0, name: "叶惠美", picUrl: "https://d.musicapp.migu.cn/qt.jpg" },
+      dt: 269000,
+      source: "external",
+      externalTrack: { provider: "joox", trackId: "jay_qt_track_01", lyricId: "lrc_qt_01" },
+    };
+    const neteaseTrack = {
+      id: 186016,
+      name: "七里香",
+      picUrl: "https://p1.music.126.net/qlx.jpg",
+      ar: [{ id: 6452, name: "周杰伦" }],
+      al: { id: 18903, name: "七里香", picUrl: "https://p1.music.126.net/qlx.jpg" },
+      dt: 299000,
+      source: "netease",
+    };
+    const localPrefixTrack = {
+      id: "local_demo_001",
+      name: "本地录音.mp3",
+      source: "local",
+    };
+    const localScannedTrack = {
+      id: "9f3a1b2c",
+      name: "扫描无损.flac",
+      playMusicUrl: "local:///storage/emulated/0/Music/a.flac",
+      playbackMeta: { sourceCategory: "local", sourceLabel: "本地文件", qualityLabel: "FLAC" },
+      source: "netease",
+    };
+
+    assert.equal(bridge.isLocalFavoriteSupportedSong(extTrack), true);
+    assert.equal(bridge.isNeteaseFavoriteSyncSupportedSong(extTrack), false);
+    assert.equal(bridge.isLocalFavoriteSupportedSong(neteaseTrack), true);
+    assert.equal(bridge.isNeteaseFavoriteSyncSupportedSong(neteaseTrack), true);
+    assert.equal(bridge.isLocalFavoriteSupportedSong(localPrefixTrack), false);
+    assert.equal(bridge.isNeteaseFavoriteSyncSupportedSong(localPrefixTrack), false);
+    assert.equal(bridge.isLocalFavoriteSupportedSong(localScannedTrack), false);
+    assert.equal(bridge.isNeteaseFavoriteSyncSupportedSong(localScannedTrack), false);
+
+    const playerStore = usePlayerStore();
+    const favoriteStore = useFavoriteStore();
+    initMusicHook(playerStore);
+
+    // Item 1a & 4a: External track toggled from notification (even when NetEase is logged in -> never calls likeSong)
+    globalThis.__nativeFavTestEnv.userState = { user: { userId: 9527 }, loginType: "cookie" };
+    localStorage.setItem("token", "MUSIC_U=mock_session");
+    localStorage.setItem("user", JSON.stringify({ userId: 9527 }));
+
+    nativeFavCalls.length = 0;
+    likeSongCalls.length = 0;
+    toastCalls.length = 0;
+
+    playerStore.playMusic = extTrack;
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: extId, isFavorite: false });
+
+    // Trigger via native media-control event (exact notification/lockscreen path)
+    core.emitAndroidEvent("media-control", "toggle_favorite");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(favoriteStore.isFavorite(extId), true);
+    assert.ok(favoriteStore.favoriteList.includes(extId));
+    const savedSnapshot = favoriteStore.getFavoriteTrackSnapshot(extId);
+    assert.ok(savedSnapshot, "External track favorite snapshot must be saved");
+    assert.equal(savedSnapshot.name, "晴天");
+    assert.equal(savedSnapshot.externalTrack?.trackId, "jay_qt_track_01");
+    const exportedSnapshots = favoriteStore.exportExternalFavoriteSnapshots([]);
+    assert.equal(exportedSnapshots[extId]?.name, "晴天");
+    assert.equal(likeSongCalls.length, 0, "External track must NEVER call NetEase likeSong");
+    assert.deepEqual(nativeFavCalls.at(-1), {
+      songId: extId,
+      isFavorite: favoriteStore.isFavorite(extId),
+    });
+    assert.equal(nativeFavCalls.at(-1).isFavorite, true);
+
+    // Toggle again from notification to unfavorite external track
+    await audioService.handleNativeToggleFavorite();
+    assert.equal(favoriteStore.isFavorite(extId), false);
+    assert.equal(favoriteStore.favoriteList.includes(extId), false);
+    assert.equal(favoriteStore.getFavoriteTrackSnapshot(extId), null);
+    assert.equal(favoriteStore.exportExternalFavoriteSnapshots([])[extId], undefined);
+    assert.equal(likeSongCalls.length, 0, "Unfavoriting external track must NEVER call likeSong");
+    assert.deepEqual(nativeFavCalls.at(-1), {
+      songId: extId,
+      isFavorite: favoriteStore.isFavorite(extId),
+    });
+    assert.equal(nativeFavCalls.at(-1).isFavorite, false);
+
+    // Item 1b & 4b: NetEase track when NOT logged in -> local favorite succeeds, NO login prompt, NO likeSong
+    globalThis.__nativeFavTestEnv.userState = { user: null, loginType: null };
+    localStorage.removeItem("token");
+    localStorage.removeItem("user");
+    nativeFavCalls.length = 0;
+    likeSongCalls.length = 0;
+    toastCalls.length = 0;
+
+    playerStore.playMusic = neteaseTrack;
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: "186016", isFavorite: false });
+
+    await audioService.handleNativeToggleFavorite();
+    assert.equal(favoriteStore.isFavorite(186016), true);
+    assert.ok(favoriteStore.favoriteList.includes(186016));
+    assert.equal(likeSongCalls.length, 0, "Logged-out NetEase favorite must not call likeSong");
+    assert.equal(
+      toastCalls.some((msg) => msg.includes("登录")),
+      false,
+      `Must NOT prompt login when logged out, got toasts: ${JSON.stringify(toastCalls)}`
+    );
+    assert.ok(toastCalls.includes("已添加到我喜欢的歌曲"));
+    assert.deepEqual(nativeFavCalls.at(-1), {
+      songId: "186016",
+      isFavorite: favoriteStore.isFavorite(186016),
+    });
+    assert.equal(nativeFavCalls.at(-1).isFavorite, true);
+
+    // Logged-in NetEase track -> writes local favorite AND syncs via likeSong
+    globalThis.__nativeFavTestEnv.userState = { user: { userId: 9527 }, loginType: "cookie" };
+    localStorage.setItem("token", "MUSIC_U=mock_session");
+    localStorage.setItem("user", JSON.stringify({ userId: 9527 }));
+    await audioService.handleNativeToggleFavorite();
+    assert.equal(favoriteStore.isFavorite(186016), false);
+    assert.deepEqual(likeSongCalls, [{ id: 186016, like: false }]);
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: "186016", isFavorite: false });
+
+    // Item 1c & 4c: True local file songs -> show unsupported toast & keep heart hollow (false)
+    for (const localSong of [localPrefixTrack, localScannedTrack]) {
+      nativeFavCalls.length = 0;
+      toastCalls.length = 0;
+      likeSongCalls.length = 0;
+
+      playerStore.playMusic = localSong;
+      assert.deepEqual(nativeFavCalls.at(-1), {
+        songId: String(localSong.id),
+        isFavorite: false,
+      });
+
+      await audioService.handleNativeToggleFavorite();
+      assert.equal(favoriteStore.isFavorite(localSong.id), false);
+      assert.ok(
+        toastCalls.some((msg) => msg.includes("不支持")),
+        `Expected unsupported toast for local song ${localSong.id}, got ${JSON.stringify(toastCalls)}`
+      );
+      assert.deepEqual(nativeFavCalls.at(-1), {
+        songId: String(localSong.id),
+        isFavorite: false,
+      });
+      assert.equal(likeSongCalls.length, 0);
+    }
+
+    // Item 2 & 4d: In-app toggle, track switch to favorited external song, and cloud-sync merge all refresh native state
+    const extId2 = encodeExternalTrackId("migu", "migu_yeqv_02");
+    const extTrack2 = {
+      id: extId2,
+      name: "夜曲",
+      picUrl: "https://d.musicapp.migu.cn/yq.jpg",
+      ar: [{ id: 0, name: "周杰伦" }],
+      artists: [{ id: 0, name: "周杰伦" }],
+      al: { id: 0, name: "十一月的萧邦", picUrl: "https://d.musicapp.migu.cn/yq.jpg" },
+      dt: 226000,
+      source: "external",
+      externalTrack: { provider: "migu", trackId: "migu_yeqv_02" },
+    };
+
+    playerStore.playMusic = extTrack2;
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: extId2, isFavorite: false });
+
+    // In-app addToFavorite refreshes native favorite to true
+    await favoriteStore.addToFavorite(extId2, extTrack2);
+    assert.deepEqual(nativeFavCalls.at(-1), {
+      songId: extId2,
+      isFavorite: favoriteStore.isFavorite(extId2),
+    });
+    assert.equal(nativeFavCalls.at(-1).isFavorite, true);
+
+    // Switching away and back to already-favorited external track syncs true (never forces false)
+    playerStore.playMusic = localPrefixTrack;
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: "local_demo_001", isFavorite: false });
+    playerStore.playMusic = extTrack2;
+    syncCurrentMediaFavorite();
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: extId2, isFavorite: true });
+
+    // In-app removeFromFavorite refreshes native favorite to false
+    await favoriteStore.removeFromFavorite(extId2, extTrack2);
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: extId2, isFavorite: false });
+
+    // Cloud sync mergeRemoteFavorites refreshes native favorite to true
+    const remoteSnap = compactExternalFavorite(extTrack2);
+    favoriteStore.mergeRemoteFavorites([extId2], [], "replace", { [extId2]: remoteSnap });
+    assert.equal(favoriteStore.isFavorite(extId2), true);
+    assert.deepEqual(nativeFavCalls.at(-1), {
+      songId: extId2,
+      isFavorite: favoriteStore.isFavorite(extId2),
+    });
+    assert.equal(nativeFavCalls.at(-1).isFavorite, true);
+  } finally {
+    hook.deregister();
+    delete globalThis.__nativeFavTestEnv;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLocalStorage;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
   }
 });

@@ -42,9 +42,10 @@ export {
   invokeAndroidAsync,
   isAndroid,
   isAndroidAudioCached,
-  isCloudFavoriteSupportedSong,
   isExternalAudioOutputConnected,
   isIOSNativeEnv,
+  isLocalFavoriteSupportedSong,
+  isNeteaseFavoriteSyncSupportedSong,
   nativeSecureGetSecret,
   nativeSecureGetSecretAsync,
   nativeSecureRemoveSecret,
@@ -64,6 +65,7 @@ export {
   syncNativeAudioEnhancement,
   syncNativeMediaFavoriteState,
   triggerHaptic,
+  type FavoriteCandidateSong,
   type OfflinePlayableIdGroups
 } from './bridge/core';
 

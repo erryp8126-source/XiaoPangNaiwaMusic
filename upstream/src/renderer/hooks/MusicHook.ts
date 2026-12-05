@@ -10,7 +10,7 @@ import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { getImgUrl, isAndroid, isElectron } from '@/utils';
 import {
   isAndroidAudioCached,
-  isCloudFavoriteSupportedSong,
+  isLocalFavoriteSupportedSong,
   onAndroidEvent,
   syncAndroidPlaybackQueue,
   syncNativeMediaFavoriteState
@@ -483,36 +483,19 @@ const setupAndroidFloatingLyricSync = () => {
   });
 
   const favoriteStore = useFavoriteStore();
-  const syncCurrentMediaFavorite = () => {
-    const store = getPlayerStore();
-    const song = store.playMusic;
-    if (!song || song.id === undefined || song.id === null || song.id === '') {
-      syncNativeMediaFavoriteState('', false);
-      return;
-    }
-    const songIdStr = String(song.id);
-    if (!isCloudFavoriteSupportedSong(song)) {
-      syncNativeMediaFavoriteState(songIdStr, false);
-      return;
-    }
-    const numericId = Number(song.id);
-    const isFav = Boolean(
-      favoriteStore.isFavorite(song.id) ||
-        (!Number.isNaN(numericId) && favoriteStore.isFavorite(numericId))
-    );
-    syncNativeMediaFavoriteState(songIdStr, isFav);
-  };
 
   watch(
     () => [
       getPlayerStore().playMusic?.id,
+      getPlayerStore().playMusic?.source,
       getPlayerStore().playMusic?.playMusicUrl,
-      favoriteStore.favoriteList
+      favoriteStore.favoriteList,
+      favoriteStore.favoriteSnapshotRevision
     ],
     () => {
       syncCurrentMediaFavorite();
     },
-    { immediate: true, deep: true }
+    { immediate: true, deep: true, flush: 'sync' }
   );
 
   onAndroidEvent('floating-lyric-state-changed', (_, payload: any) => {
@@ -531,6 +514,23 @@ const getPlayerStore = () => {
     throw new Error('MusicHook not initialized. Call initMusicHook first.');
   }
   return playerStore;
+};
+
+export const syncCurrentMediaFavorite = () => {
+  if (!playerStore) return;
+  const favoriteStore = useFavoriteStore();
+  const song = playerStore.playMusic;
+  if (!song || song.id === undefined || song.id === null || String(song.id).trim() === '') {
+    syncNativeMediaFavoriteState('', false);
+    return;
+  }
+  const songIdStr = String(song.id);
+  if (!isLocalFavoriteSupportedSong(song)) {
+    syncNativeMediaFavoriteState(songIdStr, false);
+    return;
+  }
+  const isFav = Boolean(favoriteStore.isFavorite(song.id));
+  syncNativeMediaFavoriteState(songIdStr, isFav);
 };
 export const lrcArray = ref<ILyricText[]>([]); // 歌词数组
 export const lrcTimeArray = ref<number[]>([]); // 歌词时间数组

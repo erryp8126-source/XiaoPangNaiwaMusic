@@ -3,9 +3,14 @@ import { ref } from 'vue';
 
 import { getLikedList, likeSong } from '@/api/music';
 import type { SongResult } from '@/types/music';
+import {
+  isLocalFavoriteSupportedSong,
+  isNeteaseFavoriteSyncSupportedSong
+} from '@/utils/androidBridge';
 import { hasPermission } from '@/utils/auth';
 import { compactExternalFavorite, normalizeFavoriteTrackId, toExternalSongResult, type ExternalFavoriteSnapshot } from '@/utils/externalTrack';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
+import { showBottomToast } from '@/utils/shortcutToast';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 const FAVORITE_SNAPSHOTS_STORAGE_KEY = 'favoriteTrackSnapshots_v1';
@@ -85,6 +90,12 @@ export const useFavoriteStore = defineStore('favorite', () => {
    * 添加到收藏列表
    */
   const addToFavorite = async (id: number | string, track?: SongResult) => {
+    const candidate = track ?? { id };
+    if (!isLocalFavoriteSupportedSong(candidate)) {
+      showBottomToast('本地文件歌曲暂不支持收藏');
+      return false;
+    }
+
     const normalizedId = normalizeFavoriteTrackId(id);
     if (track && typeof normalizedId === 'string') {
       const snapshots = readFavoriteSnapshots();
@@ -104,8 +115,12 @@ export const useFavoriteStore = defineStore('favorite', () => {
       setLocalStorageItem('favoriteList', favoriteList.value);
       syncTombstoneStore.recordFavoriteAdd(normalizedId);
 
-      // 只有在有真实登录权限时才调用网易云云端 API（绝不对外部/B站非数字 ID 发请求）
-      if (typeof normalizedId === 'number' && Number.isSafeInteger(normalizedId)) {
+      // 仅对支持同步到网易云的数字 ID 且已真实登录网易云时调用 likeSong（未登录或外部曲目均只存本地与云同步，不拦截、不弹登录提示）
+      if (
+        isNeteaseFavoriteSyncSupportedSong(candidate) &&
+        typeof normalizedId === 'number' &&
+        Number.isSafeInteger(normalizedId)
+      ) {
         const { useUserStore } = await import('./user');
         const userStore = useUserStore();
 
@@ -118,13 +133,15 @@ export const useFavoriteStore = defineStore('favorite', () => {
         }
       }
     }
+    return true;
   };
 
   /**
    * 从收藏列表移除
    */
-  const removeFromFavorite = async (id: number | string) => {
+  const removeFromFavorite = async (id: number | string, track?: SongResult) => {
     const normalizedId = normalizeFavoriteTrackId(id);
+    const candidate = track ?? { id: normalizedId };
     const removedIds: Array<number | string> = [normalizedId];
     // 对于B站视频，需要根据bvid和cid来匹配
     if (typeof normalizedId === 'string' && normalizedId.includes('--')) {
@@ -139,8 +156,12 @@ export const useFavoriteStore = defineStore('favorite', () => {
         (existingId) => existingId !== normalizedId && String(existingId) !== String(normalizedId)
       );
 
-      // 只有在有真实登录权限时才调用API
-      if (typeof normalizedId === 'number' && Number.isSafeInteger(normalizedId)) {
+      // 仅对可同步到网易云的数字 ID 且已真实登录网易云时调用 likeSong
+      if (
+        isNeteaseFavoriteSyncSupportedSong(candidate) &&
+        typeof normalizedId === 'number' &&
+        Number.isSafeInteger(normalizedId)
+      ) {
         const { useUserStore } = await import('./user');
         const userStore = useUserStore();
 
@@ -214,10 +235,12 @@ export const useFavoriteStore = defineStore('favorite', () => {
    * 检查歌曲是否已收藏
    */
   const isFavorite = (id: number | string): boolean => {
+    if (id === undefined || id === null || id === '') return false;
+    const normalizedId = normalizeFavoriteTrackId(id);
     return favoriteList.value.some((existingId) =>
-      typeof id === 'string' && id.includes('--')
-        ? isBilibiliIdMatch(existingId, id)
-        : existingId === id
+      typeof normalizedId === 'string' && normalizedId.includes('--')
+        ? isBilibiliIdMatch(existingId, normalizedId)
+        : existingId === normalizedId || String(existingId) === String(normalizedId)
     );
   };
 

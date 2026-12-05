@@ -6,10 +6,11 @@ import { isElectron } from '@/utils'; // 导入isElectron常量
 import {
   getNativeCapabilities,
   isAndroid,
-  isCloudFavoriteSupportedSong,
+  isLocalFavoriteSupportedSong,
   NativeHowl,
   onAndroidEvent,
-  syncNativeAudioEnhancement
+  syncNativeAudioEnhancement,
+  syncNativeMediaFavoriteState
 } from '@/utils/androidBridge';
 import { isAutoplayBlockedError } from '@/utils/launchPolicy';
 import { isOfflineQuietError, notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
@@ -1640,67 +1641,50 @@ class AudioService {
   }
 
   /**
-   * 响应锁屏 / 通知栏媒体控制卡片的红心收藏按钮点击：
-   * - 未登录或本地/非网易云曲目立即回滚原生按钮状态并提示
-   * - 发起云端 likeSong 请求；成功提交本地 store，失败则回滚原生按钮状态
+   * 响应锁屏 / 通知栏媒体控制卡片的红心收藏按钮点击（与 App 内爱心复用同一条 favoriteStore 路径）：
+   * - 外部曲目（ext_ 开头 ID）：走 addToFavorite(id, track) / removeFromFavorite(id)，保存收藏快照，只存本地与云同步，不调用 likeSong
+   * - 网易云数字 ID：先写本地收藏，已登录网易云时再调用 likeSong；未登录时不拒绝、不弹登录提示，本地收藏照常生效
+   * - 真正的本地文件歌曲（local_ / source=local / 本地扫描文件）：提示暂不支持并保持原生空心状态
    */
-  private async handleNativeToggleFavorite(): Promise<void> {
+  public async handleNativeToggleFavorite(): Promise<void> {
     if (this.favoriteToggleInFlight) return;
     this.favoriteToggleInFlight = true;
     try {
-      const [
-        { usePlayerStore },
-        { useFavoriteStore },
-        { useUserStore },
-        { hasPermission },
-        { likeSong }
-      ] = await Promise.all([
+      const [{ usePlayerStore }, { useFavoriteStore }] = await Promise.all([
         import('@/store/modules/player'),
-        import('@/store/modules/favorite'),
-        import('@/store/modules/user'),
-        import('@/utils/auth'),
-        import('@/api/music')
+        import('@/store/modules/favorite')
       ]);
 
       const playerStore = usePlayerStore();
       const favoriteStore = useFavoriteStore();
-      const userStore = useUserStore();
 
       const song = playerStore.playMusic?.id ? playerStore.playMusic : this.currentTrack;
-      if (!song || song.id === undefined || song.id === null || song.id === '') {
-        window.AlgerAndroid?.setMediaFavoriteState?.('', false);
+      if (!song || song.id === undefined || song.id === null || String(song.id).trim() === '') {
+        syncNativeMediaFavoriteState('', false);
         return;
       }
 
       const songIdStr = String(song.id);
-      if (!isCloudFavoriteSupportedSong(song)) {
-        window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, false);
-        showBottomToast('本地歌曲暂不支持云端红心收藏');
+      if (!isLocalFavoriteSupportedSong(song)) {
+        syncNativeMediaFavoriteState(songIdStr, false);
+        showBottomToast('本地文件歌曲暂不支持收藏');
         return;
       }
 
-      const numericId = Number(song.id);
-      const wasFavorite = Boolean(
-        favoriteStore.isFavorite(numericId) || favoriteStore.isFavorite(song.id)
-      );
-      if (!userStore.user || !hasPermission(true)) {
-        window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, wasFavorite);
-        showBottomToast('请先登录网易云账号后再收藏');
-        return;
-      }
-
-      const targetFavorite = !wasFavorite;
+      const wasFavorite = Boolean(favoriteStore.isFavorite(song.id));
       try {
-        const res = await likeSong(numericId, targetFavorite);
-        if (res?.data?.code !== undefined && res.data.code !== 200) {
-          throw new Error(`likeSong rejected with code ${res.data.code}`);
+        if (wasFavorite) {
+          await favoriteStore.removeFromFavorite(song.id, song);
+        } else {
+          await favoriteStore.addToFavorite(song.id, song);
         }
-        favoriteStore.setFavoriteStateLocal(numericId, targetFavorite);
-        window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, targetFavorite);
-        showBottomToast(targetFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
+        const nextFavorite = Boolean(favoriteStore.isFavorite(song.id));
+        syncNativeMediaFavoriteState(songIdStr, nextFavorite);
+        showBottomToast(nextFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
       } catch (error) {
         console.warn('[AudioService] Failed to toggle favorite from native media control:', error);
-        window.AlgerAndroid?.setMediaFavoriteState?.(songIdStr, wasFavorite);
+        const currentFavorite = Boolean(favoriteStore.isFavorite(song.id));
+        syncNativeMediaFavoriteState(songIdStr, currentFavorite);
         if (!isOfflineQuietError(error)) {
           showBottomToast('收藏状态同步失败，请稍后重试');
         }

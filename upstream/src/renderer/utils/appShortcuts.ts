@@ -106,23 +106,29 @@ export async function handleShortcutAction(action: ShortcutAction) {
         }
         break;
       case 'toggleFavorite': {
-        if (!playerStore.playMusic?.id) {
+        const song = playerStore.playMusic;
+        if (!song || song.id === undefined || song.id === null || String(song.id).trim() === '') {
           return;
         }
-
-        const currentSongId = Number(playerStore.playMusic.id);
-        const isFavorite = playerStore.favoriteList.includes(currentSongId);
+        const { isLocalFavoriteSupportedSong } = await import('@/utils/androidBridge');
+        if (!isLocalFavoriteSupportedSong(song)) {
+          showToast('本地文件歌曲暂不支持收藏', 'ri-heart-line');
+          return;
+        }
+        const { useFavoriteStore } = await import('@/store/modules/favorite');
+        const favoriteStore = useFavoriteStore();
+        const isFavorite = favoriteStore.isFavorite(song.id);
 
         if (isFavorite) {
-          playerStore.removeFromFavorite(currentSongId);
+          void playerStore.removeFromFavorite(song.id);
         } else {
-          playerStore.addToFavorite(currentSongId);
+          void playerStore.addToFavorite(song.id, song);
         }
 
         showToast(
           isFavorite
-            ? t('player.playBar.unFavorite', { name: playerStore.playMusic.name })
-            : t('player.playBar.favorite', { name: playerStore.playMusic.name }),
+            ? t('player.playBar.unFavorite', { name: song.name })
+            : t('player.playBar.favorite', { name: song.name }),
           isFavorite ? 'ri-heart-line' : 'ri-heart-fill'
         );
         break;

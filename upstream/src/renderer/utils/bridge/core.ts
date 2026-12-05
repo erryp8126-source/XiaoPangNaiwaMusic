@@ -445,23 +445,66 @@ export function syncNativeAudioEnhancement(config: {
   }
 }
 
-/**
- * 判断歌曲是否为可同步红心收藏状态的云端（网易云数字 ID）曲目
- */
-export function isCloudFavoriteSupportedSong(song: {
+export interface FavoriteCandidateSong {
   id?: string | number | null;
   playMusicUrl?: string;
   source?: string;
-} | null | undefined): boolean {
-  if (!song || song.id === undefined || song.id === null || song.id === '') return false;
-  const songIdStr = String(song.id);
-  const isLocalOrNonNumeric = Boolean(
-    song.playMusicUrl?.startsWith('local://') ||
-      song.source === 'local' ||
-      songIdStr.startsWith('local_') ||
-      (typeof song.id !== 'number' && !/^\d+$/.test(songIdStr))
-  );
-  return !isLocalOrNonNumeric;
+  isDownloadedTrack?: boolean;
+  playbackMeta?: { sourceCategory?: string; isLocal?: boolean } | null;
+  externalTrack?: unknown;
+}
+
+/**
+ * 判断歌曲是否支持本地收藏（含本地持久化与 E2E 云同步快照）：
+ * - 外部全网曲库曲目（ext_ 开头 ID / source=external）、网易云数字 ID、B 站曲目均支持本地收藏
+ * - 仅空曲目与真正的本地文件歌曲（local_ 前缀 / source=local / 未关联在线曲目的本地扫描文件）返回 false
+ */
+export function isLocalFavoriteSupportedSong(
+  song: FavoriteCandidateSong | null | undefined
+): boolean {
+  if (!song || song.id === undefined || song.id === null) return false;
+  const songIdStr = String(song.id).trim();
+  if (!songIdStr) return false;
+  if (song.source === 'local' || songIdStr.startsWith('local_')) {
+    return false;
+  }
+  const isLocalFileUrl =
+    Boolean(song.playMusicUrl?.startsWith('local://')) ||
+    song.playbackMeta?.sourceCategory === 'local' ||
+    Boolean(song.playbackMeta?.isLocal);
+  if (isLocalFileUrl) {
+    const isOnlineBackedDownload =
+      songIdStr.startsWith('ext_') ||
+      Boolean(song.externalTrack) ||
+      (song.isDownloadedTrack === true && /^\d+$/.test(songIdStr));
+    if (!isOnlineBackedDownload) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 判断歌曲是否支持同步到网易云音乐红心歌单（调用网易云 likeSong 接口）：
+ * - 必须首先支持本地收藏，且具备合法网易云正整数 ID（排除 ext_ 外部曲目、B 站曲目与本地文件歌曲）
+ */
+export function isNeteaseFavoriteSyncSupportedSong(
+  song: FavoriteCandidateSong | null | undefined
+): boolean {
+  if (!isLocalFavoriteSupportedSong(song)) return false;
+  const songIdStr = String(song!.id).trim();
+  if (
+    songIdStr.startsWith('ext_') ||
+    song!.source === 'external' ||
+    Boolean(song!.externalTrack) ||
+    songIdStr.includes('--') ||
+    /^BV[0-9A-Za-z]+/.test(songIdStr)
+  ) {
+    return false;
+  }
+  if (!/^\d+$/.test(songIdStr)) return false;
+  const numericId = typeof song!.id === 'number' ? song!.id : Number(songIdStr);
+  return Number.isSafeInteger(numericId) && numericId > 0;
 }
 
 /**
