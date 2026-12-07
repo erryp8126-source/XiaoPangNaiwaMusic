@@ -526,72 +526,25 @@ export class PlaybackSourceCoordinator {
         }
       }
 
-      // 2. Official source (NetEase): skip Range verification when stable
+      // 2. Deconflict back-to-back GDStudio sources (pyncmd + gdmusic) so max-2 race hits independent upstreams first
       const fallbackList: SourceProviderDescriptor[] = [...opts.fallbackProviders];
-      let officialAttemptedAndFailed = false;
-
-      if (opts.officialProvider) {
-        if (this.isOfficialSourceStable()) {
-          try {
-            const officialCand = await opts.officialProvider.resolve({
-              signal: masterAbort.signal,
-              skipProbe: true
-            });
-            if (masterAbort.signal.aborted) return makeTerminalResult();
-
-            if (
-              officialCand?.url &&
-              !isSuspiciousTrialAudioUrl(officialCand.url) &&
-              !isRestrictedAudioPreview(officialCand, expectedDurationMs)
-            ) {
-              try {
-                await opts.startPlayer(
-                  { ...officialCand, fromOfficial: true, verified: true },
-                  captureCurrentPosition(),
-                  masterAbort.signal
-                );
-                if (!masterAbort.signal.aborted) {
-                  this.recordOfficialSuccess();
-                  const verifiedOfficial: ResolvedCandidateAudio = {
-                    ...officialCand,
-                    fromOfficial: true,
-                    verified: true
-                  };
-                  this.setCachedVerifiedUrl(opts.cacheKey, verifiedOfficial);
-                  const playingState: CoordinatorUiState = {
-                    status: 'playing',
-                    message: '',
-                    buffering: false,
-                    playLoading: false
-                  };
-                  emitState(playingState);
-                  return {
-                    outcome: 'playing',
-                    winner: verifiedOfficial,
-                    fromCache: false,
-                    skippedProbe: true,
-                    switchedAfterFailure: false,
-                    preservedPositionSec: preservedPosSec,
-                    elapsedMs: this.nowFn() - startedAt,
-                    maxObservedConcurrency: 1,
-                    uiState: playingState
-                  };
-                }
-              } catch {
-                this.recordOfficialFailure();
-                officialAttemptedAndFailed = true;
-                captureCurrentPosition();
-              }
-            } else {
-              officialAttemptedAndFailed = true;
-            }
-          } catch {
-            officialAttemptedAndFailed = true;
-          }
-        } else {
-          // Official recently failed -> put at front of verified race instead of skipping verification
-          fallbackList.unshift(opts.officialProvider);
+      for (let i = 0; i + 2 < fallbackList.length; i++) {
+        if (
+          fallbackList[i]?.key === 'pyncmd' &&
+          fallbackList[i + 1]?.key === 'gdmusic' &&
+          fallbackList[i + 2]?.key !== 'gdmusic' &&
+          fallbackList[i + 2]?.key !== 'pyncmd'
+        ) {
+          const nextIndependent = fallbackList[i + 2]!;
+          fallbackList[i + 2] = fallbackList[i + 1]!;
+          fallbackList[i + 1] = nextIndependent;
+          break;
         }
+      }
+
+      let officialAttemptedAndFailed = false;
+      if (opts.officialProvider) {
+        fallbackList.unshift(opts.officialProvider);
       }
 
       if (masterAbort.signal.aborted) {
@@ -627,7 +580,8 @@ export class PlaybackSourceCoordinator {
         const finishWithWinner = (
           winner: ResolvedCandidateAudio,
           keepCtrl?: AbortController,
-          didSwitch = false
+          didSwitch = false,
+          didSkipProbe = false
         ) => {
           if (settled) return;
           settled = true;
@@ -635,7 +589,8 @@ export class PlaybackSourceCoordinator {
           const finalWinner: ResolvedCandidateAudio = {
             ...winner,
             verified: true,
-            fallbackFrom: officialAttemptedAndFailed ? 'official' : winner.fallbackFrom
+            fallbackFrom:
+              !winner.fromOfficial && officialAttemptedAndFailed ? 'official' : winner.fallbackFrom
           };
           if (finalWinner.fromOfficial) {
             this.recordOfficialSuccess();
@@ -652,7 +607,7 @@ export class PlaybackSourceCoordinator {
             outcome: 'playing',
             winner: finalWinner,
             fromCache: false,
-            skippedProbe: false,
+            skippedProbe: didSkipProbe,
             switchedAfterFailure: didSwitch,
             preservedPositionSec: preservedPosSec,
             elapsedMs: this.nowFn() - startedAt,
@@ -757,12 +712,18 @@ export class PlaybackSourceCoordinator {
                   masterAbort.signal.aborted ||
                   !rawCand?.url
                 ) {
+                  if (provider.isOfficial && !workerCtrl.signal.aborted && !masterAbort.signal.aborted) {
+                    officialAttemptedAndFailed = true;
+                  }
                   return;
                 }
                 if (
                   isSuspiciousTrialAudioUrl(rawCand.url) ||
                   isRestrictedAudioPreview(rawCand, expectedDurationMs)
                 ) {
+                  if (provider.isOfficial) {
+                    officialAttemptedAndFailed = true;
+                  }
                   enqueueServerVerifiedRetry();
                   return;
                 }
@@ -772,6 +733,34 @@ export class PlaybackSourceCoordinator {
                   source: rawCand.source || provider.key,
                   fromOfficial: Boolean(provider.isOfficial || rawCand.fromOfficial)
                 };
+                const canSkipOfficialProbe = Boolean(cand.fromOfficial && this.isOfficialSourceStable());
+
+                // Official stable fast-path inside max-2 race: skip Range verification completely
+                if (canSkipOfficialProbe && !optimisticClaimed) {
+                  optimisticClaimed = true;
+                  keepAliveForOptimisticPlay = true;
+                  optimisticVerifiedAndFinishing = true;
+                  abortOtherWorkers(workerCtrl);
+                  try {
+                    await opts.startPlayer(
+                      { ...cand, verified: true },
+                      captureCurrentPosition(),
+                      workerCtrl.signal
+                    );
+                    if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
+                      finishWithWinner({ ...cand, verified: true }, workerCtrl, false, true);
+                      return;
+                    }
+                  } catch {
+                    this.recordOfficialFailure();
+                    officialAttemptedAndFailed = true;
+                    optimisticVerifiedAndFinishing = false;
+                    captureCurrentPosition();
+                    optimisticFailed = true;
+                    switchedAfterFailure = true;
+                  }
+                  return;
+                }
 
                 // First candidate resolved: Play immediately ("先放") + Probe in background ("再验")
                 if (!optimisticClaimed) {
@@ -841,9 +830,9 @@ export class PlaybackSourceCoordinator {
                   return;
                 }
 
-                // Non-first candidate: verify with 1-byte Range probe before switching (skip duplicate probe if server already verified)
+                // Non-first candidate: verify with 1-byte Range probe before switching (skip probe if official stable or server already verified)
                 const probePassed =
-                  !useSkipProbe && cand.verified
+                  canSkipOfficialProbe || (!useSkipProbe && cand.verified)
                     ? true
                     : await opts
                         .probeUrl(cand.url, {

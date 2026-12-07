@@ -941,14 +941,14 @@ for (let i = 0; i < songs.length; i++) {
   let afterRes;
   if (i % 2 === 0) {
     beforeRes = await measureBeforeClickToSound(song);
-    await new Promise((r) => setTimeout(r, 650));
+    await new Promise((r) => setTimeout(r, 350));
     afterRes = await measureAfterClickToSound(song, freshCoordinator);
   } else {
     afterRes = await measureAfterClickToSound(song, freshCoordinator);
-    await new Promise((r) => setTimeout(r, 650));
+    await new Promise((r) => setTimeout(r, 350));
     beforeRes = await measureBeforeClickToSound(song);
   }
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, 150));
   beforeLatencies.push({ song: `${song.title} - ${song.artist}`, ...beforeRes });
   afterLatencies.push({ song: `${song.title} - ${song.artist}`, ...afterRes });
   if ((i + 1) % 10 === 0 || i + 1 === songs.length) {
