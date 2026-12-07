@@ -5,14 +5,156 @@ struct UnblockResult {
     let br: Int
     let size: Int64
     let platform: String
+    var verified: Bool = true
+    var fromCache: Bool = false
 }
 
 /// iOS 内置多平台音源解析与无跨域 HTTP 代理引擎（完整对齐 Android MusicUnblockEngine.kt）
 final class MusicUnblockEngine {
+    final class WorkerCancelToken {
+        private let lock = NSLock()
+        private var _cancelled = false
+        private var callbacks: [() -> Void] = []
+        let skipProbe: Bool
+
+        init(skipProbe: Bool = false) {
+            self.skipProbe = skipProbe
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _cancelled
+        }
+
+        func register(_ onCancel: @escaping () -> Void) {
+            lock.lock()
+            if _cancelled {
+                lock.unlock()
+                onCancel()
+                return
+            }
+            callbacks.append(onCancel)
+            lock.unlock()
+        }
+
+        func cancelAll() {
+            lock.lock()
+            guard !_cancelled else {
+                lock.unlock()
+                return
+            }
+            _cancelled = true
+            let toRun = callbacks
+            callbacks.removeAll()
+            lock.unlock()
+            for cb in toRun {
+                cb()
+            }
+        }
+    }
+
+    final class SourceHealthTracker {
+        private struct State {
+            var consecutiveFailures: Int = 0
+            var cooldownUntilMs: Int64 = 0
+        }
+
+        private let failureThreshold: Int
+        private let cooldownMs: Int64
+        private let clockMs: () -> Int64
+        private let lock = NSLock()
+        private var states: [String: State] = [:]
+
+        init(
+            failureThreshold: Int = MusicUnblockEngine.sourceFailureThreshold,
+            cooldownMs: Int64 = MusicUnblockEngine.sourceCooldownMs,
+            clockMs: @escaping () -> Int64
+        ) {
+            self.failureThreshold = failureThreshold
+            self.cooldownMs = cooldownMs
+            self.clockMs = clockMs
+        }
+
+        static func normalizeSourceKey(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed == "qq" || trimmed == "joox" { return "gdmusic" }
+            return trimmed
+        }
+
+        func isCoolingDown(_ source: String) -> Bool {
+            let key = Self.normalizeSourceKey(source)
+            guard !key.isEmpty else { return false }
+            let now = clockMs()
+            lock.lock()
+            defer { lock.unlock() }
+            guard var st = states[key], st.cooldownUntilMs > 0 else { return false }
+            if now >= st.cooldownUntilMs {
+                st.consecutiveFailures = 0
+                st.cooldownUntilMs = 0
+                states[key] = st
+                return false
+            }
+            return true
+        }
+
+        func recordSuccess(_ source: String) {
+            let key = Self.normalizeSourceKey(source)
+            guard !key.isEmpty else { return }
+            lock.lock()
+            states[key] = State(consecutiveFailures: 0, cooldownUntilMs: 0)
+            lock.unlock()
+        }
+
+        func recordFailure(_ source: String) {
+            let key = Self.normalizeSourceKey(source)
+            guard !key.isEmpty else { return }
+            let now = clockMs()
+            lock.lock()
+            var st = states[key] ?? State()
+            if st.cooldownUntilMs > 0 && now >= st.cooldownUntilMs {
+                st.consecutiveFailures = 0
+                st.cooldownUntilMs = 0
+            }
+            st.consecutiveFailures += 1
+            if st.consecutiveFailures >= failureThreshold {
+                st.cooldownUntilMs = now + cooldownMs
+            }
+            states[key] = st
+            lock.unlock()
+        }
+
+        func partitionSources(_ ordered: [String]) -> (healthy: [String], cooled: [String]) {
+            var healthy: [String] = []
+            var cooled: [String] = []
+            var seen = Set<String>()
+            for raw in ordered {
+                let key = Self.normalizeSourceKey(raw)
+                guard !key.isEmpty, !seen.contains(key) else { continue }
+                seen.insert(key)
+                if isCoolingDown(key) {
+                    cooled.append(key)
+                } else {
+                    healthy.append(key)
+                }
+            }
+            return (healthy, cooled)
+        }
+    }
+
     static let defaultUA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
     static let defaultEnabledSources = ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"]
+    static let primaryTierSources: Set<String> = ["pyncmd", "gdmusic", "migu", "kugou"]
+    static let probeHttpTimeoutSec: TimeInterval = 1.8
+    static let searchHttpTimeoutSec: TimeInterval = 3.5
+    static let totalUnblockTimeoutMs: Int64 = 6_000
+    static let maxConcurrentSources = 2
+    static let verifiedUrlCacheTtlMs: Int64 = 4 * 60 * 1000
+    static let maxVerifiedCacheEntries = 300
+    static let sourceFailureThreshold = 2
+    static let sourceCooldownMs: Int64 = 5 * 60 * 1000
     static let minValidAudioBytes: Int64 = 800 * 1024
     static let minShortTrackAudioBytes: Int64 = 80 * 1024
     static let shortTrackDurationThresholdMs: Int64 = 30_000
@@ -20,6 +162,17 @@ final class MusicUnblockEngine {
     static let rejectCandidateScore = Int.min
     private static let maxSearchCandidates = 8
     private static let maxProbingCandidates = 3
+
+    static func isSourceApplicable(_ sourceKey: String, songId: String, keyword: String) -> Bool {
+        switch SourceHealthTracker.normalizeSourceKey(sourceKey) {
+        case "pyncmd":
+            return !songId.isEmpty && songId.allSatisfy { $0.isNumber }
+        case "kuwo", "kugou", "migu", "gdmusic":
+            return !keyword.isEmpty
+        default:
+            return false
+        }
+    }
 
     static func decodeExternalTrackId(_ songId: String) -> (provider: String, rawId: String)? {
         let trimmed = songId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -35,13 +188,15 @@ final class MusicUnblockEngine {
               !decoded.isEmpty else { return nil }
         return (provider, decoded)
     }
-    private static let headFallbackCodes: Set<Int> = [400, 403, 405, 501]
     private static let disallowedAudioContentTypes: Set<String> = [
         "text/html",
         "application/json",
         "application/xml",
+        "application/javascript",
+        "text/javascript",
         "text/plain",
-        "text/xml"
+        "text/xml",
+        "text/css"
     ]
     private static let liveVersionPattern = #"(?<![a-z])live(?![a-z])|现场"#
     private static let severeVersionPatterns = [
@@ -317,6 +472,31 @@ final class MusicUnblockEngine {
     }
 
     var syncHostsProvider: (() -> Set<String>)?
+    internal let healthTracker: SourceHealthTracker
+    private let clockMs: () -> Int64
+    private let customSourceRunner: ((String, WorkerCancelToken) -> UnblockResult?)?
+    private let customProbeHandler: ((URLRequest) -> (statusCode: Int, headers: [String: String])?)?
+    private let raceQueue = DispatchQueue(label: "com.xiaopang.naiwamusic.unblock.race", attributes: .concurrent)
+
+    private struct CachedUnblockEntry {
+        let result: UnblockResult
+        let expiresAtMs: Int64
+    }
+    private let cacheLock = NSLock()
+    private var verifiedUrlCache: [String: CachedUnblockEntry] = [:]
+    private var verifiedUrlCacheOrder: [String] = []
+
+    private static let activeTokenKey = "com.xiaopang.naiwamusic.activeCancelToken"
+    private static var currentCancelToken: WorkerCancelToken? {
+        get { Thread.current.threadDictionary[activeTokenKey] as? WorkerCancelToken }
+        set {
+            if let v = newValue {
+                Thread.current.threadDictionary[activeTokenKey] = v
+            } else {
+                Thread.current.threadDictionary.removeObject(forKey: activeTokenKey)
+            }
+        }
+    }
 
     private let redirectDelegate: SafeRedirectSessionDelegate
     private let session: URLSession
@@ -327,7 +507,23 @@ final class MusicUnblockEngine {
     private let mediaProbeRedirectDelegate: SafeRedirectSessionDelegate
     private let mediaProbeSession: URLSession
 
-    init() {
+    convenience init() {
+        self.init(
+            clockMs: { Int64(Date().timeIntervalSince1970 * 1000.0) },
+            customSourceRunner: nil,
+            customProbeHandler: nil
+        )
+    }
+
+    init(
+        clockMs: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) },
+        customSourceRunner: ((String, WorkerCancelToken) -> UnblockResult?)? = nil,
+        customProbeHandler: ((URLRequest) -> (statusCode: Int, headers: [String: String])?)? = nil
+    ) {
+        self.clockMs = clockMs
+        self.customSourceRunner = customSourceRunner
+        self.customProbeHandler = customProbeHandler
+        self.healthTracker = SourceHealthTracker(clockMs: clockMs)
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 18
@@ -341,9 +537,13 @@ final class MusicUnblockEngine {
         )
         self.customLxRedirectDelegate = lxDel
         self.customLxSession = URLSession(configuration: cfg, delegate: lxDel, delegateQueue: nil)
+        let probeCfg = URLSessionConfiguration.ephemeral
+        probeCfg.timeoutIntervalForRequest = Self.probeHttpTimeoutSec
+        probeCfg.timeoutIntervalForResource = Self.probeHttpTimeoutSec
+        probeCfg.httpShouldSetCookies = false
         let probeDel = SafeRedirectSessionDelegate(allowedSuffixes: nil)
         self.mediaProbeRedirectDelegate = probeDel
-        self.mediaProbeSession = URLSession(configuration: cfg, delegate: probeDel, delegateQueue: nil)
+        self.mediaProbeSession = URLSession(configuration: probeCfg, delegate: probeDel, delegateQueue: nil)
         let syncDel = SafeRedirectSessionDelegate(
             allowedSuffixes: nil,
             requireHttps: true
@@ -352,59 +552,294 @@ final class MusicUnblockEngine {
         self.syncSession = URLSession(configuration: cfg, delegate: syncDel, delegateQueue: nil)
     }
 
+    func clearVerifiedCache() {
+        cacheLock.lock()
+        verifiedUrlCache.removeAll()
+        verifiedUrlCacheOrder.removeAll()
+        cacheLock.unlock()
+    }
+
+    private func getCachedVerifiedResult(_ key: String) -> UnblockResult? {
+        let now = clockMs()
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = verifiedUrlCache[key] else { return nil }
+        if now >= entry.expiresAtMs {
+            verifiedUrlCache.removeValue(forKey: key)
+            verifiedUrlCacheOrder.removeAll { $0 == key }
+            return nil
+        }
+        var hit = entry.result
+        hit.fromCache = true
+        return hit
+    }
+
+    private func putCachedVerifiedResult(_ key: String, result: UnblockResult) {
+        guard result.verified else { return }
+        let exp = clockMs() + Self.verifiedUrlCacheTtlMs
+        cacheLock.lock()
+        if verifiedUrlCache[key] == nil && verifiedUrlCache.count >= Self.maxVerifiedCacheEntries {
+            if let oldest = verifiedUrlCacheOrder.first {
+                verifiedUrlCacheOrder.removeFirst()
+                verifiedUrlCache.removeValue(forKey: oldest)
+            }
+        }
+        verifiedUrlCacheOrder.removeAll { $0 == key }
+        verifiedUrlCacheOrder.append(key)
+        var clean = result
+        clean.verified = true
+        clean.fromCache = false
+        verifiedUrlCache[key] = CachedUnblockEntry(result: clean, expiresAtMs: exp)
+        cacheLock.unlock()
+    }
+
     func unblock(
         songId: String,
         songName: String,
         artists: String,
         enabledSources: [String] = MusicUnblockEngine.defaultEnabledSources,
-        expectedDurationMs: Int64 = 0
+        expectedDurationMs: Int64 = 0,
+        isCancelled: (() -> Bool)? = nil,
+        skipProbe: Bool = false,
+        forceRefresh: Bool = false
     ) -> UnblockResult? {
         let keyword = "\(songName) \(artists)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty || !songId.isEmpty else { return nil }
-
-        if let decodedExt = Self.decodeExternalTrackId(songId), decodedExt.provider == "joox" {
-            if let directExt = resolveDirectExternalUrl(provider: "joox", externalId: decodedExt.rawId, expectedDurationMs: expectedDurationMs),
-               directExt.url.hasPrefix("http") {
-                return directExt
-            }
-        }
+        if isCancelled?() == true { return nil }
 
         let isNumericSongId = !songId.isEmpty && songId.allSatisfy { $0.isNumber }
-        let ordered = enabledSources.isEmpty ? Self.defaultEnabledSources : enabledSources
-        for src in ordered {
-            let res: UnblockResult?
-            switch src.lowercased() {
-            case "pyncmd":
-                res = isNumericSongId ? searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs) : nil
-            case "kuwo":
-                res = keyword.isEmpty ? nil : searchKuwo(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
-            case "kugou":
-                res = keyword.isEmpty ? nil : searchKugou(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
-            case "migu":
-                res = keyword.isEmpty ? nil : searchMigu(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
-            case "gdmusic", "qq", "joox":
-                res = keyword.isEmpty ? nil : searchGdMusic(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
-            default:
-                res = nil
+        var rawCandidates = enabledSources.isEmpty ? Self.defaultEnabledSources : enabledSources
+        if customSourceRunner == nil {
+            if isNumericSongId && !rawCandidates.contains(where: { $0.lowercased() == "pyncmd" }) {
+                rawCandidates.append("pyncmd")
             }
-            if let r = res, r.url.hasPrefix("http") {
-                return r
+            if !keyword.isEmpty && !rawCandidates.contains(where: {
+                let l = $0.lowercased()
+                return l == "gdmusic" || l == "qq" || l == "joox"
+            }) {
+                rawCandidates.append("gdmusic")
             }
         }
 
-        if !ordered.contains(where: { $0.lowercased() == "pyncmd" }), isNumericSongId {
-            if let pyncmdFallback = searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs),
-               pyncmdFallback.url.hasPrefix("http") {
-                return pyncmdFallback
-            }
+        let allCandidates = rawCandidates.filter {
+            customSourceRunner != nil || Self.isSourceApplicable($0, songId: songId, keyword: keyword)
         }
-        if !ordered.contains(where: { $0.lowercased() == "gdmusic" }), !keyword.isEmpty {
-            if let fallback = searchGdMusic(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs),
-               fallback.url.hasPrefix("http") {
+        let cacheKey = "\(songId.trimmingCharacters(in: .whitespacesAndNewlines))|\(Self.normalizeTrackText(songName))|\(Self.normalizeTrackText(artists))|\(allCandidates.map { SourceHealthTracker.normalizeSourceKey($0) }.joined(separator: ","))"
+
+        if !skipProbe && !forceRefresh, let cached = getCachedVerifiedResult(cacheKey) {
+            return cached
+        }
+
+        if let decodedExt = Self.decodeExternalTrackId(songId), decodedExt.provider == "joox" {
+            if let directExt = resolveDirectExternalUrl(
+                provider: "joox",
+                externalId: decodedExt.rawId,
+                expectedDurationMs: expectedDurationMs,
+                skipProbe: skipProbe
+            ), directExt.url.hasPrefix("http") {
+                if !skipProbe { putCachedVerifiedResult(cacheKey, result: directExt) }
+                return directExt
+            }
+            if isCancelled?() == true { return nil }
+        }
+
+        guard !allCandidates.isEmpty else { return nil }
+        let partitioned = healthTracker.partitionSources(allCandidates)
+        let deadlineMs = clockMs() + Self.totalUnblockTimeoutMs
+
+        if !partitioned.healthy.isEmpty {
+            let orderedHealthy = partitioned.healthy.filter { Self.primaryTierSources.contains($0) } +
+                partitioned.healthy.filter { !Self.primaryTierSources.contains($0) }
+            let budgetMs = max(1, deadlineMs - clockMs())
+            if let raced = raceConcurrentSources(
+                sources: orderedHealthy,
+                songId: songId,
+                keyword: keyword,
+                songName: songName,
+                artists: artists,
+                expectedDurationMs: expectedDurationMs,
+                timeoutMs: budgetMs,
+                isCancelled: isCancelled,
+                skipProbe: skipProbe
+            ), raced.url.hasPrefix("http") {
+                if isCancelled?() == true { return nil }
+                if !skipProbe { putCachedVerifiedResult(cacheKey, result: raced) }
+                return raced
+            }
+        } else if !partitioned.cooled.isEmpty {
+            let budgetMs = max(1, deadlineMs - clockMs())
+            if let fallback = raceConcurrentSources(
+                sources: Array(partitioned.cooled.prefix(Self.maxConcurrentSources)),
+                songId: songId,
+                keyword: keyword,
+                songName: songName,
+                artists: artists,
+                expectedDurationMs: expectedDurationMs,
+                timeoutMs: budgetMs,
+                isCancelled: isCancelled,
+                skipProbe: skipProbe
+            ), fallback.url.hasPrefix("http") {
+                if !skipProbe { putCachedVerifiedResult(cacheKey, result: fallback) }
                 return fallback
             }
         }
         return nil
+    }
+
+    private func executeSourceSearch(
+        sourceKey: String,
+        songId: String,
+        keyword: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Int64,
+        token: WorkerCancelToken
+    ) -> UnblockResult? {
+        if token.isCancelled { return nil }
+        if let runner = customSourceRunner {
+            return runner(sourceKey, token)
+        }
+        let isNumericSongId = !songId.isEmpty && songId.allSatisfy { $0.isNumber }
+        switch sourceKey.lowercased() {
+        case "pyncmd":
+            return isNumericSongId ? searchPyncmd(songId: songId, expectedDurationMs: expectedDurationMs) : nil
+        case "kuwo":
+            return keyword.isEmpty ? nil : searchKuwo(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
+        case "kugou":
+            return keyword.isEmpty ? nil : searchKugou(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
+        case "migu":
+            return keyword.isEmpty ? nil : searchMigu(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
+        case "gdmusic", "qq", "joox":
+            return keyword.isEmpty ? nil : searchGdMusic(keyword: keyword, songName: songName, artists: artists, expectedDurationMs: expectedDurationMs)
+        default:
+            return nil
+        }
+    }
+
+    private func raceConcurrentSources(
+        sources: [String],
+        songId: String,
+        keyword: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Int64,
+        timeoutMs: Int64,
+        isCancelled: (() -> Bool)? = nil,
+        skipProbe: Bool = false
+    ) -> UnblockResult? {
+        guard !sources.isEmpty, timeoutMs > 0, isCancelled?() != true else { return nil }
+        let doneSem = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
+        var queue = sources
+        var inFlight = 0
+        var finished = false
+        var winnerResult: UnblockResult?
+        var activeTokens: [String: WorkerCancelToken] = [:]
+
+        func finishLocked(with res: UnblockResult?) {
+            guard !finished else { return }
+            finished = true
+            winnerResult = res
+            let tokensToCancel = Array(activeTokens.values)
+            activeTokens.removeAll()
+            stateLock.unlock()
+            for t in tokensToCancel {
+                t.cancelAll()
+            }
+            doneSem.signal()
+        }
+
+        func pumpLocked() {
+            if finished {
+                stateLock.unlock()
+                return
+            }
+            var toLaunch: [(String, WorkerCancelToken)] = []
+            while inFlight < Self.maxConcurrentSources && !queue.isEmpty && !finished {
+                let src = queue.removeFirst()
+                let tok = WorkerCancelToken(skipProbe: skipProbe)
+                activeTokens[src] = tok
+                inFlight += 1
+                toLaunch.append((src, tok))
+            }
+            if inFlight == 0 && queue.isEmpty && !finished {
+                finishLocked(with: nil)
+                return
+            }
+            stateLock.unlock()
+
+            for (src, tok) in toLaunch {
+                raceQueue.async { [weak self] in
+                    guard let self = self else {
+                        doneSem.signal()
+                        return
+                    }
+                    Self.currentCancelToken = tok
+                    let res = self.executeSourceSearch(
+                        sourceKey: src,
+                        songId: songId,
+                        keyword: keyword,
+                        songName: songName,
+                        artists: artists,
+                        expectedDurationMs: expectedDurationMs,
+                        token: tok
+                    )
+                    Self.currentCancelToken = nil
+
+                    stateLock.lock()
+                    activeTokens.removeValue(forKey: src)
+                    inFlight -= 1
+                    if finished {
+                        stateLock.unlock()
+                        return
+                    }
+                    if isCancelled?() == true {
+                        finishLocked(with: nil)
+                        return
+                    }
+                    if var valid = res, valid.url.hasPrefix("http"), !tok.isCancelled {
+                        self.healthTracker.recordSuccess(src)
+                        valid.verified = !skipProbe
+                        finishLocked(with: valid)
+                        return
+                    }
+                    if !tok.isCancelled {
+                        self.healthTracker.recordFailure(src)
+                    }
+                    pumpLocked()
+                }
+            }
+        }
+
+        stateLock.lock()
+        pumpLocked()
+
+        let waitResult = doneSem.wait(timeout: .now() + Double(timeoutMs) / 1000.0)
+        if waitResult == .timedOut {
+            stateLock.lock()
+            if !finished {
+                finished = true
+                let timedOutSources = Array(activeTokens.keys)
+                let tokensToCancel = Array(activeTokens.values)
+                activeTokens.removeAll()
+                stateLock.unlock()
+                for t in tokensToCancel {
+                    t.cancelAll()
+                }
+                for s in timedOutSources {
+                    healthTracker.recordFailure(s)
+                }
+                return nil
+            }
+            let captured = winnerResult
+            stateLock.unlock()
+            return captured
+        }
+
+        stateLock.lock()
+        let captured = winnerResult
+        stateLock.unlock()
+        return captured
     }
 
     /// 精准网易云 ID 无损解析（对齐 @unblockneteasemusic/server pyncmd 通道）
@@ -424,8 +859,8 @@ final class MusicUnblockEngine {
                     with: "https://$1",
                     options: [.regularExpression, .caseInsensitive]
                 )
-                guard checkAudioUrlReachable(playUrl, expectedDurationMs: expectedDurationMs) else { continue }
                 let bitrate = ((urlObj["br"] as? Int) ?? 320) * 1000
+                guard validateCandidateAudioUrl(playUrl, expectedDurationMs: expectedDurationMs, bitrateBps: bitrate) else { continue }
                 let size = (urlObj["size"] as? NSNumber)?.int64Value ?? 0
                 return UnblockResult(url: playUrl, br: bitrate, size: size, platform: "pyncmd")
             }
@@ -549,7 +984,7 @@ final class MusicUnblockEngine {
                let urlJson = parseJsonObject(urlBody),
                let playUrl = (urlJson["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                playUrl.hasPrefix("http"),
-               checkAudioUrlReachable(playUrl, expectedDurationMs: expectedDurationMs) {
+               validateCandidateAudioUrl(playUrl, expectedDurationMs: expectedDurationMs, bitrateBps: 320_000) {
                 return UnblockResult(url: playUrl, br: 320000, size: 0, platform: "kuwo")
             }
 
@@ -559,7 +994,7 @@ final class MusicUnblockEngine {
                let data = altJson["data"] as? [String: Any],
                let altUrl = (data["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                altUrl.hasPrefix("http"),
-               checkAudioUrlReachable(altUrl, expectedDurationMs: expectedDurationMs) {
+               validateCandidateAudioUrl(altUrl, expectedDurationMs: expectedDurationMs, bitrateBps: 320_000) {
                 return UnblockResult(url: altUrl, br: 320000, size: 0, platform: "kuwo")
             }
         }
@@ -608,8 +1043,9 @@ final class MusicUnblockEngine {
             let primary = (pData["play_url"] as? String) ?? ""
             let backup = (pData["play_backup_url"] as? String) ?? ""
             let chosen = primary.hasPrefix("http") ? primary : (backup.hasPrefix("http") ? backup : "")
-            if !chosen.isEmpty, checkAudioUrlReachable(chosen, expectedDurationMs: expectedDurationMs) {
-                return UnblockResult(url: chosen, br: 320000, size: 0, platform: "kugou")
+            let bitrate = ((pData["bitrate"] as? Int) ?? 320) * 1000
+            if !chosen.isEmpty, validateCandidateAudioUrl(chosen, expectedDurationMs: expectedDurationMs, bitrateBps: bitrate) {
+                return UnblockResult(url: chosen, br: bitrate, size: 0, platform: "kugou")
             }
         }
         return nil
@@ -659,13 +1095,13 @@ final class MusicUnblockEngine {
                         with: "https://freetyst.nf.migu.cn",
                         options: .regularExpression
                     )
-                    if finalUrl.hasPrefix("http"), checkAudioUrlReachable(finalUrl, expectedDurationMs: expectedDurationMs) {
+                    if finalUrl.hasPrefix("http"), validateCandidateAudioUrl(finalUrl, expectedDurationMs: expectedDurationMs, bitrateBps: 320_000) {
                         return UnblockResult(url: finalUrl, br: 320000, size: 0, platform: "migu")
                     }
                 }
             }
             let direct = "https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId=\(copyrightId)&contentId=\(contentId)&toneFlag=HQ&resourceType=2&userId=15548614588710179085069&netType=00"
-            if checkAudioUrlReachable(direct, expectedDurationMs: expectedDurationMs) {
+            if validateCandidateAudioUrl(direct, expectedDurationMs: expectedDurationMs, bitrateBps: 320_000) {
                 return UnblockResult(url: direct, br: 320000, size: 0, platform: "migu")
             }
         }
@@ -707,8 +1143,8 @@ final class MusicUnblockEngine {
                       let urlObj = parseJsonObject(urlBody),
                       let rawUrl = urlObj["url"] as? String else { continue }
                 let playUrl = rawUrl.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if playUrl.hasPrefix("http"), checkAudioUrlReachable(playUrl, expectedDurationMs: expectedDurationMs) {
-                    let br = ((urlObj["br"] as? Int) ?? 320) * 1000
+                let br = ((urlObj["br"] as? Int) ?? 320) * 1000
+                if playUrl.hasPrefix("http"), validateCandidateAudioUrl(playUrl, expectedDurationMs: expectedDurationMs, bitrateBps: br) {
                     let size = (urlObj["size"] as? NSNumber)?.int64Value ?? 0
                     return UnblockResult(url: playUrl, br: br, size: size, platform: "gdmusic:\(trackSource)")
                 }
@@ -871,115 +1307,178 @@ final class MusicUnblockEngine {
         return checkStr.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    private func parseTotalBytesFromHeaders(
+    static func parseContentRangeInfo(
         statusCode: Int,
         contentLengthHeader: String?,
         contentRangeHeader: String?
-    ) -> Int64? {
+    ) -> (valid: Bool, totalBytes: Int64?) {
         if statusCode == 206 {
             let range = (contentRangeHeader ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let regex = try? NSRegularExpression(pattern: #"bytes\s+\d+-\d+/(\d+)"#, options: [.caseInsensitive]),
+            if range.isEmpty { return (true, nil) }
+            guard let regex = try? NSRegularExpression(pattern: #"^bytes\s+(\d+)-(\d+)/(\d+|\*)$"#, options: [.caseInsensitive]),
                   let match = regex.firstMatch(in: range, range: NSRange(range.startIndex..., in: range)),
-                  match.numberOfRanges > 1,
-                  let totalRange = Range(match.range(at: 1), in: range) else {
-                return nil
+                  match.numberOfRanges > 3,
+                  let rStart = Range(match.range(at: 1), in: range),
+                  let rEnd = Range(match.range(at: 2), in: range),
+                  let rTotal = Range(match.range(at: 3), in: range),
+                  let start = Int64(range[rStart]),
+                  let end = Int64(range[rEnd]),
+                  start >= 0, end >= start else {
+                return (false, nil)
             }
-            return Int64(range[totalRange])
+            let totalStr = String(range[rTotal])
+            if totalStr == "*" { return (true, nil) }
+            guard let total = Int64(totalStr), total > 0 else { return (false, nil) }
+            return (true, total)
         }
-        guard let cl = contentLengthHeader?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            return nil
-        }
-        return Int64(cl)
+        let cl = (contentLengthHeader ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if cl.isEmpty { return (true, nil) }
+        guard let parsed = Int64(cl), parsed > 0 else { return (false, nil) }
+        return (true, parsed)
     }
 
-    private func isDisallowedAudioContentType(_ contentType: String?) -> Bool {
+    static func isValidAudioContentType(_ contentType: String?, rawUrl: String = "") -> Bool {
         let normalized = (contentType ?? "")
             .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
             .first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
-        if normalized.isEmpty { return false }
-        return Self.disallowedAudioContentTypes.contains(normalized)
+        if normalized.isEmpty {
+            return rawUrl.range(of: #"\.(?:mp3|flac|m4a|aac|ogg|oga|wav|opus)(?:$|[?#])"#, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        if disallowedAudioContentTypes.contains(normalized) { return false }
+        if normalized.hasPrefix("text/") || normalized.hasPrefix("image/") ||
+            normalized.hasPrefix("multipart/") || normalized.hasPrefix("font/") {
+            return false
+        }
+        if normalized.hasPrefix("audio/") { return true }
+        return normalized == "application/ogg" ||
+            normalized == "application/octet-stream" ||
+            normalized == "binary/octet-stream" ||
+            normalized == "video/mp4"
     }
 
-    func checkAudioUrlReachable(_ url: String, expectedDurationMs: Int64 = 0) -> Bool {
-        if isSuspiciousKuwoPlaceholderUrl(url) { return false }
-        guard let u = URL(string: url), SafeHttpGuard.validatePublicHttpUrlAndResolve(u) else { return false }
-        let minValidBytes = resolveMinValidAudioBytes(expectedDurationMs)
-
-        var headReq = URLRequest(url: u, timeoutInterval: 8)
-        headReq.httpMethod = "HEAD"
-        headReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
-        let headSem = DispatchSemaphore(value: 0)
-        var headOk = false
-        var shouldFallbackToRangeGet = false
-
-        mediaProbeSession.dataTask(with: headReq) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse {
-                let ct = http.value(forHTTPHeaderField: "Content-Type")
-                if !self.isDisallowedAudioContentType(ct) {
-                    if (200...299).contains(http.statusCode) {
-                        if let totalBytes = self.parseTotalBytesFromHeaders(
-                            statusCode: http.statusCode,
-                            contentLengthHeader: http.value(forHTTPHeaderField: "Content-Length"),
-                            contentRangeHeader: http.value(forHTTPHeaderField: "Content-Range")
-                        ), totalBytes > 0 {
-                            headOk = totalBytes >= minValidBytes
-                        } else {
-                            shouldFallbackToRangeGet = true
-                        }
-                    } else if Self.headFallbackCodes.contains(http.statusCode) {
-                        shouldFallbackToRangeGet = true
-                    }
+    static func isReasonableAudioByteSize(
+        totalBytes: Int64?,
+        expectedDurationMs: Int64 = 0,
+        bitrateBps: Int = 0
+    ) -> Bool {
+        guard let totalBytes = totalBytes else { return true }
+        let minValid = (expectedDurationMs > 0 && expectedDurationMs < shortTrackDurationThresholdMs)
+            ? minShortTrackAudioBytes
+            : minValidAudioBytes
+        if totalBytes < minValid { return false }
+        if expectedDurationMs >= 90_000 {
+            let normalizedBps: Int64
+            if bitrateBps > 0 && bitrateBps < 2000 {
+                normalizedBps = Int64(bitrateBps) * 1000
+            } else if bitrateBps >= 2000 {
+                normalizedBps = Int64(bitrateBps)
+            } else {
+                normalizedBps = 0
+            }
+            if normalizedBps > 0 {
+                let estimatedMs = (totalBytes * 8 * 1000) / normalizedBps
+                if estimatedMs * 100 < expectedDurationMs * 38 {
+                    return false
+                }
+            } else {
+                let minDurationBytes = (expectedDurationMs / 1000) * 4400
+                if totalBytes < minDurationBytes {
+                    return false
                 }
             }
-            headSem.signal()
-        }.resume()
-        _ = headSem.wait(timeout: .now() + 9)
+        }
+        return true
+    }
 
-        if headOk { return true }
-        if !shouldFallbackToRangeGet { return false }
+    private func validateCandidateAudioUrl(
+        _ url: String,
+        expectedDurationMs: Int64 = 0,
+        bitrateBps: Int = 0
+    ) -> Bool {
+        if isSuspiciousKuwoPlaceholderUrl(url) { return false }
+        if Self.currentCancelToken?.isCancelled == true { return false }
+        if Self.currentCancelToken?.skipProbe == true { return true }
+        return checkAudioUrlReachable(url, expectedDurationMs: expectedDurationMs, bitrateBps: bitrateBps)
+    }
 
-        var rangeReq = URLRequest(url: u, timeoutInterval: 8)
+    func checkAudioUrlReachable(_ url: String, expectedDurationMs: Int64 = 0, bitrateBps: Int = 0) -> Bool {
+        if isSuspiciousKuwoPlaceholderUrl(url) { return false }
+        if Self.currentCancelToken?.isCancelled == true { return false }
+        guard let u = URL(string: url) else { return false }
+
+        var rangeReq = URLRequest(url: u, timeoutInterval: Self.probeHttpTimeoutSec)
         rangeReq.httpMethod = "GET"
         rangeReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
         rangeReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-        let rangeSem = DispatchSemaphore(value: 0)
-        var rangeOk = false
 
-        mediaProbeSession.dataTask(with: rangeReq) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse,
-               http.statusCode == 200 || http.statusCode == 206 {
-                let ct = http.value(forHTTPHeaderField: "Content-Type")
-                if !self.isDisallowedAudioContentType(ct) {
-                    if let totalBytes = self.parseTotalBytesFromHeaders(
-                        statusCode: http.statusCode,
-                        contentLengthHeader: http.value(forHTTPHeaderField: "Content-Length"),
-                        contentRangeHeader: http.value(forHTTPHeaderField: "Content-Range")
-                    ) {
-                        rangeOk = totalBytes >= minValidBytes
-                    } else {
-                        rangeOk = true
-                    }
-                }
-            }
+        if let customProbe = customProbeHandler {
+            guard let mocked = customProbe(rangeReq) else { return false }
+            guard mocked.statusCode == 200 || mocked.statusCode == 206 else { return false }
+            let lowerHeaders = Dictionary(uniqueKeysWithValues: mocked.headers.map { ($0.key.lowercased(), $0.value) })
+            guard Self.isValidAudioContentType(lowerHeaders["content-type"], rawUrl: url) else { return false }
+            let info = Self.parseContentRangeInfo(
+                statusCode: mocked.statusCode,
+                contentLengthHeader: lowerHeaders["content-length"],
+                contentRangeHeader: lowerHeaders["content-range"]
+            )
+            guard info.valid else { return false }
+            return Self.isReasonableAudioByteSize(
+                totalBytes: info.totalBytes,
+                expectedDurationMs: expectedDurationMs,
+                bitrateBps: bitrateBps
+            )
+        }
+
+        guard SafeHttpGuard.validatePublicHttpUrlAndResolve(u) else { return false }
+        let rangeSem = DispatchSemaphore(value: 0)
+        var capturedHttp: HTTPURLResponse?
+        let task = mediaProbeSession.dataTask(with: rangeReq)
+        mediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
+            capturedHttp = httpResp
             rangeSem.signal()
-        }.resume()
-        _ = rangeSem.wait(timeout: .now() + 9)
-        return rangeOk
+        }
+        Self.currentCancelToken?.register {
+            task.cancel()
+        }
+        task.resume()
+        if rangeSem.wait(timeout: .now() + Self.probeHttpTimeoutSec + 0.15) == .timedOut {
+            task.cancel()
+            return false
+        }
+
+        guard let http = capturedHttp, http.statusCode == 200 || http.statusCode == 206 else {
+            return false
+        }
+        let ct = http.value(forHTTPHeaderField: "Content-Type")
+        guard Self.isValidAudioContentType(ct, rawUrl: url) else { return false }
+        let info = Self.parseContentRangeInfo(
+            statusCode: http.statusCode,
+            contentLengthHeader: http.value(forHTTPHeaderField: "Content-Length"),
+            contentRangeHeader: http.value(forHTTPHeaderField: "Content-Range")
+        )
+        guard info.valid else { return false }
+        return Self.isReasonableAudioByteSize(
+            totalBytes: info.totalBytes,
+            expectedDurationMs: expectedDurationMs,
+            bitrateBps: bitrateBps
+        )
     }
 
     private func httpGetGdText(_ url: String) -> String? {
+        if Self.currentCancelToken?.isCancelled == true { return nil }
         guard let u = URL(string: url), Self.isSafePublicHttpUrl(u) else { return nil }
         let headers = gdHeaders()
-        for attempt in 0..<2 {
-            var req = URLRequest(url: u, timeoutInterval: 10)
+        for attempt in 0..<3 {
+            if Self.currentCancelToken?.isCancelled == true { return nil }
+            var req = URLRequest(url: u, timeoutInterval: Self.searchHttpTimeoutSec)
             req.httpMethod = "GET"
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             let sem = DispatchSemaphore(value: 0)
             var result: String?
             var retryableStatus = false
-            session.dataTask(with: req) { data, resp, _ in
+            let task = session.dataTask(with: req) { data, resp, _ in
                 if let http = resp as? HTTPURLResponse {
                     if http.statusCode == 503 || http.statusCode == 429 {
                         retryableStatus = true
@@ -988,11 +1487,16 @@ final class MusicUnblockEngine {
                     }
                 }
                 sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 12)
+            }
+            Self.currentCancelToken?.register { task.cancel() }
+            task.resume()
+            if sem.wait(timeout: .now() + Self.searchHttpTimeoutSec + 0.3) == .timedOut {
+                task.cancel()
+            }
             if let text = result { return text }
-            if retryableStatus && attempt == 0 {
-                Thread.sleep(forTimeInterval: 0.45)
+            if Self.currentCancelToken?.isCancelled == true { return nil }
+            if retryableStatus && attempt < 2 {
+                Thread.sleep(forTimeInterval: attempt == 0 ? 0.55 : 0.95)
                 continue
             }
             return nil
@@ -1001,20 +1505,25 @@ final class MusicUnblockEngine {
     }
 
     private func httpGetText(_ url: String, headers: [String: String]) -> String? {
+        if Self.currentCancelToken?.isCancelled == true { return nil }
         guard let u = URL(string: url), Self.isSafePublicHttpUrl(u) else { return nil }
-        var req = URLRequest(url: u, timeoutInterval: 10)
+        var req = URLRequest(url: u, timeoutInterval: Self.searchHttpTimeoutSec)
         req.httpMethod = "GET"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let sem = DispatchSemaphore(value: 0)
         var result: String?
-        session.dataTask(with: req) { data, resp, _ in
+        let task = session.dataTask(with: req) { data, resp, _ in
             if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let d = data {
                 result = String(data: d, encoding: .utf8)
             }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 12)
+        }
+        Self.currentCancelToken?.register { task.cancel() }
+        task.resume()
+        if sem.wait(timeout: .now() + Self.searchHttpTimeoutSec + 0.3) == .timedOut {
+            task.cancel()
+        }
         return result
     }
 
@@ -1033,7 +1542,12 @@ final class MusicUnblockEngine {
         ]
     }
 
-    private func resolveDirectExternalUrl(provider: String, externalId: String, expectedDurationMs: Int64 = 0) -> UnblockResult? {
+    private func resolveDirectExternalUrl(
+        provider: String,
+        externalId: String,
+        expectedDurationMs: Int64 = 0,
+        skipProbe: Bool = false
+    ) -> UnblockResult? {
         guard provider == "joox", !externalId.isEmpty else { return nil }
         let baseUrl = "https://music-api.gdstudio.xyz/api.php"
         let urlEndpoint = "\(baseUrl)?types=url&source=joox&id=\(enc(externalId))&br=320"
@@ -1041,10 +1555,12 @@ final class MusicUnblockEngine {
               let urlObj = parseJsonObject(urlBody),
               let rawUrl = urlObj["url"] as? String else { return nil }
         let cleaned = rawUrl.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasPrefix("http"), checkAudioUrlReachable(cleaned, expectedDurationMs: expectedDurationMs) {
-            let resolvedBr = ((urlObj["br"] as? Int) ?? 320) * 1000
+        let resolvedBr = ((urlObj["br"] as? Int) ?? 320) * 1000
+        if cleaned.hasPrefix("http"),
+           !isSuspiciousKuwoPlaceholderUrl(cleaned),
+           (skipProbe || checkAudioUrlReachable(cleaned, expectedDurationMs: expectedDurationMs, bitrateBps: resolvedBr)) {
             let size = (urlObj["size"] as? NSNumber)?.int64Value ?? 0
-            return UnblockResult(url: cleaned, br: resolvedBr, size: size, platform: "gdmusic:joox")
+            return UnblockResult(url: cleaned, br: resolvedBr, size: size, platform: "gdmusic:joox", verified: !skipProbe)
         }
         return nil
     }

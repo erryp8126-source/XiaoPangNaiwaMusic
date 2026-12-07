@@ -44,7 +44,10 @@ export const usePlayerStore = defineStore('player', () => {
     userPlayIntent,
     isFmPlaying,
     isSeedingLaunchTrack,
-    isBuffering
+    isBuffering,
+    lastPlaybackError,
+    lastFailureCode,
+    playbackStatusBanner
   } = storeToRefs(playerCore);
 
   const { playList, playListIndex, playMode, originalPlayList, playListDrawerVisible } =
@@ -102,6 +105,9 @@ export const usePlayerStore = defineStore('player', () => {
     isFmPlaying,
     isSeedingLaunchTrack,
     isBuffering,
+    lastPlaybackError,
+    lastFailureCode,
+    playbackStatusBanner,
 
     // PlayerCore - Computed
     currentSong,
@@ -123,6 +129,8 @@ export const usePlayerStore = defineStore('player', () => {
     handlePause: playerCore.handlePause,
     checkPlaybackState: playerCore.checkPlaybackState,
     cancelPlaybackCheck: playerCore.cancelPlaybackCheck,
+    clearPlaybackStatusBanner: playerCore.clearPlaybackStatusBanner,
+    triggerImportLocalFile: playerCore.triggerImportLocalFile,
     reparseCurrentSong: playerCore.reparseCurrentSong,
     seedInitialLaunchTrack: playerCore.seedInitialLaunchTrack,
 

@@ -8,6 +8,12 @@
       (isImmersiveHomeActive || hideMini) && !playerStore.musicFull ? 'is-immersive-hidden' : ''
     ]"
   >
+    <div
+      v-if="!playerStore.musicFull && !isImmersiveHomeActive && !hideMini"
+      class="mb-2"
+    >
+      <playback-unavailable-notice variant="bar" />
+    </div>
     <!-- Mini模式 - 奶娃悬浮磨砂胶囊播控条（沉浸黑胶首页激活时自动隐藏，避免双播控条冲突） -->
     <div
       v-if="!playerStore.musicFull && !isImmersiveHomeActive && !hideMini"
@@ -83,6 +89,7 @@ import type { Ref } from 'vue';
 import { computed, inject, nextTick, onMounted, ref, watch } from 'vue';
 
 import MusicFullWrapper from '@/components/lyric/MusicFullWrapper.vue';
+import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import { allTime, artistList, nowTime, playMusic } from '@/hooks/MusicHook';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';

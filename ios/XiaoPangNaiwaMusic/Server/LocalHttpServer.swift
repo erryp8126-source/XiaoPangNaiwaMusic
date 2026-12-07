@@ -672,7 +672,10 @@ final class LocalHttpServer {
         if path == "/local-cover" {
             return handleLocalCover(req)
         }
-        if path == "/music" || path == "/unblock" {
+        if path == "/music/probe" {
+            return handleMusicProbe(req)
+        }
+        if path == "/music" || path == "/unblock" || path == "/music/unblock" {
             return handleMusicUnblock(req)
         }
         if path == "/search/external" {
@@ -835,12 +838,19 @@ final class LocalHttpServer {
             songId = "ext_joox_\(b64url)"
         }
 
+        let skipProbeRaw = (params["skipProbe"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let skipProbe = skipProbeRaw == "1" || skipProbeRaw == "true"
+        let refreshRaw = (params["refresh"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let forceRefresh = refreshRaw == "1" || refreshRaw == "true"
+
         if let res = unblockEngine.unblock(
             songId: songId,
             songName: songName,
             artists: artists,
             enabledSources: sources,
-            expectedDurationMs: durationMs
+            expectedDurationMs: durationMs,
+            skipProbe: skipProbe,
+            forceRefresh: forceRefresh
         ) {
             return jsonResponse(status: 200, obj: [
                 "code": 200,
@@ -850,11 +860,26 @@ final class LocalHttpServer {
                     "br": res.br,
                     "size": res.size,
                     "platform": res.platform,
+                    "source": res.platform,
+                    "verified": res.verified,
+                    "fromCache": res.fromCache,
                     "gain": 0
                 ]
             ])
         }
         return jsonResponse(status: 200, obj: ["code": 404, "message": "未能解析到可用音源"])
+    }
+
+    private func handleMusicProbe(_ req: HttpRequest) -> HttpResponse {
+        let params = collectParams(req)
+        let rawUrl = (params["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rawUrl.lowercased().hasPrefix("http://") || rawUrl.lowercased().hasPrefix("https://") else {
+            return jsonResponse(status: 200, obj: ["code": 200, "ok": false, "reason": "invalid-url"])
+        }
+        let durationMs = Int64(params["dt"] ?? params["duration"] ?? "") ?? 0
+        let bitrateBps = Int(params["br"] ?? "") ?? 0
+        let ok = unblockEngine.checkAudioUrlReachable(rawUrl, expectedDurationMs: durationMs, bitrateBps: bitrateBps)
+        return jsonResponse(status: 200, obj: ["code": 200, "ok": ok])
     }
 
     private func handleExternalPlaylistImport(_ req: HttpRequest) -> HttpResponse {

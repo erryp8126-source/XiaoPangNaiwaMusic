@@ -214,10 +214,21 @@ export class PlaybackFeedbackThrottle {
 
 const playbackFeedbackThrottle = new PlaybackFeedbackThrottle();
 let searchNavigator: ((keyword: string) => void) | null = null;
+let localImportNavigator: (() => void) | null = null;
 let toastSink: PlaybackToastSink | null = null;
 
 export function registerPlaybackSearchNavigator(handler: ((keyword: string) => void) | null): void {
   searchNavigator = handler;
+}
+
+export function registerPlaybackLocalImportNavigator(handler: (() => void) | null): void {
+  localImportNavigator = handler;
+}
+
+export function openPlaybackLocalImport(): boolean {
+  if (!localImportNavigator) return false;
+  localImportNavigator();
+  return true;
 }
 
 export function registerPlaybackToastSink(sink: PlaybackToastSink | null): void {

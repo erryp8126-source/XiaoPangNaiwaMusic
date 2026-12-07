@@ -16,6 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     private lateinit var server: HttpServer
@@ -38,17 +39,21 @@ class MusicUnblockEngineTest {
 
         server.createContext("/kuwo-80kb.mp3") { ex ->
             probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            val payload = byteArrayOf(0x49, 0x44)
             ex.responseHeaders.add("Content-Type", "audio/mpeg")
-            ex.responseHeaders.add("Content-Length", "81920")
-            ex.sendResponseHeaders(200, -1)
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/81920")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
         server.createContext("/kuwo-450kb.mp3") { ex ->
             probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            val payload = byteArrayOf(0x49, 0x44)
             ex.responseHeaders.add("Content-Type", "audio/mpeg")
-            ex.responseHeaders.add("Content-Length", "460800")
-            ex.sendResponseHeaders(200, -1)
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/460800")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
@@ -68,25 +73,31 @@ class MusicUnblockEngineTest {
 
         server.createContext("/normal-3mb.mp3") { ex ->
             probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            val payload = byteArrayOf(0x49, 0x44)
             ex.responseHeaders.add("Content-Type", "audio/mpeg")
-            ex.responseHeaders.add("Content-Length", "3145728")
-            ex.sendResponseHeaders(200, -1)
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/3145728")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
         server.createContext("/short-120kb.mp3") { ex ->
             probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            val payload = byteArrayOf(0x49, 0x44)
             ex.responseHeaders.add("Content-Type", "audio/mpeg")
-            ex.responseHeaders.add("Content-Length", "122880")
-            ex.sendResponseHeaders(200, -1)
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/122880")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
         server.createContext("/short-50kb.mp3") { ex ->
             probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            val payload = byteArrayOf(0x49, 0x44)
             ex.responseHeaders.add("Content-Type", "audio/mpeg")
-            ex.responseHeaders.add("Content-Length", "51200")
-            ex.sendResponseHeaders(200, -1)
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/51200")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
@@ -149,9 +160,33 @@ class MusicUnblockEngineTest {
         }
 
         server.createContext("/html-error.mp3") { ex ->
+            val payload = "<html>err</html>".toByteArray(Charsets.UTF_8)
             ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
-            ex.responseHeaders.add("Content-Length", "3145728")
-            ex.sendResponseHeaders(200, -1)
+            ex.sendResponseHeaders(200, payload.size.toLong())
+            ex.responseBody.write(payload)
+            ex.close()
+        }
+
+        server.createContext("/image-wrong-mime.mp3") { ex ->
+            val payload = byteArrayOf(0x01, 0x02)
+            ex.responseHeaders.add("Content-Type", "image/jpeg")
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/3145728")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
+            ex.close()
+        }
+
+        server.createContext("/missing-404.mp3") { ex ->
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+
+        server.createContext("/trial-30s-320k.mp3") { ex ->
+            val payload = byteArrayOf(0x49, 0x44)
+            ex.responseHeaders.add("Content-Type", "audio/mpeg")
+            ex.responseHeaders.add("Content-Range", "bytes 0-1/1200000")
+            ex.sendResponseHeaders(206, payload.size.toLong())
+            ex.responseBody.write(payload)
             ex.close()
         }
 
@@ -171,7 +206,7 @@ class MusicUnblockEngineTest {
         assertFalse(engine.checkAudioUrlReachable("$baseUrl/kuwo-450kb.mp3"))
         probeRequests.clear()
         assertFalse(engine.checkAudioUrlReachable("$baseUrl/fallback-405-450kb.mp3"))
-        assertEquals(listOf("HEAD" to null, "GET" to "bytes=0-1"), probeRequests.toList())
+        assertEquals(listOf("GET" to "bytes=0-1"), probeRequests.toList())
         assertTrue(engine.checkAudioUrlReachable("$baseUrl/normal-3mb.mp3"))
     }
 
@@ -183,21 +218,21 @@ class MusicUnblockEngineTest {
     }
 
     @Test
-    fun `falls back from HEAD 403 405 501 to Range GET and enforces total size via Content-Range`() {
+    fun `uses single Range GET without HEAD preflight and enforces total size via Content-Range`() {
         for (code in listOf(403, 405, 501)) {
             probeRequests.clear()
             assertTrue(
-                "Expected HEAD $code -> Range GET 206 (3MB) to pass",
+                "Expected direct Range GET 206 (3MB) to pass",
                 engine.checkAudioUrlReachable("$baseUrl/fallback-$code-valid.mp3")
             )
-            assertEquals(listOf("HEAD" to null, "GET" to "bytes=0-1"), probeRequests.toList())
+            assertEquals(listOf("GET" to "bytes=0-1"), probeRequests.toList())
 
             probeRequests.clear()
             assertFalse(
-                "Expected HEAD $code -> Range GET 206 (80KB) to be rejected",
+                "Expected direct Range GET 206 (80KB) to be rejected",
                 engine.checkAudioUrlReachable("$baseUrl/fallback-$code-80kb.mp3")
             )
-            assertEquals(listOf("HEAD" to null, "GET" to "bytes=0-1"), probeRequests.toList())
+            assertEquals(listOf("GET" to "bytes=0-1"), probeRequests.toList())
         }
     }
 
@@ -418,37 +453,47 @@ class MusicUnblockEngineTest {
     }
 
     @Test
-    fun `races primary tier sources concurrently without penalizing cancelled slow siblings`() {
+    fun `races at most 2 sources concurrently cancels losing sibling and skips remaining queue`() {
         assertEquals(3_500L, MusicUnblockEngine.SEARCH_HTTP_TIMEOUT_MS)
-        assertEquals(2_500L, MusicUnblockEngine.PROBE_HTTP_TIMEOUT_MS)
+        assertEquals(1_800L, MusicUnblockEngine.PROBE_HTTP_TIMEOUT_MS)
         assertEquals(6_000L, MusicUnblockEngine.TOTAL_UNBLOCK_TIMEOUT_MS)
+        assertEquals(2, MusicUnblockEngine.MAX_CONCURRENT_SOURCES)
+        assertEquals(4L * 60L * 1000L, MusicUnblockEngine.VERIFIED_URL_CACHE_TTL_MS)
         assertEquals(2, MusicUnblockEngine.SOURCE_FAILURE_THRESHOLD)
         assertEquals(5L * 60L * 1000L, MusicUnblockEngine.SOURCE_COOLDOWN_MS)
 
         val invoked = CopyOnWriteArrayList<String>()
+        val activeCount = AtomicInteger(0)
+        val maxObservedActive = AtomicInteger(0)
         val racingEngine = MusicUnblockEngine(
             customSourceRunner = { src ->
                 invoked.add(src)
-                when (src) {
-                    "pyncmd", "kugou" -> {
-                        Thread.sleep(2_500L)
-                        MusicUnblockEngine.UnblockResult(
-                            url = "https://cdn.example.invalid/$src.mp3",
-                            platform = src
-                        )
+                val current = activeCount.incrementAndGet()
+                maxObservedActive.updateAndGet { prev -> maxOf(prev, current) }
+                try {
+                    when (src) {
+                        "pyncmd", "kugou" -> {
+                            Thread.sleep(2_500L)
+                            MusicUnblockEngine.UnblockResult(
+                                url = "https://cdn.example.invalid/$src.mp3",
+                                platform = src
+                            )
+                        }
+                        "gdmusic" -> {
+                            Thread.sleep(60L)
+                            MusicUnblockEngine.UnblockResult(
+                                url = "https://cdn.example.invalid/gdmusic-fast.mp3",
+                                platform = "gdmusic"
+                            )
+                        }
+                        "migu" -> {
+                            Thread.sleep(15L)
+                            null
+                        }
+                        else -> null
                     }
-                    "migu" -> {
-                        Thread.sleep(15L)
-                        null
-                    }
-                    "gdmusic" -> {
-                        Thread.sleep(60L)
-                        MusicUnblockEngine.UnblockResult(
-                            url = "https://cdn.example.invalid/gdmusic-fast.mp3",
-                            platform = "gdmusic"
-                        )
-                    }
-                    else -> null
+                } finally {
+                    activeCount.decrementAndGet()
                 }
             }
         )
@@ -466,7 +511,9 @@ class MusicUnblockEngineTest {
         assertEquals("gdmusic", res!!.platform)
         assertEquals("https://cdn.example.invalid/gdmusic-fast.mp3", res.url)
         assertTrue("Expected concurrent race to finish well under 1500ms, took ${elapsedMs}ms", elapsedMs < 1_500L)
-        assertTrue(invoked.containsAll(listOf("pyncmd", "gdmusic", "migu", "kugou")))
+        assertTrue("Max concurrent sources must not exceed 2, observed ${maxObservedActive.get()}", maxObservedActive.get() <= 2)
+        assertEquals(2, invoked.size)
+        assertEquals(setOf("pyncmd", "gdmusic"), invoked.toSet())
         // Cancelled slow siblings must NOT be penalized
         assertFalse(racingEngine.healthTracker.isCoolingDown("pyncmd"))
         assertFalse(racingEngine.healthTracker.isCoolingDown("kugou"))
@@ -637,5 +684,110 @@ class MusicUnblockEngineTest {
             "Expected Trad/Simp match score >= ${MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE}, got $score",
             score >= MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE
         )
+    }
+
+    @Test
+    fun `behavioral spec rejects 404 wrong mime and 30s 320k trial switches failed source with max 2 concurrency and caches verified url`() {
+        // 1. Direct Range probe checks: 404, non-audio Content-Type, and 30s 320k trial (>800KB!) on 4-min track
+        assertFalse(engine.checkAudioUrlReachable("$baseUrl/missing-404.mp3"))
+        assertFalse(engine.checkAudioUrlReachable("$baseUrl/image-wrong-mime.mp3"))
+        assertFalse(
+            "1.2MB 30s 320kbps trial snippet must be rejected for a 240s song",
+            engine.checkAudioUrlReachable(
+                "$baseUrl/trial-30s-320k.mp3",
+                expectedDurationMs = 240_000L,
+                bitrateBps = 320_000
+            )
+        )
+        assertTrue(
+            engine.checkAudioUrlReachable(
+                "$baseUrl/normal-3mb.mp3",
+                expectedDurationMs = 240_000L,
+                bitrateBps = 128_000
+            )
+        )
+
+        // 2. Sliding max-2 race: pyncmd returns 404 (fails probe), gdmusic is slow (2s), migu enters freed slot and wins fast, cache hits on repeat
+        var nowMs = 50_000_000L
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val calls = CopyOnWriteArrayList<String>()
+        lateinit var specEngine: MusicUnblockEngine
+        specEngine = MusicUnblockEngine(
+            clockMs = { nowMs },
+            customProbeExecutor = { req -> localClient.newCall(req).execute() },
+            customSourceRunner = { src ->
+                calls.add(src)
+                val cur = active.incrementAndGet()
+                maxActive.updateAndGet { prev -> maxOf(prev, cur) }
+                try {
+                    when (src) {
+                        "pyncmd" -> {
+                            // Returns 404 URL -> probe rejects -> slot frees for 3rd source ("migu")
+                            val candidate = "$baseUrl/missing-404.mp3"
+                            if (specEngine.checkAudioUrlReachable(candidate, 240_000L, 320_000)) {
+                                MusicUnblockEngine.UnblockResult(url = candidate, platform = "pyncmd")
+                            } else null
+                        }
+                        "gdmusic" -> {
+                            Thread.sleep(2_000L)
+                            MusicUnblockEngine.UnblockResult(url = "$baseUrl/normal-3mb.mp3", platform = "gdmusic")
+                        }
+                        "migu" -> {
+                            // First tries short trial (rejected), then valid 3MB audio
+                            val trialOk = specEngine.checkAudioUrlReachable("$baseUrl/trial-30s-320k.mp3", 240_000L, 320_000)
+                            assertFalse(trialOk)
+                            val validUrl = "$baseUrl/normal-3mb.mp3"
+                            if (specEngine.checkAudioUrlReachable(validUrl, 240_000L, 128_000)) {
+                                MusicUnblockEngine.UnblockResult(url = validUrl, br = 128_000, platform = "migu")
+                            } else null
+                        }
+                        else -> null
+                    }
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+        )
+
+        val first = specEngine.unblock(
+            songId = "186016",
+            songName = "晴天",
+            artists = "周杰伦",
+            enabledSources = listOf("pyncmd", "gdmusic", "migu", "kugou"),
+            expectedDurationMs = 240_000L
+        )
+        assertNotNull(first)
+        assertEquals("migu", first!!.platform)
+        assertFalse(first.fromCache)
+        assertTrue("Expected max concurrent sources <= 2, got ${maxActive.get()}", maxActive.get() <= 2)
+
+        // Repeat click within 4-minute TTL -> instant cache hit with 0 new source calls
+        val callCountBeforeCache = calls.size
+        nowMs += 60_000L
+        val cachedHit = specEngine.unblock(
+            songId = "186016",
+            songName = "晴天",
+            artists = "周杰伦",
+            enabledSources = listOf("pyncmd", "gdmusic", "migu", "kugou"),
+            expectedDurationMs = 240_000L
+        )
+        assertNotNull(cachedHit)
+        assertTrue(cachedHit!!.fromCache)
+        assertEquals("migu", cachedHit.platform)
+        assertEquals(callCountBeforeCache, calls.size)
+
+        // Advance past 4-minute TTL -> cache expires and re-resolves
+        nowMs += MusicUnblockEngine.VERIFIED_URL_CACHE_TTL_MS + 1L
+        val afterExpiry = specEngine.unblock(
+            songId = "186016",
+            songName = "晴天",
+            artists = "周杰伦",
+            enabledSources = listOf("pyncmd", "gdmusic", "migu", "kugou"),
+            expectedDurationMs = 240_000L
+        )
+        assertNotNull(afterExpiry)
+        assertFalse(afterExpiry!!.fromCache)
+        assertTrue(calls.size > callCountBeforeCache)
     }
 }

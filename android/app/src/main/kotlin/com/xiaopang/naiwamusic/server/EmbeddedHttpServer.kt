@@ -116,7 +116,8 @@ class EmbeddedHttpServer(
                 uri == "/__alger_health" -> handleHealth()
                 uri == "/local-file" -> return handleLocalFile(session) // 本地音频流不开放 CORS
                 uri == "/local-cover" -> handleLocalCover(session)
-                uri == "/music" || uri == "/unblock" -> handleMusicUnblock(session)
+                uri == "/music/probe" -> handleMusicProbe(session)
+                uri == "/music" || uri == "/unblock" || uri == "/music/unblock" -> handleMusicUnblock(session)
                 uri == "/search/external" -> handleExternalSearch(session)
                 uri == "/external/lyric" -> handleExternalLyric(session)
                 uri == "/playlist/import/external" -> handleExternalPlaylistImport(session)
@@ -323,7 +324,18 @@ class EmbeddedHttpServer(
             songId = "ext_joox_$encoded"
         }
 
-        val result = unblockEngine.unblock(songId, songName, artists, sources, durationMs)
+        val skipProbe = params["skipProbe"].let { it == "1" || it.equals("true", ignoreCase = true) }
+        val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
+
+        val result = unblockEngine.unblock(
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            enabledSources = sources,
+            expectedDurationMs = durationMs,
+            skipProbe = skipProbe,
+            forceRefresh = forceRefresh
+        )
         return if (result != null) {
             val json = gson.toJson(
                 mapOf(
@@ -334,6 +346,9 @@ class EmbeddedHttpServer(
                         "br" to result.br,
                         "size" to result.size,
                         "platform" to result.platform,
+                        "source" to result.platform,
+                        "verified" to result.verified,
+                        "fromCache" to result.fromCache,
                         "gain" to 0
                     )
                 )
@@ -343,6 +358,20 @@ class EmbeddedHttpServer(
             val json = gson.toJson(mapOf("code" to 404, "message" to "未能解析到可用音源"))
             newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
         }
+    }
+
+    private fun handleMusicProbe(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val rawUrl = params["url"]?.trim().orEmpty()
+        if (!rawUrl.startsWith("http://", ignoreCase = true) && !rawUrl.startsWith("https://", ignoreCase = true)) {
+            val json = gson.toJson(mapOf("code" to 200, "ok" to false, "reason" to "invalid-url"))
+            return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+        }
+        val durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
+        val bitrateBps = params["br"]?.toIntOrNull() ?: 0
+        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps)
+        val json = gson.toJson(mapOf("code" to 200, "ok" to ok))
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
     }
 
     private fun handleLocalCover(session: IHTTPSession): Response {

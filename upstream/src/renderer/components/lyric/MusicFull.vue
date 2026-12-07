@@ -84,6 +84,9 @@
                 </span>
               </n-ellipsis>
             </div>
+            <div class="mt-3">
+              <playback-unavailable-notice variant="immersive" />
+            </div>
             <simple-play-bar
               v-if="!config.hideMiniPlayBar"
               class="mt-4"
@@ -188,6 +191,7 @@ import { useI18n } from 'vue-i18n';
 import Cover3D from '@/components/cover/Cover3D.vue';
 import LyricCorrectionControl from '@/components/lyric/LyricCorrectionControl.vue';
 import LyricSettings from '@/components/lyric/LyricSettings.vue';
+import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import SimplePlayBar from '@/components/player/SimplePlayBar.vue';
 import {
   adjustCorrectionTime,

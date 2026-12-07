@@ -1073,4 +1073,171 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertEqual(removeRes.1, "true")
         XCTAssertEqual(store.getSecret(key: pendingKey), "")
     }
+
+    /// 验证：iOS 播放地址探测仅发 Range: bytes=0-1（1.8s 超时），拦截 404 / 非音频 MIME / 过短 30s 试听片段并放行完整音频
+    func testPlaybackProbeSingleByteRangeRejects404NonAudioAndShortTrial() {
+        var seenRequests: [(method: String, range: String?, timeout: TimeInterval)] = []
+        let engine = MusicUnblockEngine(
+            customProbeHandler: { req in
+                seenRequests.append((
+                    method: req.httpMethod ?? "",
+                    range: req.value(forHTTPHeaderField: "Range"),
+                    timeout: req.timeoutInterval
+                ))
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("/missing-404.mp3") {
+                    return (404, ["Content-Type": "audio/mpeg"])
+                }
+                if url.contains("/wrong-html.mp3") {
+                    return (200, ["Content-Type": "text/html; charset=utf-8", "Content-Length": "4194304"])
+                }
+                if url.contains("/wrong-image.mp3") {
+                    return (206, ["Content-Type": "image/png", "Content-Range": "bytes 0-1/4194304"])
+                }
+                if url.contains("/trial-30s-320k.mp3") {
+                    return (206, ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-1/1200000"])
+                }
+                if url.contains("/valid-4mb.mp3") {
+                    return (206, ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-1/4194304"])
+                }
+                return nil
+            }
+        )
+
+        XCTAssertEqual(MusicUnblockEngine.probeHttpTimeoutSec, 1.8, accuracy: 0.01)
+        XCTAssertEqual(MusicUnblockEngine.maxConcurrentSources, 2)
+        XCTAssertEqual(MusicUnblockEngine.verifiedUrlCacheTtlMs, 4 * 60 * 1000)
+
+        XCTAssertFalse(engine.checkAudioUrlReachable("https://cdn.example.net/missing-404.mp3"))
+        XCTAssertFalse(engine.checkAudioUrlReachable("https://cdn.example.net/wrong-html.mp3"))
+        XCTAssertFalse(engine.checkAudioUrlReachable("https://cdn.example.net/wrong-image.mp3"))
+        XCTAssertFalse(
+            engine.checkAudioUrlReachable(
+                "https://cdn.example.net/trial-30s-320k.mp3",
+                expectedDurationMs: 240_000,
+                bitrateBps: 320_000
+            ),
+            "30s 320kbps trial clip (1.2MB) must be rejected for a 240s track"
+        )
+        seenRequests.removeAll()
+        XCTAssertTrue(
+            engine.checkAudioUrlReachable(
+                "https://cdn.example.net/valid-4mb.mp3",
+                expectedDurationMs: 240_000,
+                bitrateBps: 128_000
+            )
+        )
+        XCTAssertEqual(seenRequests.count, 1, "Must send only 1 Range GET request without HEAD preflight")
+        XCTAssertEqual(seenRequests.first?.method, "GET")
+        XCTAssertEqual(seenRequests.first?.range, "bytes=0-1")
+        XCTAssertEqual(seenRequests.first?.timeout ?? 0, 1.8, accuracy: 0.05)
+    }
+
+    /// 验证：iOS 并行竞速最多 2 路并发、慢源取消、失败自动切换下一源、以及 4 分钟短 TTL 验证缓存命中与过期
+    func testPlaybackUnblockMaxTwoConcurrencyRaceFallbackAndVerifiedCache() {
+        var nowMs: Int64 = 100_000_000
+        let lock = NSLock()
+        var active = 0
+        var maxActive = 0
+        var calls: [String] = []
+        var slowWasCancelled = false
+        let slowCancelSem = DispatchSemaphore(value: 0)
+
+        let engine = MusicUnblockEngine(
+            clockMs: {
+                lock.lock()
+                defer { lock.unlock() }
+                return nowMs
+            },
+            customSourceRunner: { src, token in
+                lock.lock()
+                calls.append(src)
+                active += 1
+                if active > maxActive { maxActive = active }
+                lock.unlock()
+                defer {
+                    lock.lock()
+                    active -= 1
+                    lock.unlock()
+                }
+
+                switch src {
+                case "pyncmd":
+                    // Simulate 404 / invalid candidate -> immediately frees slot for 3rd source ("migu")
+                    Thread.sleep(forTimeInterval: 0.015)
+                    return nil
+                case "gdmusic":
+                    // Simulate slow source that gets cancelled once "migu" wins
+                    token.register {
+                        lock.lock()
+                        slowWasCancelled = true
+                        lock.unlock()
+                        slowCancelSem.signal()
+                    }
+                    _ = slowCancelSem.wait(timeout: .now() + 2.5)
+                    if token.isCancelled { return nil }
+                    return UnblockResult(url: "https://cdn.example.net/slow-gd.mp3", br: 320_000, size: 0, platform: "gdmusic")
+                case "migu":
+                    Thread.sleep(forTimeInterval: 0.045)
+                    return UnblockResult(url: "https://cdn.example.net/fast-migu.mp3", br: 320_000, size: 4_194_304, platform: "migu")
+                default:
+                    return nil
+                }
+            }
+        )
+
+        let t0 = Date()
+        let first = engine.unblock(
+            songId: "186016",
+            songName: "晴天",
+            artists: "周杰伦",
+            enabledSources: ["pyncmd", "gdmusic", "migu", "kugou"],
+            expectedDurationMs: 240_000
+        )
+        let elapsed = Date().timeIntervalSince(t0)
+
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.platform, "migu")
+        XCTAssertEqual(first?.fromCache, false)
+        XCTAssertLessThan(elapsed, 1.2, "Race must finish fast without waiting for 2.5s slow source")
+
+        lock.lock()
+        let observedMax = maxActive
+        let cancelledFlag = slowWasCancelled
+        let countAfterFirst = calls.count
+        nowMs += 60_000
+        lock.unlock()
+
+        XCTAssertLessThanOrEqual(observedMax, 2, "Concurrency must never exceed 2")
+        XCTAssertTrue(cancelledFlag, "Losing slow source must be cancelled immediately")
+
+        // Second call within 4-minute TTL hits cache with 0 upstream calls
+        let cached = engine.unblock(
+            songId: "186016",
+            songName: "晴天",
+            artists: "周杰伦",
+            enabledSources: ["pyncmd", "gdmusic", "migu", "kugou"],
+            expectedDurationMs: 240_000
+        )
+        XCTAssertNotNil(cached)
+        XCTAssertEqual(cached?.platform, "migu")
+        XCTAssertEqual(cached?.fromCache, true)
+
+        lock.lock()
+        let countAfterCached = calls.count
+        nowMs += MusicUnblockEngine.verifiedUrlCacheTtlMs + 1
+        lock.unlock()
+        XCTAssertEqual(countAfterCached, countAfterFirst, "Cache hit must make 0 upstream calls")
+
+        // After 4-minute TTL expires, cache misses and re-resolves
+        let afterExpiry = engine.unblock(
+            songId: "186016",
+            songName: "晴天",
+            artists: "周杰伦",
+            enabledSources: ["pyncmd", "gdmusic", "migu", "kugou"],
+            expectedDurationMs: 240_000
+        )
+        XCTAssertNotNil(afterExpiry)
+        XCTAssertEqual(afterExpiry?.fromCache, false)
+    }
 }

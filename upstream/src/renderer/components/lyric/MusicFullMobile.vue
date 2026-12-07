@@ -463,6 +463,9 @@
         :class="{ 'fullscreen-mode': showFullLyrics }"
       >
         <!-- 音源与音质状态胶囊（轻点直接展开二级抽屉查看音源详情） -->
+        <div class="mb-2">
+          <playback-unavailable-notice variant="immersive" />
+        </div>
         <div v-if="!showFullLyrics && playbackBadgeText" class="audio-meta-pill-row">
           <button
             type="button"
@@ -537,6 +540,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n';
 
 import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
+import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import {
   adjustCorrectionTime,
   allTime,

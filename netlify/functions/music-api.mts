@@ -204,14 +204,21 @@ function isPublicIpAddress(ip: string): boolean {
 export const MIN_VALID_AUDIO_BYTES = 800 * 1024;
 export const MIN_SHORT_TRACK_AUDIO_BYTES = 80 * 1024;
 export const SHORT_TRACK_DURATION_THRESHOLD_MS = 30_000;
-const HEAD_FALLBACK_CODES = new Set([400, 403, 405, 501]);
+export const PROBE_HTTP_TIMEOUT_MS = 1800;
+export const MAX_CONCURRENT_SOURCES = 2;
+export const VERIFIED_URL_CACHE_TTL_MS = 4 * 60 * 1000;
+export const DEFAULT_UNBLOCK_SOURCES = ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"] as const;
 const DISALLOWED_AUDIO_CONTENT_TYPES = new Set([
   "text/html",
   "application/json",
   "application/xml",
+  "application/javascript",
+  "text/javascript",
   "text/plain",
   "text/xml",
+  "text/css",
 ]);
+const AUDIO_URL_EXT_REGEX = /\.(?:mp3|flac|m4a|aac|ogg|oga|wav|opus)(?:$|[?#])/i;
 const PUBLIC_MEDIA_BLOCKED_DOMAINS = new Set([
   "supabase.co",
   "localhost",
@@ -243,27 +250,90 @@ export function isSuspiciousKuwoPlaceholderUrl(rawUrl: string): boolean {
   );
 }
 
+export function parseContentRangeInfo(
+  statusCode: number,
+  headers: Headers
+): { valid: boolean; totalBytes: number | null } {
+  if (statusCode === 206) {
+    const range = (headers.get("content-range") || "").trim();
+    if (!range) return { valid: true, totalBytes: null };
+    const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(range);
+    if (!match) return { valid: false, totalBytes: null };
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start) {
+      return { valid: false, totalBytes: null };
+    }
+    if (match[3] === "*") return { valid: true, totalBytes: null };
+    const total = Number(match[3]);
+    if (!Number.isFinite(total) || total <= 0) return { valid: false, totalBytes: null };
+    return { valid: true, totalBytes: total };
+  }
+  const cl = (headers.get("content-length") || "").trim();
+  if (!cl) return { valid: true, totalBytes: null };
+  const parsed = Number(cl);
+  if (!Number.isFinite(parsed) || parsed <= 0) return { valid: false, totalBytes: null };
+  return { valid: true, totalBytes: parsed };
+}
+
 export function parseTotalBytesFromHeaders(
   statusCode: number,
   headers: Headers
 ): number | null {
-  if (statusCode === 206) {
-    const range = (headers.get("content-range") || "").trim();
-    const match = /bytes\s+\d+-\d+\/(\d+)/i.exec(range);
-    if (!match) return null;
-    const total = Number(match[1]);
-    return Number.isFinite(total) && total >= 0 ? total : null;
-  }
-  const cl = (headers.get("content-length") || "").trim();
-  if (!cl) return null;
-  const parsed = Number(cl);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  const info = parseContentRangeInfo(statusCode, headers);
+  return info.valid ? info.totalBytes : null;
 }
 
-function isDisallowedAudioContentType(contentType: string | null): boolean {
+export function isValidAudioContentType(contentType: string | null, rawUrl: string = ""): boolean {
   const normalized = (contentType || "").split(";")[0]?.trim().toLowerCase() || "";
-  if (!normalized) return false;
-  return DISALLOWED_AUDIO_CONTENT_TYPES.has(normalized);
+  if (!normalized) {
+    return AUDIO_URL_EXT_REGEX.test(rawUrl);
+  }
+  if (DISALLOWED_AUDIO_CONTENT_TYPES.has(normalized)) return false;
+  if (
+    normalized.startsWith("text/") ||
+    normalized.startsWith("image/") ||
+    normalized.startsWith("multipart/") ||
+    normalized.startsWith("font/")
+  ) {
+    return false;
+  }
+  if (normalized.startsWith("audio/")) return true;
+  if (
+    normalized === "application/ogg" ||
+    normalized === "application/octet-stream" ||
+    normalized === "binary/octet-stream" ||
+    normalized === "video/mp4"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isReasonableAudioByteSize(
+  totalBytes: number | null,
+  expectedDurationMs: number = 0,
+  bitrateBps: number = 0
+): boolean {
+  if (totalBytes === null) return true;
+  const minValidBytes = resolveMinValidAudioBytes(expectedDurationMs);
+  if (totalBytes < minValidBytes) return false;
+  if (expectedDurationMs >= 90_000) {
+    const normalizedBps =
+      bitrateBps > 0 ? (bitrateBps < 2000 ? bitrateBps * 1000 : bitrateBps) : 0;
+    if (normalizedBps > 0) {
+      const estimatedDurationMs = (totalBytes * 8 * 1000) / normalizedBps;
+      if (estimatedDurationMs * 100 < expectedDurationMs * 38) {
+        return false;
+      }
+    } else {
+      const minDurationBytes = Math.floor((expectedDurationMs / 1000) * 4400);
+      if (totalBytes < minDurationBytes) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export interface SafeFetchOptions {
@@ -494,6 +564,7 @@ export function extractClientIp(req: Request, context?: Context): string {
 }
 
 export const UNBLOCK_ROUTES = new Set(["/music", "/music/unblock"]);
+export const AUDIO_PROBE_ROUTES = new Set(["/music/probe"]);
 
 export const PLATFORM_BIND_ROUTES = new Set([
   "/bind/bilibili/qr/generate",
@@ -1084,61 +1155,36 @@ export async function checkAudioUrlReachable(
   rawUrl: string,
   options: {
     expectedDurationMs?: number;
+    bitrateBps?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
     fetchImpl?: typeof fetch;
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   } = {}
 ): Promise<boolean> {
   if (isSuspiciousKuwoPlaceholderUrl(rawUrl)) return false;
-  const minValidBytes = resolveMinValidAudioBytes(options.expectedDurationMs ?? 0);
+  if (options.signal?.aborted) return false;
+  const timeoutMs = Math.max(500, Math.min(2000, Number(options.timeoutMs) || PROBE_HTTP_TIMEOUT_MS));
   const fetchOptions: SafeFetchOptions = {
     allowAnyPublicHost: true,
     fetchImpl: options.fetchImpl,
     dnsLookup: options.dnsLookup,
   };
-  const baseHeaders = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-  };
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = options.signal
+    ? AbortSignal.any([timeoutSignal, options.signal])
+    : timeoutSignal;
 
   try {
-    const headResp = await safeFetchWithRedirects(
-      rawUrl,
-      {
-        method: "HEAD",
-        headers: baseHeaders,
-        signal: AbortSignal.timeout(5000),
-      },
-      fetchOptions
-    );
-    await headResp.body?.cancel?.().catch(() => {});
-
-    if (isDisallowedAudioContentType(headResp.headers.get("content-type"))) {
-      return false;
-    }
-
-    let shouldFallbackToRangeGet = false;
-    if (headResp.ok) {
-      const totalBytes = parseTotalBytesFromHeaders(headResp.status, headResp.headers);
-      if (totalBytes !== null && totalBytes > 0) {
-        return totalBytes >= minValidBytes;
-      }
-      shouldFallbackToRangeGet = true;
-    } else if (HEAD_FALLBACK_CODES.has(headResp.status)) {
-      shouldFallbackToRangeGet = true;
-    } else {
-      return false;
-    }
-
-    if (!shouldFallbackToRangeGet) return false;
-
     const rangeResp = await safeFetchWithRedirects(
       rawUrl,
       {
         method: "GET",
         headers: {
-          ...baseHeaders,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           Range: "bytes=0-1",
         },
-        signal: AbortSignal.timeout(5000),
+        signal: combinedSignal,
       },
       fetchOptions
     );
@@ -1147,14 +1193,18 @@ export async function checkAudioUrlReachable(
     if (rangeResp.status !== 200 && rangeResp.status !== 206) {
       return false;
     }
-    if (isDisallowedAudioContentType(rangeResp.headers.get("content-type"))) {
+    if (!isValidAudioContentType(rangeResp.headers.get("content-type"), rawUrl)) {
       return false;
     }
-    const totalBytes = parseTotalBytesFromHeaders(rangeResp.status, rangeResp.headers);
-    if (totalBytes !== null) {
-      return totalBytes >= minValidBytes;
+    const rangeInfo = parseContentRangeInfo(rangeResp.status, rangeResp.headers);
+    if (!rangeInfo.valid) {
+      return false;
     }
-    return true;
+    return isReasonableAudioByteSize(
+      rangeInfo.totalBytes,
+      options.expectedDurationMs ?? 0,
+      options.bitrateBps ?? 0
+    );
   } catch {
     return false;
   }
@@ -1411,24 +1461,33 @@ const GDSTUDIO_REQUEST_HEADERS: Record<string, string> = {
   Origin: "https://music.gdstudio.xyz",
 };
 
-async function fetchGdStudioJson(url: string, timeoutMs: number): Promise<any | null> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+async function fetchGdStudioJson(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch
+): Promise<any | null> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) return null;
     try {
+      const tSig = AbortSignal.timeout(timeoutMs);
+      const reqSig = signal ? AbortSignal.any([tSig, signal]) : tSig;
       const resp = await safeFetchWithRedirects(
         url,
-        { headers: GDSTUDIO_REQUEST_HEADERS, signal: AbortSignal.timeout(timeoutMs) },
-        { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS }
+        { headers: GDSTUDIO_REQUEST_HEADERS, signal: reqSig },
+        { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS, fetchImpl }
       );
-      if ((resp.status === 503 || resp.status === 429) && attempt === 0) {
+      if ((resp.status === 503 || resp.status === 429) && attempt < 2) {
         await resp.body?.cancel?.().catch(() => {});
-        await new Promise((r) => setTimeout(r, 450));
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 550 : 950));
         continue;
       }
       if (!resp.ok) return null;
       return await resp.json().catch(() => null);
     } catch {
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 450));
+      if (signal?.aborted) return null;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 550 : 950));
         continue;
       }
       return null;
@@ -1437,7 +1496,250 @@ async function fetchGdStudioJson(url: string, timeoutMs: number): Promise<any | 
   return null;
 }
 
-async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Record<string, string>): Promise<Response> {
+export async function raceSourcesWithMaxConcurrency<T>(
+  sources: string[],
+  runSource: (source: string, signal: AbortSignal) => Promise<T | null>,
+  options: { maxConcurrency?: number; signal?: AbortSignal } = {}
+): Promise<T | null> {
+  const maxConcurrency = Math.max(1, Math.min(2, options.maxConcurrency ?? MAX_CONCURRENT_SOURCES));
+  if (sources.length === 0 || options.signal?.aborted) return null;
+
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    let nextIdx = 0;
+    let inFlight = 0;
+    const activeControllers = new Set<AbortController>();
+
+    const abortAllActive = (except?: AbortController) => {
+      for (const ctrl of activeControllers) {
+        if (ctrl !== except && !ctrl.signal.aborted) {
+          ctrl.abort();
+        }
+      }
+    };
+
+    const onExternalAbort = () => {
+      if (settled) return;
+      settled = true;
+      abortAllActive();
+      resolve(null);
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        resolve(null);
+        return;
+      }
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const cleanupExternalListener = () => {
+      options.signal?.removeEventListener("abort", onExternalAbort);
+    };
+
+    const pump = () => {
+      if (settled) return;
+      while (!settled && inFlight < maxConcurrency && nextIdx < sources.length) {
+        const src = sources[nextIdx++]!;
+        const ctrl = new AbortController();
+        activeControllers.add(ctrl);
+        inFlight++;
+
+        Promise.resolve()
+          .then(() => runSource(src, ctrl.signal))
+          .then((res) => {
+            activeControllers.delete(ctrl);
+            inFlight--;
+            if (settled) return;
+            if (res !== null && !ctrl.signal.aborted && !options.signal?.aborted) {
+              settled = true;
+              abortAllActive(ctrl);
+              cleanupExternalListener();
+              resolve(res);
+              return;
+            }
+            if (nextIdx < sources.length) {
+              pump();
+            } else if (inFlight === 0) {
+              settled = true;
+              cleanupExternalListener();
+              resolve(null);
+            }
+          })
+          .catch(() => {
+            activeControllers.delete(ctrl);
+            inFlight--;
+            if (settled) return;
+            if (nextIdx < sources.length) {
+              pump();
+            } else if (inFlight === 0) {
+              settled = true;
+              cleanupExternalListener();
+              resolve(null);
+            }
+          });
+      }
+      if (!settled && inFlight === 0 && nextIdx >= sources.length) {
+        settled = true;
+        cleanupExternalListener();
+        resolve(null);
+      }
+    };
+
+    pump();
+  });
+}
+
+interface ResolvedUnblockTrack {
+  url: string;
+  br: number;
+  size: number;
+  platform: string;
+  source: string;
+  verified: boolean;
+}
+
+interface VerifiedCacheEntry {
+  value: ResolvedUnblockTrack;
+  expiresAt: number;
+}
+
+const verifiedUnblockCache = new Map<string, VerifiedCacheEntry>();
+const MAX_VERIFIED_UNBLOCK_CACHE_ENTRIES = 300;
+
+export function resetVerifiedUnblockCacheForTests(): void {
+  verifiedUnblockCache.clear();
+}
+
+function getCachedVerifiedUnblock(key: string, nowMs: number): ResolvedUnblockTrack | null {
+  const entry = verifiedUnblockCache.get(key);
+  if (!entry) return null;
+  if (nowMs >= entry.expiresAt) {
+    verifiedUnblockCache.delete(key);
+    return null;
+  }
+  return { ...entry.value };
+}
+
+function setCachedVerifiedUnblock(key: string, value: ResolvedUnblockTrack, nowMs: number): void {
+  if (!value.verified) return;
+  if (verifiedUnblockCache.size >= MAX_VERIFIED_UNBLOCK_CACHE_ENTRIES) {
+    const oldestKey = verifiedUnblockCache.keys().next().value;
+    if (oldestKey !== undefined) verifiedUnblockCache.delete(oldestKey);
+  }
+  verifiedUnblockCache.set(key, {
+    value: { ...value },
+    expiresAt: nowMs + VERIFIED_URL_CACHE_TTL_MS,
+  });
+}
+
+function convertSingleQuotedJsonServer(raw: string): string {
+  let out = "";
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inDouble) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (escaped) {
+        out += ch === "'" ? "'" : `\\${ch}`;
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        out += '\\"';
+      } else if (ch === "'") {
+        let j = i + 1;
+        while (j < raw.length && /\s/.test(raw[j]!)) j++;
+        const next = j < raw.length ? raw[j] : null;
+        if (next === null || next === "," || next === ":" || next === "}" || next === "]") {
+          inSingle = false;
+          out += '"';
+        } else {
+          out += "'";
+        }
+      } else {
+        out += ch;
+      }
+    } else if (ch === '"') {
+      inDouble = true;
+      out += ch;
+    } else if (ch === "'") {
+      inSingle = true;
+      out += '"';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+async function fetchAllowlistedTextServer(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch
+): Promise<string | null> {
+  if (signal?.aborted) return null;
+  try {
+    const tSig = AbortSignal.timeout(timeoutMs);
+    const reqSig = signal ? AbortSignal.any([tSig, signal]) : tSig;
+    const resp = await safeFetchWithRedirects(
+      url,
+      { headers, signal: reqSig },
+      { allowedSuffixes: OUTBOUND_AUDIO_ALLOWED_DOMAINS, fetchImpl }
+    );
+    if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    return await readBoundedTextResponse(resp, 4 * 1024 * 1024);
+  } catch {
+    return null;
+  }
+}
+
+export async function handleMusicProbe(
+  params: Record<string, any>,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const rawUrl = String(params.url || "").trim();
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+    return Response.json(
+      { code: 200, ok: false, reason: "invalid-url" },
+      { status: 200, headers: corsHeaders }
+    );
+  }
+  const expectedDurationMs = Number(params.dt || params.duration || 0) || 0;
+  const bitrateBps = Number(params.br || 0) || 0;
+  const ok = await checkAudioUrlReachable(rawUrl, {
+    expectedDurationMs,
+    bitrateBps,
+    timeoutMs: PROBE_HTTP_TIMEOUT_MS,
+  });
+  return Response.json(
+    { code: 200, ok },
+    { status: 200, headers: corsHeaders }
+  );
+}
+
+export async function handleMusicUnblock(
+  params: Record<string, any>,
+  corsHeaders: Record<string, string>,
+  runtimeOpts: {
+    clockMs?: () => number;
+    fetchImpl?: typeof fetch;
+    dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+    customSourceRunner?: (source: string, signal: AbortSignal) => Promise<ResolvedUnblockTrack | null>;
+  } = {}
+): Promise<Response> {
+  const clockMs = runtimeOpts.clockMs ?? (() => Date.now());
   const id = String(params.id || "").trim();
   const isNumericId = /^\d{1,16}$/.test(id);
   const decodedExt = decodeExternalTrackIdServer(id);
@@ -1452,8 +1754,10 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
   const externalId = String(params.externalId || "").trim().slice(0, 160) || decodedExt?.rawId || "";
   const hasExternalRequest =
     Boolean(externalSource) && (Boolean(externalId) || Boolean(String(params.name || "").trim()));
+  const skipProbe = params.skipProbe === true || params.skipProbe === "true" || params.skipProbe === "1";
+  const forceRefresh = params.refresh === true || params.refresh === "true" || params.refresh === "1";
 
-  if (!isNumericId && !hasExternalRequest) {
+  if (!isNumericId && !hasExternalRequest && !String(params.name || "").trim()) {
     return Response.json(
       { code: 400, message: "Invalid song id", data: null },
       { status: 400, headers: corsHeaders }
@@ -1464,7 +1768,7 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
   let artistName = String(params.artist || "").trim().slice(0, 80);
   let expectedDurationMs = Number(params.dt || params.duration || 0) || 0;
 
-  if (isNumericId && (!songName || expectedDurationMs <= 0)) {
+  if (isNumericId && (!songName || expectedDurationMs <= 0) && !runtimeOpts.customSourceRunner) {
     try {
       const anonCookie = await ensureAnonymousCookie();
       const detail = await ncmApi.song_detail({
@@ -1491,50 +1795,131 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
     }
   }
 
-  const tryGdMusic = async (source: string, trackId: string, br: string = "320"): Promise<string | null> => {
-    const json: any = await fetchGdStudioJson(
-      `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(source)}&id=${encodeURIComponent(trackId)}&br=${encodeURIComponent(br)}`,
-      7000
-    );
-    const rawAudioUrl = typeof json?.url === "string" ? json.url.trim() : "";
-    if (rawAudioUrl && rawAudioUrl.startsWith("http")) {
-      const audioUrl = rawAudioUrl.replace(/^http:\/\/([^/]*\.126\.net\/)/i, "https://$1");
-      if (await checkAudioUrlReachable(audioUrl, { expectedDurationMs })) {
-        return audioUrl;
-      }
+  const rawSources = String(params.sources || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const configuredSources = rawSources.length > 0 ? rawSources : [...DEFAULT_UNBLOCK_SOURCES];
+  const keyword = `${songName} ${artistName}`.trim();
+  const normalizedSources = Array.from(
+    new Set(
+      configuredSources
+        .map((s) => (s === "qq" || s === "joox" ? "gdmusic" : s))
+        .filter((s) => {
+          if (s === "pyncmd") return isNumericId;
+          if (s === "gdmusic") return Boolean(keyword) || (externalSource === "joox" && Boolean(externalId));
+          if (s === "migu" || s === "kugou" || s === "kuwo") return Boolean(keyword);
+          return Boolean(runtimeOpts.customSourceRunner);
+        })
+    )
+  );
+
+  const cacheKey = `${id}|${normalizeTrackText(songName)}|${normalizeTrackText(artistName)}|${normalizedSources.join(",")}`;
+  if (!skipProbe && !forceRefresh) {
+    const cached = getCachedVerifiedUnblock(cacheKey, clockMs());
+    if (cached) {
+      return Response.json(
+        { code: 200, message: "success", data: { ...cached, fromCache: true } },
+        { status: 200, headers: corsHeaders }
+      );
     }
-    return null;
+  }
+
+  const validateCandidateUrl = async (
+    rawUrl: string,
+    brBps: number,
+    signal: AbortSignal
+  ): Promise<string | null> => {
+    const trimmed = String(rawUrl || "").replace(/\\/g, "").trim();
+    if (!trimmed || !trimmed.startsWith("http")) return null;
+    const upgraded = trimmed.replace(/^http:\/\/([^/]*\.126\.net\/)/i, "https://$1");
+    if (isSuspiciousKuwoPlaceholderUrl(upgraded)) return null;
+    if (skipProbe) return upgraded;
+    const ok = await checkAudioUrlReachable(upgraded, {
+      expectedDurationMs,
+      bitrateBps: brBps,
+      timeoutMs: PROBE_HTTP_TIMEOUT_MS,
+      signal,
+      fetchImpl: runtimeOpts.fetchImpl,
+      dnsLookup: runtimeOpts.dnsLookup,
+    });
+    return ok ? upgraded : null;
   };
 
-  // 默认优先 pyncmd 通道（仅针对有效网易云数字 ID）
-  if (isNumericId) {
-    const directUrl = (await tryGdMusic("netease", id, "999")) || (await tryGdMusic("netease", id, "320"));
-    if (directUrl) {
-      return Response.json(
-        { code: 200, message: "success", data: { url: directUrl, source: "pyncmd" } },
-        { status: 200, headers: corsHeaders }
-      );
-    }
-  }
+  const tryGdMusic = async (
+    source: string,
+    trackId: string,
+    br: string,
+    signal: AbortSignal
+  ): Promise<{ url: string; br: number; size: number } | null> => {
+    const json: any = await fetchGdStudioJson(
+      `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(source)}&id=${encodeURIComponent(trackId)}&br=${encodeURIComponent(br)}`,
+      3800,
+      signal,
+      runtimeOpts.fetchImpl
+    );
+    const rawAudioUrl = typeof json?.url === "string" ? json.url.trim() : "";
+    const resolvedBr = (Number(json?.br) || Number(br) || 320) * 1000;
+    const validUrl = await validateCandidateUrl(rawAudioUrl, resolvedBr, signal);
+    if (!validUrl) return null;
+    return {
+      url: validUrl,
+      br: resolvedBr,
+      size: Number(json?.size) || 0,
+    };
+  };
 
-  // 来自全网曲库的 JOOX 曲目优先用精准 trackId 直连解析（JOOX 最高 320k，避免无意义的 999 二次请求）
-  if (externalSource === "joox" && externalId) {
-    const directExternalUrl = await tryGdMusic("joox", externalId, "320");
-    if (directExternalUrl) {
-      return Response.json(
-        { code: 200, message: "success", data: { url: directExternalUrl, source: "gdmusic-joox" } },
-        { status: 200, headers: corsHeaders }
-      );
+  const resolveSingleSource = async (
+    sourceKey: string,
+    signal: AbortSignal
+  ): Promise<ResolvedUnblockTrack | null> => {
+    if (signal.aborted) return null;
+    if (runtimeOpts.customSourceRunner) {
+      return runtimeOpts.customSourceRunner(sourceKey, signal);
     }
-  }
+    const defaultHeaders = {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    };
 
-  if (songName) {
-    const keyword = `${songName} ${artistName}`.trim();
-    for (const source of ["joox", "netease"]) {
-      try {
+    if (sourceKey === "pyncmd") {
+      if (!isNumericId) return null;
+      const hit =
+        (await tryGdMusic("netease", id, "999", signal)) ||
+        (await tryGdMusic("netease", id, "320", signal));
+      if (!hit) return null;
+      return {
+        url: hit.url,
+        br: hit.br,
+        size: hit.size,
+        platform: "pyncmd",
+        source: "pyncmd",
+        verified: !skipProbe,
+      };
+    }
+
+    if (sourceKey === "gdmusic") {
+      if (externalSource === "joox" && externalId) {
+        const direct = await tryGdMusic("joox", externalId, "320", signal);
+        if (direct) {
+          return {
+            url: direct.url,
+            br: direct.br,
+            size: direct.size,
+            platform: "gdmusic:joox",
+            source: "gdmusic-joox",
+            verified: !skipProbe,
+          };
+        }
+      }
+      if (!keyword) return null;
+      for (const source of ["joox", "netease"]) {
+        if (signal.aborted) return null;
         const list: any = await fetchGdStudioJson(
           `https://music-api.gdstudio.xyz/api.php?types=search&source=${source}&name=${encodeURIComponent(keyword)}&count=${MAX_SEARCH_CANDIDATES}&pages=1`,
-          6500
+          3800,
+          signal,
+          runtimeOpts.fetchImpl
         );
         if (!Array.isArray(list) || list.length === 0) continue;
         const ranked = rankCandidates(
@@ -1552,20 +1937,247 @@ async function handleMusicUnblock(params: Record<string, any>, corsHeaders: Reco
           { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
         );
         for (const { item: matched } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+          if (signal.aborted) return null;
           const trackId = matched?.url_id || matched?.id;
           if (!trackId) continue;
-          const resolved = await tryGdMusic(source, String(trackId));
+          const resolved = await tryGdMusic(source, String(trackId), source === "joox" ? "320" : "999", signal);
           if (resolved) {
-            return Response.json(
-              { code: 200, message: "success", data: { url: resolved, source: `gdmusic-${source}` } },
-              { status: 200, headers: corsHeaders }
-            );
+            return {
+              url: resolved.url,
+              br: resolved.br,
+              size: resolved.size,
+              platform: `gdmusic:${source}`,
+              source: `gdmusic-${source}`,
+              verified: !skipProbe,
+            };
           }
         }
-      } catch {
-        // try next source
       }
+      return null;
     }
+
+    if (sourceKey === "migu") {
+      if (!keyword) return null;
+      const searchUrl = `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keyword)}&pageNo=1&pageSize=${MAX_SEARCH_CANDIDATES}&searchSwitch=%7B%22song%22%3A1%7D`;
+      const searchText = await fetchAllowlistedTextServer(
+        searchUrl,
+        { ...defaultHeaders, Referer: "https://m.music.migu.cn/", channel: "0140210" },
+        3500,
+        signal,
+        runtimeOpts.fetchImpl
+      );
+      if (!searchText) return null;
+      const root = parseJsonObjectLenient(searchText);
+      const list = Array.isArray(root?.songResultData?.result) ? root.songResultData.result : [];
+      if (list.length === 0) return null;
+      const ranked = rankCandidates(
+        list,
+        (obj: any) => ({
+          title: String(obj?.name || obj?.songName || ""),
+          artists: Array.isArray(obj?.singers)
+            ? obj.singers.map((s: any) => s?.name || "").filter(Boolean).join(" ")
+            : String(obj?.singer || ""),
+          durationMs: parseDurationToMs(obj?.duration ?? obj?.length ?? obj?.songTime),
+        }),
+        { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
+      );
+      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+        if (signal.aborted) return null;
+        const contentId = String(obj?.contentId || "").trim();
+        const copyrightId = String(obj?.copyrightId || "").trim();
+        if (!contentId || !copyrightId) continue;
+        const infoText = await fetchAllowlistedTextServer(
+          `https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${encodeURIComponent(copyrightId)}&resourceType=2`,
+          defaultHeaders,
+          3500,
+          signal,
+          runtimeOpts.fetchImpl
+        );
+        const infoRoot = infoText ? parseJsonObjectLenient(infoText) : null;
+        const resObj = Array.isArray(infoRoot?.resource) ? infoRoot.resource[0] : null;
+        const formats: any[] = resObj?.newRateFormats || resObj?.rateFormats || [];
+        for (let i = formats.length - 1; i >= 0; i--) {
+          if (signal.aborted) return null;
+          const f = formats[i];
+          const rawPath = String(f?.androidUrl || f?.url || "").trim();
+          if (!rawPath) continue;
+          const finalUrl = rawPath.replace(/^ftp:\/\/[^/]+/i, "https://freetyst.nf.migu.cn");
+          const validUrl = await validateCandidateUrl(finalUrl, 320_000, signal);
+          if (validUrl) {
+            return {
+              url: validUrl,
+              br: 320_000,
+              size: Number(f?.size) || 0,
+              platform: "migu",
+              source: "migu",
+              verified: !skipProbe,
+            };
+          }
+        }
+        const direct = `https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId=${encodeURIComponent(copyrightId)}&contentId=${encodeURIComponent(contentId)}&toneFlag=HQ&resourceType=2&userId=15548614588710179085069&netType=00`;
+        const validDirect = await validateCandidateUrl(direct, 320_000, signal);
+        if (validDirect) {
+          return {
+            url: validDirect,
+            br: 320_000,
+            size: 0,
+            platform: "migu",
+            source: "migu",
+            verified: !skipProbe,
+          };
+        }
+      }
+      return null;
+    }
+
+    if (sourceKey === "kugou") {
+      if (!keyword) return null;
+      const searchUrl = `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(keyword)}&page=1&pagesize=${MAX_SEARCH_CANDIDATES}&showtype=1`;
+      const searchText = await fetchAllowlistedTextServer(
+        searchUrl,
+        defaultHeaders,
+        3500,
+        signal,
+        runtimeOpts.fetchImpl
+      );
+      if (!searchText) return null;
+      const root = parseJsonObjectLenient(searchText);
+      const list = Array.isArray(root?.data?.info) ? root.data.info : [];
+      const ranked = rankCandidates(
+        list,
+        (obj: any) => ({
+          title: String(obj?.songname_original || obj?.songname || obj?.filename || ""),
+          artists: String(obj?.singername || ""),
+          durationMs: parseDurationToMs(obj?.duration ?? obj?.timelength),
+        }),
+        { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
+      );
+      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+        if (signal.aborted) return null;
+        const hash = String(obj?.["320hash"] || obj?.hash || "").trim();
+        if (!hash) continue;
+        const albumId = String(obj?.album_id ?? "").trim();
+        const playText = await fetchAllowlistedTextServer(
+          `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash)}&album_id=${encodeURIComponent(albumId)}&mid=1`,
+          { ...defaultHeaders, Cookie: "kg_mid=2333; kg_dfid=2333" },
+          3500,
+          signal,
+          runtimeOpts.fetchImpl
+        );
+        const playRoot = playText ? parseJsonObjectLenient(playText) : null;
+        const pData = playRoot?.data;
+        const chosen = String(pData?.play_url || pData?.play_backup_url || "").trim();
+        const brBps = (Number(pData?.bitrate) || 320) * 1000;
+        const validUrl = await validateCandidateUrl(chosen, brBps, signal);
+        if (validUrl) {
+          return {
+            url: validUrl,
+            br: brBps,
+            size: Number(pData?.filesize) || 0,
+            platform: "kugou",
+            source: "kugou",
+            verified: !skipProbe,
+          };
+        }
+      }
+      return null;
+    }
+
+    if (sourceKey === "kuwo") {
+      if (!keyword) return null;
+      const searchUrl = `http://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=${MAX_SEARCH_CANDIDATES}`;
+      const searchText = await fetchAllowlistedTextServer(
+        searchUrl,
+        defaultHeaders,
+        3500,
+        signal,
+        runtimeOpts.fetchImpl
+      );
+      if (!searchText) return null;
+      const root =
+        parseJsonObjectLenient(searchText) ||
+        parseJsonObjectLenient(convertSingleQuotedJsonServer(searchText));
+      const list = Array.isArray(root?.abslist) ? root.abslist : [];
+      const ranked = rankCandidates(
+        list,
+        (obj: any) => ({
+          title: String(obj?.SONGNAME || obj?.NAME || ""),
+          artists: String(obj?.ARTIST || ""),
+          durationMs: parseDurationToMs(obj?.DURATION ?? obj?.duration),
+        }),
+        { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
+      );
+      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+        if (signal.aborted) return null;
+        const rawRid = String(obj?.MUSICRID || "").trim();
+        const rid = rawRid.replace(/^MUSIC_/i, "");
+        if (!rid) continue;
+        const urlText = await fetchAllowlistedTextServer(
+          `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`,
+          defaultHeaders,
+          3500,
+          signal,
+          runtimeOpts.fetchImpl
+        );
+        const urlJson = urlText ? parseJsonObjectLenient(urlText) : null;
+        const validPrimary = await validateCandidateUrl(String(urlJson?.url || ""), 320_000, signal);
+        if (validPrimary) {
+          return {
+            url: validPrimary,
+            br: 320_000,
+            size: 0,
+            platform: "kuwo",
+            source: "kuwo",
+            verified: !skipProbe,
+          };
+        }
+        const altText = await fetchAllowlistedTextServer(
+          `http://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
+          { ...defaultHeaders, Referer: "http://www.kuwo.cn/" },
+          3500,
+          signal,
+          runtimeOpts.fetchImpl
+        );
+        const altJson = altText ? parseJsonObjectLenient(altText) : null;
+        const validAlt = await validateCandidateUrl(String(altJson?.data?.url || ""), 320_000, signal);
+        if (validAlt) {
+          return {
+            url: validAlt,
+            br: 320_000,
+            size: 0,
+            platform: "kuwo",
+            source: "kuwo",
+            verified: !skipProbe,
+          };
+        }
+      }
+      return null;
+    }
+
+    return null;
+  };
+
+  // JOOX 全网曲库直连 ID：若启用了 gdmusic，确保优先排在竞速最前
+  const orderedRaceSources =
+    externalSource === "joox" && externalId && normalizedSources.includes("gdmusic")
+      ? ["gdmusic", ...normalizedSources.filter((s) => s !== "gdmusic")]
+      : normalizedSources;
+
+  const totalSignal = AbortSignal.timeout(6500);
+  const winner = await raceSourcesWithMaxConcurrency(
+    orderedRaceSources,
+    (src, sig) => resolveSingleSource(src, sig),
+    { maxConcurrency: MAX_CONCURRENT_SOURCES, signal: totalSignal }
+  );
+
+  if (winner) {
+    if (winner.verified) {
+      setCachedVerifiedUnblock(cacheKey, winner, clockMs());
+    }
+    return Response.json(
+      { code: 200, message: "success", data: winner },
+      { status: 200, headers: corsHeaders }
+    );
   }
 
   return Response.json(
@@ -3244,6 +3856,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
     if (FORBIDDEN_PARAM_KEYS.has(key) || /^(proxy|realip)$/i.test(key)) {
       delete params[key];
     }
+  }
+
+  if (AUDIO_PROBE_ROUTES.has(apiPath)) {
+    return handleMusicProbe(params, rateHeaders);
   }
 
   if (UNBLOCK_ROUTES.has(apiPath)) {

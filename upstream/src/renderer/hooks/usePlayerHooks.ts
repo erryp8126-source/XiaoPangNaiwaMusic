@@ -4,6 +4,7 @@ import { getMusicLrc, getMusicUrl, getParsingMusicUrl } from '@/api/music';
 import { getExternalLyric } from '@/api/search';
 import { musicDB } from '@/hooks/musicDB';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import { VERIFIED_PLAYBACK_URL_TTL_MS } from '@/services/playbackSourceCoordinator';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
@@ -609,8 +610,8 @@ export const useSongDetail = () => {
       }
 
       playMusic.createdAt = Date.now();
-      // 半小时后过期
-      playMusic.expiredAt = playMusic.createdAt + 1800000;
+      // 短 TTL 过期窗口（4 分钟），防止签名播放地址过期后复用失败
+      playMusic.expiredAt = playMusic.createdAt + VERIFIED_PLAYBACK_URL_TTL_MS;
 
       return { ...playMusic, playMusicUrl, discardPartialAudioCache, backgroundColor, primaryColor } as SongResult;
     } catch (error) {

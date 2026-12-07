@@ -393,8 +393,13 @@ enum SafeHttpGuard {
 }
 
 /// URLSession 逐跳重定向安全拦截代理（拦截 301/302/307/308，超 3 跳或目标域名/IP 不合规直接取消跳转）
-final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
     private static let allowedRedirectCodes: Set<Int> = [301, 302, 307, 308]
+
+    private struct HeaderProbeEntry {
+        var response: HTTPURLResponse?
+        let onComplete: (HTTPURLResponse?, Error?) -> Void
+    }
 
     private let allowedSuffixes: Set<String>?
     private let blockedSuffixes: Set<String>?
@@ -405,6 +410,13 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
     private let onHopResponse: ((HTTPURLResponse) -> Void)?
     private let lock = NSLock()
     private var hopCounts: [Int: Int] = [:]
+    private var headerProbes: [Int: HeaderProbeEntry] = [:]
+
+    func registerHeaderOnlyProbe(taskId: Int, onComplete: @escaping (HTTPURLResponse?, Error?) -> Void) {
+        lock.lock()
+        headerProbes[taskId] = HeaderProbeEntry(response: nil, onComplete: onComplete)
+        lock.unlock()
+    }
 
     init(
         allowedSuffixes: Set<String>?,
@@ -490,9 +502,32 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
         completionHandler(sanitized)
     }
 
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if var probe = headerProbes[dataTask.taskIdentifier] {
+            probe.response = response as? HTTPURLResponse
+            headerProbes[dataTask.taskIdentifier] = probe
+            lock.unlock()
+            // 仅校验状态码与响应头，立即取消后续响应体下载，杜绝下载完整音频文件
+            completionHandler(.cancel)
+            return
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         hopCounts.removeValue(forKey: task.taskIdentifier)
+        let probe = headerProbes.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
+        if let probe = probe {
+            probe.onComplete(probe.response, error)
+        }
     }
 }

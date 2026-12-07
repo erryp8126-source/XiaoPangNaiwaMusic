@@ -2853,10 +2853,7 @@ test("audio probe & kuwo demotion: intercepts short kuwo notices, supports HEAD-
   );
   assert.deepEqual(
     seenRequests.map((r) => [r.method, r.range]),
-    [
-      ["HEAD", null],
-      ["GET", "bytes=0-1"],
-    ]
+    [["GET", "bytes=0-1"]]
   );
 
   seenRequests.length = 0;
@@ -2869,10 +2866,7 @@ test("audio probe & kuwo demotion: intercepts short kuwo notices, supports HEAD-
   );
   assert.deepEqual(
     seenRequests.map((r) => [r.method, r.range]),
-    [
-      ["HEAD", null],
-      ["GET", "bytes=0-1"],
-    ]
+    [["GET", "bytes=0-1"]]
   );
 
   assert.equal(
@@ -11169,7 +11163,7 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
 
   const unblockSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
   assert.match(unblockSrc, /SEARCH_HTTP_TIMEOUT_MS\s*=\s*3_500L/);
-  assert.match(unblockSrc, /PROBE_HTTP_TIMEOUT_MS\s*=\s*2_500L/);
+  assert.match(unblockSrc, /PROBE_HTTP_TIMEOUT_MS\s*=\s*1_800L/);
   assert.match(unblockSrc, /TOTAL_UNBLOCK_TIMEOUT_MS\s*=\s*6_000L/);
   assert.match(unblockSrc, /internal class SourceHealthTracker/);
   assert.match(unblockSrc, /private val raceWorkerScope\s*=\s*CoroutineScope\(SupervisorJob\(\)\s*\+\s*Dispatchers\.IO\)/);
@@ -12459,6 +12453,863 @@ test("native media favorite behavioral spec: external tracks, logged-out NetEase
   } finally {
     hook.deregister();
     delete globalThis.__nativeFavTestEnv;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLocalStorage;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+  }
+});
+
+test("playback URL verification & Netlify unblock behavioral spec: 1-byte Range probe (1.8s), 404/non-audio/short-trial rejection, max-2 concurrent race & 4-min verified cache", async () => {
+  const musicApiMod = await import(
+    pathToFileURL(path.join(repoRoot, "netlify/functions/music-api.mts")).href
+  );
+
+  assert.equal(musicApiMod.PROBE_HTTP_TIMEOUT_MS, 1800, "Probe timeout must be 1.8s (within 1.5-2s)");
+  assert.equal(musicApiMod.MAX_CONCURRENT_SOURCES, 2, "Concurrent source race must cap at 2");
+  assert.equal(
+    musicApiMod.VERIFIED_URL_CACHE_TTL_MS,
+    4 * 60 * 1000,
+    "Verified URL cache TTL must be 4 minutes (within 3-5 minutes)"
+  );
+
+  const publicDns = async () => [{ address: "1.1.1.1", family: 4 }];
+  const observedProbes = [];
+  let bodyCancelCount = 0;
+
+  const mockProbeFetch = async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase();
+    const range = new Headers(init.headers).get("range");
+    observedProbes.push({ url, method, range });
+
+    if (url.includes("/404.mp3")) {
+      return new Response(null, { status: 404, headers: { "content-type": "audio/mpeg" } });
+    }
+    if (url.includes("/wrong-mime.mp3")) {
+      return new Response(null, {
+        status: 206,
+        headers: { "content-type": "image/jpeg", "content-range": "bytes 0-1/4194304" },
+      });
+    }
+    if (url.includes("/bad-range.mp3")) {
+      return new Response(null, {
+        status: 206,
+        headers: { "content-type": "audio/mpeg", "content-range": "bytes */0" },
+      });
+    }
+    if (url.includes("/trial-30s-320k.mp3")) {
+      return new Response("ID", {
+        status: 206,
+        headers: {
+          "content-type": "audio/mpeg",
+          "content-length": "2",
+          "content-range": "bytes 0-1/1200000",
+        },
+      });
+    }
+    if (url.includes("/hang-timeout.mp3")) {
+      return await new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
+      });
+    }
+    // Simulate server returning stream whose body.cancel() must be invoked without downloading full file
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x49, 0x44]));
+      },
+      cancel() {
+        bodyCancelCount++;
+      },
+    });
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        "content-type": "audio/mpeg",
+        "content-length": "2",
+        "content-range": "bytes 0-1/4194304",
+      },
+    });
+  };
+
+  // 1. Rejects 404, wrong content-type, invalid Content-Range, 30s 320k trial, and timeout
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/404.mp3", {
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    false
+  );
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/wrong-mime.mp3", {
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    false
+  );
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/bad-range.mp3", {
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    false
+  );
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/trial-30s-320k.mp3", {
+      expectedDurationMs: 240_000,
+      bitrateBps: 320_000,
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    false,
+    "30s 320kbps trial clip (1.2MB) must be rejected for a 240s song"
+  );
+
+  const tTimeout0 = Date.now();
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/hang-timeout.mp3", {
+      timeoutMs: 1500,
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    false
+  );
+  const timeoutElapsed = Date.now() - tTimeout0;
+  assert.ok(
+    timeoutElapsed >= 1400 && timeoutElapsed < 2300,
+    `Expected Range probe timeout around 1.5s, got ${timeoutElapsed}ms`
+  );
+
+  observedProbes.length = 0;
+  bodyCancelCount = 0;
+  assert.equal(
+    await musicApiMod.checkAudioUrlReachable("https://cdn.example.net/valid-4mb.mp3", {
+      expectedDurationMs: 240_000,
+      bitrateBps: 128_000,
+      fetchImpl: mockProbeFetch,
+      dnsLookup: publicDns,
+    }),
+    true
+  );
+  assert.deepEqual(observedProbes, [
+    { url: "https://cdn.example.net/valid-4mb.mp3", method: "GET", range: "bytes=0-1" },
+  ]);
+  assert.equal(bodyCancelCount, 1, "Must cancel response stream immediately without downloading full body");
+
+  // 2. handleMusicUnblock: max-2 concurrent race, sibling cancellation, failed source fallback & 4-min verified cache
+  musicApiMod.resetVerifiedUnblockCacheForTests();
+  let nowMs = 1_000_000;
+  let activeCount = 0;
+  let maxObservedActive = 0;
+  let slowSourceAborted = false;
+  const sourceCalls = [];
+
+  const runner = async (src, signal) => {
+    sourceCalls.push(src);
+    activeCount++;
+    if (activeCount > maxObservedActive) maxObservedActive = activeCount;
+    try {
+      if (src === "pyncmd") {
+        // Fails fast (e.g. 404/trial rejected) -> frees slot so 3rd source ("migu") enters race
+        await new Promise((r) => setTimeout(r, 15));
+        return null;
+      }
+      if (src === "gdmusic") {
+        // Slow source (2s) that must be aborted immediately once "migu" wins
+        return await new Promise((resolve) => {
+          const timer = setTimeout(
+            () =>
+              resolve({
+                url: "https://cdn.example.net/slow-gd.mp3",
+                br: 320_000,
+                size: 4_000_000,
+                platform: "gdmusic",
+                source: "gdmusic",
+                verified: true,
+              }),
+            2000
+          );
+          timer.unref?.();
+          signal.addEventListener(
+            "abort",
+            () => {
+              slowSourceAborted = true;
+              clearTimeout(timer);
+              resolve(null);
+            },
+            { once: true }
+          );
+        });
+      }
+      if (src === "migu") {
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          url: "https://cdn.example.net/fast-migu.mp3",
+          br: 320_000,
+          size: 4_194_304,
+          platform: "migu",
+          source: "migu",
+          verified: true,
+        };
+      }
+      return null;
+    } finally {
+      activeCount--;
+    }
+  };
+
+  const tRace0 = Date.now();
+  const resp1 = await musicApiMod.handleMusicUnblock(
+    {
+      id: "186016",
+      name: "晴天",
+      artist: "周杰伦",
+      dt: 269_000,
+      sources: "pyncmd,gdmusic,migu,kugou",
+    },
+    {},
+    { clockMs: () => nowMs, customSourceRunner: runner }
+  );
+  const raceElapsed = Date.now() - tRace0;
+  const body1 = await resp1.json();
+
+  assert.equal(body1.code, 200);
+  assert.equal(body1.data.source, "migu");
+  assert.equal(body1.data.url, "https://cdn.example.net/fast-migu.mp3");
+  assert.ok(maxObservedActive <= 2, `Max concurrency must be <= 2, got ${maxObservedActive}`);
+  assert.equal(slowSourceAborted, true, "Slow losing sibling source must be aborted immediately");
+  assert.ok(raceElapsed < 800, `Race must finish well before 2s slow source, took ${raceElapsed}ms`);
+  assert.equal(sourceCalls.includes("kugou"), false, "4th source must not be called after 3rd won");
+
+  // Repeat request within 4 minutes -> hits verified cache with 0 new source calls
+  const countAfterFirst = sourceCalls.length;
+  nowMs += 90_000;
+  const respCached = await musicApiMod.handleMusicUnblock(
+    {
+      id: "186016",
+      name: "晴天",
+      artist: "周杰伦",
+      dt: 269_000,
+      sources: "pyncmd,gdmusic,migu,kugou",
+    },
+    {},
+    { clockMs: () => nowMs, customSourceRunner: runner }
+  );
+  const bodyCached = await respCached.json();
+  assert.equal(bodyCached.code, 200);
+  assert.equal(bodyCached.data.fromCache, true);
+  assert.equal(bodyCached.data.url, "https://cdn.example.net/fast-migu.mp3");
+  assert.equal(sourceCalls.length, countAfterFirst, "Cache hit must invoke 0 upstream sources");
+
+  // Advance clock past 4 minutes -> cache expires cleanly
+  nowMs += musicApiMod.VERIFIED_URL_CACHE_TTL_MS + 1;
+  const respAfterTtl = await musicApiMod.handleMusicUnblock(
+    {
+      id: "186016",
+      name: "晴天",
+      artist: "周杰伦",
+      dt: 269_000,
+      sources: "pyncmd,gdmusic,migu,kugou",
+    },
+    {},
+    { clockMs: () => nowMs, customSourceRunner: runner }
+  );
+  const bodyAfterTtl = await respAfterTtl.json();
+  assert.equal(bodyAfterTtl.code, 200);
+  assert.equal(Boolean(bodyAfterTtl.data.fromCache), false);
+  assert.ok(sourceCalls.length > countAfterFirst);
+});
+
+test("playback coordinator & playerCore behavioral spec: play-then-verify, position-preserving switch on 404/trial/timeout, cache hit, official skip-probe, 8s budget timeout & no-source local import UI", async () => {
+  const coordMod = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  const {
+    PlaybackSourceCoordinator,
+    probeAudioUrlDirect,
+    NO_AVAILABLE_SOURCE_MESSAGE,
+    IMPORT_LOCAL_FILE_LABEL,
+    PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
+    VERIFIED_PLAYBACK_URL_TTL_MS,
+  } = coordMod;
+
+  let nowMs = 5_000_000;
+  const coordinator = new PlaybackSourceCoordinator({ nowFn: () => nowMs });
+
+  const mockProbeFetch = async (url, init = {}) => {
+    const range = new Headers(init.headers).get("range");
+    assert.equal(range, "bytes=0-1", "Probe must send Range: bytes=0-1");
+
+    if (url.includes("/404.mp3")) {
+      return new Response(null, { status: 404, headers: { "content-type": "audio/mpeg" } });
+    }
+    if (url.includes("/short-trial.mp3")) {
+      // 30s 320kbps trial clip (~1.2MB) for a 240s song
+      return new Response("ID", {
+        status: 206,
+        headers: {
+          "content-type": "audio/mpeg",
+          "content-range": "bytes 0-1/1200000",
+        },
+      });
+    }
+    if (url.includes("/probe-timeout.mp3")) {
+      return await new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
+      });
+    }
+    await new Promise((r) => setTimeout(r, 35));
+    return new Response("ID", {
+      status: 206,
+      headers: {
+        "content-type": "audio/mpeg",
+        "content-range": "bytes 0-1/5242880",
+      },
+    });
+  };
+
+  const probeUrl = (url, opts) =>
+    probeAudioUrlDirect(url, { ...opts, timeoutMs: opts?.timeoutMs ?? 120, fetchImpl: mockProbeFetch });
+
+  // 1. Race <= 2 sources: slow source vs fast valid source -> selects fastest valid, cancels slow sibling, skips 3rd
+  {
+    let slowAborted = false;
+    let thirdCalled = false;
+    const playerCalls = [];
+
+    const res = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "song_race_1|higher|default",
+      expectedDurationMs: 240_000,
+      initialPositionSec: 0,
+      probeUrl,
+      startPlayer: async (cand, seekSec) => {
+        playerCalls.push({ url: cand.url, seekSec, at: Date.now() });
+        await new Promise((r) => setTimeout(r, 10));
+      },
+      fallbackProviders: [
+        {
+          key: "slow-src",
+          resolve: ({ signal }) =>
+            new Promise((resolve) => {
+              const t = setTimeout(
+                () => resolve({ url: "https://cdn.example.net/slow-ok.mp3", source: "slow-src", br: 320_000 }),
+                1500
+              );
+              t.unref?.();
+              signal.addEventListener(
+                "abort",
+                () => {
+                  slowAborted = true;
+                  clearTimeout(t);
+                  resolve(null);
+                },
+                { once: true }
+              );
+            }),
+        },
+        {
+          key: "fast-src",
+          resolve: async () => {
+            await new Promise((r) => setTimeout(r, 20));
+            return { url: "https://cdn.example.net/fast-ok.mp3", source: "fast-src", br: 320_000 };
+          },
+        },
+        {
+          key: "unused-third",
+          resolve: async () => {
+            thirdCalled = true;
+            return { url: "https://cdn.example.net/third-ok.mp3", source: "unused-third", br: 320_000 };
+          },
+        },
+      ],
+    });
+
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "fast-src");
+    assert.ok(res.maxObservedConcurrency <= 2);
+    assert.equal(slowAborted, true, "Slow sibling must be cancelled immediately when fast source wins");
+    assert.equal(thirdCalled, false, "3rd source must not start when 2-way race already succeeded");
+    assert.equal(playerCalls.length, 1);
+    assert.equal(res.uiState.status, "playing");
+    assert.equal(res.uiState.buffering, false);
+  }
+
+  // 2. Play-then-verify ("先放再验") + failure auto-switch preserving playback position (tested on 404, short trial, and probe timeout)
+  for (const badCase of [
+    { name: "404", url: "https://cdn.example.net/404.mp3" },
+    { name: "short-trial", url: "https://cdn.example.net/short-trial.mp3" },
+    { name: "probe-timeout", url: "https://cdn.example.net/probe-timeout.mp3" },
+  ]) {
+    const timeline = [];
+    let simulatedLivePositionSec = 42.0;
+
+    const res = await coordinator.playWithVerificationAndFallback({
+      cacheKey: `song_switch_${badCase.name}|higher|default`,
+      expectedDurationMs: 240_000,
+      initialPositionSec: 42.0,
+      getPlayerPositionSec: () => simulatedLivePositionSec,
+      probeUrl: async (url, opts) => {
+        timeline.push(`probe-start:${url}`);
+        const ok = await probeUrl(url, { ...opts, timeoutMs: 90 });
+        timeline.push(`probe-end:${url}:${ok}`);
+        return ok;
+      },
+      startPlayer: async (cand, seekSec) => {
+        timeline.push(`player-start:${cand.url}@${seekSec}`);
+        if (cand.url === badCase.url) {
+          // Simulate playback position advancing or user seeking to 48.5s before background verification rejects
+          simulatedLivePositionSec = 48.5;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      },
+      fallbackProviders: [
+        {
+          key: "first-bad",
+          resolve: async () => {
+            await new Promise((r) => setTimeout(r, 10));
+            return { url: badCase.url, source: "first-bad", br: 320_000 };
+          },
+        },
+        {
+          key: "second-good",
+          resolve: async () => {
+            await new Promise((r) => setTimeout(r, 45));
+            return { url: "https://cdn.example.net/backup-ok.mp3", source: "second-good", br: 320_000 };
+          },
+        },
+      ],
+    });
+
+    assert.equal(res.outcome, "playing", `Expected fallback switch to succeed on ${badCase.name}`);
+    assert.equal(res.switchedAfterFailure, true);
+    assert.equal(res.winner?.source, "second-good");
+    assert.equal(res.preservedPositionSec, 48.5, "Must preserve current playback position on source switch");
+    // Verify "先放再验": player-start for first URL fired BEFORE probe-end for first URL!
+    const idxPlayFirst = timeline.indexOf(`player-start:${badCase.url}@42`);
+    const idxProbeEndFirst = timeline.findIndex((e) => e.startsWith(`probe-end:${badCase.url}:`));
+    const idxPlaySecond = timeline.indexOf("player-start:https://cdn.example.net/backup-ok.mp3@48.5");
+    assert.ok(idxPlayFirst !== -1 && idxProbeEndFirst !== -1, `Timeline missing events: ${timeline}`);
+    assert.ok(
+      idxPlayFirst < idxProbeEndFirst,
+      `Play-then-verify violated: player must start buffering BEFORE probe finishes (${timeline.join(" -> ")})`
+    );
+    assert.ok(idxPlaySecond > idxProbeEndFirst, "Fallback switch must occur after probe rejects bad URL");
+  }
+
+  // 3. Verified Cache Hit (< 4 min) & Expiry (> 4 min) + Official NetEase Stable Skip-Probe
+  {
+    let sourceInvocations = 0;
+    let probeInvocations = 0;
+
+    // 3a. Official stable NetEase skips Range verification completely
+    const officialRes = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "netease_official_1|higher|default",
+      expectedDurationMs: 210_000,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async () => {
+          sourceInvocations++;
+          return {
+            url: "https://m8.music.126.net/official-stable.mp3",
+            source: "official",
+            br: 320_000,
+            fromOfficial: true,
+          };
+        },
+      },
+      fallbackProviders: [],
+      probeUrl: async (url, opts) => {
+        probeInvocations++;
+        return probeUrl(url, opts);
+      },
+      startPlayer: async () => {},
+    });
+
+    assert.equal(officialRes.outcome, "playing");
+    assert.equal(officialRes.skippedProbe, true);
+    assert.equal(probeInvocations, 0, "Stable official NetEase source must skip Range probe");
+    assert.equal(sourceInvocations, 1);
+
+    // 3b. Repeat click within 4-minute TTL hits cache with 0 source & 0 probe calls
+    nowMs += 120_000;
+    const cachedRes = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "netease_official_1|higher|default",
+      expectedDurationMs: 210_000,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async () => {
+          sourceInvocations++;
+          return { url: "https://m8.music.126.net/official-stable.mp3", source: "official" };
+        },
+      },
+      fallbackProviders: [],
+      probeUrl: async () => {
+        probeInvocations++;
+        return true;
+      },
+      startPlayer: async () => {},
+    });
+    assert.equal(cachedRes.outcome, "playing");
+    assert.equal(cachedRes.fromCache, true);
+    assert.equal(sourceInvocations, 1, "Cache hit must make 0 source calls");
+    assert.equal(probeInvocations, 0);
+
+    // 3c. Advance past 4-minute TTL -> cache expires and re-fetches
+    nowMs += VERIFIED_PLAYBACK_URL_TTL_MS + 1;
+    const postExpiryRes = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "netease_official_1|higher|default",
+      expectedDurationMs: 210_000,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async () => {
+          sourceInvocations++;
+          return { url: "https://m8.music.126.net/official-refreshed.mp3", source: "official" };
+        },
+      },
+      fallbackProviders: [],
+      probeUrl: async () => true,
+      startPlayer: async () => {},
+    });
+    assert.equal(postExpiryRes.outcome, "playing");
+    assert.equal(postExpiryRes.fromCache, false);
+    assert.equal(sourceInvocations, 2);
+  }
+
+  // 4. Total Budget Timeout UI State (never spins infinitely; aborts hanging sources)
+  {
+    let hangingAborted = false;
+    let stopPlayerCalled = false;
+    const states = [];
+
+    const timeoutRes = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "song_budget_timeout|higher|default",
+      expectedDurationMs: 240_000,
+      budgetMs: 220,
+      onStateChange: (st) => states.push({ ...st }),
+      stopPlayer: () => {
+        stopPlayerCalled = true;
+      },
+      probeUrl,
+      startPlayer: async () => {},
+      fallbackProviders: [
+        {
+          key: "hang-1",
+          resolve: ({ signal }) =>
+            new Promise((resolve) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  hangingAborted = true;
+                  resolve(null);
+                },
+                { once: true }
+              );
+            }),
+        },
+      ],
+    });
+
+    assert.equal(timeoutRes.outcome, "timeout");
+    assert.equal(hangingAborted, true, "Budget timeout must abort all in-flight source requests");
+    assert.equal(stopPlayerCalled, true);
+    assert.equal(timeoutRes.uiState.status, "timeout");
+    assert.equal(timeoutRes.uiState.buffering, false, "Buffering spinner must turn off on budget timeout");
+    assert.equal(timeoutRes.uiState.playLoading, false, "Loading spinner must turn off on budget timeout");
+    assert.equal(timeoutRes.uiState.message, PLAYBACK_BUDGET_TIMEOUT_MESSAGE);
+  }
+
+  // 5. Real usePlayerCoreStore behavioral execution: all sources fail -> shows "这首歌暂无可用音源" + "导入本地文件" entrypoint, non-blank track & loading cleared
+  const { registerHooks } = await import("node:module");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (basePath) => {
+    for (const candidate of [
+      basePath,
+      `${basePath}.ts`,
+      path.join(basePath, "index.ts"),
+    ]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  const mem = new Map();
+  const mockLs = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+    clear: () => mem.clear(),
+  };
+  const mockWin = {
+    location: { protocol: "https:", hostname: "xiaopang.music.example" },
+    localStorage: mockLs,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    setTimeout: (...args) => setTimeout(...args),
+    clearTimeout: (...args) => clearTimeout(...args),
+  };
+  globalThis.window = mockWin;
+  globalThis.localStorage = mockLs;
+  globalThis.document = {
+    title: "",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    value: { userAgent: "Mozilla/5.0", onLine: true },
+    configurable: true,
+    writable: true,
+  });
+
+  const toasts = [];
+  globalThis.__pcSpecEnv = {
+    toasts,
+  };
+
+  const pcModules = new Map([
+    [
+      "virtual:pc-vue",
+      `export function ref(v) { return { value: v }; }
+       export function reactive(o) { return o; }
+       export function computed(fn) {
+         const getter = typeof fn === 'function' ? fn : fn.get;
+         return { get value() { return getter(); } };
+       }
+       export function watch() { return () => {}; }`,
+    ],
+    [
+      "virtual:pc-pinia",
+      `const instances = new Map();
+       export function defineStore(id, setup) {
+         return () => {
+           if (!instances.has(id)) instances.set(id, setup());
+           return instances.get(id);
+         };
+       }
+       export function storeToRefs(s) { return s; }`,
+    ],
+    [
+      "virtual:pc-lodash",
+      `export const cloneDeep = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));`,
+    ],
+    [
+      "virtual:pc-api-music",
+      `export const getMusicUrl = async () => ({ data: { data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] } });
+       export const getParsingMusicUrl = async () => ({ data: { code: 404, message: 'not found' } });`,
+    ],
+    [
+      "virtual:pc-music-parser",
+      `export const probeAudioUrlViaBackend = async () => false;
+       export const resolveSingleUnblockSource = async (_id, _data, srcKey) => {
+         if (srcKey === 'pyncmd') return { url: 'https://cdn.example.net/404.mp3', source: 'pyncmd', br: 320000 };
+         return null;
+       };`,
+    ],
+    [
+      "virtual:pc-player-hooks",
+      `export const useLyrics = () => ({ loadLrc: async () => ({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false }) });
+       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m, playMusicUrl: '' }) });`,
+    ],
+    [
+      "virtual:pc-audio-service",
+      `export const isPlaybackCancelledError = () => false;
+       export const audioService = {
+         on() {},
+         off() {},
+         play: async () => ({ stop() {}, unload() {}, seek: () => 0 }),
+         stop() {},
+         pause() {},
+         getCurrentSound: () => null,
+         getCurrentTrack: () => null,
+         setPlaybackRate() {},
+         setVolume() {},
+         isActuallyPlaying: () => false,
+         forceResetOperationLock() {},
+         getAudioOutputDevices: async () => [],
+         setAudioOutputDevice: async () => true,
+       };`,
+    ],
+    [
+      "virtual:pc-req-mgr",
+      `let curId = null;
+       const ctrls = new Map();
+       export const playbackRequestManager = {
+         createRequest() {
+           curId = 'req_' + Date.now();
+           ctrls.set(curId, new AbortController());
+           return curId;
+         },
+         activateRequest: (id) => id === curId,
+         completeRequest() {},
+         failRequest() {},
+         cancelRequest(id) { ctrls.get(id)?.abort(); if (curId === id) curId = null; },
+         cancelAllRequests() { for (const c of ctrls.values()) c.abort(); curId = null; },
+         isRequestValid: (id) => id === curId,
+         getAbortSignal: (id) => ctrls.get(id)?.signal,
+       };`,
+    ],
+    [
+      "virtual:pc-preload",
+      `export const preloadService = { consume: () => undefined, load: async () => ({}) };`,
+    ],
+    [
+      "virtual:pc-song-cfg",
+      `export const SongSourceConfigManager = { clearTriedSources() {}, getConfig: () => null, setConfig() {} };`,
+    ],
+    [
+      "virtual:pc-utils",
+      `export const isElectron = false;
+       export const getImgUrl = (u) => u || '';`,
+    ],
+    [
+      "virtual:pc-linear-color",
+      `export const getImageLinearBackground = async () => ({ backgroundColor: '#111', primaryColor: '#fff' });`,
+    ],
+    [
+      "virtual:pc-toast",
+      `export const showFloatingToast = (msg, _icon, _dur, action) => {
+         globalThis.__pcSpecEnv.toasts.push({ msg, actionLabel: action?.label });
+       };
+       export const showBottomToast = (msg) => {
+         globalThis.__pcSpecEnv.toasts.push({ msg });
+       };`,
+    ],
+    [
+      "virtual:pc-stores",
+      `export const useOfflineAvailabilityStore = () => ({ isOffline: false, markCached() {} });
+       export const usePlayHistoryStore = () => ({ addMusic() {}, addPodcast() {} });
+       export const useSettingsStore = () => ({
+         setData: {
+           musicQuality: 'higher',
+           enableMusicUnblock: true,
+           enabledMusicSources: ['pyncmd', 'gdmusic', 'migu'],
+         },
+       });
+       export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
+       export const usePlatformAccountsStore = () => ({ isQqBound: false, getQqCookie: () => '' });
+       export const usePlaylistStore = () => ({ playList: [], preloadNextSongs() {}, updateSong() {} });`,
+    ],
+  ]);
+
+  const pcHook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (!context.parentURL?.includes("pc_spec") && !specifier.includes("pc_spec") && !context.parentURL?.startsWith("virtual:pc-")) {
+        // Only intercept inside the playerCore spec import tree
+        if (!context.parentURL?.includes("/upstream/src/renderer/")) {
+          return nextResolve(specifier, context);
+        }
+      }
+      if (pcModules.has(specifier)) return { url: specifier, shortCircuit: true };
+      if (specifier === "vue") return { url: "virtual:pc-vue", shortCircuit: true };
+      if (specifier === "pinia") return { url: "virtual:pc-pinia", shortCircuit: true };
+      if (specifier === "lodash") return { url: "virtual:pc-lodash", shortCircuit: true };
+      if (specifier === "@/api/music") return { url: "virtual:pc-api-music", shortCircuit: true };
+      if (specifier === "@/api/musicParser") return { url: "virtual:pc-music-parser", shortCircuit: true };
+      if (specifier === "@/hooks/usePlayerHooks") return { url: "virtual:pc-player-hooks", shortCircuit: true };
+      if (specifier === "@/services/audioService") return { url: "virtual:pc-audio-service", shortCircuit: true };
+      if (specifier === "@/services/playbackRequestManager") return { url: "virtual:pc-req-mgr", shortCircuit: true };
+      if (specifier === "@/services/preloadService") return { url: "virtual:pc-preload", shortCircuit: true };
+      if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:pc-song-cfg", shortCircuit: true };
+      if (specifier === "@/utils") return { url: "virtual:pc-utils", shortCircuit: true };
+      if (specifier === "@/utils/linearColor") return { url: "virtual:pc-linear-color", shortCircuit: true };
+      if (specifier === "@/utils/shortcutToast") return { url: "virtual:pc-toast", shortCircuit: true };
+      if (
+        specifier === "./offlineAvailability" ||
+        specifier === "./playHistory" ||
+        specifier === "./settings" ||
+        specifier === "./cloudSync" ||
+        specifier === "./platformAccounts" ||
+        specifier === "./playlist"
+      ) {
+        return { url: "virtual:pc-stores", shortCircuit: true };
+      }
+      if (specifier.startsWith("@/")) {
+        const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+        if (target) return { url: `${target}?pc_spec=1`, shortCircuit: true };
+      }
+      if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+        const cleanParent = context.parentURL.split("?")[0];
+        const parentDir = path.dirname(fileURLToPath(cleanParent));
+        const target = resolveTsPath(path.resolve(parentDir, specifier));
+        if (target) return { url: `${target}?pc_spec=1`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (pcModules.has(url)) {
+        return { format: "module", source: pcModules.get(url), shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const feedbackMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/playbackFeedback.ts")).href}?pc_spec=1`
+    );
+    const playerCoreMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "store/modules/playerCore.ts")).href}?pc_spec=1`
+    );
+
+    let localImportOpened = 0;
+    feedbackMod.registerPlaybackLocalImportNavigator(() => {
+      localImportOpened++;
+    });
+
+    const playerCore = playerCoreMod.usePlayerCoreStore();
+    const unplayableTrack = {
+      id: 99887766,
+      name: "无音源测试曲",
+      picUrl: "https://p1.music.126.net/cover.jpg",
+      ar: [{ id: 1, name: "测试歌手" }],
+      al: { id: 1, name: "测试专辑", picUrl: "https://p1.music.126.net/cover.jpg" },
+      dt: 240_000,
+      source: "netease",
+    };
+
+    const outcome = await playerCore.handlePlayMusicWithOutcome(unplayableTrack, true);
+    assert.equal(outcome, "failed");
+    assert.equal(playerCore.isBuffering.value, false, "Must stop buffering spinner when all sources fail");
+    assert.equal(playerCore.isPlay.value, false, "Must not remain in playing state when all sources fail");
+    assert.equal(playerCore.playMusic.value.playLoading, false, "Must clear playLoading flag");
+    assert.equal(playerCore.playMusic.value.name, "无音源测试曲", "Track metadata must remain visible (not blank)");
+    assert.equal(playerCore.lastFailureCode.value, "no-source");
+    assert.equal(playerCore.playbackStatusBanner.value.status, "no-source");
+    assert.equal(playerCore.playbackStatusBanner.value.message, NO_AVAILABLE_SOURCE_MESSAGE);
+    assert.equal(playerCore.playbackStatusBanner.value.actionLabel, IMPORT_LOCAL_FILE_LABEL);
+
+    // Clicking "导入本地文件" triggers the registered local file import entrypoint
+    playerCore.triggerImportLocalFile();
+    assert.equal(localImportOpened, 1, "Clicking '导入本地文件' must open local import entrypoint");
+
+    // Verify PlaybackUnavailableNotice.vue template mounts exact copy & entrypoint across player surfaces
+    const noticeVue = fs.readFileSync(
+      path.join(rendererRoot, "components/player/PlaybackUnavailableNotice.vue"),
+      "utf-8"
+    );
+    assert.match(noticeVue, /导入本地文件/);
+    assert.match(noticeVue, /triggerImportLocalFile/);
+  } finally {
+    pcHook.deregister();
+    delete globalThis.__pcSpecEnv;
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
     if (prevDocument === undefined) delete globalThis.document;

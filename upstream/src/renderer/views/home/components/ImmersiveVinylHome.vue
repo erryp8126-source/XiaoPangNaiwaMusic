@@ -51,6 +51,9 @@
 
     <!-- 离线安静模式轻提示 -->
     <offline-banner immersive />
+    <div class="px-4 z-20">
+      <playback-unavailable-notice variant="immersive" />
+    </div>
 
     <!-- 2. 中央黑胶唱片 / 歌词沉浸舞台 -->
     <main
@@ -378,6 +381,7 @@ import { useRouter } from 'vue-router';
 
 import OfflineBanner from '@/components/common/OfflineBanner.vue';
 import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
+import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import {
   allTime,
   artistList,

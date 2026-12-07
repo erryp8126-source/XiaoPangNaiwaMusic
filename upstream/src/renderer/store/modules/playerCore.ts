@@ -2,19 +2,33 @@ import { cloneDeep } from 'lodash';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
-import { getParsingMusicUrl } from '@/api/music';
+import { getMusicUrl, getParsingMusicUrl } from '@/api/music';
+import { probeAudioUrlViaBackend, resolveSingleUnblockSource } from '@/api/musicParser';
 import { useLyrics, useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService, isPlaybackCancelledError } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import {
+  IMPORT_LOCAL_FILE_LABEL,
+  NO_AVAILABLE_SOURCE_MESSAGE,
+  PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
+  playbackSourceCoordinator,
+  type ResolvedCandidateAudio,
+  type SourceProviderDescriptor,
+  TOTAL_PLAYBACK_BUDGET_MS,
+  VERIFIED_PLAYBACK_URL_TTL_MS
+} from '@/services/playbackSourceCoordinator';
 import { preloadService } from '@/services/preloadService';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { AudioOutputDevice } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
+import { isElectron } from '@/utils';
 import {
   isAndroid,
   isAndroidAudioCached,
   isExternalAudioOutputConnected
 } from '@/utils/androidBridge';
+import { isRestrictedAudioPreview } from '@/utils/audioPreview';
+import { decodeExternalTrackId, isExternalSong, isExternalTrackId } from '@/utils/externalTrack';
 import {
   getEffectiveLaunchAutoPlayMode,
   isAutoplayBlockedError,
@@ -28,7 +42,8 @@ import {
 import {
   notifyPlaybackAutoFallback,
   notifyPlaybackBufferingRetry,
-  notifyPlaybackUnavailable
+  notifyPlaybackUnavailable,
+  openPlaybackLocalImport
 } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { resolveSeededFirstSong } from '@/utils/playlistIndexSync';
@@ -68,6 +83,27 @@ export const usePlayerCoreStore = defineStore(
     const lastPlaybackError = ref('');
     const lastFailureCode = ref<string>('');
     const lastPlaybackOutcome = ref<'idle' | PlayMusicOutcome>('idle');
+    const playbackStatusBanner = ref<{
+      status: 'idle' | 'no-source' | 'timeout';
+      message: string;
+      actionLabel: string;
+    }>({
+      status: 'idle',
+      message: '',
+      actionLabel: ''
+    });
+
+    const clearPlaybackStatusBanner = () => {
+      playbackStatusBanner.value = {
+        status: 'idle',
+        message: '',
+        actionLabel: ''
+      };
+    };
+
+    const triggerImportLocalFile = () => {
+      openPlaybackLocalImport();
+    };
 
     // 音频输出设备
     const audioOutputDeviceId = ref<string>(
@@ -483,6 +519,9 @@ export const usePlayerCoreStore = defineStore(
       const originalMusic = { ...music };
 
       // 切歌请求一旦激活立即点亮加载状态，使迷你播控条播放按钮即时呈现旋转加载圈（不原地修改列表项）
+      clearPlaybackStatusBanner();
+      lastPlaybackError.value = '';
+      lastFailureCode.value = '';
       const loadingMusic = { ...music, playLoading: true };
       playMusic.value = loadingMusic;
       play.value = shouldPlay;
@@ -575,6 +614,502 @@ export const usePlayerCoreStore = defineStore(
                 return null;
               });
 
+        const idStr = String(originalMusic.id || '').trim();
+        const isLocalInput =
+          Boolean(originalMusic.playMusicUrl?.startsWith('local://')) ||
+          originalMusic.source === 'local' ||
+          idStr.startsWith('local_') ||
+          idStr.startsWith('dl_');
+        const isBiliInput =
+          originalMusic.source === 'bilibili' ||
+          Boolean((originalMusic as any)?.bvid) ||
+          /^BV[0-9A-Za-z]+/.test(idStr);
+
+        if (originalMusic.expiredAt && originalMusic.expiredAt < Date.now() && !isLocalInput) {
+          originalMusic.playMusicUrl = undefined;
+        }
+
+        const { useSettingsStore } = await import('./settings');
+        if (!playbackRequestManager.isRequestValid(requestId)) {
+          lastPlaybackOutcome.value = 'cancelled';
+          return 'cancelled';
+        }
+        const settingsStore = useSettingsStore();
+        const currentQuality = settingsStore.setData?.musicQuality || 'higher';
+        let discardPartialAudioCache = false;
+        if (
+          !isOfflineNow() &&
+          window.AlgerAndroid?.hasPartialAudioCache &&
+          !isLocalInput
+        ) {
+          if (window.AlgerAndroid.hasPartialAudioCache(String(originalMusic.id), currentQuality)) {
+            discardPartialAudioCache = true;
+            originalMusic.playMusicUrl = undefined;
+          }
+        }
+        const hitAndroidDiskCacheEarly =
+          isAndroid() &&
+          !isLocalInput &&
+          !discardPartialAudioCache &&
+          isAndroidAudioCached(originalMusic.id, currentQuality);
+
+        // 在线网易云与全网曲库曲目：启用「2 路并行竞速 + 先放再验 + 失败保持进度切源 + 4 分钟验证缓存 + 8 秒总预算」
+        const useCoordinatorPipeline =
+          shouldPlay &&
+          !originalMusic.isPodcast &&
+          !isLocalInput &&
+          !isBiliInput &&
+          !originalMusic.playMusicUrl &&
+          !hitAndroidDiskCacheEarly &&
+          !isOfflineNow();
+
+        if (useCoordinatorPipeline) {
+          // 异步提取主题色，绝不阻塞音频首包起播
+          if (!originalMusic.backgroundColor || !originalMusic.primaryColor) {
+            void Promise.all([import('@/utils/linearColor'), import('@/utils')])
+              .then(([colorMod, utilMod]) =>
+                colorMod.getImageLinearBackground(utilMod.getImgUrl(originalMusic?.picUrl, '30y30'))
+              )
+              .then(({ backgroundColor, primaryColor }) => {
+                if (
+                  playbackRequestManager.isRequestValid(requestId) &&
+                  String(playMusic.value?.id) === String(originalMusic.id)
+                ) {
+                  playMusic.value = {
+                    ...playMusic.value,
+                    backgroundColor,
+                    primaryColor
+                  };
+                }
+              })
+              .catch(() => {});
+          }
+
+          const isExtTrack = isExternalSong(originalMusic) || isExternalTrackId(originalMusic.id);
+          const isNumericNetease = /^\d+$/.test(idStr) && !isExtTrack;
+          const numericId = isNumericNetease ? parseInt(idStr, 10) : NaN;
+          const expectedDurationMs =
+            Number(
+              originalMusic.dt ||
+                originalMusic.duration ||
+                originalMusic.song?.duration ||
+                0
+            ) || 0;
+
+          const songCustomConfig = SongSourceConfigManager.getConfig(originalMusic.id);
+          const configuredSources: string[] =
+            songCustomConfig && songCustomConfig.sources.length > 0
+              ? [...songCustomConfig.sources]
+              : [...(settingsStore.setData?.enabledMusicSources || ['pyncmd', 'gdmusic', 'migu', 'kugou', 'kuwo'])];
+          const unblockEnabled = settingsStore.setData?.enableMusicUnblock !== false;
+          const useCustomApi =
+            (configuredSources.includes('custom') ||
+              (settingsStore.setData?.enabledMusicSources || []).includes('custom')) &&
+            Boolean(settingsStore.setData?.customApiPlugin);
+
+          const officialProvider: SourceProviderDescriptor | null =
+            isNumericNetease && !songCustomConfig && !useCustomApi
+              ? {
+                  key: 'official',
+                  isOfficial: true,
+                  resolve: async ({ signal }) => {
+                    if (signal.aborted) return null;
+                    const { data } = await getMusicUrl(numericId, false, expectedDurationMs);
+                    if (signal.aborted) return null;
+                    const detail = data?.data?.[0];
+                    if (!detail?.url || isRestrictedAudioPreview(detail, expectedDurationMs)) {
+                      return null;
+                    }
+                    return {
+                      url: String(detail.url),
+                      source: 'official',
+                      br: detail.br,
+                      type: detail.type,
+                      encodeType: detail.encodeType,
+                      level: detail.level || currentQuality,
+                      quality: currentQuality,
+                      time: detail.time,
+                      dt: detail.dt,
+                      freeTrialInfo: detail.freeTrialInfo,
+                      fromOfficial: true
+                    };
+                  }
+                }
+              : null;
+
+          const fallbackProviders: SourceProviderDescriptor[] = [];
+          if (useCustomApi) {
+            fallbackProviders.push({
+              key: 'custom',
+              resolve: async ({ signal }) => {
+                if (signal.aborted) return null;
+                const { parseFromCustomApi } = await import('@/api/parseFromCustomApi');
+                const customRes = await parseFromCustomApi(
+                  isNumericNetease ? numericId : (originalMusic.id as any),
+                  cloneDeep(originalMusic),
+                  currentQuality
+                );
+                const cData = customRes?.data?.data;
+                if (!cData?.url) return null;
+                return {
+                  url: String(cData.url),
+                  source: 'custom',
+                  strategy: 'custom',
+                  platform: 'custom',
+                  br: cData.br,
+                  quality: currentQuality
+                };
+              }
+            });
+          }
+
+          if (unblockEnabled) {
+            if (configuredSources.includes('lxMusic')) {
+              fallbackProviders.push({
+                key: 'lxMusic',
+                resolve: async ({ signal }) => {
+                  if (signal.aborted) return null;
+                  const { LxMusicStrategy } = await import('@/api/lxMusicStrategy');
+                  const lxStrategy = new LxMusicStrategy();
+                  if (!lxStrategy.canHandle(configuredSources, settingsStore)) return null;
+                  const lxRes = await lxStrategy.parse(
+                    originalMusic.id,
+                    cloneDeep(originalMusic),
+                    currentQuality
+                  );
+                  const lData = lxRes?.data?.data;
+                  if (!lData?.url) return null;
+                  return {
+                    url: String(lData.url),
+                    source: lData.source || 'lxMusic',
+                    strategy: 'lxMusic',
+                    platform: lData.platform || 'lxMusic',
+                    br: lData.br,
+                    quality: currentQuality
+                  };
+                }
+              });
+            }
+
+            try {
+              const { usePlatformAccountsStore } = await import('./platformAccounts');
+              const acctStore = usePlatformAccountsStore();
+              if (acctStore.isQqBound && acctStore.getQqCookie() && originalMusic.name) {
+                fallbackProviders.push({
+                  key: 'qq-bound',
+                  resolve: async ({ signal }) => {
+                    if (signal.aborted) return null;
+                    const { resolveQqBoundUnblockUrl } = await import('@/api/platformBind');
+                    const artistStr = Array.isArray((originalMusic as any)?.ar)
+                      ? (originalMusic as any).ar.map((a: any) => a?.name || '').filter(Boolean).join(' ')
+                      : Array.isArray((originalMusic as any)?.song?.artists)
+                        ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
+                        : '';
+                    const qqRes = await resolveQqBoundUnblockUrl({
+                      name: String(originalMusic.name),
+                      artist: artistStr,
+                      dt: expectedDurationMs,
+                      cookie: acctStore.getQqCookie()
+                    });
+                    const qData = qqRes?.data?.data;
+                    if (!qData?.url) return null;
+                    return {
+                      url: String(qData.url),
+                      source: 'qq-bound',
+                      strategy: 'qq-bound',
+                      platform: 'qq-bound',
+                      br: qData.br
+                    };
+                  }
+                });
+              }
+            } catch {
+              // ignore if platformAccounts store unavailable
+            }
+
+            const decodedExt = decodeExternalTrackId(originalMusic.id);
+            const rawUnblockSources = configuredSources.filter(
+              (s) => !['custom', 'lxMusic'].includes(s)
+            );
+            const effectiveUnblockSources = (
+              rawUnblockSources.length > 0
+                ? rawUnblockSources
+                : ['pyncmd', 'gdmusic', 'migu', 'kugou', 'kuwo']
+            )
+              .map((s) => (s === 'qq' || s === 'joox' ? 'gdmusic' : s))
+              .filter((s, idx, arr) => arr.indexOf(s) === idx)
+              .filter((s) => (s === 'pyncmd' ? isNumericNetease : true));
+
+            if (
+              decodedExt?.provider === 'joox' &&
+              effectiveUnblockSources.includes('gdmusic') &&
+              effectiveUnblockSources[0] !== 'gdmusic'
+            ) {
+              effectiveUnblockSources.splice(effectiveUnblockSources.indexOf('gdmusic'), 1);
+              effectiveUnblockSources.unshift('gdmusic');
+            }
+
+            for (const srcKey of effectiveUnblockSources) {
+              fallbackProviders.push({
+                key: srcKey,
+                resolve: ({ signal, skipProbe }) =>
+                  resolveSingleUnblockSource(originalMusic.id, originalMusic, srcKey, {
+                    signal,
+                    skipProbe
+                  })
+              });
+            }
+          }
+
+          let autoplayBlockedDuringCoord = false;
+          const cacheKey = `${String(originalMusic.id)}|${currentQuality}|${configuredSources.join(',')}`;
+
+          const resolveElectronDiskUrl = async (rawUrl: string, songTarget: SongResult) => {
+            if (!isElectron || !/^https?:\/\//i.test(rawUrl)) return rawUrl;
+            try {
+              const artistText = Array.isArray(songTarget.ar)
+                ? songTarget.ar.map((a) => a.name).join(' / ')
+                : '';
+              const diskRes = await window.electron.ipcRenderer.invoke('resolve-cached-music-url', {
+                songId: Number(songTarget.id),
+                source: songTarget.source,
+                url: rawUrl,
+                title: songTarget.name,
+                artist: artistText
+              });
+              if (diskRes?.url) return String(diskRes.url);
+            } catch {
+              // fallback to online url
+            }
+            return rawUrl;
+          };
+
+          const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs,
+            initialPositionSec: sameTrackPosition,
+            budgetMs: TOTAL_PLAYBACK_BUDGET_MS,
+            externalSignal: playbackRequestManager.getAbortSignal(requestId),
+            officialProvider,
+            fallbackProviders,
+            probeUrl: (candidateUrl, probeOpts) =>
+              probeAudioUrlViaBackend(candidateUrl, {
+                expectedDurationMs: probeOpts?.expectedDurationMs ?? expectedDurationMs,
+                bitrateBps: probeOpts?.bitrateBps,
+                signal: probeOpts?.signal,
+                timeoutMs: probeOpts?.timeoutMs
+              }),
+            getPlayerPositionSec: () => {
+              const s = audioService.getCurrentSound();
+              const curTrack = audioService.getCurrentTrack();
+              if (s && String(curTrack?.id) === String(originalMusic.id)) {
+                const pos = Number(s.seek());
+                if (Number.isFinite(pos) && pos > 0) return pos;
+              }
+              return sameTrackPosition;
+            },
+            stopPlayer: () => {
+              try {
+                audioService.stop();
+              } catch {
+                // ignore
+              }
+            },
+            startPlayer: async (cand: ResolvedCandidateAudio, seekSec: number, signal: AbortSignal) => {
+              if (!playbackRequestManager.isRequestValid(requestId) || signal.aborted) {
+                throw new Error('Request cancelled');
+              }
+              const finalPlayUrl = await resolveElectronDiskUrl(cand.url, originalMusic);
+              if (!playbackRequestManager.isRequestValid(requestId) || signal.aborted) {
+                throw new Error('Request cancelled');
+              }
+              const meta = cand.fromOfficial
+                ? buildPlaybackMeta({
+                    url: finalPlayUrl,
+                    br: cand.br,
+                    type: cand.type,
+                    encodeType: cand.encodeType,
+                    level: cand.level || currentQuality,
+                    rawSource: 'official'
+                  })
+                : buildPlaybackMeta({
+                    url: finalPlayUrl,
+                    br: cand.br,
+                    type: cand.type,
+                    encodeType: cand.encodeType,
+                    level: cand.level,
+                    quality: cand.quality || currentQuality,
+                    strategy: cand.strategy,
+                    rawSource: cand.source || cand.platform || cand.strategy || 'unblock',
+                    platform: cand.platform,
+                    fallbackFrom: cand.fallbackFrom
+                  });
+
+              const nowMs = Date.now();
+              const nextTrackState: SongResult = {
+                ...originalMusic,
+                ...(playMusic.value && String(playMusic.value.id) === String(originalMusic.id)
+                  ? {
+                      backgroundColor: playMusic.value.backgroundColor,
+                      primaryColor: playMusic.value.primaryColor,
+                      lyric: resolvedLyric || playMusic.value.lyric
+                    }
+                  : {}),
+                lyric: resolvedLyric || originalMusic.lyric,
+                playMusicUrl: finalPlayUrl,
+                createdAt: nowMs,
+                expiredAt: nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
+                discardPartialAudioCache,
+                playbackMeta: meta,
+                playLoading: true
+              };
+
+              playMusic.value = nextTrackState;
+              playMusicUrl.value = finalPlayUrl;
+              music.playMusicUrl = finalPlayUrl;
+
+              const soundInstance = await playAudio(requestId, seekSec, true);
+              if (lastPlaybackOutcome.value === 'autoplay-blocked') {
+                autoplayBlockedDuringCoord = true;
+                return;
+              }
+              if (!soundInstance) {
+                throw new Error('Audio playback failed to start');
+              }
+            }
+          });
+
+          if (resolvedLyric && String(playMusic.value?.id) === String(originalMusic.id)) {
+            playMusic.value = { ...playMusic.value, lyric: resolvedLyric };
+          } else if (lyricPromise) {
+            void lyricPromise.then((loadedLyric) => {
+              if (
+                loadedLyric &&
+                playbackRequestManager.isRequestValid(requestId) &&
+                String(playMusic.value?.id) === String(originalMusic.id)
+              ) {
+                playMusic.value = { ...playMusic.value, lyric: loadedLyric };
+              }
+            });
+          }
+
+          if (
+            coordResult.outcome === 'cancelled' ||
+            !playbackRequestManager.isRequestValid(requestId)
+          ) {
+            lastPlaybackOutcome.value = 'cancelled';
+            return 'cancelled';
+          }
+
+          if (autoplayBlockedDuringCoord) {
+            isBuffering.value = false;
+            if (playMusic.value) playMusic.value.playLoading = false;
+            playbackRequestManager.failRequest(requestId);
+            lastPlaybackOutcome.value = 'autoplay-blocked';
+            return 'autoplay-blocked';
+          }
+
+          if (coordResult.outcome === 'playing') {
+            clearPlaybackStatusBanner();
+            playMusic.value.playLoading = false;
+            playMusic.value.isFirstPlay = false;
+            if (
+              coordResult.switchedAfterFailure ||
+              coordResult.winner?.fallbackFrom === 'official'
+            ) {
+              notifyPlaybackAutoFallback(playMusic.value.name, { isOffline: isOfflineNow() });
+            }
+            checkPlaybackState(playMusic.value, requestId);
+
+            try {
+              const { usePlaylistStore } = await import('./playlist');
+              const playlistStore = usePlaylistStore();
+              const list = playlistStore.playList;
+              if (Array.isArray(list) && list.length > 0) {
+                const idx = list.findIndex(
+                  (item: SongResult) =>
+                    item.id === playMusic.value.id && item.source === playMusic.value.source
+                );
+                if (idx !== -1) {
+                  setTimeout(() => {
+                    if (playbackRequestManager.isRequestValid(requestId)) {
+                      playlistStore.preloadNextSongs(idx);
+                    }
+                  }, 3000);
+                }
+              }
+            } catch {
+              // ignore preload error
+            }
+
+            playbackRequestManager.completeRequest(requestId);
+            lastPlaybackOutcome.value = 'playing';
+            return 'playing';
+          }
+
+          if (coordResult.outcome === 'timeout') {
+            lastFailureCode.value = 'timeout';
+            lastPlaybackError.value = PLAYBACK_BUDGET_TIMEOUT_MESSAGE;
+            playbackStatusBanner.value = {
+              status: 'timeout',
+              message: PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
+              actionLabel: IMPORT_LOCAL_FILE_LABEL
+            };
+            isBuffering.value = false;
+            playMusic.value = {
+              ...originalMusic,
+              ...(playMusic.value && String(playMusic.value.id) === String(originalMusic.id)
+                ? playMusic.value
+                : {}),
+              playLoading: false
+            };
+            setIsPlay(false);
+            if (!isOfflineNow() && typeof window !== 'undefined') {
+              void import('@/utils/shortcutToast')
+                .then(({ showFloatingToast }) =>
+                  showFloatingToast(PLAYBACK_BUDGET_TIMEOUT_MESSAGE, 'ri-time-line', 4200)
+                )
+                .catch(() => {});
+            }
+            playbackRequestManager.failRequest(requestId);
+            lastPlaybackOutcome.value = 'failed';
+            return 'failed';
+          }
+
+          // All sources failed ('no-source')
+          lastFailureCode.value = 'no-source';
+          lastPlaybackError.value = NO_AVAILABLE_SOURCE_MESSAGE;
+          playbackStatusBanner.value = {
+            status: 'no-source',
+            message: NO_AVAILABLE_SOURCE_MESSAGE,
+            actionLabel: IMPORT_LOCAL_FILE_LABEL
+          };
+          isBuffering.value = false;
+          playMusic.value = {
+            ...originalMusic,
+            ...(playMusic.value && String(playMusic.value.id) === String(originalMusic.id)
+              ? playMusic.value
+              : {}),
+            playMusicUrl: '',
+            playLoading: false
+          };
+          playMusicUrl.value = '';
+          setIsPlay(false);
+          if (!isOfflineNow() && typeof window !== 'undefined') {
+            void import('@/utils/shortcutToast')
+              .then(({ showFloatingToast }) =>
+                showFloatingToast(NO_AVAILABLE_SOURCE_MESSAGE, 'ri-music-2-line', 4500, {
+                  label: IMPORT_LOCAL_FILE_LABEL,
+                  onClick: () => openPlaybackLocalImport()
+                })
+              )
+              .catch(() => {});
+          }
+          playbackRequestManager.failRequest(requestId);
+          lastPlaybackOutcome.value = 'failed';
+          return 'failed';
+        }
+
         const updatedPlayMusic = await getSongDetail(originalMusic, requestId);
 
         // 在获取详情后再次验证请求
@@ -612,8 +1147,15 @@ export const usePlayerCoreStore = defineStore(
             isOffline: offlineNow,
             isLocal
           });
-          lastPlaybackError.value = diagnosis.userMessage;
+          lastPlaybackError.value = isLocal || offlineNow ? diagnosis.userMessage : NO_AVAILABLE_SOURCE_MESSAGE;
           lastFailureCode.value = diagnosis.code;
+          if (!isLocal && !offlineNow) {
+            playbackStatusBanner.value = {
+              status: 'no-source',
+              message: NO_AVAILABLE_SOURCE_MESSAGE,
+              actionLabel: IMPORT_LOCAL_FILE_LABEL
+            };
+          }
           isBuffering.value = false;
           updatedPlayMusic.playLoading = false;
           playMusic.value = updatedPlayMusic;
@@ -628,13 +1170,6 @@ export const usePlayerCoreStore = defineStore(
         }
 
         // 统一补齐播放音源/音质元数据，并在原生缓存命中时标注「本地缓存」
-        const { useSettingsStore } = await import('./settings');
-        if (!playbackRequestManager.isRequestValid(requestId)) {
-          lastPlaybackOutcome.value = 'cancelled';
-          return 'cancelled';
-        }
-        const settingsStore = useSettingsStore();
-        const currentQuality = settingsStore.setData?.musicQuality || 'higher';
         const isLocalUrl = Boolean(updatedPlayMusic.playMusicUrl?.startsWith('local://'));
         const hitAndroidDiskCache =
           isAndroid() &&
@@ -797,7 +1332,11 @@ export const usePlayerCoreStore = defineStore(
     /**
      * 播放音频
      */
-    const playAudio = async (requestId?: string, sameTrackPosition = 0) => {
+    const playAudio = async (
+      requestId?: string,
+      sameTrackPosition = 0,
+      skipPlaybackWatchdog = false
+    ) => {
       if (!playMusicUrl.value || !playMusic.value) return null;
 
       // 如果提供了 requestId，验证请求是否仍然有效
@@ -878,7 +1417,7 @@ export const usePlayerCoreStore = defineStore(
         }
 
         // 添加播放状态检测
-        if (shouldPlay && requestId) {
+        if (shouldPlay && requestId && !skipPlaybackWatchdog) {
           checkPlaybackState(playMusic.value, requestId);
         }
 
@@ -1013,7 +1552,7 @@ export const usePlayerCoreStore = defineStore(
           const updatedMusic = {
             ...currentSong,
             playMusicUrl: newUrl,
-            expiredAt: Date.now() + 1800000,
+            expiredAt: Date.now() + VERIFIED_PLAYBACK_URL_TTL_MS,
             playbackMeta: buildPlaybackMeta({
               url: newUrl,
               br: parsedData.br,
@@ -1396,6 +1935,7 @@ export const usePlayerCoreStore = defineStore(
       lastPlaybackError,
       lastFailureCode,
       lastPlaybackOutcome,
+      playbackStatusBanner,
       audioOutputDeviceId,
       availableAudioDevices,
 
@@ -1419,6 +1959,8 @@ export const usePlayerCoreStore = defineStore(
       handlePause,
       checkPlaybackState,
       cancelPlaybackCheck,
+      clearPlaybackStatusBanner,
+      triggerImportLocalFile,
       reparseCurrentSong,
       seedInitialLaunchTrack,
       initializePlayState,

@@ -1673,7 +1673,11 @@ audioService.on('url_expired', async (expiredTrack) => {
   notifyPlaybackBufferingRetry(expiredTrack.name, { isOffline });
 
   try {
-    const { CacheManager } = await import('@/api/musicParser');
+    const [{ CacheManager }, { playbackSourceCoordinator }] = await Promise.all([
+      import('@/api/musicParser'),
+      import('@/services/playbackSourceCoordinator')
+    ]);
+    playbackSourceCoordinator.invalidateSongCache(expiredTrack.id);
     await CacheManager.clearMusicCache(expiredTrack.id);
 
     const latestActiveId =

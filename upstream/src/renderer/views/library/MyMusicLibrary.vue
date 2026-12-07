@@ -1016,10 +1016,43 @@ const openCloudPlaylist = (item: any) => {
   });
 };
 
+const pickAndPlayBrowserLocalAudio = () => {
+  if (typeof document === 'undefined') return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'audio/*,.mp3,.flac,.m4a,.aac,.wav,.ogg,.opus';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    const blobUrl = URL.createObjectURL(file);
+    const baseName = file.name.replace(/\.[^/.]+$/, '').trim() || file.name;
+    const localSong: SongResult = {
+      id: `local_blob_${Date.now()}`,
+      name: baseName,
+      picUrl: '',
+      ar: [{ id: 0, name: '本地导入音频' }],
+      al: { id: 0, name: '本地文件', picUrl: '' },
+      dt: 0,
+      source: 'local' as any,
+      playMusicUrl: blobUrl,
+      song: {
+        name: baseName,
+        artists: [{ id: 0, name: '本地导入音频' }],
+        album: { id: 0, name: '本地文件', picUrl: '' },
+        duration: 0
+      } as any
+    };
+    playerStore.setPlayList([localSong]);
+    await playerStore.setPlay(localSong);
+    message.success(`正在播放本地音频：${baseName}`);
+  };
+  input.click();
+};
+
 const handleImportOrScanLocal = async () => {
   const ipc = getNativeIpc();
   if (!ipc) {
-    message.info('网页版暂不支持直接扫描本地目录，请使用 Android / iOS / 桌面客户端');
+    pickAndPlayBrowserLocalAudio();
     return;
   }
   try {
@@ -1119,11 +1152,15 @@ const confirmBatchDelete = () => {
 };
 
 watch(
-  () => route.query.tab,
-  (tab) => {
+  () => [route.query.tab, route.query.autoScan, route.query.ts],
+  ([tab, autoScan], prev) => {
     const val = String(tab || '') as LibraryTab;
     if (['favorite', 'downloaded', 'local', 'cached', 'recent', 'playlists'].includes(val)) {
       activeTab.value = val;
+    }
+    if (autoScan === '1' && prev && prev[2] !== route.query.ts) {
+      activeTab.value = 'local';
+      void handleImportOrScanLocal();
     }
   },
   { immediate: true }

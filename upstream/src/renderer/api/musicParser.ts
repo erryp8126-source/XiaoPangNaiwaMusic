@@ -1,6 +1,12 @@
 import { cloneDeep } from 'lodash';
 
 import { musicDB } from '@/hooks/musicDB';
+import {
+  PLAYBACK_MAX_CONCURRENT_SOURCES,
+  PLAYBACK_PROBE_TIMEOUT_MS,
+  type ResolvedCandidateAudio,
+  VERIFIED_PLAYBACK_URL_TTL_MS
+} from '@/services/playbackSourceCoordinator';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
@@ -39,13 +45,13 @@ export interface MusicParseResult {
  * 缓存配置
  */
 const CACHE_CONFIG = {
-  // 音乐URL缓存时间：30分钟
-  MUSIC_URL_CACHE_TIME: 30 * 60 * 1000,
+  // 验证通过的音乐URL短TTL缓存：4分钟（3–5分钟窗口，防止CDN签名地址过期）
+  MUSIC_URL_CACHE_TIME: VERIFIED_PLAYBACK_URL_TTL_MS,
   // 失败缓存时间：1分钟（减少到 1 分钟以便更快恢复）
   FAILED_CACHE_TIME: 1 * 60 * 1000,
   // 重试配置
-  MAX_RETRY_COUNT: 2,
-  RETRY_DELAY: 1000
+  MAX_RETRY_COUNT: 1,
+  RETRY_DELAY: 450
 };
 
 /**
@@ -311,7 +317,7 @@ interface MusicSourceStrategy {
   ) => Promise<MusicParseResult | null>;
 }
 
-const buildUnblockQueryParams = (id: number | string, data: SongResult) => {
+export const buildUnblockQueryParams = (id: number | string, data: SongResult) => {
   const artistName = Array.isArray((data as any)?.ar)
     ? (data as any).ar.map((a: any) => a?.name).filter(Boolean).join(' ')
     : Array.isArray((data as any)?.song?.artists)
@@ -330,6 +336,82 @@ const buildUnblockQueryParams = (id: number | string, data: SongResult) => {
     ...(externalId ? { externalId } : {})
   };
 };
+
+export async function probeAudioUrlViaBackend(
+  url: string,
+  options: {
+    expectedDurationMs?: number;
+    bitrateBps?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
+): Promise<boolean> {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (options.signal?.aborted) return false;
+  try {
+    const timeoutMs = Math.max(
+      800,
+      Math.min(2200, (Number(options.timeoutMs) || PLAYBACK_PROBE_TIMEOUT_MS) + 250)
+    );
+    const resp = await requestMusic.get<any>('/music/probe', {
+      params: {
+        url,
+        ...(options.expectedDurationMs && options.expectedDurationMs > 0
+          ? { dt: Math.round(options.expectedDurationMs) }
+          : {}),
+        ...(options.bitrateBps && options.bitrateBps > 0
+          ? { br: Math.round(options.bitrateBps) }
+          : {})
+      },
+      signal: options.signal,
+      timeout: timeoutMs
+    });
+    return Boolean(resp?.data?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveSingleUnblockSource(
+  id: number | string,
+  data: SongResult,
+  sourceKey: string,
+  options: {
+    signal?: AbortSignal;
+    skipProbe?: boolean;
+    forceRefresh?: boolean;
+  } = {}
+): Promise<ResolvedCandidateAudio | null> {
+  if (options.signal?.aborted) return null;
+  try {
+    const baseParams = buildUnblockQueryParams(id, data);
+    const resp = await requestMusic.get<any>('/music', {
+      params: {
+        ...baseParams,
+        sources: sourceKey,
+        ...(options.skipProbe ? { skipProbe: '1' } : {}),
+        ...(options.forceRefresh ? { refresh: '1' } : {})
+      },
+      signal: options.signal,
+      timeout: options.skipProbe ? 4500 : 6200
+    });
+    const resolved = resp?.data?.data;
+    if (!resolved?.url || typeof resolved.url !== 'string') {
+      return null;
+    }
+    return {
+      url: resolved.url,
+      source: resolved.source || resolved.platform || sourceKey,
+      strategy: 'unblockMusic',
+      platform: resolved.platform || sourceKey,
+      br: Number(resolved.br) || 320000,
+      size: Number(resolved.size) || 0,
+      verified: Boolean(resolved.verified)
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 自定义API解析策略
@@ -674,27 +756,66 @@ export class MusicParser {
         availableStrategies.map((s) => s.name)
       );
 
-      // 按优先级依次尝试解析策略
-      for (const strategy of availableStrategies) {
-        try {
-          const result = await strategy.parse(id, data, quality, musicSources);
-          if (result?.data?.data?.url && !isPreview(result)) {
-            result.data.data._strategy = result.data.data._strategy || strategy.name;
-            const endTime = performance.now();
-            console.log(
-              `解析成功，使用策略: ${strategy.name}，耗时: ${(endTime - startTime).toFixed(2)}ms`
-            );
+      // 最多同时向 2 个策略竞速取地址，先拿到有效地址即刻采用
+      const raceStrategies = async (): Promise<{ strategyName: string; result: MusicParseResult } | null> => {
+        return new Promise((resolve) => {
+          let settled = false;
+          let nextIdx = 0;
+          let inFlight = 0;
 
-            // 缓存成功结果（包含音源配置）
-            await CacheManager.setCachedMusicUrl(id, result, musicSources);
+          const pump = () => {
+            if (settled) return;
+            while (!settled && inFlight < PLAYBACK_MAX_CONCURRENT_SOURCES && nextIdx < availableStrategies.length) {
+              const strategy = availableStrategies[nextIdx++]!;
+              inFlight++;
+              Promise.resolve()
+                .then(() => strategy.parse(id, data, quality, musicSources))
+                .then((res) => {
+                  inFlight--;
+                  if (settled) return;
+                  if (res?.data?.data?.url && !isPreview(res)) {
+                    settled = true;
+                    resolve({ strategyName: strategy.name, result: res });
+                    return;
+                  }
+                  if (nextIdx < availableStrategies.length) {
+                    pump();
+                  } else if (inFlight === 0) {
+                    settled = true;
+                    resolve(null);
+                  }
+                })
+                .catch((error) => {
+                  inFlight--;
+                  if (settled) return;
+                  console.error(`策略 ${strategy.name} 解析异常:`, error);
+                  if (nextIdx < availableStrategies.length) {
+                    pump();
+                  } else if (inFlight === 0) {
+                    settled = true;
+                    resolve(null);
+                  }
+                });
+            }
+            if (!settled && inFlight === 0 && nextIdx >= availableStrategies.length) {
+              settled = true;
+              resolve(null);
+            }
+          };
 
-            return result;
-          }
-          console.log(`策略 ${strategy.name} 解析失败，继续尝试下一个策略`);
-        } catch (error) {
-          console.error(`策略 ${strategy.name} 解析异常:`, error);
-          // 继续尝试下一个策略
-        }
+          pump();
+        });
+      };
+
+      const winner = await raceStrategies();
+      if (winner) {
+        winner.result.data.data!._strategy = winner.result.data.data!._strategy || winner.strategyName;
+        const endTime = performance.now();
+        console.log(
+          `解析成功，使用策略: ${winner.strategyName}，耗时: ${(endTime - startTime).toFixed(2)}ms`
+        );
+        await CacheManager.setCachedMusicUrl(id, winner.result, musicSources);
+        return winner.result;
       }
 
       console.warn('所有解析策略都失败了，使用后备方案');

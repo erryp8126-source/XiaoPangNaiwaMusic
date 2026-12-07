@@ -42,6 +42,7 @@ import { isAndroid, isElectron, isLyricWindow, isNative } from '@/utils';
 import { dispatchAndroidBackHandlers, onAndroidEvent } from '@/utils/androidBridge';
 import { checkLoginStatus, ensureAndroidAuthRestoredSync } from '@/utils/auth';
 import {
+  registerPlaybackLocalImportNavigator,
   registerPlaybackSearchNavigator,
   registerPlaybackToastSink
 } from '@/utils/playbackFeedback';
@@ -391,6 +392,14 @@ onMounted(async () => {
       searchStore.searchType = 1;
       void router.push({ path: '/search-result', query: { keyword: cleanKeyword } });
     }
+  });
+  registerPlaybackLocalImportNavigator(() => {
+    playerStore.setPlayListDrawerVisible(false);
+    playerStore.setMusicFull(false);
+    void router.push({
+      path: '/library',
+      query: { tab: 'local', autoScan: '1', ts: String(Date.now()) }
+    });
   });
 
   // 检查网络状态，离线时自动跳转到统一音乐库离线视图

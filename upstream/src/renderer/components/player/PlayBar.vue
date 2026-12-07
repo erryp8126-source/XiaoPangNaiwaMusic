@@ -18,6 +18,9 @@
           : '#000000'
     }"
   >
+    <div v-if="!musicFullVisible" class="absolute -top-11 left-0 right-0 flex justify-center pointer-events-none z-30">
+      <playback-unavailable-notice variant="bar" />
+    </div>
     <div class="music-time custom-slider">
       <n-slider
         v-model:value="timeSlider"
@@ -175,6 +178,7 @@ import { useI18n } from 'vue-i18n';
 
 import MusicFullWrapper from '@/components/lyric/MusicFullWrapper.vue';
 import AdvancedControlsPopover from '@/components/player/AdvancedControlsPopover.vue';
+import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import ReparsePopover from '@/components/player/ReparsePopover.vue';
 import {
   allTime,
