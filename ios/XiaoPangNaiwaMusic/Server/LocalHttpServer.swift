@@ -870,16 +870,29 @@ final class LocalHttpServer {
         return jsonResponse(status: 200, obj: ["code": 404, "message": "未能解析到可用音源"])
     }
 
-    private func handleMusicProbe(_ req: HttpRequest) -> HttpResponse {
-        let params = collectParams(req)
+    private func evaluateMusicProbeParams(_ params: [String: String]) -> [String: Any] {
         let rawUrl = (params["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard rawUrl.lowercased().hasPrefix("http://") || rawUrl.lowercased().hasPrefix("https://") else {
-            return jsonResponse(status: 200, obj: ["code": 200, "ok": false, "reason": "invalid-url"])
+        guard SafeHttpGuard.validateStrictProbeUrlSyntax(rawUrl) != nil else {
+            return ["code": 200, "ok": false, "reason": "invalid-url"]
         }
         let durationMs = Int64(params["dt"] ?? params["duration"] ?? "") ?? 0
         let bitrateBps = Int(params["br"] ?? "") ?? 0
-        let ok = unblockEngine.checkAudioUrlReachable(rawUrl, expectedDurationMs: durationMs, bitrateBps: bitrateBps)
-        return jsonResponse(status: 200, obj: ["code": 200, "ok": ok])
+        let ok = unblockEngine.checkAudioUrlReachable(
+            rawUrl,
+            expectedDurationMs: durationMs,
+            bitrateBps: bitrateBps,
+            strictProbeEndpoint: true
+        )
+        return ["code": 200, "ok": ok]
+    }
+
+    private func handleMusicProbe(_ req: HttpRequest) -> HttpResponse {
+        return jsonResponse(status: 200, obj: evaluateMusicProbeParams(collectParams(req)))
+    }
+
+    internal func dispatchProbeForTesting(params: [String: String]) -> (status: Int, body: String) {
+        let resp = jsonResponse(status: 200, obj: evaluateMusicProbeParams(params))
+        return (resp.status, String(data: resp.body, encoding: .utf8) ?? "{}")
     }
 
     private func handleExternalPlaylistImport(_ req: HttpRequest) -> HttpResponse {

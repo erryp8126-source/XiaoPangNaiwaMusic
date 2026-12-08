@@ -205,6 +205,7 @@ export const MIN_VALID_AUDIO_BYTES = 800 * 1024;
 export const MIN_SHORT_TRACK_AUDIO_BYTES = 80 * 1024;
 export const SHORT_TRACK_DURATION_THRESHOLD_MS = 30_000;
 export const PROBE_HTTP_TIMEOUT_MS = 1800;
+export const MAX_PROBE_URL_LENGTH = 2048;
 export const MAX_CONCURRENT_SOURCES = 2;
 export const VERIFIED_URL_CACHE_TTL_MS = 4 * 60 * 1000;
 export const DEFAULT_UNBLOCK_SOURCES = ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"] as const;
@@ -340,21 +341,70 @@ export interface SafeFetchOptions {
   allowedSuffixes?: Set<string>;
   allowAnyPublicHost?: boolean;
   requireHttps?: boolean;
+  allowedPorts?: Set<number>;
+  rejectCredentials?: boolean;
+  maxUrlLength?: number;
   maxRedirects?: number;
   dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   fetchImpl?: typeof fetch;
   onResponse?: (resp: Response, url: URL) => void;
 }
 
-export async function validateOutboundUrl(
-  rawUrl: string,
-  options: Pick<SafeFetchOptions, "allowedSuffixes" | "allowAnyPublicHost" | "requireHttps" | "dnsLookup"> = {}
-): Promise<URL> {
+const AUTHORITY_USERINFO_REGEX = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i;
+
+export function validateStrictProbeUrlSyntax(rawUrl: string): URL | null {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || trimmed.length > MAX_PROBE_URL_LENGTH) return null;
+  if (AUTHORITY_USERINFO_REGEX.test(trimmed)) return null;
+
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port !== "" && parsed.port !== "443") return null;
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host) return null;
+  if (net.isIP(host) && !isPublicIpAddress(host)) return null;
+  if (isAllowedOutboundDomain(host, PUBLIC_MEDIA_BLOCKED_DOMAINS)) return null;
+
+  return parsed;
+}
+
+export async function validateOutboundUrl(
+  rawUrl: string,
+  options: Pick<
+    SafeFetchOptions,
+    | "allowedSuffixes"
+    | "allowAnyPublicHost"
+    | "requireHttps"
+    | "allowedPorts"
+    | "rejectCredentials"
+    | "maxUrlLength"
+    | "dnsLookup"
+  > = {}
+): Promise<URL> {
+  const trimmed = String(rawUrl || "").trim();
+  if (options.maxUrlLength && trimmed.length > options.maxUrlLength) {
+    throw new Error(`SSRF blocked: URL exceeds max length (${options.maxUrlLength})`);
+  }
+  if (options.rejectCredentials === true && AUTHORITY_USERINFO_REGEX.test(trimmed)) {
+    throw new Error("SSRF blocked: URL credentials are not allowed");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
   } catch {
     throw new Error(`SSRF blocked: invalid URL "${rawUrl}"`);
+  }
+  if (options.rejectCredentials === true && (parsed.username || parsed.password)) {
+    throw new Error("SSRF blocked: URL credentials are not allowed");
   }
   if (options.requireHttps === true) {
     if (parsed.protocol !== "https:") {
@@ -362,6 +412,16 @@ export async function validateOutboundUrl(
     }
   } else if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`SSRF blocked: disallowed scheme "${parsed.protocol}"`);
+  }
+  if (options.allowedPorts && options.allowedPorts.size > 0) {
+    const effectivePort = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    if (!Number.isInteger(effectivePort) || !options.allowedPorts.has(effectivePort)) {
+      throw new Error(`SSRF blocked: disallowed port "${effectivePort}"`);
+    }
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -627,7 +687,7 @@ export function resolveRateLimitPolicy(apiPath: string): RateLimitPolicy {
     Number(process.env.RATE_LIMIT_STRICT_WINDOW_SEC || baseWindowSec) || baseWindowSec
   );
 
-  if (UNBLOCK_ROUTES.has(cleanPath)) {
+  if (UNBLOCK_ROUTES.has(cleanPath) || AUDIO_PROBE_ROUTES.has(cleanPath)) {
     const maxReq = Math.max(
       1,
       Number(process.env.RATE_LIMIT_UNBLOCK_MAX || process.env.RATE_LIMIT_STRICT_MAX || 30) || 30
@@ -1158,18 +1218,33 @@ export async function checkAudioUrlReachable(
     bitrateBps?: number;
     timeoutMs?: number;
     signal?: AbortSignal;
+    strictProbeEndpoint?: boolean;
     fetchImpl?: typeof fetch;
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   } = {}
 ): Promise<boolean> {
+  if (options.strictProbeEndpoint === true && !validateStrictProbeUrlSyntax(rawUrl)) {
+    return false;
+  }
   if (isSuspiciousKuwoPlaceholderUrl(rawUrl)) return false;
   if (options.signal?.aborted) return false;
   const timeoutMs = Math.max(500, Math.min(2000, Number(options.timeoutMs) || PROBE_HTTP_TIMEOUT_MS));
-  const fetchOptions: SafeFetchOptions = {
-    allowAnyPublicHost: true,
-    fetchImpl: options.fetchImpl,
-    dnsLookup: options.dnsLookup,
-  };
+  const fetchOptions: SafeFetchOptions =
+    options.strictProbeEndpoint === true
+      ? {
+          allowAnyPublicHost: true,
+          requireHttps: true,
+          allowedPorts: new Set([443]),
+          rejectCredentials: true,
+          maxUrlLength: MAX_PROBE_URL_LENGTH,
+          fetchImpl: options.fetchImpl,
+          dnsLookup: options.dnsLookup,
+        }
+      : {
+          allowAnyPublicHost: true,
+          fetchImpl: options.fetchImpl,
+          dnsLookup: options.dnsLookup,
+        };
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const combinedSignal = options.signal
     ? AbortSignal.any([timeoutSignal, options.signal])
@@ -1707,10 +1782,14 @@ async function fetchAllowlistedTextServer(
 
 export async function handleMusicProbe(
   params: Record<string, any>,
-  corsHeaders: Record<string, string>
+  corsHeaders: Record<string, string>,
+  runtimeOpts: {
+    fetchImpl?: typeof fetch;
+    dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+  } = {}
 ): Promise<Response> {
   const rawUrl = String(params.url || "").trim();
-  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+  if (!validateStrictProbeUrlSyntax(rawUrl)) {
     return Response.json(
       { code: 200, ok: false, reason: "invalid-url" },
       { status: 200, headers: corsHeaders }
@@ -1722,6 +1801,9 @@ export async function handleMusicProbe(
     expectedDurationMs,
     bitrateBps,
     timeoutMs: PROBE_HTTP_TIMEOUT_MS,
+    strictProbeEndpoint: true,
+    fetchImpl: runtimeOpts.fetchImpl,
+    dnsLookup: runtimeOpts.dnsLookup,
   });
   return Response.json(
     { code: 200, ok },

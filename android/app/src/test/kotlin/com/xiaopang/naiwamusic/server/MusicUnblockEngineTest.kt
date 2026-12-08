@@ -790,4 +790,99 @@ class MusicUnblockEngineTest {
         assertFalse(afterExpiry!!.fromCache)
         assertTrue(calls.size > callCountBeforeCache)
     }
+
+    @Test
+    fun `strict probe endpoint rejects http non-443 creds overlength private dns and allows valid https`() {
+        val invokedUrls = CopyOnWriteArrayList<String>()
+        val strictEngine = MusicUnblockEngine(
+            customProbeExecutor = { req ->
+                invokedUrls.add(req.url.toString())
+                localClient.newCall(req).execute()
+            }
+        )
+
+        val overlengthUrl = "https://cdn.example.net/" + "a".repeat(2030) + ".mp3"
+        val rejectedUrls = listOf(
+            "http://cdn.example.net/valid.mp3",
+            "https://cdn.example.net:8443/valid.mp3",
+            "https://cdn.example.net:80/valid.mp3",
+            "https://cdn.example.net:444/valid.mp3",
+            "https://user:pass@cdn.example.net/valid.mp3",
+            "https://user@cdn.example.net/valid.mp3",
+            "https://:@cdn.example.net/valid.mp3",
+            overlengthUrl,
+            "https://demo.supabase.co/storage/a.mp3",
+            "https://localhost/a.mp3",
+            "https://svc.internal/a.mp3",
+            "https://127.0.0.1/a.mp3",
+            "https://169.254.169.254/latest/meta-data/"
+        )
+
+        for (bad in rejectedUrls) {
+            assertNull("Expected strict syntax check to reject $bad", SafeHttpGuard.validateStrictProbeUrlSyntax(bad))
+            assertFalse(
+                "Expected checkAudioUrlReachable(strictProbeEndpoint=true) to reject $bad",
+                strictEngine.checkAudioUrlReachable(bad, expectedDurationMs = 240_000L, bitrateBps = 128_000, strictProbeEndpoint = true)
+            )
+        }
+        assertEquals("Rejected strict probe URLs must perform 0 HTTP requests", 0, invokedUrls.size)
+
+        // Private / metadata / mixed DNS results must be blocked
+        val publicAddr = java.net.InetAddress.getByName("93.184.216.34")
+        val loopbackAddr = java.net.InetAddress.getByName("127.0.0.1")
+        val lanAddr = java.net.InetAddress.getByName("10.0.0.5")
+        val metaAddr = java.net.InetAddress.getByName("169.254.169.254")
+        assertFalse(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://priv.example.net/a.mp3") { listOf(loopbackAddr) }
+        )
+        assertFalse(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://priv.example.net/a.mp3") { listOf(lanAddr) }
+        )
+        assertFalse(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://priv.example.net/a.mp3") { listOf(metaAddr) }
+        )
+        assertFalse(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://mixed.example.net/a.mp3") { listOf(publicAddr, lanAddr) }
+        )
+        assertTrue(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://cdn.example.net/valid.mp3") { listOf(publicAddr) }
+        )
+        assertTrue(
+            SafeHttpGuard.validateStrictProbeUrlAndResolve("https://cdn.example.net:443/valid.mp3") { listOf(publicAddr) }
+        )
+
+        // Mock HTTPS probe response through customProbeExecutor for valid https URLs (omitted & :443)
+        val probeCalls = CopyOnWriteArrayList<Pair<String, String?>>()
+        val okEngine = MusicUnblockEngine(
+            customProbeExecutor = { req ->
+                probeCalls.add(req.method to req.header("Range"))
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Type", "audio/mpeg")
+                    .header("Content-Range", "bytes 0-1/4194304")
+                    .body(okhttp3.ResponseBody.create(null, byteArrayOf(0x49, 0x44)))
+                    .build()
+            }
+        )
+        assertTrue(
+            okEngine.checkAudioUrlReachable(
+                "https://cdn.example.net/normal-3mb.mp3",
+                expectedDurationMs = 240_000L,
+                bitrateBps = 128_000,
+                strictProbeEndpoint = true
+            )
+        )
+        assertTrue(
+            okEngine.checkAudioUrlReachable(
+                "https://cdn.example.net:443/normal-3mb.mp3",
+                expectedDurationMs = 240_000L,
+                bitrateBps = 128_000,
+                strictProbeEndpoint = true
+            )
+        )
+        assertEquals(listOf("GET" to "bytes=0-1", "GET" to "bytes=0-1"), probeCalls.toList())
+    }
 }

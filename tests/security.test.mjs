@@ -13319,3 +13319,239 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
   }
 });
+
+test("music-probe security hardening behavioral spec: strict 30/min rate limit, https:443 only, no creds/overlength, DNS/redirect SSRF & play-then-verify compatibility", async () => {
+  const coordMod = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  const { PlaybackSourceCoordinator } = coordMod;
+
+  // 1. Strict rate limit tier for /music/probe (matches /music/unblock: 30 req/min per IP, 31st blocked with 429)
+  const probePolicy = musicApiMod.resolveRateLimitPolicy("/music/probe");
+  assert.equal(probePolicy.tier, "unblock");
+  assert.equal(probePolicy.maxReq, 30);
+
+  const testIp = "198.51.100.231";
+  const prevSecret = process.env.APP_API_SECRET;
+  delete process.env.APP_API_SECRET;
+  try {
+    for (let i = 1; i <= 30; i++) {
+      const req = new Request(
+        "https://xiaopang-naiwa-music.netlify.app/api/music/probe?url=" +
+          encodeURIComponent("http://cdn.example.net/song.mp3"),
+        {
+          method: "GET",
+          headers: {
+            origin: "https://xiaopang-naiwa-music.netlify.app",
+            "x-nf-client-connection-ip": testIp,
+          },
+        }
+      );
+      const resp = await musicApiHandler(req, { ip: testIp });
+      assert.equal(resp.status, 200, `Request #${i} within 30/min limit must not be rate limited`);
+      assert.equal(resp.headers.get("x-ratelimit-tier"), "unblock");
+      assert.equal(resp.headers.get("x-ratelimit-limit"), "30");
+      const body = await resp.json();
+      assert.equal(body.ok, false, "http:// must still be rejected with ok:false before outbound fetch");
+    }
+
+    const blockedReq = new Request(
+      "https://xiaopang-naiwa-music.netlify.app/api/music/probe?url=" +
+        encodeURIComponent("https://cdn.example.net/valid-4mb.mp3"),
+      {
+        method: "GET",
+        headers: {
+          origin: "https://xiaopang-naiwa-music.netlify.app",
+          "x-nf-client-connection-ip": testIp,
+        },
+      }
+    );
+    const blockedResp = await musicApiHandler(blockedReq, { ip: testIp });
+    assert.equal(blockedResp.status, 429, "31st /music/probe request in window must be rate limited (429)");
+    assert.equal(blockedResp.headers.get("x-ratelimit-tier"), "unblock");
+    assert.equal(blockedResp.headers.get("x-ratelimit-remaining"), "0");
+    assert.ok(Number(blockedResp.headers.get("retry-after")) >= 1);
+  } finally {
+    if (prevSecret === undefined) delete process.env.APP_API_SECRET;
+    else process.env.APP_API_SECRET = prevSecret;
+  }
+
+  // 2. Reject http://, non-443 ports, embedded credentials, overlength (>2048), blocked domains & private DNS with 0 fetches
+  const fetchedUrls = [];
+  const dnsMap = new Map([
+    ["cdn.example.net", [{ address: "93.184.216.34", family: 4 }]],
+    ["cdn2.example.net", [{ address: "93.184.216.35", family: 4 }]],
+    ["priv-loop.example.net", [{ address: "127.0.0.1", family: 4 }]],
+    ["priv-lan.example.net", [{ address: "10.0.0.5", family: 4 }]],
+    ["priv-meta.example.net", [{ address: "169.254.169.254", family: 4 }]],
+    ["priv-v6.example.net", [{ address: "::1", family: 6 }]],
+    [
+      "mixed-dns.example.net",
+      [
+        { address: "93.184.216.34", family: 4 },
+        { address: "192.168.1.10", family: 4 },
+      ],
+    ],
+    ["priv-hop.example.net", [{ address: "10.1.2.3", family: 4 }]],
+  ]);
+
+  const dnsLookup = async (host) => dnsMap.get(host.toLowerCase()) || [{ address: "93.184.216.34", family: 4 }];
+
+  const mockFetch = async (url, init = {}) => {
+    fetchedUrls.push({ url, method: init.method, range: new Headers(init.headers).get("range") });
+    if (url === "https://cdn.example.net/redir-loop.mp3") {
+      return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/internal.mp3" } });
+    }
+    if (url === "https://cdn.example.net/redir-meta.mp3") {
+      return new Response(null, { status: 302, headers: { location: "https://169.254.169.254/latest/meta-data/" } });
+    }
+    if (url === "https://cdn.example.net/redir-priv-dns.mp3") {
+      return new Response(null, { status: 302, headers: { location: "https://priv-hop.example.net/a.mp3" } });
+    }
+    if (url === "https://cdn.example.net/redir-http.mp3") {
+      return new Response(null, { status: 302, headers: { location: "http://cdn2.example.net/downgrade.mp3" } });
+    }
+    if (url === "https://cdn.example.net/redir-port.mp3") {
+      return new Response(null, { status: 302, headers: { location: "https://cdn2.example.net:8443/alt.mp3" } });
+    }
+    if (url === "https://cdn.example.net/redir-cred.mp3") {
+      return new Response(null, { status: 302, headers: { location: "https://u:p@cdn2.example.net/cred.mp3" } });
+    }
+    if (url === "https://cdn.example.net/redir-ok.mp3") {
+      return new Response(null, { status: 302, headers: { location: "https://cdn2.example.net/valid-4mb.mp3" } });
+    }
+    if (url === "https://cdn2.example.net/valid-4mb.mp3" || url === "https://cdn.example.net/valid-4mb.mp3") {
+      return new Response("ID", {
+        status: 206,
+        headers: {
+          "content-type": "audio/mpeg",
+          "content-range": "bytes 0-1/4194304",
+        },
+      });
+    }
+    return new Response(null, { status: 404, headers: { "content-type": "audio/mpeg" } });
+  };
+
+  const rejectedPreFetchUrls = [
+    "http://cdn.example.net/valid-4mb.mp3",
+    "https://cdn.example.net:8443/valid-4mb.mp3",
+    "https://cdn.example.net:80/valid-4mb.mp3",
+    "https://cdn.example.net:444/valid-4mb.mp3",
+    "https://user:pass@cdn.example.net/valid-4mb.mp3",
+    "https://user@cdn.example.net/valid-4mb.mp3",
+    "https://:@cdn.example.net/valid-4mb.mp3",
+    "https://cdn.example.net/" + "a".repeat(2030) + ".mp3",
+    "https://demo.supabase.co/storage/v1/object/a.mp3",
+    "https://localhost/valid-4mb.mp3",
+    "https://svc.internal/valid-4mb.mp3",
+    "https://127.0.0.1/valid-4mb.mp3",
+    "https://169.254.169.254/valid-4mb.mp3",
+    "https://priv-loop.example.net/valid-4mb.mp3",
+    "https://priv-lan.example.net/valid-4mb.mp3",
+    "https://priv-meta.example.net/valid-4mb.mp3",
+    "https://priv-v6.example.net/valid-4mb.mp3",
+    "https://mixed-dns.example.net/valid-4mb.mp3",
+  ];
+
+  for (const badUrl of rejectedPreFetchUrls) {
+    fetchedUrls.length = 0;
+    const resp = await musicApiMod.handleMusicProbe(
+      { url: badUrl, dt: 240_000, br: 128_000 },
+      {},
+      { fetchImpl: mockFetch, dnsLookup }
+    );
+    const data = await resp.json();
+    assert.equal(data.ok, false, `Must reject ${badUrl.slice(0, 80)}`);
+    assert.equal(fetchedUrls.length, 0, `Must perform 0 fetches for rejected URL ${badUrl.slice(0, 80)}`);
+  }
+
+  // 3. Reject dangerous redirects (private IP, internal DNS, http downgrade, non-443 port, user:pass) without fetching hop target
+  const redirectCases = [
+    { start: "https://cdn.example.net/redir-loop.mp3", forbiddenTarget: "127.0.0.1" },
+    { start: "https://cdn.example.net/redir-meta.mp3", forbiddenTarget: "169.254.169.254" },
+    { start: "https://cdn.example.net/redir-priv-dns.mp3", forbiddenTarget: "priv-hop.example.net" },
+    { start: "https://cdn.example.net/redir-http.mp3", forbiddenTarget: "http://cdn2.example.net" },
+    { start: "https://cdn.example.net/redir-port.mp3", forbiddenTarget: ":8443" },
+    { start: "https://cdn.example.net/redir-cred.mp3", forbiddenTarget: "u:p@" },
+  ];
+  for (const rc of redirectCases) {
+    fetchedUrls.length = 0;
+    const resp = await musicApiMod.handleMusicProbe(
+      { url: rc.start, dt: 240_000, br: 128_000 },
+      {},
+      { fetchImpl: mockFetch, dnsLookup }
+    );
+    const data = await resp.json();
+    assert.equal(data.ok, false, `Redirect from ${rc.start} must be blocked`);
+    assert.equal(fetchedUrls.length, 1, "Only the initial hop should be fetched before blocking redirect");
+    assert.equal(
+      fetchedUrls.some((f) => f.url.includes(rc.forbiddenTarget)),
+      false,
+      `Blocked redirect target (${rc.forbiddenTarget}) must never be requested`
+    );
+  }
+
+  // 4. Valid HTTPS URLs (default, explicit :443, and clean https:443 redirect) still succeed normally
+  for (const goodUrl of [
+    "https://cdn.example.net/valid-4mb.mp3",
+    "https://cdn.example.net:443/valid-4mb.mp3",
+    "https://cdn.example.net/redir-ok.mp3",
+  ]) {
+    fetchedUrls.length = 0;
+    const resp = await musicApiMod.handleMusicProbe(
+      { url: goodUrl, dt: 240_000, br: 128_000 },
+      {},
+      { fetchImpl: mockFetch, dnsLookup }
+    );
+    const data = await resp.json();
+    assert.equal(data.ok, true, `Valid HTTPS audio URL must pass /music/probe: ${goodUrl}`);
+    assert.ok(fetchedUrls.every((f) => f.method === "GET" && f.range === "bytes=0-1"));
+  }
+
+  // 5. Existing "先放再验" (play-then-verify) coordinator flow keeps working with strict /music/probe backend
+  const coordinator = new PlaybackSourceCoordinator();
+  const startedOrder = [];
+  const res = await coordinator.playWithVerificationAndFallback({
+    cacheKey: "strict_probe_coord_test|higher|default",
+    expectedDurationMs: 240_000,
+    initialPositionSec: 36,
+    probeUrl: async (candidateUrl) => {
+      const r = await musicApiMod.handleMusicProbe(
+        { url: candidateUrl, dt: 240_000, br: 128_000 },
+        {},
+        { fetchImpl: mockFetch, dnsLookup }
+      );
+      const body = await r.json();
+      return Boolean(body.ok);
+    },
+    startPlayer: async (cand, seekSec) => {
+      startedOrder.push({ url: cand.url, seekSec });
+      await new Promise((r) => setTimeout(r, 10));
+    },
+    fallbackProviders: [
+      {
+        key: "insecure-first",
+        resolve: async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return { url: "http://cdn.example.net/valid-4mb.mp3", source: "insecure-first", br: 128_000 };
+        },
+      },
+      {
+        key: "https-backup",
+        resolve: async () => {
+          await new Promise((r) => setTimeout(r, 35));
+          return { url: "https://cdn.example.net/valid-4mb.mp3", source: "https-backup", br: 128_000 };
+        },
+      },
+    ],
+  });
+  assert.equal(res.outcome, "playing");
+  assert.equal(res.switchedAfterFailure, true);
+  assert.equal(res.winner?.url, "https://cdn.example.net/valid-4mb.mp3");
+  assert.deepEqual(startedOrder, [
+    { url: "http://cdn.example.net/valid-4mb.mp3", seekSec: 36 },
+    { url: "https://cdn.example.net/valid-4mb.mp3", seekSec: 36 },
+  ]);
+});

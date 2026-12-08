@@ -363,13 +363,13 @@ class EmbeddedHttpServer(
     private fun handleMusicProbe(session: IHTTPSession): Response {
         val params = collectParams(session)
         val rawUrl = params["url"]?.trim().orEmpty()
-        if (!rawUrl.startsWith("http://", ignoreCase = true) && !rawUrl.startsWith("https://", ignoreCase = true)) {
+        if (SafeHttpGuard.validateStrictProbeUrlSyntax(rawUrl) == null) {
             val json = gson.toJson(mapOf("code" to 200, "ok" to false, "reason" to "invalid-url"))
             return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
         }
         val durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
         val bitrateBps = params["br"]?.toIntOrNull() ?: 0
-        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps)
+        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps, strictProbeEndpoint = true)
         val json = gson.toJson(mapOf("code" to 200, "ok" to ok))
         return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
     }

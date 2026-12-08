@@ -85,6 +85,9 @@ object SafeHttpGuard {
         "internal"
     )
 
+    const val MAX_PROBE_URL_LENGTH = 2048
+    private val AUTHORITY_USERINFO_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@""")
+
     private val REDIRECT_CODES = setOf(301, 302, 307, 308)
 
     fun isAllowedDomain(host: String, allowedSuffixes: Set<String>): Boolean {
@@ -350,6 +353,35 @@ object SafeHttpGuard {
         return addresses.all { isPublicAddress(it) }
     }
 
+    fun validateStrictProbeUrlSyntax(rawUrl: String): URI? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_PROBE_URL_LENGTH) return null
+        if (AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return null
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (parsed.rawUserInfo != null) return null
+        val scheme = parsed.scheme?.lowercase() ?: return null
+        if (scheme != "https") return null
+        if (parsed.port != -1 && parsed.port != 443) return null
+        val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return null
+        if (host.isEmpty()) return null
+        if (isIpLiteral(host)) {
+            val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull() ?: return null
+            if (addresses.isEmpty() || addresses.any { !isPublicAddress(it) }) return null
+        }
+        if (isBlockedDomain(host, CUSTOM_LX_BLOCKED_DOMAINS)) return null
+        return parsed
+    }
+
+    fun validateStrictProbeUrlAndResolve(
+        rawUrl: String,
+        dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+    ): Boolean {
+        val parsed = validateStrictProbeUrlSyntax(rawUrl) ?: return false
+        val host = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return false
+        val resolved = runCatching { dnsResolver(host) }.getOrNull() ?: return false
+        return resolved.isNotEmpty() && resolved.all { isPublicAddress(it) }
+    }
+
     fun validatePublicHttpUrlAndResolve(rawUrl: String, requireHttps: Boolean = false): Boolean {
         val parsed = validatePublicHttpUrlSyntax(rawUrl, requireHttps) ?: return false
         val host = parsed.host ?: return false
@@ -511,16 +543,20 @@ object SafeHttpGuard {
         client: OkHttpClient,
         initialRequest: Request,
         maxRedirects: Int = MAX_REDIRECTS,
+        strictProbe: Boolean = false,
+        dnsResolver: ((String) -> List<InetAddress>)? = null,
         onCallCreated: ((Call) -> Unit)? = null
     ): Response {
         return executeRedirectsInternal(
-            client,
-            initialRequest,
-            null,
-            null,
-            maxRedirects,
-            false,
-            null,
+            client = client,
+            initialRequest = initialRequest,
+            allowedSuffixes = null,
+            blockedSuffixes = null,
+            maxRedirects = maxRedirects,
+            requireHttps = strictProbe,
+            onHopResponse = null,
+            strictProbeOnly = strictProbe,
+            probeDnsResolver = dnsResolver,
             onCallCreated = onCallCreated
         )
     }
@@ -531,9 +567,15 @@ object SafeHttpGuard {
         blockedSuffixes: Set<String>?,
         requireHttps: Boolean,
         exactSyncHosts: Set<String>? = null,
-        syncDnsResolver: ((String) -> List<InetAddress>)? = null
+        syncDnsResolver: ((String) -> List<InetAddress>)? = null,
+        strictProbeOnly: Boolean = false,
+        probeDnsResolver: ((String) -> List<InetAddress>)? = null
     ): Boolean {
         return when {
+            strictProbeOnly -> validateStrictProbeUrlAndResolve(
+                targetUrl,
+                probeDnsResolver ?: { InetAddress.getAllByName(it).toList() }
+            )
             exactSyncHosts != null -> validateSyncUrlAndResolve(
                 targetUrl,
                 exactSyncHosts,
@@ -555,13 +597,15 @@ object SafeHttpGuard {
         onHopResponse: ((Response) -> Unit)?,
         exactSyncHosts: Set<String>? = null,
         syncDnsResolver: ((String) -> List<InetAddress>)? = null,
+        strictProbeOnly: Boolean = false,
+        probeDnsResolver: ((String) -> List<InetAddress>)? = null,
         onCallCreated: ((Call) -> Unit)? = null
     ): Response {
         var currentReq = initialRequest
         var hop = 0
         while (true) {
             val targetUrl = currentReq.url.toString()
-            if (!isUrlAllowedForRedirect(targetUrl, allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver)) {
+            if (!isUrlAllowedForRedirect(targetUrl, allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver, strictProbeOnly, probeDnsResolver)) {
                 throw SecurityException("Blocked unsafe or non-allowlisted URL: ${currentReq.url.host}")
             }
 
@@ -582,7 +626,7 @@ object SafeHttpGuard {
 
             val nextUrl = currentReq.url.resolve(location)
                 ?: throw SecurityException("Malformed redirect target")
-            if (!isUrlAllowedForRedirect(nextUrl.toString(), allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver)) {
+            if (!isUrlAllowedForRedirect(nextUrl.toString(), allowedSuffixes, blockedSuffixes, requireHttps, exactSyncHosts, syncDnsResolver, strictProbeOnly, probeDnsResolver)) {
                 throw SecurityException("Blocked redirect to unsafe or non-allowlisted host: ${nextUrl.host}")
             }
 

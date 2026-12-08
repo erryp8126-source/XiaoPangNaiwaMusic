@@ -1763,8 +1763,12 @@ class MusicUnblockEngine internal constructor(
     internal fun checkAudioUrlReachable(
         url: String,
         expectedDurationMs: Long = 0L,
-        bitrateBps: Int = 0
+        bitrateBps: Int = 0,
+        strictProbeEndpoint: Boolean = false
     ): Boolean {
+        if (strictProbeEndpoint && SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null) {
+            return false
+        }
         if (isSuspiciousKuwoPlaceholderUrl(url)) {
             safeLogW("Rejected suspicious Kuwo notice/audition URL: ${url.take(100)}")
             return false
@@ -1774,6 +1778,7 @@ class MusicUnblockEngine internal constructor(
                 ?: SafeHttpGuard.executePublicMediaWithSafeRedirects(
                     mediaProbeClient,
                     req,
+                    strictProbe = strictProbeEndpoint,
                     onCallCreated = ::registerActiveCall
                 )
         }

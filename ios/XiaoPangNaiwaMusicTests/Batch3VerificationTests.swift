@@ -1240,4 +1240,53 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertNotNil(afterExpiry)
         XCTAssertEqual(afterExpiry?.fromCache, false)
     }
+
+    /// 验证：iOS /music/probe 对外探测接口仅允许 HTTPS + 443，拒绝账号密码、超长 URL (>2048)、内网 IP 与敏感域名，且放行合法 HTTPS 探测
+    func testMusicProbeEndpointStrictHttps443NoCredsLengthAndSsrf() {
+        var probeCallCount = 0
+        var seenRangeHeaders: [String?] = []
+        let engine = MusicUnblockEngine(
+            customProbeHandler: { req in
+                probeCallCount += 1
+                seenRangeHeaders.append(req.value(forHTTPHeaderField: "Range"))
+                return (206, ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-1/4194304"])
+            }
+        )
+        let prefs = AppPrefs()
+        let ncm = NeteaseApiClient(prefs: prefs)
+        let server = LocalHttpServer(ncmClient: ncm, unblockEngine: engine)
+
+        let overlength = "https://cdn.example.net/" + String(repeating: "a", count: 2030) + ".mp3"
+        let rejected = [
+            "http://cdn.example.net/valid.mp3",
+            "https://cdn.example.net:8443/valid.mp3",
+            "https://cdn.example.net:8080/valid.mp3",
+            "https://cdn.example.net:444/valid.mp3",
+            "https://user:pass@cdn.example.net/valid.mp3",
+            "https://user@cdn.example.net/valid.mp3",
+            "https://:@cdn.example.net/valid.mp3",
+            overlength,
+            "https://demo.supabase.co/storage/a.mp3",
+            "https://localhost/valid.mp3",
+            "https://svc.internal/valid.mp3",
+            "https://127.0.0.1/valid.mp3",
+            "https://169.254.169.254/latest/meta-data/"
+        ]
+
+        for bad in rejected {
+            XCTAssertNil(SafeHttpGuard.validateStrictProbeUrlSyntax(bad), "Must reject \(bad.prefix(80))")
+            let res = server.dispatchProbeForTesting(params: ["url": bad, "dt": "240000", "br": "128000"])
+            let json = (try? JSONSerialization.jsonObject(with: Data(res.body.utf8))) as? [String: Any]
+            XCTAssertEqual(json?["ok"] as? Bool, false, "dispatchProbeForTesting must reject \(bad.prefix(80))")
+        }
+        XCTAssertEqual(probeCallCount, 0, "Rejected /music/probe URLs must make 0 outbound probe requests")
+
+        for good in ["https://cdn.example.net/valid-4mb.mp3", "https://cdn.example.net:443/valid-4mb.mp3"] {
+            let res = server.dispatchProbeForTesting(params: ["url": good, "dt": "240000", "br": "128000"])
+            let json = (try? JSONSerialization.jsonObject(with: Data(res.body.utf8))) as? [String: Any]
+            XCTAssertEqual(json?["ok"] as? Bool, true, "Valid HTTPS URL must pass /music/probe: \(good)")
+        }
+        XCTAssertEqual(probeCallCount, 2)
+        XCTAssertEqual(seenRangeHeaders, ["bytes=0-1", "bytes=0-1"])
+    }
 }

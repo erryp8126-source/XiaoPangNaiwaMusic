@@ -506,6 +506,8 @@ final class MusicUnblockEngine {
     private let syncSession: URLSession
     private let mediaProbeRedirectDelegate: SafeRedirectSessionDelegate
     private let mediaProbeSession: URLSession
+    private let strictMediaProbeRedirectDelegate: SafeRedirectSessionDelegate
+    private let strictMediaProbeSession: URLSession
 
     convenience init() {
         self.init(
@@ -544,6 +546,14 @@ final class MusicUnblockEngine {
         let probeDel = SafeRedirectSessionDelegate(allowedSuffixes: nil)
         self.mediaProbeRedirectDelegate = probeDel
         self.mediaProbeSession = URLSession(configuration: probeCfg, delegate: probeDel, delegateQueue: nil)
+        let strictProbeDel = SafeRedirectSessionDelegate(
+            allowedSuffixes: nil,
+            blockedSuffixes: SafeHttpGuard.customLxBlockedDomains,
+            requireHttps: true,
+            strictProbeOnly: true
+        )
+        self.strictMediaProbeRedirectDelegate = strictProbeDel
+        self.strictMediaProbeSession = URLSession(configuration: probeCfg, delegate: strictProbeDel, delegateQueue: nil)
         let syncDel = SafeRedirectSessionDelegate(
             allowedSuffixes: nil,
             requireHttps: true
@@ -1403,7 +1413,15 @@ final class MusicUnblockEngine {
         return checkAudioUrlReachable(url, expectedDurationMs: expectedDurationMs, bitrateBps: bitrateBps)
     }
 
-    func checkAudioUrlReachable(_ url: String, expectedDurationMs: Int64 = 0, bitrateBps: Int = 0) -> Bool {
+    func checkAudioUrlReachable(
+        _ url: String,
+        expectedDurationMs: Int64 = 0,
+        bitrateBps: Int = 0,
+        strictProbeEndpoint: Bool = false
+    ) -> Bool {
+        if strictProbeEndpoint && SafeHttpGuard.validateStrictProbeUrlSyntax(url) == nil {
+            return false
+        }
         if isSuspiciousKuwoPlaceholderUrl(url) { return false }
         if Self.currentCancelToken?.isCancelled == true { return false }
         guard let u = URL(string: url) else { return false }
@@ -1431,13 +1449,26 @@ final class MusicUnblockEngine {
             )
         }
 
-        guard SafeHttpGuard.validatePublicHttpUrlAndResolve(u) else { return false }
+        if strictProbeEndpoint {
+            guard SafeHttpGuard.validateStrictProbeUrlAndResolve(u) else { return false }
+        } else {
+            guard SafeHttpGuard.validatePublicHttpUrlAndResolve(u) else { return false }
+        }
         let rangeSem = DispatchSemaphore(value: 0)
         var capturedHttp: HTTPURLResponse?
-        let task = mediaProbeSession.dataTask(with: rangeReq)
-        mediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
-            capturedHttp = httpResp
-            rangeSem.signal()
+        let task: URLSessionDataTask
+        if strictProbeEndpoint {
+            task = strictMediaProbeSession.dataTask(with: rangeReq)
+            strictMediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
+                capturedHttp = httpResp
+                rangeSem.signal()
+            }
+        } else {
+            task = mediaProbeSession.dataTask(with: rangeReq)
+            mediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
+                capturedHttp = httpResp
+                rangeSem.signal()
+            }
         }
         Self.currentCancelToken?.register {
             task.cancel()

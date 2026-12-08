@@ -302,6 +302,51 @@ enum SafeHttpGuard {
         return validateResolvedUrl(url, allowedSuffixes: nil)
     }
 
+    static let maxProbeUrlLength = 2048
+
+    /// /music/probe 对外探测端点的严格语法校验：
+    /// 仅允许 https 协议与默认/显式 443 端口，禁止 user:pass@、超过 2048 字符 URL、私网/回环 IP 字面量及本地/云同步敏感域名
+    static func validateStrictProbeUrlSyntax(_ rawUrl: String) -> URL? {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxProbeUrlLength else { return nil }
+        if trimmed.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@"#, options: .regularExpression) != nil {
+            return nil
+        }
+        guard let comps = URLComponents(string: trimmed),
+              comps.user == nil,
+              comps.password == nil,
+              comps.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        if let port = comps.port, port != 443 {
+            return nil
+        }
+        guard let host = comps.host?
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty else {
+            return nil
+        }
+        guard checkPublicIpLiteralIfApplicable(host) else { return nil }
+        guard !isBlockedDomain(host, blockedSuffixes: customLxBlockedDomains) else { return nil }
+        guard let url = comps.url,
+              url.port == nil || url.port == 443 else {
+            return nil
+        }
+        return url
+    }
+
+    static func validateStrictProbeUrlAndResolve(_ url: URL) -> Bool {
+        guard validateStrictProbeUrlSyntax(url.absoluteString) != nil else { return false }
+        return validateResolvedUrl(
+            url,
+            allowedSuffixes: nil,
+            blockedSuffixes: customLxBlockedDomains,
+            requireHttps: true
+        )
+    }
+
     /// 校验用户自主启用的自定义 LX 音源 URL：放开第三方公网域名，屏蔽云同步域与本地主机，并强制全量公网 IP 解析
     static func validateCustomLxUrlAndResolve(
         _ url: URL,
@@ -407,6 +452,7 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
     private let dynamicBlockedSuffixesProvider: (() -> Set<String>)?
     private let maxRedirects: Int
     private let requireHttps: Bool
+    private let strictProbeOnly: Bool
     private let onHopResponse: ((HTTPURLResponse) -> Void)?
     private let lock = NSLock()
     private var hopCounts: [Int: Int] = [:]
@@ -423,6 +469,7 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
         blockedSuffixes: Set<String>? = nil,
         maxRedirects: Int = SafeHttpGuard.maxRedirects,
         requireHttps: Bool = false,
+        strictProbeOnly: Bool = false,
         dynamicSyncHostsProvider: (() -> Set<String>)? = nil,
         dynamicBlockedSuffixesProvider: (() -> Set<String>)? = nil,
         onHopResponse: ((HTTPURLResponse) -> Void)? = nil
@@ -431,6 +478,7 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
         self.blockedSuffixes = blockedSuffixes
         self.maxRedirects = maxRedirects
         self.requireHttps = requireHttps
+        self.strictProbeOnly = strictProbeOnly
         self.dynamicSyncHostsProvider = dynamicSyncHostsProvider
         self.dynamicBlockedSuffixesProvider = dynamicBlockedSuffixesProvider
         self.onHopResponse = onHopResponse
@@ -463,7 +511,9 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
         }
 
         let isAllowed: Bool
-        if let dynamicSyncHostsProvider = dynamicSyncHostsProvider {
+        if strictProbeOnly {
+            isAllowed = SafeHttpGuard.validateStrictProbeUrlAndResolve(nextUrl)
+        } else if let dynamicSyncHostsProvider = dynamicSyncHostsProvider {
             let syncHosts = dynamicSyncHostsProvider()
             isAllowed = SafeHttpGuard.validateSyncUrlAndResolve(nextUrl, allowedSyncHosts: syncHosts)
         } else if let dynamicBlockedSuffixesProvider = dynamicBlockedSuffixesProvider {
