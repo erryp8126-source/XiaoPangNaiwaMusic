@@ -8,48 +8,151 @@ import {
   isNeteaseFavoriteSyncSupportedSong
 } from '@/utils/androidBridge';
 import { hasPermission } from '@/utils/auth';
-import { compactExternalFavorite, normalizeFavoriteTrackId, toExternalSongResult, type ExternalFavoriteSnapshot } from '@/utils/externalTrack';
+import { normalizeCatalogText } from '@/utils/catalogSearchState';
+import {
+  areExternalTracksEquivalent,
+  compactExternalFavorite,
+  isExternalSong,
+  isExternalTrackId,
+  normalizeFavoriteTrackId,
+  toExternalSongResult,
+  type ExternalFavoriteSnapshot
+} from '@/utils/externalTrack';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
 import { showBottomToast } from '@/utils/shortcutToast';
-import { syncTombstoneStore } from '@/utils/syncTombstones';
+import { safeSetStorageString } from '@/utils/storageQuota';
+import { registerTombstoneStorageQuotaHandler, syncTombstoneStore } from '@/utils/syncTombstones';
 
 const FAVORITE_SNAPSHOTS_STORAGE_KEY = 'favoriteTrackSnapshots_v1';
 
-function sanitizeFavoriteSnapshot(track: SongResult): SongResult {
+// 为墓碑持久化挂载配额回收回调，防止 localStorage 满额时墓碑静默回退到旧磁盘状态
+registerTombstoneStorageQuotaHandler((storage, key, serialized) =>
+  safeSetStorageString(storage, key, serialized, { protectedKeys: new Set([key]) })
+);
+
+type FavoriteAutoSyncHandler = () => void;
+let favoriteAutoSyncHandler: FavoriteAutoSyncHandler | null = null;
+
+export function registerFavoriteAutoSyncHandler(handler: FavoriteAutoSyncHandler | null): void {
+  favoriteAutoSyncHandler = handler;
+}
+
+function notifyFavoriteMutated(): void {
+  try {
+    favoriteAutoSyncHandler?.();
+  } catch {
+    // ignore auto-sync scheduling errors
+  }
+}
+
+function compactFavoriteSnapshotForStorage(track: SongResult): Record<string, any> {
   const safeId = normalizeFavoriteTrackId(track.id);
-  const artists = track.ar || track.artists || track.song?.artists || [];
-  const album = track.al || track.album || track.song?.album || { id: 0, name: '', picUrl: '' };
+  if (isExternalTrackId(safeId)) {
+    const compact = compactExternalFavorite({ ...track, id: safeId });
+    if (compact) return compact;
+  }
+  const rawArtists = track.ar || track.artists || track.song?.artists || [];
+  const artists = Array.isArray(rawArtists)
+    ? rawArtists.slice(0, 12).map((a: any) => ({
+        id: Number(a?.id) || 0,
+        name: String(a?.name || '').trim()
+      }))
+    : [];
+  const rawAlbum = track.al || track.album || track.song?.album;
+  const album =
+    rawAlbum && typeof rawAlbum === 'object'
+      ? {
+          id: Number((rawAlbum as any).id) || 0,
+          name: String((rawAlbum as any).name || ''),
+          picUrl: String((rawAlbum as any).picUrl || '')
+        }
+      : { id: 0, name: typeof rawAlbum === 'string' ? rawAlbum : '', picUrl: '' };
+  const duration = Number(track.dt || track.duration || track.song?.duration || 0) || 0;
   return {
     id: safeId,
     name: String(track.name || '未知歌曲'),
-    picUrl: String(track.picUrl || album?.picUrl || ''),
+    picUrl: String(track.picUrl || album.picUrl || ''),
+    ar: artists,
+    al: album,
+    dt: duration,
+    ...(Number(track.count) > 0 ? { count: Number(track.count) } : {}),
+    ...(track.source ? { source: track.source } : {}),
+    ...(track.externalTrack ? { externalTrack: { ...track.externalTrack } } : {}),
+    ...((track as any).bvid ? { bvid: (track as any).bvid } : {}),
+    ...((track as any).cid ? { cid: (track as any).cid } : {})
+  };
+}
+
+function expandFavoriteSnapshot(raw: any): SongResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const safeId = normalizeFavoriteTrackId(raw.id);
+  if (isExternalTrackId(safeId) || raw.externalTrack?.provider) {
+    return toExternalSongResult({ ...raw, id: safeId }) as SongResult;
+  }
+  const artists = raw.ar || raw.artists || raw.song?.artists || [];
+  const rawAlbum = raw.al || raw.album || raw.song?.album;
+  const album =
+    rawAlbum && typeof rawAlbum === 'object'
+      ? rawAlbum
+      : { id: 0, name: typeof rawAlbum === 'string' ? rawAlbum : '', picUrl: String(raw.picUrl || '') };
+  const duration = Number(raw.dt || raw.duration || raw.song?.duration || 0) || 0;
+  return {
+    id: safeId,
+    name: String(raw.name || '未知歌曲'),
+    picUrl: String(raw.picUrl || album?.picUrl || ''),
     ar: artists,
     artists,
     al: album,
     album,
-    dt: Number(track.dt || track.duration || track.song?.duration || 0) || 0,
-    duration: Number(track.duration || track.dt || track.song?.duration || 0) || 0,
-    count: Number(track.count) || 0,
-    source: track.source,
-    ...(track.externalTrack ? { externalTrack: { ...track.externalTrack } } : {}),
-    ...((track as any).bvid ? { bvid: (track as any).bvid } : {}),
-    ...((track as any).cid ? { cid: (track as any).cid } : {}),
+    dt: duration,
+    duration,
+    count: Number(raw.count) || 0,
+    source: raw.source,
+    ...(raw.externalTrack ? { externalTrack: { ...raw.externalTrack } } : {}),
+    ...(raw.bvid ? { bvid: raw.bvid } : {}),
+    ...(raw.cid ? { cid: raw.cid } : {}),
     song: {
       id: safeId,
-      name: String(track.name || '未知歌曲'),
+      name: String(raw.name || '未知歌曲'),
       artists,
       album,
-      duration: Number(track.dt || track.duration || track.song?.duration || 0) || 0
+      duration
     }
   } as SongResult;
 }
 
 function readFavoriteSnapshots(): Record<string, SongResult> {
-  return getLocalStorageItem<Record<string, SongResult>>(FAVORITE_SNAPSHOTS_STORAGE_KEY, {});
+  const rawMap = getLocalStorageItem<Record<string, any>>(FAVORITE_SNAPSHOTS_STORAGE_KEY, {});
+  const expanded: Record<string, SongResult> = {};
+  if (!rawMap || typeof rawMap !== 'object') return expanded;
+  for (const [key, value] of Object.entries(rawMap)) {
+    const item = expandFavoriteSnapshot(value);
+    if (item) {
+      expanded[key] = item;
+    }
+  }
+  return expanded;
 }
 
-function writeFavoriteSnapshots(map: Record<string, SongResult>): void {
-  setLocalStorageItem(FAVORITE_SNAPSHOTS_STORAGE_KEY, map);
+function writeFavoriteSnapshots(map: Record<string, SongResult>): boolean {
+  const compactMap: Record<string, any> = {};
+  for (const [key, value] of Object.entries(map || {})) {
+    if (!value || typeof value !== 'object') continue;
+    compactMap[key] = compactFavoriteSnapshotForStorage(value);
+  }
+  return setLocalStorageItem(FAVORITE_SNAPSHOTS_STORAGE_KEY, compactMap);
+}
+
+function isSameFavoriteId(a: number | string, b: number | string): boolean {
+  const normA = normalizeFavoriteTrackId(a);
+  const normB = normalizeFavoriteTrackId(b);
+  if (
+    (typeof normA === 'string' && normA.includes('--')) ||
+    (typeof normB === 'string' && normB.includes('--'))
+  ) {
+    return isBilibiliIdMatch(normA, normB);
+  }
+  return normA === normB || String(normA) === String(normB);
 }
 
 /**
@@ -60,15 +163,59 @@ export const useFavoriteStore = defineStore('favorite', () => {
   // ==================== 状态 ====================
   const favoriteList = ref<Array<number | string>>(getLocalStorageItem('favoriteList', []));
   const dislikeList = ref<Array<number | string>>(getLocalStorageItem('dislikeList', []));
+  const favoriteSnapshots = ref<Record<string, SongResult>>(readFavoriteSnapshots());
   const favoriteSnapshotRevision = ref(0);
 
+  const persistFavoriteList = (): boolean => {
+    const ok = setLocalStorageItem('favoriteList', favoriteList.value);
+    if (!ok) {
+      showBottomToast('本地存储空间已满，收藏未能持久化，请清理缓存后重试');
+    }
+    return ok;
+  };
+
   const saveFavoriteSnapshots = (snapshots: Record<string, SongResult>) => {
-    writeFavoriteSnapshots(snapshots);
+    favoriteSnapshots.value = { ...snapshots };
+    writeFavoriteSnapshots(favoriteSnapshots.value);
     favoriteSnapshotRevision.value++;
   };
 
+  const findMatchingFavoriteIds = (
+    id: number | string,
+    track?: Partial<SongResult>
+  ): Array<number | string> => {
+    const normalizedId = normalizeFavoriteTrackId(id);
+    const matches: Array<number | string> = [];
+    const seenKeys = new Set<string>();
+
+    for (const existingId of favoriteList.value) {
+      if (isSameFavoriteId(existingId, normalizedId)) {
+        const key = String(existingId);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          matches.push(existingId);
+        }
+      }
+    }
+
+    const candidate = track ? { ...track, id: normalizedId } : null;
+    if (candidate && (isExternalSong(candidate) || isExternalTrackId(normalizedId))) {
+      for (const existingId of favoriteList.value) {
+        if (typeof existingId !== 'string' || !isExternalTrackId(existingId)) continue;
+        if (seenKeys.has(existingId)) continue;
+        const snap = favoriteSnapshots.value[existingId];
+        if (snap && areExternalTracksEquivalent(snap, candidate, normalizeCatalogText)) {
+          seenKeys.add(existingId);
+          matches.push(existingId);
+        }
+      }
+    }
+
+    return matches;
+  };
+
   const exportExternalFavoriteSnapshots = (history: SongResult[]) => {
-    const local = readFavoriteSnapshots();
+    const local = favoriteSnapshots.value;
     const historyById = new Map(history.map((track) => [String(track.id), track]));
     const result: Record<string, ExternalFavoriteSnapshot> = {};
     for (const id of favoriteList.value) {
@@ -82,8 +229,8 @@ export const useFavoriteStore = defineStore('favorite', () => {
   // ==================== Actions ====================
 
   const getFavoriteTrackSnapshot = (id: string | number): SongResult | null => {
-    const snapshots = readFavoriteSnapshots();
-    return snapshots[String(normalizeFavoriteTrackId(id))] || null;
+    const key = String(normalizeFavoriteTrackId(id));
+    return favoriteSnapshots.value[key] || null;
   };
 
   /**
@@ -97,23 +244,24 @@ export const useFavoriteStore = defineStore('favorite', () => {
     }
 
     const normalizedId = normalizeFavoriteTrackId(id);
-    if (track && typeof normalizedId === 'string') {
-      const snapshots = readFavoriteSnapshots();
-      snapshots[normalizedId] = sanitizeFavoriteSnapshot(track);
-      saveFavoriteSnapshots(snapshots);
+    const matchedIds = findMatchingFavoriteIds(normalizedId, track);
+    const hasExactMatch = matchedIds.some((existingId) => isSameFavoriteId(existingId, normalizedId));
+
+    if (track && typeof normalizedId === 'string' && (matchedIds.length === 0 || hasExactMatch)) {
+      const nextSnapshots = { ...favoriteSnapshots.value };
+      const expanded = expandFavoriteSnapshot(compactFavoriteSnapshotForStorage(track));
+      if (expanded) {
+        nextSnapshots[normalizedId] = expanded;
+        saveFavoriteSnapshots(nextSnapshots);
+      }
     }
 
-    // 检查是否已存在
-    const isAlreadyInList = favoriteList.value.some((existingId) =>
-      typeof normalizedId === 'string' && normalizedId.includes('--')
-        ? isBilibiliIdMatch(existingId, normalizedId)
-        : existingId === normalizedId || String(existingId) === String(normalizedId)
-    );
-
-    if (!isAlreadyInList) {
+    // 检查是否已存在（含全网曲库跨源同曲等价匹配，避免重复收藏）
+    if (matchedIds.length === 0) {
       favoriteList.value.push(normalizedId);
-      setLocalStorageItem('favoriteList', favoriteList.value);
+      persistFavoriteList();
       syncTombstoneStore.recordFavoriteAdd(normalizedId);
+      notifyFavoriteMutated();
 
       // 仅对支持同步到网易云的数字 ID 且已真实登录网易云时调用 likeSong（未登录或外部曲目均只存本地与云同步，不拦截、不弹登录提示）
       if (
@@ -126,9 +274,17 @@ export const useFavoriteStore = defineStore('favorite', () => {
 
         if (userStore.user && hasPermission(true)) {
           try {
-            await likeSong(normalizedId, true);
+            const res: any = await likeSong(normalizedId, true);
+            const apiCode = res?.data?.code;
+            if (apiCode !== undefined && Number(apiCode) !== 200) {
+              console.warn('收藏歌曲API返回非200:', apiCode, res?.data?.message || '');
+              showBottomToast('已保存到本地收藏，但网易云同步失败（可能触发风控或登录已失效）');
+            }
           } catch (error) {
             console.error('收藏歌曲API调用失败:', error);
+            if (!(error as any)?.isOfflineError) {
+              showBottomToast('已保存到本地收藏，但网易云同步失败');
+            }
           }
         }
       }
@@ -142,51 +298,69 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const removeFromFavorite = async (id: number | string, track?: SongResult) => {
     const normalizedId = normalizeFavoriteTrackId(id);
     const candidate = track ?? { id: normalizedId };
-    const removedIds: Array<number | string> = [normalizedId];
-    // 对于B站视频，需要根据bvid和cid来匹配
-    if (typeof normalizedId === 'string' && normalizedId.includes('--')) {
-      for (const existingId of favoriteList.value) {
-        if (isBilibiliIdMatch(existingId, normalizedId)) removedIds.push(existingId);
-      }
-      favoriteList.value = favoriteList.value.filter(
-        (existingId) => !isBilibiliIdMatch(existingId, normalizedId)
-      );
-    } else {
-      favoriteList.value = favoriteList.value.filter(
-        (existingId) => existingId !== normalizedId && String(existingId) !== String(normalizedId)
-      );
+    const matchedIds = findMatchingFavoriteIds(normalizedId, track);
+    const removedIds: Array<number | string> = [normalizedId, ...matchedIds];
+    const removedKeySet = new Set(removedIds.map((rid) => String(normalizeFavoriteTrackId(rid))));
 
-      // 仅对可同步到网易云的数字 ID 且已真实登录网易云时调用 likeSong
-      if (
-        isNeteaseFavoriteSyncSupportedSong(candidate) &&
-        typeof normalizedId === 'number' &&
-        Number.isSafeInteger(normalizedId)
-      ) {
-        const { useUserStore } = await import('./user');
-        const userStore = useUserStore();
-
-        if (userStore.user && hasPermission(true)) {
-          try {
-            await likeSong(normalizedId, false);
-          } catch (error) {
-            console.error('取消收藏歌曲API调用失败:', error);
-          }
-        }
+    const prevLength = favoriteList.value.length;
+    favoriteList.value = favoriteList.value.filter((existingId) => {
+      if (removedKeySet.has(String(normalizeFavoriteTrackId(existingId)))) return false;
+      if (typeof normalizedId === 'string' && normalizedId.includes('--')) {
+        return !isBilibiliIdMatch(existingId, normalizedId);
       }
-    }
-    const snapshots = readFavoriteSnapshots();
+      return true;
+    });
+
+    const nextSnapshots = { ...favoriteSnapshots.value };
     let snapshotsChanged = false;
     for (const rid of removedIds) {
-      if (Object.prototype.hasOwnProperty.call(snapshots, String(rid))) {
-        delete snapshots[String(rid)];
+      const key = String(normalizeFavoriteTrackId(rid));
+      if (Object.prototype.hasOwnProperty.call(nextSnapshots, key)) {
+        delete nextSnapshots[key];
+        snapshotsChanged = true;
+      }
+      const rawKey = String(rid);
+      if (Object.prototype.hasOwnProperty.call(nextSnapshots, rawKey)) {
+        delete nextSnapshots[rawKey];
         snapshotsChanged = true;
       }
     }
     if (snapshotsChanged) {
-      saveFavoriteSnapshots(snapshots);
+      saveFavoriteSnapshots(nextSnapshots);
     }
-    setLocalStorageItem('favoriteList', favoriteList.value);
+
+    persistFavoriteList();
     syncTombstoneStore.recordFavoriteDelete(removedIds);
+    if (favoriteList.value.length !== prevLength || matchedIds.length > 0) {
+      notifyFavoriteMutated();
+    }
+
+    // 仅对可同步到网易云的数字 ID 且已真实登录网易云时调用 likeSong
+    if (
+      !(typeof normalizedId === 'string' && normalizedId.includes('--')) &&
+      isNeteaseFavoriteSyncSupportedSong(candidate) &&
+      typeof normalizedId === 'number' &&
+      Number.isSafeInteger(normalizedId)
+    ) {
+      const { useUserStore } = await import('./user');
+      const userStore = useUserStore();
+
+      if (userStore.user && hasPermission(true)) {
+        try {
+          const res: any = await likeSong(normalizedId, false);
+          const apiCode = res?.data?.code;
+          if (apiCode !== undefined && Number(apiCode) !== 200) {
+            console.warn('取消收藏歌曲API返回非200:', apiCode, res?.data?.message || '');
+            showBottomToast('已取消本地收藏，但网易云同步失败（可能触发风控或登录已失效）');
+          }
+        } catch (error) {
+          console.error('取消收藏歌曲API调用失败:', error);
+          if (!(error as any)?.isOfflineError) {
+            showBottomToast('已取消本地收藏，但网易云同步失败');
+          }
+        }
+      }
+    }
   };
 
   /**
@@ -210,7 +384,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
   };
 
   /**
-   * 初始化收藏列表（从服务器同步）
+   * 初始化收藏列表（从服务器同步，遵循本地删除墓碑不复活已取消收藏歌曲）
    */
   const initializeFavoriteList = async () => {
     const { useUserStore } = await import('./user');
@@ -219,9 +393,37 @@ export const useFavoriteStore = defineStore('favorite', () => {
     if (userStore.user && userStore.user.userId) {
       try {
         const res = await getLikedList(userStore.user.userId);
-        if (res.data?.ids) {
-          const serverList = res.data.ids.reverse();
-          favoriteList.value = Array.from(new Set([...favoriteList.value, ...serverList]));
+        if (Array.isArray(res.data?.ids)) {
+          const tombState = syncTombstoneStore.getState();
+          const favTombstones = tombState.tombstones.favorites || {};
+          const favAdded = tombState.itemTimestamps.favorites || {};
+
+          const merged: Array<number | string> = [];
+          const seenKeys = new Set<string>();
+          for (const localId of favoriteList.value) {
+            const norm = normalizeFavoriteTrackId(localId);
+            const key = String(norm);
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              merged.push(norm);
+            }
+          }
+
+          const serverList = [...res.data.ids].reverse();
+          for (const rawServerId of serverList) {
+            const norm = normalizeFavoriteTrackId(rawServerId);
+            const key = String(norm);
+            if (seenKeys.has(key)) continue;
+            const deletedAt = Number(favTombstones[key]) || 0;
+            const addedAt = Number(favAdded[key]) || 0;
+            if (deletedAt > 0 && deletedAt > addedAt) {
+              continue;
+            }
+            seenKeys.add(key);
+            merged.push(norm);
+          }
+
+          favoriteList.value = merged;
         }
       } catch (error) {
         console.error('获取服务器收藏列表失败，使用本地数据:', error);
@@ -232,16 +434,11 @@ export const useFavoriteStore = defineStore('favorite', () => {
   };
 
   /**
-   * 检查歌曲是否已收藏
+   * 检查歌曲是否已收藏（支持传入 track 对象以匹配全网曲库跨源漂移 ID）
    */
-  const isFavorite = (id: number | string): boolean => {
+  const isFavorite = (id: number | string, track?: Partial<SongResult>): boolean => {
     if (id === undefined || id === null || id === '') return false;
-    const normalizedId = normalizeFavoriteTrackId(id);
-    return favoriteList.value.some((existingId) =>
-      typeof normalizedId === 'string' && normalizedId.includes('--')
-        ? isBilibiliIdMatch(existingId, normalizedId)
-        : existingId === normalizedId || String(existingId) === String(normalizedId)
-    );
+    return findMatchingFavoriteIds(id, track).length > 0;
   };
 
   /**
@@ -265,22 +462,20 @@ export const useFavoriteStore = defineStore('favorite', () => {
       remoteArr?: Array<number | string>
     ): Array<number | string> => {
       if (!Array.isArray(remoteArr)) return localArr;
-      if (mode === 'replace') return Array.from(new Set(remoteArr));
-      const merged = [...localArr];
-      for (const id of remoteArr) {
-        const exists = merged.some((existingId) =>
-          typeof id === 'string' && id.includes('--')
-            ? isBilibiliIdMatch(existingId, id)
-            : existingId === id
-        );
-        if (!exists) merged.push(id);
+      const sourceList = mode === 'replace' ? remoteArr : [...localArr, ...remoteArr];
+      const merged: Array<number | string> = [];
+      for (const rawId of sourceList) {
+        if (rawId === undefined || rawId === null || rawId === '') continue;
+        const normalizedId = normalizeFavoriteTrackId(rawId);
+        const exists = merged.some((existingId) => isSameFavoriteId(existingId, normalizedId));
+        if (!exists) merged.push(normalizedId);
       }
       return merged;
     };
 
     if (Array.isArray(remoteFavorites)) {
       const ids = mergeIdList(favoriteList.value, remoteFavorites);
-      const local = readFavoriteSnapshots();
+      const local = { ...favoriteSnapshots.value };
       let changed = false;
       if (mode === 'replace') {
         const keepSet = new Set(ids.filter((id): id is string => typeof id === 'string'));
@@ -312,26 +507,31 @@ export const useFavoriteStore = defineStore('favorite', () => {
    * 仅更新本地收藏列表状态（不重复请求云端接口，供原生媒体控制回传成功态后同步）
    */
   const setFavoriteStateLocal = (id: number | string, isFav: boolean) => {
-    const normalizedId = typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : id;
-    const isMatch = (existingId: number | string) =>
-      typeof normalizedId === 'string' && normalizedId.includes('--')
-        ? isBilibiliIdMatch(existingId, normalizedId)
-        : existingId === normalizedId || String(existingId) === String(normalizedId);
+    const normalizedId = normalizeFavoriteTrackId(id);
+    let mutated = false;
 
     if (isFav) {
-      if (!favoriteList.value.some(isMatch)) {
+      if (!favoriteList.value.some((existingId) => isSameFavoriteId(existingId, normalizedId))) {
         favoriteList.value.push(normalizedId);
+        mutated = true;
       }
       syncTombstoneStore.recordFavoriteAdd(normalizedId);
     } else {
       const removedIds: Array<number | string> = [id, normalizedId];
       for (const existingId of favoriteList.value) {
-        if (isMatch(existingId)) removedIds.push(existingId);
+        if (isSameFavoriteId(existingId, normalizedId)) removedIds.push(existingId);
       }
-      favoriteList.value = favoriteList.value.filter((existingId) => !isMatch(existingId));
+      const prevLen = favoriteList.value.length;
+      favoriteList.value = favoriteList.value.filter(
+        (existingId) => !isSameFavoriteId(existingId, normalizedId)
+      );
+      mutated = favoriteList.value.length !== prevLen;
       syncTombstoneStore.recordFavoriteDelete(removedIds);
     }
-    setLocalStorageItem('favoriteList', favoriteList.value);
+    persistFavoriteList();
+    if (mutated) {
+      notifyFavoriteMutated();
+    }
   };
 
   return {

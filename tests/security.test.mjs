@@ -13555,3 +13555,540 @@ test("music-probe security hardening behavioral spec: strict 30/min rate limit, 
     { url: "https://cdn.example.net/valid-4mb.mp3", seekSec: 36 },
   ]);
 });
+
+test("favorite persistence & quota reclamation: QuotaExceededError reclaims redundant backups/legacy history and prevents stale disk tombstones", async () => {
+  const { safeSetLocalStorageJson, LOCAL_BACKUPS_STORAGE_KEY } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/storageQuota.ts")).href
+  );
+  const { createSyncTombstoneStore, SYNC_TOMBSTONES_STORAGE_KEY } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/syncTombstones.ts")).href
+  );
+
+  // Build byte-quota-enforced StorageLike
+  const createQuotaStorage = (maxChars) => {
+    const store = new Map();
+    const totalChars = (extraKey, extraVal) => {
+      let sum = 0;
+      for (const [k, v] of store.entries()) {
+        if (k === extraKey) continue;
+        sum += k.length + v.length;
+      }
+      if (extraKey !== undefined && extraVal !== undefined) {
+        sum += extraKey.length + extraVal.length;
+      }
+      return sum;
+    };
+    return {
+      _map: store,
+      getItem: (k) => (store.has(String(k)) ? store.get(String(k)) : null),
+      setItem: (k, v) => {
+        const ks = String(k);
+        const vs = String(v);
+        if (totalChars(ks, vs) > maxChars) {
+          const err = new Error("The quota has been exceeded.");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        store.set(ks, vs);
+      },
+      removeItem: (k) => {
+        store.delete(String(k));
+      },
+    };
+  };
+
+  // 1. Pre-fill storage right at limit with legacy double-copy musicHistory, backups, and bloated play-history-store
+  const quotaStorage = createQuotaStorage(2800);
+  quotaStorage.setItem("playHistory-migrated", "1");
+  quotaStorage.setItem("musicHistory", "x".repeat(900));
+  quotaStorage.setItem(
+    LOCAL_BACKUPS_STORAGE_KEY,
+    JSON.stringify([
+      { id: "b1", createdAt: 10, reason: "before-merge", snapshot: { pad: "a".repeat(350) } },
+      { id: "b2", createdAt: 20, reason: "before-merge", snapshot: { pad: "b".repeat(350) } },
+    ])
+  );
+  quotaStorage.setItem(
+    "play-history-store",
+    JSON.stringify({
+      musicHistory: [
+        { id: 1001, name: "Song A", lyric: "L".repeat(700), playMusicUrl: "https://tmp.example/a.mp3" },
+      ],
+    })
+  );
+  let usedChars = 0;
+  for (const [k, v] of quotaStorage._map.entries()) usedChars += k.length + v.length;
+  const headroomLen = Math.max(0, 2800 - usedChars - "padding_headroom".length - 10);
+  if (headroomLen > 0) quotaStorage.setItem("padding_headroom", "p".repeat(headroomLen));
+  assert.throws(
+    () => quotaStorage.setItem("favoriteList", JSON.stringify([1001, 1002, 1003])),
+    { name: "QuotaExceededError" }
+  );
+
+  // Verify favoriteList write initially exceeds quota and triggers automatic reclamation
+  const savedOk = safeSetLocalStorageJson("favoriteList", [1001, 1002, 1003], quotaStorage);
+  assert.equal(savedOk, true, "safeSetLocalStorageJson must reclaim redundant space and persist favoriteList");
+  assert.deepEqual(JSON.parse(quotaStorage.getItem("favoriteList")), [1001, 1002, 1003]);
+  assert.equal(quotaStorage.getItem("musicHistory"), null, "Migrated legacy musicHistory must be reclaimed");
+
+  // 2. When storage is hard-full (cannot even store updated tombstones), tombstone store must NOT read back stale disk tombstone
+  const tightStorage = createQuotaStorage(600);
+  const tombStore = createSyncTombstoneStore(tightStorage);
+  tombStore.recordFavoriteDelete(888, 1000);
+  assert.equal(tombStore.getState(1001).tombstones.favorites?.["888"], 1000);
+  // Fill remaining quota so any tombstone expansion or extra write fails with QuotaExceededError
+  let tightUsed = 0;
+  for (const [k, v] of tightStorage._map.entries()) tightUsed += k.length + v.length;
+  const blobLen = Math.max(0, 600 - tightUsed - "blob".length - 2);
+  tightStorage.setItem("blob", "Z".repeat(blobLen));
+  assert.throws(() => tightStorage.setItem("probe_full", "1234567890"), { name: "QuotaExceededError" });
+
+  // Re-favorite 888 (plus longer ID to ensure serialized length increases past 600) under QuotaExceededError
+  tombStore.recordFavoriteAdd(888, 2000);
+  tombStore.recordFavoriteAdd("ext_joox_quota_full_track", 2001);
+  const afterAddState = tombStore.getState(2001);
+  assert.equal(
+    afterAddState.tombstones.favorites?.["888"],
+    undefined,
+    "In-session tombstones must not regress to stale disk tombstone after QuotaExceededError"
+  );
+  assert.equal(afterAddState.itemTimestamps.favorites?.["888"], 2000);
+
+  // Free space and do another mutation -> dirty state flushes cleanly to storage
+  tightStorage.removeItem("blob");
+  tombStore.recordFavoriteAdd(889, 2100);
+  const diskParsed = JSON.parse(tightStorage.getItem(SYNC_TOMBSTONES_STORAGE_KEY));
+  assert.equal(diskParsed.tombstones.favorites?.["888"], undefined);
+  assert.equal(diskParsed.itemTimestamps.favorites?.["888"], 2000);
+  assert.equal(diskParsed.itemTimestamps.favorites?.["889"], 2100);
+});
+
+test("favorite store & Android pending queue runtime: auto-sync hook, NetEase /like risk-control, tombstone guard, pending native toggle & cross-source matching", async () => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath } = await import("node:url");
+
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const suiteTag = "fav_fix_suite_v1";
+  const storageMap = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  const nativeFavCalls = [];
+  const pendingQueue = [];
+  const likeSongCalls = [];
+  const toastCalls = [];
+  let mockedLikedIds = [];
+  let likeSongMockResult = { data: { code: 200 } };
+
+  globalThis.__favFixTestEnv = {
+    likeSong: async (id, like = true) => {
+      likeSongCalls.push({ id, like });
+      return typeof likeSongMockResult === "function" ? likeSongMockResult(id, like) : likeSongMockResult;
+    },
+    getLikedList: async () => ({ data: { code: 200, ids: [...mockedLikedIds] } }),
+    showBottomToast: (msg) => {
+      toastCalls.push(String(msg));
+    },
+    userState: { user: { userId: 7788 }, loginType: "cookie" },
+  };
+
+  globalThis.localStorage = {
+    getItem: (k) => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+    setItem: (k, v) => { storageMap.set(String(k), String(v)); },
+    removeItem: (k) => { storageMap.delete(String(k)); },
+    clear: () => { storageMap.clear(); },
+  };
+
+  globalThis.document = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    visibilityState: "visible",
+  };
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: (fn, ms) => {
+      const t = setTimeout(fn, ms);
+      t.unref?.();
+      return t;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    setInterval: (fn, ms) => {
+      const t = setInterval(fn, ms);
+      t.unref?.();
+      return t;
+    },
+    clearInterval: (id) => clearInterval(id),
+    location: { hostname: "localhost", protocol: "https:" },
+    AlgerAndroid: {
+      setMediaFavoriteState: (songId, isFavorite) => {
+        nativeFavCalls.push({ songId: String(songId), isFavorite: Boolean(isFavorite) });
+      },
+      consumePendingFavoriteActions: () => {
+        const out = JSON.stringify(pendingQueue);
+        pendingQueue.length = 0;
+        return out;
+      },
+      audioSyncQueue: () => {},
+      triggerHaptic: () => {},
+      audioSetAudioEnhancement: () => {},
+    },
+  };
+
+  const resolveTsPath = (basePath) => {
+    for (const candidate of [basePath, `${basePath}.ts`, path.join(basePath, "index.ts")]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return `${pathToFileURL(candidate).href}?suite=${suiteTag}`;
+      }
+    }
+    return null;
+  };
+
+  const vSuffix = `?suite=${suiteTag}`;
+  const syntheticModules = new Map([
+    [
+      `virtual:vue${vSuffix}`,
+      `
+      export function ref(initial) {
+        let _val = initial;
+        return { get value() { return _val; }, set value(next) { _val = next; } };
+      }
+      export function computed(getter) {
+        const fn = typeof getter === 'function' ? getter : getter.get;
+        return { get value() { return fn(); } };
+      }
+      export function watch() { return () => {}; }
+      export const nextTick = (fn) => Promise.resolve().then(fn);
+      export const onUnmounted = () => {};
+      `,
+    ],
+    [
+      `virtual:pinia${vSuffix}`,
+      `
+      const instances = new Map();
+      export function defineStore(id, setup) {
+        return function useStore() {
+          if (!instances.has(id)) {
+            const raw = setup();
+            const proxy = new Proxy(raw, {
+              get(target, prop) {
+                const v = target[prop];
+                return v && typeof v === 'object' && 'value' in v ? v.value : v;
+              },
+              set(target, prop, next) {
+                const v = target[prop];
+                if (v && typeof v === 'object' && 'value' in v) {
+                  v.value = next;
+                  return true;
+                }
+                target[prop] = next;
+                return true;
+              }
+            });
+            instances.set(id, proxy);
+          }
+          return instances.get(id);
+        };
+      }
+      `,
+    ],
+    [`virtual:howler${vSuffix}`, `export class Howl {} export const Howler = { ctx: null, volume: () => {} };`],
+    [`virtual:naive-ui${vSuffix}`, `export const createDiscreteApi = () => ({ message: { info() {}, warning() {}, error() {}, success() {} } });`],
+    [`virtual:lodash${vSuffix}`, `export const cloneDeep = (v) => structuredClone(v); export default { cloneDeep };`],
+    [
+      `virtual:api-music${vSuffix}`,
+      `export const likeSong = (...args) => globalThis.__favFixTestEnv.likeSong(...args);
+       export const getLikedList = (...args) => globalThis.__favFixTestEnv.getLikedList(...args);`,
+    ],
+    [
+      `virtual:toast${vSuffix}`,
+      `export const showBottomToast = (msg) => globalThis.__favFixTestEnv.showBottomToast(msg);
+       export const showShortcutToast = (msg) => globalThis.__favFixTestEnv.showBottomToast(msg);
+       export const showFloatingToast = (msg) => globalThis.__favFixTestEnv.showBottomToast(msg);`,
+    ],
+    [`virtual:user-store${vSuffix}`, `export const useUserStore = () => globalThis.__favFixTestEnv.userState;`],
+    [
+      `virtual:auth${vSuffix}`,
+      `export const hasPermission = () => Boolean(globalThis.__favFixTestEnv.userState?.user);
+       export const ensureAndroidAuthRestoredSync = () => {};`,
+    ],
+    [
+      `virtual:player-store${vSuffix}`,
+      `import { useFavoriteStore } from '@/store/modules/favorite';
+       let _playMusic = { id: '', name: '' };
+       let _playList = [];
+       export function usePlayerStore() {
+         const fav = useFavoriteStore();
+         return {
+           get playMusic() { return _playMusic; },
+           set playMusic(v) { _playMusic = v; },
+           get playList() { return _playList; },
+           set playList(v) { _playList = v; },
+           playListIndex: 0,
+           playMode: 0,
+           isFmPlaying: false,
+           stopAfterCurrent: false,
+           play: false,
+           userPlayIntent: false,
+           setIsPlay() {},
+           get favoriteList() { return fav.favoriteList; },
+           isFavorite: (...args) => fav.isFavorite(...args),
+           addToFavorite: (...args) => fav.addToFavorite(...args),
+           removeFromFavorite: (...args) => fav.removeFromFavorite(...args),
+           nextPlay() {},
+           prevPlay() {},
+           setPlay: async () => {},
+         };
+       }`,
+    ],
+    [
+      `virtual:play-history${vSuffix}`,
+      `export function usePlayHistoryStore() { return { musicHistory: [] }; }`,
+    ],
+    [
+      `virtual:utils-index${vSuffix}`,
+      `export const isElectron = false;
+       export const isMobile = true;
+       export const isAndroid = true;
+       export const getImgUrl = (u) => u || '';
+       export const getSetData = () => ({});`,
+    ],
+    [
+      `virtual:noop-helpers${vSuffix}`,
+      `export const isAutoplayBlockedError = () => false;
+       export const isOfflineQuietError = () => false;
+       export const notifyPlaybackBufferingRetry = () => {};
+       export const notifyPlaybackUnavailable = () => {};
+       export const getTextColors = () => ({ primary: '#000', theme: 'light' });
+       export const parseLyrics = () => ({ lrc: [], yrc: [] });
+       export const playbackRequestManager = { newRequest: () => 1, isCurrent: () => true };
+       export const assertSafeLxRequestUrl = (u) => u;`,
+    ],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (syntheticModules.has(specifier)) {
+        return { url: specifier, shortCircuit: true };
+      }
+      if (context.parentURL?.includes(suiteTag) || specifier.includes(suiteTag)) {
+        const cleanSpec = specifier.split("?")[0];
+        if (cleanSpec === "vue") return { url: `virtual:vue${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "pinia") return { url: `virtual:pinia${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "howler") return { url: `virtual:howler${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "naive-ui") return { url: `virtual:naive-ui${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "lodash") return { url: `virtual:lodash${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "@/api/music") return { url: `virtual:api-music${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "@/utils/shortcutToast") return { url: `virtual:toast${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "@/utils/auth") return { url: `virtual:auth${vSuffix}`, shortCircuit: true };
+        if (cleanSpec === "@/store/modules/user" || (cleanSpec === "./user" && context.parentURL?.includes("/store/modules/"))) {
+          return { url: `virtual:user-store${vSuffix}`, shortCircuit: true };
+        }
+        if (cleanSpec === "@/store/modules/player" || cleanSpec === "@/store") {
+          return { url: `virtual:player-store${vSuffix}`, shortCircuit: true };
+        }
+        if (cleanSpec === "@/store/modules/playHistory") {
+          return { url: `virtual:play-history${vSuffix}`, shortCircuit: true };
+        }
+        if (cleanSpec === "@/utils") return { url: `virtual:utils-index${vSuffix}`, shortCircuit: true };
+        if (
+          cleanSpec === "@/utils/launchPolicy" ||
+          cleanSpec === "@/utils/playbackFeedback" ||
+          cleanSpec === "@/utils/linearColor" ||
+          cleanSpec === "@/utils/yrcParser" ||
+          cleanSpec === "@/services/playbackRequestManager" ||
+          cleanSpec.endsWith("LxMusicSourceRunner")
+        ) {
+          return { url: `virtual:noop-helpers${vSuffix}`, shortCircuit: true };
+        }
+        if (cleanSpec.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, cleanSpec.slice(2)));
+          if (target) return { url: target, shortCircuit: true };
+        }
+        if ((cleanSpec.startsWith("./") || cleanSpec.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const parentPath = fileURLToPath(context.parentURL.split("?")[0]);
+          const target = resolveTsPath(path.resolve(path.dirname(parentPath), cleanSpec));
+          if (target) return { url: target, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (syntheticModules.has(url)) {
+        return {
+          format: "module",
+          source: syntheticModules.get(url),
+          shortCircuit: true,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const extMod = await import(`${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/externalTrack.ts")).href}${vSuffix}`);
+    const favMod = await import(`${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/store/modules/favorite.ts")).href}${vSuffix}`);
+    const core = await import(`${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/core.ts")).href}${vSuffix}`);
+    const { audioService } = await import(`${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/audioService.ts")).href}${vSuffix}`);
+    const { usePlayerStore } = await import(`virtual:player-store${vSuffix}`);
+
+    const favoriteStore = favMod.useFavoriteStore();
+    const playerStore = usePlayerStore();
+
+    // Test B: Auto-sync callback on local mutations, NetEase non-200 warning, and tombstone guard in initializeFavoriteList
+    let autoSyncTriggers = 0;
+    favMod.registerFavoriteAutoSyncHandler(() => {
+      autoSyncTriggers++;
+    });
+
+    localStorage.setItem("token", "MUSIC_U=mock");
+    likeSongMockResult = { data: { code: -460, message: "Cheating" } };
+    toastCalls.length = 0;
+
+    await favoriteStore.addToFavorite(556677);
+    assert.equal(favoriteStore.isFavorite(556677), true, "Local favorite must succeed even on NetEase -460");
+    assert.equal(autoSyncTriggers, 1, "addToFavorite must trigger debounced cloud auto-sync");
+    assert.ok(
+      toastCalls.some((m) => m.includes("风控") || m.includes("网易云同步失败")),
+      `Non-200 /like response must warn user instead of failing silently, got: ${JSON.stringify(toastCalls)}`
+    );
+
+    // Unfavorite while NetEase /like returns 200, then verify initializeFavoriteList does NOT resurrect deleted song when /likelist still includes it
+    likeSongMockResult = { data: { code: 200 } };
+    await favoriteStore.removeFromFavorite(556677);
+    assert.equal(favoriteStore.isFavorite(556677), false);
+    assert.equal(autoSyncTriggers, 2, "removeFromFavorite must trigger debounced cloud auto-sync");
+
+    mockedLikedIds = [556677, 998877];
+    await favoriteStore.initializeFavoriteList();
+    assert.equal(autoSyncTriggers, 2, "initializeFavoriteList must NOT re-trigger auto-sync");
+    assert.equal(favoriteStore.isFavorite(556677), false, "Locally unfavorited song must NOT be resurrected by /likelist");
+    assert.equal(favoriteStore.isFavorite(998877), true, "Non-tombstoned server favorite must merge normally");
+
+    favoriteStore.mergeRemoteFavorites([112233], [], "merge");
+    assert.equal(autoSyncTriggers, 2, "mergeRemoteFavorites must NOT create sync loop");
+
+    // Test C: Android pending native favorite queue drain (background / WebView asleep / recreated)
+    const qqId = extMod.encodeExternalTrackId("qq", "qq_qt_001");
+    const qqTrack = {
+      id: qqId,
+      name: "晴天",
+      picUrl: "https://y.qq.com/qt.jpg",
+      ar: [{ id: 0, name: "周杰伦" }],
+      al: { id: 0, name: "叶惠美", picUrl: "https://y.qq.com/qt.jpg" },
+      dt: 269000,
+      source: "external",
+      externalTrack: { provider: "qq", trackId: "qq_qt_001" },
+    };
+    playerStore.playMusic = qqTrack;
+    pendingQueue.push({ songId: qqId, isFavorite: true });
+    nativeFavCalls.length = 0;
+
+    core.emitAndroidEvent("media-favorite-pending", "{}");
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(favoriteStore.isFavorite(qqId, qqTrack), true, "Pending native favorite must persist exact songId");
+    assert.ok(favoriteStore.getFavoriteTrackSnapshot(qqId), "Snapshot must be stored during pending drain");
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: qqId, isFavorite: true });
+
+    // Drain when native toggles off
+    pendingQueue.push({ songId: qqId, isFavorite: false });
+    await audioService.drainPendingNativeFavoriteActions();
+    assert.equal(favoriteStore.isFavorite(qqId, qqTrack), false);
+    assert.deepEqual(nativeFavCalls.at(-1), { songId: qqId, isFavorite: false });
+
+    // Test D: Cross-source external track ID drift matching & unfavorite across qq / joox / migu
+    const jooxId = extMod.encodeExternalTrackId("joox", "joox_qt_888");
+    const miguId = extMod.encodeExternalTrackId("migu", "migu_qt_999");
+    const jooxTrack = {
+      id: jooxId,
+      name: "晴天",
+      ar: [{ id: 0, name: "周杰伦" }],
+      al: { id: 0, name: "叶惠美" },
+      dt: 270500, // within 4000ms tolerance
+      source: "external",
+      externalTrack: { provider: "joox", trackId: "joox_qt_888" },
+    };
+    const miguTrackTrad = {
+      id: miguId,
+      name: "晴天",
+      artists: [{ name: "周杰倫" }], // Traditional Chinese folded via normalizeCatalogText
+      dt: 269000,
+      source: "external",
+      externalTrack: { provider: "migu", trackId: "migu_qt_999" },
+    };
+    const liveVariant = {
+      id: extMod.encodeExternalTrackId("joox", "joox_qt_live"),
+      name: "晴天 (Live)",
+      ar: [{ id: 0, name: "周杰伦" }],
+      dt: 269000,
+      source: "external",
+      externalTrack: { provider: "joox", trackId: "joox_qt_live" },
+    };
+    const coverOtherArtist = {
+      id: extMod.encodeExternalTrackId("migu", "migu_qt_cover"),
+      name: "晴天",
+      ar: [{ id: 0, name: "翻唱歌手" }],
+      dt: 269000,
+      source: "external",
+      externalTrack: { provider: "migu", trackId: "migu_qt_cover" },
+    };
+    const longMismatch = {
+      id: extMod.encodeExternalTrackId("migu", "migu_qt_long"),
+      name: "晴天",
+      ar: [{ id: 0, name: "周杰伦" }],
+      dt: 295000, // > 4000ms diff
+      source: "external",
+      externalTrack: { provider: "migu", trackId: "migu_qt_long" },
+    };
+
+    await favoriteStore.addToFavorite(qqId, qqTrack);
+    assert.equal(favoriteStore.isFavorite(qqId, qqTrack), true);
+    assert.equal(favoriteStore.isFavorite(jooxId, jooxTrack), true, "Same external song via joox must show favorited");
+    assert.equal(favoriteStore.isFavorite(miguId, miguTrackTrad), true, "Same external song via migu (Trad/Simp) must show favorited");
+    assert.equal(favoriteStore.isFavorite(liveVariant.id, liveVariant), false, "Live version must NOT false-match studio track");
+    assert.equal(favoriteStore.isFavorite(coverOtherArtist.id, coverOtherArtist), false, "Different artist must NOT match");
+    assert.equal(favoriteStore.isFavorite(longMismatch.id, longMismatch), false, ">4s duration mismatch must NOT match");
+
+    // Re-adding via drifted joox ID must not create duplicate
+    const lenBefore = favoriteStore.favoriteList.length;
+    await favoriteStore.addToFavorite(jooxId, jooxTrack);
+    assert.equal(favoriteStore.favoriteList.length, lenBefore, "Cross-source add must not duplicate favoriteList");
+
+    // Removing via drifted joox ID removes original qqId & snapshot cleanly
+    await favoriteStore.removeFromFavorite(jooxId, jooxTrack);
+    assert.equal(favoriteStore.isFavorite(qqId, qqTrack), false);
+    assert.equal(favoriteStore.isFavorite(jooxId, jooxTrack), false);
+    assert.equal(favoriteStore.getFavoriteTrackSnapshot(qqId), null);
+
+    // Static UI consistency check: all 5 surfaces use unified isFavorite( instead of raw favoriteList.some(
+    const uiFilesToCheck = [
+      "upstream/src/renderer/components/lyric/MusicFullMobile.vue",
+      "upstream/src/renderer/components/player/MiniPlayBar.vue",
+      "upstream/src/renderer/components/player/PlayBar.vue",
+      "upstream/src/renderer/views/home/components/ImmersiveVinylHome.vue",
+      "upstream/src/renderer/hooks/useSongItem.ts",
+    ];
+    for (const rel of uiFilesToCheck) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      assert.equal(
+        /favoriteList\.some\(/.test(content),
+        false,
+        `${rel} must not bypass favoriteStore.isFavorite via raw favoriteList.some()`
+      );
+      assert.match(content, /isFavorite\(/, `${rel} must call unified isFavorite(id, track)`);
+    }
+  } finally {
+    hook.deregister();
+    delete globalThis.__favFixTestEnv;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLocalStorage;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+  }
+});

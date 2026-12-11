@@ -113,6 +113,96 @@ export function isExternalSong(song: any): boolean {
   );
 }
 
+const UNKNOWN_ARTIST_NAMES = new Set(['未知歌手', 'unknown', 'unknown artist', 'various artists', '群星']);
+
+function normalizeExternalMatchText(value: string): string {
+  return String(value || '')
+    .normalize('NFKC')
+    .replace(/[【〔「[]/g, '(')
+    .replace(/[】〕」\]]/g, ')')
+    .toLowerCase()
+    .replace(/(?<![a-z])(?:featuring|feat|ft)(?![a-z])\.?\s*/g, 'feat ')
+    .replace(/\s*([()])\s*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface ExternalTrackMatchSignature {
+  key: string;
+  durationMs: number;
+}
+
+/**
+ * 为全网曲库曲目生成跨源匹配指纹（标题 + 排序去重歌手集合 + 时长），
+ * 解决同一首歌在不同次搜索命中 qq / joox / migu 时因 ext_<provider>_* ID 漂移导致收藏状态不一致的问题。
+ */
+export function buildExternalTrackMatchSignature(
+  track: any,
+  textNormalizer: (value: string) => string = normalizeExternalMatchText
+): ExternalTrackMatchSignature | null {
+  if (!track || typeof track !== 'object') return null;
+  const rawName = typeof track.name === 'string' ? track.name.trim() : '';
+  if (!rawName) return null;
+
+  const rawPeople = Array.isArray(track.ar)
+    ? track.ar
+    : Array.isArray(track.artists)
+      ? track.artists
+      : Array.isArray(track.song?.artists)
+        ? track.song.artists
+        : Array.isArray(track.artist)
+          ? track.artist
+          : typeof track.artist === 'string' && track.artist.trim()
+            ? [track.artist]
+            : [];
+
+  const artists: string[] = [];
+  for (const person of rawPeople) {
+    const rawArtist = typeof person === 'string' ? person : person?.name;
+    const norm = textNormalizer(String(rawArtist || ''));
+    if (norm && !UNKNOWN_ARTIST_NAMES.has(norm)) {
+      artists.push(norm);
+    }
+  }
+
+  const title = textNormalizer(rawName)
+    .replace(/(?:\(feat ([^)]*)\)| feat (.+))$/g, (_, a, b) => {
+      const extra = String(a || b)
+        .split(/\s*(?:,|&|、|\/|\band\b)\s*/)
+        .map((part) => textNormalizer(part))
+        .filter((part) => Boolean(part) && !UNKNOWN_ARTIST_NAMES.has(part));
+      artists.push(...extra);
+      return '';
+    })
+    .trim();
+
+  const sortedArtists = Array.from(new Set(artists.filter(Boolean))).sort();
+  if (!title || sortedArtists.length === 0) return null;
+
+  const rawDuration = Number(track.dt || track.duration || track.song?.duration) || 0;
+  const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
+
+  return {
+    key: JSON.stringify([title, sortedArtists]),
+    durationMs
+  };
+}
+
+export function areExternalTracksEquivalent(
+  a: any,
+  b: any,
+  textNormalizer: (value: string) => string = normalizeExternalMatchText
+): boolean {
+  const sigA = buildExternalTrackMatchSignature(a, textNormalizer);
+  const sigB = buildExternalTrackMatchSignature(b, textNormalizer);
+  if (!sigA || !sigB) return false;
+  if (sigA.key !== sigB.key) return false;
+  if (sigA.durationMs > 0 && sigB.durationMs > 0 && Math.abs(sigA.durationMs - sigB.durationMs) > 4000) {
+    return false;
+  }
+  return true;
+}
+
 export function normalizeFavoriteTrackId(id: number | string): number | string {
   if (typeof id === 'number') return id;
   const trimmed = String(id ?? '').trim();

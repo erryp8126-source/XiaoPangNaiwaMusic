@@ -760,13 +760,13 @@ const showPlaylist = () => {
 
 // 喜欢歌曲
 const isFavorite = computed(() => {
-  return playerStore.favoriteList.some((x) => String(x) === String(playMusic.value.id));
+  return playMusic.value?.id ? playerStore.isFavorite(playMusic.value.id, playMusic.value) : false;
 });
 
 const toggleFavorite = () => {
   if (isFavorite.value) {
     triggerHaptic('selection');
-    playerStore.removeFromFavorite(playMusic.value.id);
+    playerStore.removeFromFavorite(playMusic.value.id, playMusic.value);
   } else {
     triggerHaptic('success');
     playerStore.addToFavorite(playMusic.value.id, playMusic.value);

@@ -1,4 +1,5 @@
 import type { SongResult } from '@/types/music';
+import { safeSetLocalStorageJson } from '@/utils/storageQuota';
 
 /**
  * 从 localStorage 获取项目，带类型安全和错误处理
@@ -13,14 +14,10 @@ export function getLocalStorageItem<T>(key: string, defaultValue: T): T {
 }
 
 /**
- * 设置 localStorage 项目，自动序列化
+ * 设置 localStorage 项目，自动序列化，并在配额不足时尝试回收冗余缓存空间
  */
-export function setLocalStorageItem<T>(key: string, value: T): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch (error) {
-    console.error(`Failed to save to localStorage: ${key}`, error);
-  }
+export function setLocalStorageItem<T>(key: string, value: T): boolean {
+  return safeSetLocalStorageJson(key, value);
 }
 
 /**

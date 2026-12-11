@@ -61,6 +61,7 @@ export interface SyncTombstonePersistedState {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export interface KeepOrRestoreSnapshotLike {
@@ -315,10 +316,28 @@ export function filterItemTimestampsToSnapshot(
   return out;
 }
 
+export type TombstoneStorageQuotaHandler = (
+  storage: StorageLike,
+  key: string,
+  serialized: string
+) => boolean;
+
+let registeredTombstoneQuotaHandler: TombstoneStorageQuotaHandler | null = null;
+
+export function registerTombstoneStorageQuotaHandler(
+  handler: TombstoneStorageQuotaHandler | null
+): void {
+  registeredTombstoneQuotaHandler = handler;
+}
+
 export function createSyncTombstoneStore(storage: StorageLike | null = getDefaultStorage()) {
   let memoryFallbackState: SyncTombstonePersistedState | null = null;
+  let storageDirty = false;
 
   const readRawState = (): SyncTombstonePersistedState => {
+    if (storageDirty && memoryFallbackState) {
+      return JSON.parse(JSON.stringify(memoryFallbackState));
+    }
     try {
       const raw = storage?.getItem(SYNC_TOMBSTONES_STORAGE_KEY);
       if (raw) {
@@ -346,10 +365,24 @@ export function createSyncTombstoneStore(storage: StorageLike | null = getDefaul
       itemTimestamps: normalizeSyncItemTimestamps(state.itemTimestamps)
     };
     memoryFallbackState = normalized;
+    if (!storage) {
+      return normalized;
+    }
     try {
-      storage?.setItem(SYNC_TOMBSTONES_STORAGE_KEY, JSON.stringify(normalized));
+      const serialized = JSON.stringify(normalized);
+      if (registeredTombstoneQuotaHandler) {
+        const saved = registeredTombstoneQuotaHandler(
+          storage,
+          SYNC_TOMBSTONES_STORAGE_KEY,
+          serialized
+        );
+        storageDirty = !saved;
+      } else {
+        storage.setItem(SYNC_TOMBSTONES_STORAGE_KEY, serialized);
+        storageDirty = false;
+      }
     } catch {
-      // ignore quota/private mode errors
+      storageDirty = true;
     }
     return normalized;
   };

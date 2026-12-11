@@ -167,6 +167,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // 将原生播放器事件回传绑定到当前 WebView
+        MusicPlaybackService.isWebViewReady = false
         MusicPlaybackService.eventEmitter = { channel, payloadJson ->
             pushEventToJs(channel, payloadJson)
         }
@@ -269,6 +270,7 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing) {
             MusicPlaybackService.eventEmitter = null
         }
+        MusicPlaybackService.isWebViewReady = false
         runCatching { pendingCameraPermissionRequest?.deny() }
         pendingCameraPermissionRequest = null
         webView.destroy()
@@ -408,8 +410,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 isWebViewReady = true
+                MusicPlaybackService.isWebViewReady = true
                 injectSafeAreaCssVars()
                 syncNetworkStatusToWebView()
+                MusicPlaybackService.instance?.flushPendingFavoriteActionsToWebView()
             }
         }
 

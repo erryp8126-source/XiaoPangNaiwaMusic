@@ -4,6 +4,7 @@ import type { AudioOutputDevice } from '@/types/audio';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils'; // 导入isElectron常量
 import {
+  consumePendingNativeFavoriteActions,
   getNativeCapabilities,
   isAndroid,
   isLocalFavoriteSupportedSong,
@@ -82,6 +83,8 @@ class AudioService {
   private operationLockStartTime: number = 0;
   private operationLockId: string = '';
   private favoriteToggleInFlight = false;
+  private favoriteDrainInFlight = false;
+  private favoriteDrainPending = false;
   private playGeneration = 0;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -93,6 +96,9 @@ class AudioService {
         } else if (cmd === 'toggle_favorite') {
           void this.handleNativeToggleFavorite();
         }
+      });
+      onAndroidEvent('media-favorite-pending', () => {
+        void this.drainPendingNativeFavoriteActions();
       });
     } else if ('mediaSession' in navigator) {
       this.initMediaSession();
@@ -1671,19 +1677,19 @@ class AudioService {
         return;
       }
 
-      const wasFavorite = Boolean(favoriteStore.isFavorite(song.id));
+      const wasFavorite = Boolean(favoriteStore.isFavorite(song.id, song));
       try {
         if (wasFavorite) {
           await favoriteStore.removeFromFavorite(song.id, song);
         } else {
           await favoriteStore.addToFavorite(song.id, song);
         }
-        const nextFavorite = Boolean(favoriteStore.isFavorite(song.id));
+        const nextFavorite = Boolean(favoriteStore.isFavorite(song.id, song));
         syncNativeMediaFavoriteState(songIdStr, nextFavorite);
         showBottomToast(nextFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
       } catch (error) {
         console.warn('[AudioService] Failed to toggle favorite from native media control:', error);
-        const currentFavorite = Boolean(favoriteStore.isFavorite(song.id));
+        const currentFavorite = Boolean(favoriteStore.isFavorite(song.id, song));
         syncNativeMediaFavoriteState(songIdStr, currentFavorite);
         if (!isOfflineQuietError(error)) {
           showBottomToast('收藏状态同步失败，请稍后重试');
@@ -1691,6 +1697,90 @@ class AudioService {
       }
     } finally {
       this.favoriteToggleInFlight = false;
+    }
+  }
+
+  /**
+   * 拉取并补齐原生通知栏/锁屏在后台或 WebView 未就绪期间产生的红心收藏动作，
+   * 精确按原生队列记录的 songId 与目标 isFavorite 状态落盘并回传确认态，杜绝丢失与回弹。
+   */
+  public async drainPendingNativeFavoriteActions(): Promise<void> {
+    if (!isAndroid()) return;
+    if (this.favoriteDrainInFlight) {
+      this.favoriteDrainPending = true;
+      return;
+    }
+    this.favoriteDrainInFlight = true;
+    try {
+      do {
+        this.favoriteDrainPending = false;
+        const pendingActions = consumePendingNativeFavoriteActions();
+        if (pendingActions.length === 0) break;
+
+        const [{ usePlayerStore }, { useFavoriteStore }] = await Promise.all([
+          import('@/store/modules/player'),
+          import('@/store/modules/favorite')
+        ]);
+        const playerStore = usePlayerStore();
+        const favoriteStore = useFavoriteStore();
+
+        let historyList: SongResult[] = [];
+        try {
+          const { usePlayHistoryStore } = await import('@/store/modules/playHistory');
+          historyList = usePlayHistoryStore().musicHistory || [];
+        } catch {
+          historyList = [];
+        }
+
+        const resolveTrackBySongId = (songId: string): SongResult => {
+          if (playerStore.playMusic?.id !== undefined && String(playerStore.playMusic.id) === songId) {
+            return playerStore.playMusic;
+          }
+          if (this.currentTrack?.id !== undefined && String(this.currentTrack.id) === songId) {
+            return this.currentTrack;
+          }
+          const inQueue = Array.isArray(playerStore.playList)
+            ? playerStore.playList.find((item: any) => String(item?.id) === songId)
+            : undefined;
+          if (inQueue) return inQueue as SongResult;
+          const snap = favoriteStore.getFavoriteTrackSnapshot(songId);
+          if (snap) return snap;
+          const inHistory = historyList.find((item) => String(item?.id) === songId);
+          if (inHistory) return inHistory;
+          return { id: /^\d+$/.test(songId) ? Number(songId) : songId } as SongResult;
+        };
+
+        for (const action of pendingActions) {
+          const songIdStr = String(action.songId || '').trim();
+          if (!songIdStr) continue;
+          const track = resolveTrackBySongId(songIdStr);
+          if (!isLocalFavoriteSupportedSong(track)) {
+            syncNativeMediaFavoriteState(songIdStr, false);
+            showBottomToast('本地文件歌曲暂不支持收藏');
+            continue;
+          }
+          try {
+            if (action.isFavorite) {
+              await favoriteStore.addToFavorite(track.id, track);
+            } else {
+              await favoriteStore.removeFromFavorite(track.id, track);
+            }
+            const appliedFavorite = Boolean(favoriteStore.isFavorite(track.id, track));
+            syncNativeMediaFavoriteState(songIdStr, appliedFavorite);
+            showBottomToast(appliedFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
+          } catch (error) {
+            console.warn('[AudioService] Failed to apply pending native favorite action:', error);
+            const currentFavorite = Boolean(favoriteStore.isFavorite(track.id, track));
+            syncNativeMediaFavoriteState(songIdStr, currentFavorite);
+            if (!isOfflineQuietError(error)) {
+              showBottomToast('收藏状态同步失败，请稍后重试');
+            }
+          }
+        }
+      } while (this.favoriteDrainPending);
+    } finally {
+      this.favoriteDrainInFlight = false;
+      this.favoriteDrainPending = false;
     }
   }
 }

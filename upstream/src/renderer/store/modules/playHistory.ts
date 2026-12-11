@@ -3,6 +3,11 @@ import { ref } from 'vue';
 
 import type { SongResult } from '@/types/music';
 import type { DjProgram } from '@/types/podcast';
+import {
+  clearMigratedLegacyPlayHistoryKeys,
+  compactStoredTrackRecord,
+  safeSetStorageString
+} from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 // ==================== 类型定义 ====================
@@ -79,12 +84,13 @@ export const usePlayHistoryStore = defineStore(
         const existing = musicHistory.value.splice(index, 1)[0] as SongResult & {
           lastPlayTime?: number;
         };
-        existing.count = (existing.count || 0) + 1;
-        existing.lastPlayTime = now;
-        musicHistory.value.unshift(existing);
+        const compacted = stripHeavySongFields(existing) as SongResult & { lastPlayTime?: number };
+        compacted.count = (compacted.count || 0) + 1;
+        compacted.lastPlayTime = now;
+        musicHistory.value.unshift(compacted);
       } else {
         musicHistory.value.unshift({
-          ...music,
+          ...stripHeavySongFields(music),
           count: 1,
           lastPlayTime: now
         } as SongResult);
@@ -268,12 +274,7 @@ export const usePlayHistoryStore = defineStore(
 
     // ==================== 云同步精简导出与双向合并 ====================
 
-    const stripHeavySongFields = (item: any) => {
-      if (!item || typeof item !== 'object') return item;
-      const { lyric, playMusicUrl, ...rest } = item;
-      const isLocal = typeof playMusicUrl === 'string' && playMusicUrl.startsWith('local://');
-      return isLocal ? { ...rest, playMusicUrl } : rest;
-    };
+    const stripHeavySongFields = (item: any) => compactStoredTrackRecord(item);
 
     const mergeListById = <T extends Record<string, any>>(
       localList: T[],
@@ -345,7 +346,7 @@ export const usePlayHistoryStore = defineStore(
       if (!remote || typeof remote !== 'object') return;
       if (mode === 'replace') {
         if (Array.isArray(remote.musicHistory)) {
-          musicHistory.value = remote.musicHistory.slice(0, MAX_HISTORY_SIZE);
+          musicHistory.value = remote.musicHistory.slice(0, MAX_HISTORY_SIZE).map(stripHeavySongFields);
         }
         if (Array.isArray(remote.playlistHistory)) {
           playlistHistory.value = remote.playlistHistory.slice(0, MAX_HISTORY_SIZE);
@@ -390,7 +391,10 @@ export const usePlayHistoryStore = defineStore(
      */
     const migrateFromLocalStorage = (): void => {
       const migrated = localStorage.getItem('playHistory-migrated');
-      if (migrated) return;
+      if (migrated) {
+        clearMigratedLegacyPlayHistoryKeys(localStorage);
+        return;
+      }
 
       try {
         // 迁移音乐记录
@@ -398,7 +402,7 @@ export const usePlayHistoryStore = defineStore(
         if (oldMusic) {
           const parsed = JSON.parse(oldMusic);
           if (Array.isArray(parsed) && parsed.length > 0 && musicHistory.value.length === 0) {
-            musicHistory.value = parsed;
+            musicHistory.value = parsed.slice(0, MAX_HISTORY_SIZE).map(stripHeavySongFields);
           }
         }
 
@@ -443,6 +447,7 @@ export const usePlayHistoryStore = defineStore(
         }
 
         localStorage.setItem('playHistory-migrated', '1');
+        clearMigratedLegacyPlayHistoryKeys(localStorage);
         console.log('[PlayHistory] 数据迁移完成');
       } catch (error) {
         console.error('[PlayHistory] 数据迁移失败:', error);
@@ -492,7 +497,12 @@ export const usePlayHistoryStore = defineStore(
   {
     persist: {
       key: 'play-history-store',
-      storage: localStorage,
+      storage: {
+        getItem: (key: string) => localStorage.getItem(key),
+        setItem: (key: string, value: string) => {
+          safeSetStorageString(localStorage, key, value);
+        }
+      },
       pick: [
         'musicHistory',
         'podcastHistory',

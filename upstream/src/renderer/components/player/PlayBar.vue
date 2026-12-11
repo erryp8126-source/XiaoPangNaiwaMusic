@@ -347,8 +347,8 @@ const setMusicFull = () => {
 };
 
 const isFavorite = computed(() => {
-  if (!playMusic || !playMusic.value) return false;
-  return playerStore.favoriteList.some((x) => String(x) === String(playMusic.value.id));
+  if (!playMusic || !playMusic.value || !playMusic.value.id) return false;
+  return playerStore.isFavorite(playMusic.value.id, playMusic.value);
 });
 
 const toggleFavorite = async (e: Event) => {
@@ -359,7 +359,7 @@ const toggleFavorite = async (e: Event) => {
 
   if (isFavorite.value) {
     triggerHaptic('selection');
-    playerStore.removeFromFavorite(favoriteId);
+    playerStore.removeFromFavorite(favoriteId, playMusic.value);
   } else {
     triggerHaptic('success');
     playerStore.addToFavorite(favoriteId, playMusic.value);

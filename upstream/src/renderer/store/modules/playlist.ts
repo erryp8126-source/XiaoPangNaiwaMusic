@@ -21,6 +21,7 @@ import {
 } from '@/utils/playbackFeedback';
 import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
 import { syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
+import { safeSetStorageString } from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 import { useIntelligenceModeStore } from './intelligenceMode';
@@ -60,13 +61,21 @@ const pendingWrites = new Map<string, string>();
 
 const flushPendingWrites = () => {
   pendingWrites.forEach((value, key) => {
-    localStorage.setItem(key, value);
+    try {
+      safeSetStorageString(localStorage, key, value);
+    } catch {
+      // ignore quota error
+    }
   });
   pendingWrites.clear();
 };
 
 const debouncedSetItem = debounce((key: string, value: string) => {
-  localStorage.setItem(key, value);
+  try {
+    safeSetStorageString(localStorage, key, value);
+  } catch {
+    // ignore quota error
+  }
   pendingWrites.delete(key);
 }, 2000);
 

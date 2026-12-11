@@ -21,7 +21,7 @@
 <script setup lang="ts">
 import { cloneDeep } from 'lodash';
 import { darkTheme, type GlobalThemeOverrides, lightTheme } from 'naive-ui';
-import { computed, nextTick, onMounted, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
@@ -353,6 +353,16 @@ if (isElectron) {
 // 使用应用内快捷键
 useAppShortcuts();
 
+const handleVisibilityDrainFavorite = () => {
+  if (isAndroid && document.visibilityState === 'visible') {
+    void audioService.drainPendingNativeFavoriteActions();
+  }
+};
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityDrainFavorite);
+});
+
 onMounted(async () => {
   // 若 Android/iOS 原生服务已在后台播放（如从通知栏/悬浮窗重进 App），切勿先置 false 引起闪烁或状态误判
   let hasLiveNativeTrack = false;
@@ -474,6 +484,11 @@ onMounted(async () => {
   }
 
   audioService.releaseOperationLock();
+
+  if (isAndroid) {
+    void audioService.drainPendingNativeFavoriteActions();
+    document.addEventListener('visibilitychange', handleVisibilityDrainFavorite);
+  }
 
   // 桌面小组件一键直达（每日推荐 / 私人FM / 我喜欢 / 搜索）与冷启动自动续播
   if (isAndroid) {

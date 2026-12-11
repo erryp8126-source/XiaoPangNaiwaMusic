@@ -117,10 +117,10 @@ export async function handleShortcutAction(action: ShortcutAction) {
         }
         const { useFavoriteStore } = await import('@/store/modules/favorite');
         const favoriteStore = useFavoriteStore();
-        const isFavorite = favoriteStore.isFavorite(song.id);
+        const isFavorite = favoriteStore.isFavorite(song.id, song);
 
         if (isFavorite) {
-          void playerStore.removeFromFavorite(song.id);
+          void playerStore.removeFromFavorite(song.id, song);
         } else {
           void playerStore.addToFavorite(song.id, song);
         }

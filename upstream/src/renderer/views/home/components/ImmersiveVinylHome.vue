@@ -764,14 +764,14 @@ const handleVinylTap = () => {
 
 // ==================== 底部播控与进度条拖拽 ====================
 const isFavorite = computed(() =>
-  hasSong.value ? playerStore.favoriteList.some((x) => String(x) === String(playMusic.value.id)) : false
+  hasSong.value ? playerStore.isFavorite(playMusic.value.id, playMusic.value) : false
 );
 
 const handleToggleFavorite = () => {
   if (!hasSong.value) return;
   if (isFavorite.value) {
     triggerHaptic('selection');
-    playerStore.removeFromFavorite(playMusic.value.id);
+    playerStore.removeFromFavorite(playMusic.value.id, playMusic.value);
   } else {
     triggerHaptic('success');
     playerStore.addToFavorite(playMusic.value.id, playMusic.value);

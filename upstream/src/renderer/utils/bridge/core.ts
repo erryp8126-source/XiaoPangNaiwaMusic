@@ -507,6 +507,33 @@ export function isNeteaseFavoriteSyncSupportedSong(
   return Number.isSafeInteger(numericId) && numericId > 0;
 }
 
+export interface PendingNativeFavoriteAction {
+  songId: string;
+  isFavorite: boolean;
+}
+
+/**
+ * 拉取并清空原生端挂起的锁屏/通知栏红心收藏动作队列
+ */
+export function consumePendingNativeFavoriteActions(): PendingNativeFavoriteAction[] {
+  if (!isAndroid()) return [];
+  try {
+    const raw = window.AlgerAndroid?.consumePendingFavoriteActions?.();
+    if (!raw || typeof raw !== 'string') return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: PendingNativeFavoriteAction[] = [];
+    for (const item of parsed) {
+      const songId = String(item?.songId ?? '').trim();
+      if (!songId || typeof item?.isFavorite !== 'boolean') continue;
+      out.push({ songId, isFavorite: item.isFavorite });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * 同步当前歌曲的红心收藏状态到原生媒体会话（锁屏与通知栏媒体卡片）
  */

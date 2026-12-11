@@ -23,6 +23,7 @@ export {
   AUDIO_CACHE_MAX_MB_OPTIONS,
   clearNativeNeteaseCookies,
   clearNativeLastCrashLog,
+  consumePendingNativeFavoriteActions,
   DEFAULT_AUDIO_CACHE_MAX_MB,
   dispatchAndroidBackHandlers,
   fetchNativeOfflinePlayableIds,
@@ -66,7 +67,8 @@ export {
   syncNativeMediaFavoriteState,
   triggerHaptic,
   type FavoriteCandidateSong,
-  type OfflinePlayableIdGroups
+  type OfflinePlayableIdGroups,
+  type PendingNativeFavoriteAction
 } from './bridge/core';
 
 export { getNativeIpc } from './bridge/ipcAdapter';

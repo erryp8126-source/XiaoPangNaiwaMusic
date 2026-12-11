@@ -46,7 +46,7 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
   // 收藏与不喜欢状态
   const isFavorite = computed(() => {
     const favId = normalizeFavoriteTrackId(props.item.id);
-    return playerStore.favoriteList.some((existingId) => String(existingId) === String(favId));
+    return playerStore.isFavorite(favId, props.item);
   });
 
   const isDislike = computed(() => {
@@ -89,7 +89,7 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
 
     if (isFavorite.value) {
       triggerHaptic('selection');
-      playerStore.removeFromFavorite(favId);
+      playerStore.removeFromFavorite(favId, props.item);
     } else {
       triggerHaptic('success');
       playerStore.addToFavorite(favId, props.item);

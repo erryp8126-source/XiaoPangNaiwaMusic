@@ -578,9 +578,17 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun setMediaFavoriteState(songId: String, isFavorite: Boolean) {
+        if (MusicPlaybackService.shouldIgnoreStaleFavoriteSync(songId)) {
+            return
+        }
         MusicPlaybackService.latestFavoriteSongId = songId
         MusicPlaybackService.latestFavoriteState = isFavorite
         MusicPlaybackService.instance?.setMediaFavoriteState(songId, isFavorite)
+    }
+
+    @JavascriptInterface
+    fun consumePendingFavoriteActions(): String {
+        return MusicPlaybackService.consumePendingFavoriteActionsJson()
     }
 
     @JavascriptInterface

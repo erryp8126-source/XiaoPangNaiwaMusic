@@ -529,7 +529,7 @@ export const syncCurrentMediaFavorite = () => {
     syncNativeMediaFavoriteState(songIdStr, false);
     return;
   }
-  const isFav = Boolean(favoriteStore.isFavorite(song.id));
+  const isFav = Boolean(favoriteStore.isFavorite(song.id, song));
   syncNativeMediaFavoriteState(songIdStr, isFav);
 };
 export const lrcArray = ref<ILyricText[]>([]); // 歌词数组

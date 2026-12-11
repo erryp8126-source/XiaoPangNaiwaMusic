@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 
 import { BUILTIN_QUICK_SYNC_CONFIG, hasBuiltinQuickSync } from '@/config/quickSyncConfig';
-import { useFavoriteStore } from '@/store/modules/favorite';
+import { registerFavoriteAutoSyncHandler, useFavoriteStore } from '@/store/modules/favorite';
 import { useListeningStatsStore } from '@/store/modules/listeningStats';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
@@ -53,6 +53,7 @@ import {
   type SyncCustomPlaylist,
   type SyncMergePreview
 } from '@/utils/cloudSyncMerge';
+import { compactStoredTrackRecord } from '@/utils/storageQuota';
 import { haveSyncablePreferencesChanged, SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
 import {
   createMigratedSyncMarker,
@@ -240,7 +241,8 @@ const META_STORAGE_KEY = 'xiaopang_cloud_sync_meta_v1';
 const PENDING_MIGRATION_META_KEY = 'xiaopang_cloud_sync_pending_migration_v1';
 const DEVICE_ID_STORAGE_KEY = 'xiaopang_cloud_sync_device_id_v1';
 const LOCAL_BACKUPS_STORAGE_KEY = 'xiaopang_cloud_sync_local_backups_v1';
-const MAX_LOCAL_BACKUP_SNAPSHOTS = 5;
+const MAX_LOCAL_BACKUP_SNAPSHOTS = 3;
+const MAX_LOCAL_BACKUPS_TOTAL_BYTES = 700 * 1024;
 const CUSTOM_PLAYLISTS_STORAGE_KEY = 'xiaopang_custom_playlists_v1';
 const GIST_FILENAME = 'xiaopang-music-sync-v1.json';
 const QUICK_MAX_PAYLOAD_BYTES = 480 * 1024;
@@ -506,15 +508,28 @@ function loadLocalBackups(): LocalSyncBackupRecord[] {
 
 function persistLocalBackups(records: LocalSyncBackupRecord[]): void {
   const pruned = pruneBackupSnapshots(records, MAX_LOCAL_BACKUP_SNAPSHOTS);
-  try {
-    localStorage.setItem(LOCAL_BACKUPS_STORAGE_KEY, JSON.stringify(pruned));
-  } catch {
-    // 若 localStorage 空间紧张，自动降级为保留最近 3 份
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const measureBytes = (str: string) => (encoder ? encoder.encode(str).length : str.length * 2);
+
+  for (let count = pruned.length; count >= 1; count--) {
     try {
-      localStorage.setItem(LOCAL_BACKUPS_STORAGE_KEY, JSON.stringify(pruned.slice(0, 3)));
+      const candidate = pruned.slice(0, count);
+      const serialized = JSON.stringify(candidate);
+      if (count > 1 && measureBytes(serialized) > MAX_LOCAL_BACKUPS_TOTAL_BYTES) {
+        continue;
+      }
+      localStorage.setItem(LOCAL_BACKUPS_STORAGE_KEY, serialized);
+      return;
     } catch {
-      // ignore
+      // 空间不足时继续裁减份数
     }
+  }
+
+  // 若单份快照仍触发配额上限，移除回滚缓存以保证收藏/墓碑等核心写入不受阻
+  try {
+    localStorage.removeItem(LOCAL_BACKUPS_STORAGE_KEY);
+  } catch {
+    // ignore
   }
 }
 
@@ -778,10 +793,26 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     existingSnapshot?: CloudSyncSnapshot
   ): Promise<string | null> => {
     try {
-      const snap = existingSnapshot ? structuredCloneCompat(existingSnapshot) : await buildLocalSnapshot(150);
-      // 精简历史列表长度，确保 5 份本地回滚快照轻巧不撑爆 localStorage
-      if (snap.playHistory?.musicHistory && snap.playHistory.musicHistory.length > 150) {
-        snap.playHistory.musicHistory = snap.playHistory.musicHistory.slice(0, 150);
+      const snap = existingSnapshot ? structuredCloneCompat(existingSnapshot) : await buildLocalSnapshot(80);
+      // 精简历史列表长度与冗余字段，确保本地回滚快照受字节上限约束且不撑爆 localStorage
+      if (snap.playHistory) {
+        if (Array.isArray(snap.playHistory.musicHistory)) {
+          snap.playHistory.musicHistory = snap.playHistory.musicHistory
+            .slice(0, 80)
+            .map(compactStoredTrackRecord);
+        }
+        if (Array.isArray(snap.playHistory.playlistHistory)) {
+          snap.playHistory.playlistHistory = snap.playHistory.playlistHistory.slice(0, 40);
+        }
+        if (Array.isArray(snap.playHistory.albumHistory)) {
+          snap.playHistory.albumHistory = snap.playHistory.albumHistory.slice(0, 40);
+        }
+        if (Array.isArray(snap.playHistory.podcastHistory)) {
+          snap.playHistory.podcastHistory = snap.playHistory.podcastHistory.slice(0, 40);
+        }
+        if (Array.isArray(snap.playHistory.podcastRadioHistory)) {
+          snap.playHistory.podcastRadioHistory = snap.playHistory.podcastRadioHistory.slice(0, 40);
+        }
       }
       const record: LocalSyncBackupRecord = {
         id: `bak_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -805,6 +836,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   let playSyncTimer: number | null = null;
   let lastPlaySyncAt = 0;
+  let favoriteSyncTimer: number | null = null;
+  let favoriteResyncRetryScheduled = false;
 
   const effectiveSupabaseUrl = computed(() => {
     return (
@@ -4136,6 +4169,32 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     }, delay);
   };
 
+  const scheduleAutoSyncAfterFavoriteChange = () => {
+    if (!isConfigured.value || !config.value.syncFavorites) return;
+    if (!config.value.autoSyncOnPlay && !config.value.autoSyncOnLaunch) return;
+    if (migratedOldCodeDetected.value && config.value.provider === 'quick') return;
+    if (favoriteSyncTimer !== null) {
+      window.clearTimeout(favoriteSyncTimer);
+    }
+    favoriteSyncTimer = window.setTimeout(() => {
+      favoriteSyncTimer = null;
+      if (syncing.value) {
+        if (!favoriteResyncRetryScheduled) {
+          favoriteResyncRetryScheduled = true;
+          window.setTimeout(() => {
+            favoriteResyncRetryScheduled = false;
+            scheduleAutoSyncAfterFavoriteChange();
+          }, 2500);
+        }
+        return;
+      }
+      favoriteResyncRetryScheduled = false;
+      syncNow(true).catch(() => {});
+    }, 3500);
+  };
+
+  registerFavoriteAutoSyncHandler(scheduleAutoSyncAfterFavoriteChange);
+
   return {
     config,
     lastSyncAt,
@@ -4209,6 +4268,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     rollbackToBackup,
     deleteLocalBackup,
     runAutoSyncOnLaunch,
-    scheduleAutoSyncAfterPlay
+    scheduleAutoSyncAfterPlay,
+    scheduleAutoSyncAfterFavoriteChange
   };
 });

@@ -107,7 +107,7 @@ export const getParsingMusicUrl = async (
 
 // 收藏歌曲
 export const likeSong = (id: number, like: boolean = true) => {
-  return request.get('/like', { params: { id, like } });
+  return request.get('/like', { params: { id, like, timestamp: Date.now() } });
 };
 
 // 将每日推荐中的歌曲标记为不感兴趣，并获取一首新歌
@@ -119,7 +119,7 @@ export const dislikeRecommendedSong = (id: number | string) => {
 // 获取用户喜欢的音乐列表
 export const getLikedList = (uid: number) => {
   return request.get('/likelist', {
-    params: { uid, noLogin: true }
+    params: { uid, noLogin: true, timestamp: Date.now() }
   });
 };
 
