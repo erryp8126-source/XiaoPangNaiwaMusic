@@ -23,6 +23,48 @@ export interface ReleaseAnnouncement {
 
 export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
   {
+    id: 'v1.1.4-playback-and-favorite-stability',
+    version: '1.1.4',
+    date: '2026-12-11',
+    period: 'v1.1.4',
+    title: '播放探针提速、接口安全收紧与红心收藏稳定性修复',
+    subtitle: '引入 1 字节极速验链与「先放再验」无缝切源，彻底修复红心收藏退后台/重启后丢失或跨源显示未点赞问题。',
+    sections: [
+      {
+        id: 'playback-probe',
+        title: '极速起播验证与探测安全收紧',
+        icon: 'ri-flashlight-line',
+        accent: 'amber',
+        items: [
+          {
+            title: '1 字节 Range 探针与「先放再验」无缝切源',
+            detail: '2 路音源并发竞速+4 分钟有效缓存复用；播放遇 404、非音频或试听片段时自动保持原播放进度切至备用可用源，无源时提供「导入本地文件」直达入口。'
+          },
+          {
+            title: '/music/probe 探测端点安全加固',
+            detail: '限流对齐严格档（30 次/分钟/IP），仅放行 HTTPS 443 且拦截超长及含账密 URL，并在 Netlify、Android、iOS 三端统一保留公网 IP 与重定向 SSRF 校验。'
+          }
+        ]
+      },
+      {
+        id: 'favorite-persistence',
+        title: '红心收藏持久化与跨源一致性修复',
+        icon: 'ri-heart-3-line',
+        accent: 'emerald',
+        items: [
+          {
+            title: '存储配额自动回收与防旧墓碑回退',
+            detail: 'WebView 存储写满时自动回收冗余缓存保护收藏列表与墓碑落盘；修复写盘受阻回退旧墓碑导致的点赞消失问题，同时精简播放历史与本地备份体积。'
+          },
+          {
+            title: '云同步防抖、Android 挂起队列与全网跨源同曲识别',
+            detail: '点赞自动防抖触发云同步，网易云风控失败明确提示；Android 通知栏/锁屏点红心支持挂起队列补齐不回弹，全端统一识别 qq/joox/migu 跨源同曲收藏态。'
+          }
+        ]
+      }
+    ]
+  },
+  {
     id: 'v1.1.3-catalog-and-favorite',
     version: '1.1.3',
     date: '2026-12-05',
