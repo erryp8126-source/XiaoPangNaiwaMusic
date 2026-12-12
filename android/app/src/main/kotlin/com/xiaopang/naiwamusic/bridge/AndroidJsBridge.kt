@@ -148,8 +148,8 @@ class AndroidJsBridge(
                     "scan-local-music" -> handleScanLocalMusic(callbackId, payload)
                     "parse-local-music-metadata" -> handleParseLocalMetadata(callbackId, payload)
                     "download-music" -> {
-                        downloadManager.enqueueDownload(payload)
-                        callbackDispatcher(callbackId, true, """{"queued":true}""")
+                        val queued = downloadManager.enqueueDownload(payload)
+                        callbackDispatcher(callbackId, true, """{"queued":$queued}""")
                     }
                     "get-downloaded-music" -> {
                         val list = downloadManager.getDownloadedList()

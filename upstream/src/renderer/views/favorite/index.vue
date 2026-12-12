@@ -62,7 +62,7 @@
           <div class="flex items-center gap-2">
             <button
               class="h-6 px-3 rounded-full bg-primary text-white text-xs font-medium hover:bg-primary-dark transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
-              :disabled="selectedSongs.length === 0"
+              :disabled="selectedSongs.length === 0 || isDownloading"
               @click="handleBatchDownload"
             >
               <i class="ri-download-line"></i>
@@ -171,7 +171,7 @@ const noMore = ref(false);
 // 多选相关
 const isSelecting = ref(false);
 const selectedSongs = ref<number[]>([]);
-const { batchDownloadMusic } = useDownload();
+const { batchDownloadMusic, isDownloading } = useDownload();
 
 // 开始多选
 const startSelect = () => {

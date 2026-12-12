@@ -28,6 +28,13 @@ export interface IElectronAPI {
   ) => Promise<{ files: { path: string; modifiedTime: number }[]; count: number }>;
   /** 批量解析本地音乐文件元数据 */
   parseLocalMusicMetadata: (_filePaths: string[]) => Promise<LocalMusicMeta[]>;
+  isSecureStorageAvailable?: () => boolean;
+  secureGetSecretSync?: (_key: string) => string;
+  secureSetSecretSync?: (_key: string, _value: string) => boolean;
+  secureRemoveSecretSync?: (_key: string) => boolean;
+  secureGetSecret?: (_key: string) => Promise<string>;
+  secureSetSecret?: (_key: string, _value: string) => Promise<boolean>;
+  secureRemoveSecret?: (_key: string) => Promise<boolean>;
 }
 
 declare global {

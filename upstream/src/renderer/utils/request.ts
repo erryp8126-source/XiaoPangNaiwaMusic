@@ -13,9 +13,8 @@ import {
 } from '@/utils/authSession';
 import { showFloatingToast } from '@/utils/shortcutToast';
 
-import { getSetData, isElectron, isMobile } from '.';
-
-let setData: any = null;
+import { isElectron, isMobile } from '.';
+import { authorizeDesktopRequest, desktopMusicApi } from './desktopMusicApi';
 
 // 扩展请求配置接口
 interface CustomAxiosRequestConfig extends InternalAxiosRequestConfig {
@@ -42,7 +41,7 @@ export const getDefaultWebApiBaseUrl = (): string => {
 
 export const resolveBaseURL = () => {
   if (window.electron) {
-    return `http://127.0.0.1:${setData?.musicApiPort}`;
+    return desktopMusicApi?.baseURL || '';
   }
   if (isAndroid()) {
     return getAndroidApiBaseUrl();
@@ -68,7 +67,7 @@ const MAX_RETRIES = 1;
 const RETRY_DELAY = 500;
 
 const shouldUseCookieHeader = (urlBase: string | undefined): boolean => {
-  if (isElectron) return false;
+  if (isElectron) return true;
   if (isAndroid()) return true;
   const clean = String(urlBase || '')
     .trim()
@@ -80,8 +79,8 @@ const shouldUseCookieHeader = (urlBase: string | undefined): boolean => {
 // 请求拦截器
 request.interceptors.request.use(
   (config: CustomAxiosRequestConfig) => {
-    setData = getSetData();
     config.baseURL = resolveBaseURL();
+    if (isElectron) authorizeDesktopRequest(config);
     // 访问本机内置回环代理时自动携带每进程随机鉴权令牌，防止同机外部网页/应用越权访问
     if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
       const localToken = getAndroidLocalAuthToken();
@@ -109,16 +108,6 @@ request.interceptors.request.use(
     attachAuthCookieToRequestConfig(config, token, {
       preferHeader: shouldUseCookieHeader(config.baseURL)
     });
-    if (isElectron) {
-      const proxyConfig = setData?.proxyConfig;
-      if (proxyConfig?.enable && ['http', 'https'].includes(proxyConfig?.protocol)) {
-        config.params.proxy = `${proxyConfig.protocol}://${proxyConfig.host}:${proxyConfig.port}`;
-      }
-      if (setData.enableRealIP && setData.realIP) {
-        config.params.realIP = setData.realIP;
-      }
-    }
-
     return config;
   },
   (error) => {
@@ -213,7 +202,7 @@ request.interceptors.response.use(
       const guardResult = await session301Guard.handle301({
         url: String(config.url || ''),
         noLogin: config.params?.noLogin === true,
-        skip301Guard: config.skip301Guard === true
+        skip301Guard: config.skip301Guard
       });
       if (guardResult.action === 'logged-out') {
         console.warn(`[request] HTTP 301 确认会话失效 (${guardResult.reason})，已清理登录态`);
@@ -226,6 +215,12 @@ request.interceptors.response.use(
         console.info(`[request] HTTP 301 未触发登出 (${guardResult.reason})`);
         config.noRetry = true;
       }
+    }
+
+    // 桌面代理已返回明确的请求错误或限流时，不重复提交同一请求。
+    const status = error.response?.status;
+    if (isElectron && status >= 400 && status < 500 && status !== 408) {
+      return Promise.reject(error);
     }
 
     // 检查是否还可以重试

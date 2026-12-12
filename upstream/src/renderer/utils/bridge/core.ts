@@ -157,11 +157,28 @@ export function clearNativeLastCrashLog(): boolean {
   }
 }
 
+export function isDesktopSecureSecretAvailable(): boolean {
+  if (typeof window === 'undefined' || isAndroid()) return false;
+  try {
+    const api = (window as any).api;
+    return typeof api?.isSecureStorageAvailable === 'function' && Boolean(api.isSecureStorageAvailable());
+  } catch {
+    return false;
+  }
+}
+
+export function hasNativeSecretStore(): boolean {
+  return isAndroid() || isDesktopSecureSecretAvailable();
+}
+
 export function nativeSecureSetSecret(key: string, value: string): boolean {
   if (typeof window === 'undefined' || !key) return false;
   try {
     if (typeof window.AlgerAndroid?.secureSetSecret === 'function') {
       return Boolean(window.AlgerAndroid.secureSetSecret(key, value));
+    }
+    if (isDesktopSecureSecretAvailable()) {
+      return Boolean((window as any).api?.secureSetSecretSync?.(key, value));
     }
     return false;
   } catch {
@@ -175,6 +192,9 @@ export function nativeSecureGetSecret(key: string): string {
     if (typeof window.AlgerAndroid?.secureGetSecret === 'function') {
       return String(window.AlgerAndroid.secureGetSecret(key) || '');
     }
+    if (isDesktopSecureSecretAvailable()) {
+      return String((window as any).api?.secureGetSecretSync?.(key) || '');
+    }
     return '';
   } catch {
     return '';
@@ -187,6 +207,9 @@ export function nativeSecureRemoveSecret(key: string): boolean {
     if (typeof window.AlgerAndroid?.secureRemoveSecret === 'function') {
       return Boolean(window.AlgerAndroid.secureRemoveSecret(key));
     }
+    if (isDesktopSecureSecretAvailable()) {
+      return Boolean((window as any).api?.secureRemoveSecretSync?.(key));
+    }
     return false;
   } catch {
     return false;
@@ -194,11 +217,21 @@ export function nativeSecureRemoveSecret(key: string): boolean {
 }
 
 /**
- * 异步写入硬件安全存储（Keystore / Keychain），返回真实的原生持久化结果。
+ * 异步写入系统安全存储（Android Keystore / iOS Keychain / Desktop safeStorage），返回真实的原生持久化结果。
  * iOS 端直接走 async invoke 避免同步注入假 true 掩盖 Keychain 写入失败。
  */
 export async function nativeSecureSetSecretAsync(key: string, value: string): Promise<boolean> {
-  if (typeof window === 'undefined' || !key || !isAndroid()) return false;
+  if (typeof window === 'undefined' || !key) return false;
+  if (!isAndroid()) {
+    if (isDesktopSecureSecretAvailable()) {
+      try {
+        return Boolean(await (window as any).api?.secureSetSecret?.(key, value));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
   if (isIOSNativeEnv()) {
     try {
       const res = await invokeAndroidAsync<boolean>('secure-set-secret', { key, value }, 10000);
@@ -222,10 +255,20 @@ export async function nativeSecureSetSecretAsync(key: string, value: string): Pr
 }
 
 /**
- * 异步从硬件安全存储（Keystore / Keychain）回读真实凭据。
+ * 异步从系统安全存储（Android Keystore / iOS Keychain / Desktop safeStorage）回读真实凭据。
  */
 export async function nativeSecureGetSecretAsync(key: string): Promise<string> {
-  if (typeof window === 'undefined' || !key || !isAndroid()) return '';
+  if (typeof window === 'undefined' || !key) return '';
+  if (!isAndroid()) {
+    if (isDesktopSecureSecretAvailable()) {
+      try {
+        return String((await (window as any).api?.secureGetSecret?.(key)) || '');
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
   if (isIOSNativeEnv()) {
     try {
       const res = await invokeAndroidAsync<unknown>('secure-get-secret', { key }, 10000);
@@ -249,10 +292,20 @@ export async function nativeSecureGetSecretAsync(key: string): Promise<string> {
 }
 
 /**
- * 异步从硬件安全存储（Keystore / Keychain）删除凭据并返回真实结果。
+ * 异步从系统安全存储（Android Keystore / iOS Keychain / Desktop safeStorage）删除凭据并返回真实结果。
  */
 export async function nativeSecureRemoveSecretAsync(key: string): Promise<boolean> {
-  if (typeof window === 'undefined' || !key || !isAndroid()) return false;
+  if (typeof window === 'undefined' || !key) return false;
+  if (!isAndroid()) {
+    if (isDesktopSecureSecretAvailable()) {
+      try {
+        return Boolean(await (window as any).api?.secureRemoveSecret?.(key));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
   if (isIOSNativeEnv()) {
     try {
       const res = await invokeAndroidAsync<boolean>('secure-remove-secret', { key }, 10000);

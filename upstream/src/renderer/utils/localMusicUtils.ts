@@ -115,7 +115,7 @@ export function toSongResult(entry: LocalMusicEntry): SongResult {
   return {
     id: entry.id,
     name: entry.title,
-    picUrl: entry.cover || '/images/default_cover.png',
+    picUrl: entry.cover || './icon-192.png',
     ar: [
       {
         name: entry.artist,
@@ -177,7 +177,7 @@ export function toSongResult(entry: LocalMusicEntry): SongResult {
       artists: [{ name: entry.artist }],
       album: { name: entry.album }
     },
-    playMusicUrl: `local:///${entry.filePath}`,
+    playMusicUrl: `local:///${encodeURIComponent(entry.filePath)}`,
     duration: entry.duration,
     dt: entry.duration,
     source: 'netease' as const,

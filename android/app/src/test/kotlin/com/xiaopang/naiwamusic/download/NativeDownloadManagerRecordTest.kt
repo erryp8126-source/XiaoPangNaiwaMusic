@@ -44,4 +44,31 @@ class NativeDownloadManagerRecordTest {
         val nullInfoRecord = NativeDownloadManager.buildDownloadRecord("未知曲目", dummyFile, null)
         assertEquals("未知曲目", nullInfoRecord.get("name").asString)
     }
+
+    @Test
+    fun refusesPartialResponsesAndInvalidAudio() {
+        val manager = NativeDownloadManager
+        assertFalse(manager.acceptsResponse(206, null, "audio/flac"))
+        assertFalse(manager.acceptsResponse(200, "bytes 0-90/100", "audio/flac"))
+        assertFalse(manager.acceptsResponse(200, null, "text/html"))
+        assertEquals(true, manager.acceptsResponse(200, null, "application/octet-stream"))
+        assertFalse(manager.acceptsAudio(false, 270000, 270000, false))
+        assertFalse(manager.acceptsAudio(true, 0, 0, false))
+        assertFalse(manager.acceptsAudio(true, 52000, 270000, false))
+        assertEquals(true, manager.acceptsAudio(true, 55000, 100000, false))
+        assertEquals(true, manager.acceptsAudio(true, 52000, 270000, true))
+    }
+
+    @Test
+    fun sameNameKeepsBothRecordings() {
+        val dir = java.nio.file.Files.createTempDirectory("download-test").toFile()
+        try {
+            val original = File(dir, "track.flac").apply { writeText("original") }
+            NativeDownloadManager.uniqueTarget(original).writeText("second")
+            assertEquals("track (3).flac", NativeDownloadManager.uniqueTarget(original).name)
+            assertEquals("original", original.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -31,7 +31,7 @@
   "contentZoomFactor": 1,
   "autoTheme": false,
   "manualTheme": "light",
-  "isMenuExpanded": false,
+  "isMenuExpanded": true,
   "customApiPlugin": "",
   "customApiPluginName": "",
   "lxMusicScripts": [],

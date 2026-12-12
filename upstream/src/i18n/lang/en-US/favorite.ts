@@ -4,6 +4,7 @@ export default {
   batchDownload: 'Batch Download',
   download: 'Download ({count})',
   emptyTip: 'No favorite songs yet',
+  downloadPartial: 'Downloaded {succeeded}, failed {failed}',
   downloadSuccess: 'Download completed',
   downloadFailed: 'Download failed',
   downloading: 'Downloading, please wait...',

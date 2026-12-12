@@ -4,8 +4,6 @@ import { resolve } from 'path';
 import AutoImport from 'unplugin-auto-import/vite';
 import { NaiveUiResolver } from 'unplugin-vue-components/resolvers';
 import Components from 'unplugin-vue-components/vite';
-import viteCompression from 'vite-plugin-compression';
-import VueDevTools from 'vite-plugin-vue-devtools';
 
 export default defineConfig({
   main: {},
@@ -20,8 +18,6 @@ export default defineConfig({
     },
     plugins: [
       vue(),
-      viteCompression(),
-      VueDevTools(),
       AutoImport({
         imports: [
           'vue',
@@ -36,7 +32,7 @@ export default defineConfig({
     ],
     publicDir: resolve('resources'),
     server: {
-      host: '0.0.0.0',
+      host: '127.0.0.1',
       port: 2389
     }
   }

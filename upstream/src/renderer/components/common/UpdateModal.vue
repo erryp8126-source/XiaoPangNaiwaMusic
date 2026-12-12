@@ -206,10 +206,8 @@ const syncUpdateState = (state: AppUpdateState) => {
   const previousStatus = settingsStore.appUpdateState.status;
   settingsStore.setAppUpdateState(state);
 
-  if (
-    state.status === APP_UPDATE_STATUS.available ||
-    state.status === APP_UPDATE_STATUS.downloaded
-  ) {
+  // 启动检查仅更新顶栏提示。手动检查由设置页打开弹窗，避免和首次引导重叠。
+  if (state.status === APP_UPDATE_STATUS.downloaded) {
     settingsStore.setShowUpdateModal(true);
     return;
   }

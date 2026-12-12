@@ -2,6 +2,7 @@ import { is } from '@electron-toolkit/utils';
 import {
   app,
   BrowserWindow,
+  dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -12,6 +13,7 @@ import {
 import Store from 'electron-store';
 import { join } from 'path';
 
+import i18n from '../../i18n/main';
 import {
   applyContentZoom,
   applyInitialState,
@@ -23,7 +25,9 @@ import {
   getWindowOptions,
   getWindowState,
   initWindowSizeHandlers,
+  inMiniMode,
   saveWindowState,
+  setMiniMode,
   WindowState
 } from './window-size';
 
@@ -76,9 +80,10 @@ function initializeProxy() {
 }
 
 function setThumbarButtons(window: BrowserWindow) {
+  if (process.platform !== 'win32' || window.isDestroyed()) return;
   window.setThumbarButtons([
     {
-      tooltip: 'prev',
+      tooltip: i18n.global.t('common.tray.prev'),
       icon: nativeImage.createFromPath(join(app.getAppPath(), 'resources/icons', 'prev.png')),
       click() {
         window.webContents.send('global-shortcut', 'prevPlay');
@@ -86,7 +91,7 @@ function setThumbarButtons(window: BrowserWindow) {
     },
 
     {
-      tooltip: isPlaying ? 'pause' : 'play',
+      tooltip: i18n.global.t(isPlaying ? 'common.tray.pause' : 'common.tray.play'),
       icon: nativeImage.createFromPath(
         join(app.getAppPath(), 'resources/icons', isPlaying ? 'pause.png' : 'play.png')
       ),
@@ -96,7 +101,7 @@ function setThumbarButtons(window: BrowserWindow) {
     },
 
     {
-      tooltip: 'next',
+      tooltip: i18n.global.t('common.tray.next'),
       icon: nativeImage.createFromPath(join(app.getAppPath(), 'resources/icons', 'next.png')),
       click() {
         window.webContents.send('global-shortcut', 'nextPlay');
@@ -138,7 +143,6 @@ export function initializeWindowManager() {
       if (process.platform === 'darwin') {
         win.hide();
       } else {
-        win.destroy();
         app.quit();
       }
     }
@@ -159,9 +163,10 @@ export function initializeWindowManager() {
 
   ipcMain.on('mini-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
+    if (win && win === mainWindowInstance && !inMiniMode) {
       // 保存当前窗口状态，以便之后恢复
       preMiniModeState = saveWindowState(win);
+      setMiniMode(true);
       console.log('保存正常模式状态用于恢复:', JSON.stringify(preMiniModeState));
 
       // 获取屏幕工作区尺寸
@@ -183,9 +188,6 @@ export function initializeWindowManager() {
       win.setSkipTaskbar(false);
       win.setResizable(false);
 
-      // 导航到迷你模式路由
-      win.webContents.send('navigate', '/mini');
-
       // 发送事件到渲染进程，通知切换到迷你模式
       win.webContents.send('mini-mode', true);
 
@@ -197,7 +199,7 @@ export function initializeWindowManager() {
   // 恢复窗口
   ipcMain.on('restore-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
+    if (win && win === mainWindowInstance && inMiniMode) {
       // 恢复窗口的大小调整功能
       win.setResizable(true);
       win.setMaximumSize(0, 0); // 取消最大尺寸限制
@@ -212,14 +214,12 @@ export function initializeWindowManager() {
       win.setAlwaysOnTop(false);
       win.setSkipTaskbar(false);
 
-      // 导航回主页面
-      win.webContents.send('navigate', '/');
-
       // 发送事件到渲染进程，通知退出迷你模式
       win.webContents.send('mini-mode', false);
 
       // 应用保存的状态
       setTimeout(() => {
+        if (win.isDestroyed() || !inMiniMode) return;
         // 如果有保存的位置，则应用
         if (preMiniModeState.x !== undefined && preMiniModeState.y !== undefined) {
           win.setPosition(preMiniModeState.x, preMiniModeState.y, false);
@@ -227,20 +227,19 @@ export function initializeWindowManager() {
           win.center();
         }
 
-        // 使用存储的迷你模式前的状态
+        win.setSize(preMiniModeState.width, preMiniModeState.height, false);
         if (preMiniModeState.isMaximized) {
           win.maximize();
-        } else {
-          // 设置正确的窗口大小
-          win.setSize(preMiniModeState.width, preMiniModeState.height, false);
         }
+        setMiniMode(false);
+        saveWindowState(win);
 
         // 应用页面缩放
         applyContentZoom(win);
 
         // 确保窗口大小被正确应用
         setTimeout(() => {
-          if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
+          if (!inMiniMode && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
             // 再次验证窗口大小
             const [width, height] = win.getSize();
             if (
@@ -270,8 +269,6 @@ export function initializeWindowManager() {
     initializeProxy();
   });
 
-  // 初始化窗口大小和缩放相关的IPC处理程序
-  initWindowSizeHandlers(mainWindowInstance);
   // 监听 macOS 下点击 Dock 图标的事件
   app.on('activate', () => {
     // 当应用被激活时，检查主窗口是否存在
@@ -299,7 +296,7 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
     preload: join(__dirname, '../preload/index.js'),
     sandbox: false,
     contextIsolation: true,
-    webSecurity: false
+    webSecurity: true
   };
 
   console.log(
@@ -368,18 +365,36 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
     setThumbarButtons(mainWindow);
   });
 
-  // 处理窗口关闭事件
+  // 系统菜单和 Alt+F4 也应遵循用户选择的关闭行为。
+  let askingToClose = false;
   mainWindow.on('close', (event) => {
-    // 在 macOS 上，阻止默认的关闭行为，改为隐藏窗口
-    if (process.platform === 'darwin') {
-      // 检查是否是应用正在退出
-      if (!isAppQuitting) {
-        event.preventDefault();
-        mainWindow.hide();
-        return;
-      }
+    if (isAppQuitting) return;
+    event.preventDefault();
+    const action = store.get('set.closeAction', 'ask');
+    if (process.platform === 'darwin' || action === 'minimize') {
+      mainWindow.hide();
+      return;
     }
-    // 在其他平台上，或者应用正在退出时，允许正常关闭
+    if (action === 'close') {
+      app.quit();
+      return;
+    }
+    if (!inMiniMode && !mainWindow.webContents.isCrashed() && !mainWindow.webContents.isLoadingMainFrame()) {
+      mainWindow.webContents.send('request-close');
+      return;
+    }
+    if (askingToClose) return;
+    askingToClose = true;
+    void dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      message: '关闭小庞奶娃音乐',
+      buttons: ['最小化到托盘', '退出应用', '取消'],
+      cancelId: 2
+    }).then(({ response }) => {
+      if (mainWindow.isDestroyed()) return;
+      if (response === 0) mainWindow.hide();
+      if (response === 1) app.quit();
+    }).finally(() => { askingToClose = false; });
   });
 
   mainWindow.on('ready-to-show', () => {
@@ -398,7 +413,7 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
 
     // 再次检查窗口大小是否正确应用
     setTimeout(() => {
-      if (!mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
+      if (!inMiniMode && !mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
         const [currentWidth, currentHeight] = mainWindow.getSize();
         if (savedState && !savedState.isMaximized) {
           if (
@@ -416,9 +431,9 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!shouldOpenInBrowser(targetUrl)) return;
+    if (appOrigin && new URL(targetUrl).origin === appOrigin) return;
     event.preventDefault();
-    openInSystemBrowser(targetUrl);
+    if (shouldOpenInBrowser(targetUrl)) openInSystemBrowser(targetUrl);
   });
 
   mainWindow.webContents.setWindowOpenHandler((details) => {

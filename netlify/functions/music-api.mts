@@ -1,6 +1,5 @@
 import { createCatalogSearch, jooxCover, parseCatalogPages, type CatalogPage, type CatalogSong as ExternalCatalogSongDto } from '../lib/external-catalog.mts';
 import type { Config, Context } from "@netlify/functions";
-import { getDeployStore } from "@netlify/blobs";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import fs from "node:fs";
@@ -850,6 +849,7 @@ async function checkIpRateLimit(clientIp: string, apiPath: string = "/"): Promis
 
   // 2. Netlify Blobs 持久化窗口计数（基于 ETag CAS 并发重试，跨冷启动生效）
   try {
+    const { getDeployStore } = await import("@netlify/blobs");
     const store = getDeployStore({ name: "music-api-ratelimit", consistency: "strong" });
     return await incrementBlobsRateLimitCas(store as unknown as RateLimitBlobsStoreLike, key, {
       maxReq,
@@ -3879,6 +3879,18 @@ export default async (req: Request, context: Context): Promise<Response> => {
     );
   }
 
+  return dispatchMusicApiRequest(req, apiPath, rateHeaders);
+};
+
+// The cloud function and authenticated Electron loopback server share the same
+// music handlers. Only the desktop main process supplies local network settings.
+export async function dispatchMusicApiRequest(
+  req: Request,
+  apiPath: string,
+  rateHeaders: Record<string, string>,
+  desktopNetwork?: { proxy?: string; realIP?: string }
+): Promise<Response> {
+  const reqUrl = new URL(req.url);
   // 检查请求体体积上限（防大包滥用）
   const declaredLen = Number(req.headers.get("content-length") || "0");
   if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
@@ -4003,7 +4015,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
     }
   }
   callParams.cookie = cookieStr;
-  callParams.realIP = DEFAULT_CN_IP;
+  callParams.realIP = desktopNetwork?.realIP || DEFAULT_CN_IP;
+  if (desktopNetwork?.proxy) callParams.proxy = desktopNetwork.proxy;
 
   try {
     const result = await apiFn(callParams);
@@ -4060,7 +4073,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
       },
     });
   }
-};
+}
 
 export const config: Config = {
   path: "/api/*",

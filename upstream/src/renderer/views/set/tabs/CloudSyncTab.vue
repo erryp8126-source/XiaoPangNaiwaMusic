@@ -976,8 +976,10 @@
           <p class="text-[11px] leading-relaxed text-amber-700/90 dark:text-amber-300/85 bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-400/20 rounded-xl px-3 py-2">
             <i class="ri-shield-keyhole-line mr-1"></i>
             {{
-              isNativeShell
-                ? '已启用系统硬件加密存储：同步口令、WebDAV 密码与 GitHub PAT 仅加密保存在 Android Keystore / iOS Keychain，绝不写入明文 localStorage。'
+              hasSecureSecretPersistence
+                ? isDesktopSecureShell
+                  ? '已启用系统加密存储：同步口令、WebDAV 密码与 GitHub PAT 仅通过系统 safeStorage 加密保存，绝不写入明文 localStorage。'
+                  : '已启用系统硬件加密存储：同步口令、WebDAV 密码与 GitHub PAT 仅加密保存在 Android Keystore / iOS Keychain，绝不写入明文 localStorage。'
                 : '安全提示：Web/PWA 端 GitHub PAT、WebDAV 密码与同步口令默认仅存当次页面内存（刷新后需重新输入，不落 localStorage）；建议使用 Fine-grained 且仅勾选 Gists 权限的短期 Token。'
             }}
           </p>
@@ -1678,7 +1680,13 @@ import {
 } from '@/store/modules/listeningStats';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useUserStore } from '@/store/modules/user';
-import { getNativeCapabilities, invokeAndroidAsync, isAndroid } from '@/utils/androidBridge';
+import {
+  getNativeCapabilities,
+  hasNativeSecretStore,
+  invokeAndroidAsync,
+  isAndroid,
+  isDesktopSecureSecretAvailable
+} from '@/utils/androidBridge';
 import { formatRelativeSyncTime, getCategoriesWithDeletions } from '@/utils/cloudSyncMerge';
 import { encodeSyncCodeQrPayload, parseSyncCodeQrPayload } from '@/utils/syncCodeQr';
 import { validateSyncCode } from '@/utils/syncCrypto';
@@ -1706,6 +1714,8 @@ const favoriteStore = useFavoriteStore();
 const listeningStatsStore = useListeningStatsStore();
 const userStore = useUserStore();
 const isNativeShell = isAndroid();
+const isDesktopSecureShell = isDesktopSecureSecretAvailable();
+const hasSecureSecretPersistence = hasNativeSecretStore();
 
 const config = cloudSyncStore.config;
 const inputSyncCode = ref('');
@@ -2058,7 +2068,7 @@ const handleResumePendingMigration = async () => {
     showAbandonPendingForUpgradeModal.value = true;
     return;
   }
-  if (!isNativeShell && cloudSyncStore.pendingMigrationCode && cloudSyncStore.pendingMigrationMatchesCurrentCode) {
+  if (!hasSecureSecretPersistence && cloudSyncStore.pendingMigrationCode && cloudSyncStore.pendingMigrationMatchesCurrentCode) {
     openWebMigrationConfirmModal(cloudSyncStore.pendingMigrationCode);
     return;
   }
@@ -2072,7 +2082,7 @@ const handleUpgradeQuickSyncToV3 = () => {
     showAbandonPendingForUpgradeModal.value = true;
     return;
   }
-  if (!isNativeShell) {
+  if (!hasSecureSecretPersistence) {
     openWebMigrationConfirmModal();
     return;
   }

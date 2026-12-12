@@ -235,31 +235,31 @@ export const usePlayHistoryStore = defineStore(
     // ==================== 清空操作 ====================
 
     const clearMusicHistory = (): void => {
-      const ids = musicHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      const ids = musicHistory.value.map((i) => i?.id).filter((id) => id !== undefined && id !== null);
       if (ids.length > 0) syncTombstoneStore.recordHistoryClear('musicHistory', ids);
       musicHistory.value = [];
     };
 
     const clearPodcastHistory = (): void => {
-      const ids = podcastHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      const ids = podcastHistory.value.map((i) => i?.id).filter((id) => id !== undefined && id !== null);
       if (ids.length > 0) syncTombstoneStore.recordHistoryClear('podcastHistory', ids);
       podcastHistory.value = [];
     };
 
     const clearPlaylistHistory = (): void => {
-      const ids = playlistHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      const ids = playlistHistory.value.map((i) => i?.id).filter((id) => id !== undefined && id !== null);
       if (ids.length > 0) syncTombstoneStore.recordHistoryClear('playlistHistory', ids);
       playlistHistory.value = [];
     };
 
     const clearAlbumHistory = (): void => {
-      const ids = albumHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      const ids = albumHistory.value.map((i) => i?.id).filter((id) => id !== undefined && id !== null);
       if (ids.length > 0) syncTombstoneStore.recordHistoryClear('albumHistory', ids);
       albumHistory.value = [];
     };
 
     const clearPodcastRadioHistory = (): void => {
-      const ids = podcastRadioHistory.value.map((i) => i?.id).filter((id): id is string | number => id !== undefined && id !== null);
+      const ids = podcastRadioHistory.value.map((i) => i?.id).filter((id) => id !== undefined && id !== null);
       if (ids.length > 0) syncTombstoneStore.recordHistoryClear('podcastRadioHistory', ids);
       podcastRadioHistory.value = [];
     };

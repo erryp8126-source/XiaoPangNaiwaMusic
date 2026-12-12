@@ -1,11 +1,12 @@
 <script lang="ts" setup>
 import { useMessage } from 'naive-ui';
-import { onMounted } from 'vue';
+import QRCode from 'qrcode';
+import { onActivated, onDeactivated, onMounted, onUnmounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { checkQr, createQr, getQrKey, getUserDetail } from '@/api/login';
-import { setAnimationClass } from '@/utils';
-import { persistNeteaseAuthToken } from '@/utils/auth';
+import { isElectron, setAnimationClass } from '@/utils';
+import { persistNeteaseAuthToken, removeNeteaseAuthToken } from '@/utils/auth';
 import { launchExternalAppScheme, saveQrImageToGallery } from '@/utils/qrActions';
 
 defineOptions({
@@ -24,11 +25,35 @@ const { t } = useI18n();
 const message = useMessage();
 
 const qrUrl = ref<string>();
-const timerRef = ref(null);
+const timerRef = ref<ReturnType<typeof setInterval> | null>(null);
+let generation = 0;
+let pendingSession: { candidate: string; previous: string | null } | null = null;
+
+const restorePendingSession = () => {
+  const pending = pendingSession;
+  pendingSession = null;
+  if (!pending || localStorage.getItem('token') !== pending.candidate) return;
+  if (pending.previous === null) removeNeteaseAuthToken();
+  else persistNeteaseAuthToken(pending.previous);
+};
 const qrStatus = ref<'loading' | 'active' | 'expired' | 'scanned' | 'confirmed'>('loading');
 const isRefreshing = ref(false);
 
+const buildDesktopQrImage = (raw: unknown, key: string): Promise<string> => {
+  if (typeof raw !== 'string' || raw.length > 2048 || !key) throw new Error('Missing official QR link');
+  const url = new URL(raw);
+  if (
+    url.origin !== 'https://music.163.com' ||
+    url.username || url.password || url.pathname !== '/login' || url.hash ||
+    url.searchParams.getAll('codekey').length !== 1 || url.searchParams.get('codekey') !== key
+  ) throw new Error('Unexpected official QR link');
+  return QRCode.toDataURL(url.href, { width: 300, margin: 4 });
+};
+
 const loadLogin = async () => {
+  if (isRefreshing.value || inactive) return;
+  restorePendingSession();
+  const attempt = ++generation;
   try {
     isRefreshing.value = true;
     qrStatus.value = 'loading';
@@ -40,28 +65,38 @@ const loadLogin = async () => {
     }
 
     const qrKey = await getQrKey();
+    if (attempt !== generation) return;
     const key = qrKey.data.data.unikey;
     const { data } = await createQr(key);
-    qrUrl.value = data.data.qrimg;
+    if (attempt !== generation) return;
+    const image = isElectron
+      ? await buildDesktopQrImage(data?.data?.qrurl, key)
+      : data.data.qrimg;
+    if (attempt !== generation) return;
+    qrUrl.value = image;
     qrStatus.value = 'active';
 
-    const timer = timerIsQr(key);
-    timerRef.value = timer as any;
+    timerRef.value = timerIsQr(key, attempt);
   } catch (error) {
-    console.error(t('login.message.loadError'), error);
+    if (attempt !== generation) return;
     qrStatus.value = 'expired';
     const errorMsg = t('login.message.loadError');
     message.error(errorMsg);
     emit('loginError', errorMsg);
   } finally {
-    isRefreshing.value = false;
+    if (attempt === generation) isRefreshing.value = false;
   }
 };
 
-const timerIsQr = (key: string) => {
+const timerIsQr = (key: string, attempt: number) => {
+  let pending = false;
+  let announcedScan = false;
   const timer = setInterval(async () => {
+    if (pending || attempt !== generation) return;
+    pending = true;
     try {
       const { data } = await checkQr(key);
+      if (attempt !== generation) return;
 
       // 二维码过期或不存在
       if (data.code === 800) {
@@ -81,15 +116,23 @@ const timerIsQr = (key: string) => {
       // 已扫码，等待确认
       if (data.code === 802) {
         qrStatus.value = 'scanned';
-        message.info(t('login.message.qrScannedInfo'));
+        if (!announcedScan) message.info(t('login.message.qrScannedInfo'));
+        announcedScan = true;
         return;
       }
 
       // 登录成功
       if (data.code === 803) {
+        if (typeof data.cookie !== 'string' || !data.cookie.trim()) {
+          throw new Error('No confirmed login session');
+        }
         qrStatus.value = 'confirmed';
+        pendingSession = { candidate: data.cookie.trim(), previous: localStorage.getItem('token') };
         persistNeteaseAuthToken(data.cookie);
         const user = await getUserDetail();
+        if (attempt !== generation) return;
+        if (!user.data?.profile?.userId) throw new Error('No confirmed login profile');
+        pendingSession = null;
         const successMsg = t('login.message.loginSuccess');
         message.success(successMsg);
         emit('loginSuccess', user.data.profile, 'qr');
@@ -98,13 +141,16 @@ const timerIsQr = (key: string) => {
         timerRef.value = null;
       }
     } catch (error) {
-      console.error(t('login.message.qrCheckError'), error);
+      if (attempt !== generation) return;
+      restorePendingSession();
       qrStatus.value = 'expired';
       clearInterval(timer);
       timerRef.value = null;
       const errorMsg = t('login.message.qrCheckFailed');
       message.error(errorMsg);
       emit('loginError', errorMsg);
+    } finally {
+      pending = false;
     }
   }, 3000);
 
@@ -157,11 +203,21 @@ onMounted(() => {
   loadLogin();
 });
 
-onUnmounted(() => {
-  if (timerRef.value) {
-    clearInterval(timerRef.value);
-    timerRef.value = null;
-  }
+let inactive = false;
+const stopLogin = () => {
+  inactive = true;
+  generation++;
+  isRefreshing.value = false;
+  restorePendingSession();
+  if (timerRef.value) clearInterval(timerRef.value);
+  timerRef.value = null;
+};
+onDeactivated(stopLogin);
+onUnmounted(stopLogin);
+onActivated(() => {
+  if (!inactive) return;
+  inactive = false;
+  void loadLogin();
 });
 </script>
 
@@ -203,7 +259,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 单机便捷操作：保存二维码到相册 + 一键打开网易云音乐 -->
-    <div v-if="qrStatus === 'active' || qrStatus === 'scanned'" class="qr-helper-actions">
+    <div v-if="!isElectron && (qrStatus === 'active' || qrStatus === 'scanned')" class="qr-helper-actions">
       <button
         type="button"
         class="qr-helper-pill"

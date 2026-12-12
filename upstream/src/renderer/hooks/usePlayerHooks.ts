@@ -52,7 +52,8 @@ const resolveCachedPlaybackUrl = async (
 
   try {
     const result = (await window.electron.ipcRenderer.invoke('resolve-cached-music-url', {
-      songId: Number(songData.id),
+      songId: songData.id,
+      expectedDurationMs: songData.isPodcast ? 0 : Number(songData.dt || songData.duration || songData.song?.duration || 0),
       source: songData.source,
       url,
       title: songData.name,
@@ -256,6 +257,7 @@ export const getSongUrl = async (
 
         if (res && res.data && res.data.data && res.data.data.url) {
           applyParsedMeta(res.data.data);
+          if (isDownloaded) return res.data.data as any;
           return await resolveCachedPlaybackUrl(res.data.data.url, songData);
         }
         console.warn('自定义音源解析失败，使用默认音源');
@@ -433,9 +435,8 @@ export const loadLrc = async (id: string | number, songData?: SongResult): Promi
         lyricData = resp?.data ?? {};
         if (lyricData?.lrc?.lyric) {
           try {
-            await musicDB.deleteData('music_lyric', cacheKey as any).catch(() => {});
-            await musicDB.addData('music_lyric', {
-              id: cacheKey as any,
+            await musicDB.saveData('music_lyric', {
+              id: cacheKey,
               data: lyricData,
               createTime: Date.now()
             });
@@ -591,7 +592,8 @@ export const useSongDetail = () => {
         ? Promise.resolve(playMusic.playMusicUrl)
         : getSongUrl(playMusic.id, playMusic, false, requestId);
       const colorPromise =
-        playMusic.backgroundColor && playMusic.primaryColor
+        (isElectron && requestId && playMusic.isDownloadedTrack) ||
+        (playMusic.backgroundColor && playMusic.primaryColor)
           ? Promise.resolve({
               backgroundColor: playMusic.backgroundColor,
               primaryColor: playMusic.primaryColor

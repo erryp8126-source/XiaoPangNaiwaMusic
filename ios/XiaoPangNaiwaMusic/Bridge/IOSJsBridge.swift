@@ -495,8 +495,8 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
                 let metas = self.storageManager.parseMetadata(paths: paths)
                 self.callbackDispatcher(callbackId, true, self.jsonString(metas))
             case "download-music":
-                self.storageManager.enqueueDownload(payload)
-                self.callbackDispatcher(callbackId, true, "{\"queued\":true}")
+                let queued = self.storageManager.enqueueDownload(payload)
+                self.callbackDispatcher(callbackId, true, self.jsonString(["queued": queued]))
             case "get-downloaded-music":
                 let list = self.storageManager.getDownloadedList()
                 self.callbackDispatcher(callbackId, true, self.jsonString(list))

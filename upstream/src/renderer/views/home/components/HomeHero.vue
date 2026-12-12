@@ -659,8 +659,8 @@ const fetchHeroData = async () => {
     promises.push(
       getPersonalizedPlaylist(8)
         .then((res: any) => {
-          const list = res.result || res.data;
-          if (list && !isLoggedIn.value) hotPlaylists.value = list;
+          const list = res.data?.result ?? res.result ?? res.data;
+          if (Array.isArray(list) && !isLoggedIn.value) hotPlaylists.value = list;
         })
         .catch(() => {})
     );
@@ -671,7 +671,8 @@ const fetchHeroData = async () => {
       promises.push(
         getHotSinger({ offset: 0, limit: 6 })
           .then((res: any) => {
-            if (res.artists) hotArtistsList.value = res.artists;
+            const artists = res.data?.artists ?? res.artists;
+            if (Array.isArray(artists)) hotArtistsList.value = artists;
           })
           .catch(() => {})
       );

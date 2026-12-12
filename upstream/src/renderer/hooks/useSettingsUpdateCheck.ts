@@ -12,6 +12,7 @@ import { APP_UPDATE_STATUS, hasAvailableAppUpdate } from '../../shared/appUpdate
 
 const checking = ref(false);
 const updateCheckUnavailable = ref(false);
+const updateCheckMessage = ref('');
 const latestCheckedAt = ref<number | null>(null);
 const webUpdateInfo = ref<UpdateResult>({
   hasUpdate: false,
@@ -39,6 +40,7 @@ export function useSettingsUpdateCheck() {
     checking.value = true;
     if (isClick) {
       updateCheckUnavailable.value = false;
+      updateCheckMessage.value = '';
       latestCheckedAt.value = null;
     }
     try {
@@ -53,6 +55,7 @@ export function useSettingsUpdateCheck() {
         } else if (result.status === APP_UPDATE_STATUS.notAvailable && isClick) {
           showLatestVersion(result.currentVersion || config.version);
         } else if (result.status === APP_UPDATE_STATUS.error && isClick) {
+          updateCheckMessage.value = result.errorMessage || '';
           updateCheckUnavailable.value = true;
         }
 
@@ -78,5 +81,5 @@ export function useSettingsUpdateCheck() {
     }
   };
 
-  return { checking, webUpdateInfo, checkForUpdates, updateCheckUnavailable, latestCheckedAt };
+  return { checking, webUpdateInfo, checkForUpdates, updateCheckUnavailable, updateCheckMessage, latestCheckedAt };
 }

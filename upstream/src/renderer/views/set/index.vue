@@ -254,7 +254,7 @@
             </div>
             <div role="status" class="w-full text-xs text-slate-600 empty:hidden dark:text-zinc-300">
               <div v-if="updateCheckUnavailable" class="flex items-center gap-2">
-                <span>暂时无法获取版本</span>
+                <span>{{ updateCheckMessage || '暂时无法获取版本' }}</span>
                 <button
                   type="button"
                   class="min-h-8 rounded-md px-1.5 font-semibold text-amber-800 underline dark:text-amber-300"
@@ -347,7 +347,7 @@ const message = useMessage();
 const dialog = useDialog();
 const { t } = useI18n();
 const route = useRoute();
-const { checking, checkForUpdates, updateCheckUnavailable, latestCheckedAt } = useSettingsUpdateCheck();
+const { checking, checkForUpdates, updateCheckUnavailable, updateCheckMessage, latestCheckedAt } = useSettingsUpdateCheck();
 
 // ==================== 设置数据管理 ====================
 const saveSettings = useDebounceFn((data) => {

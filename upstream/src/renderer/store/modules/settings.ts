@@ -268,6 +268,8 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 计算移动端状态的函数
   const calculateMobileStatus = () => {
+    // 迷你播放器的窄窗口仍由 Electron 管理，不能触发手机布局及导航切换。
+    if (isElectron) return false;
     const userAgentFlag = navigator.userAgent.match(
       /(phone|pad|pod|iPhone|iPod|ios|iPad|Android|Mobile|BlackBerry|IEMobile|MQQBrowser|JUC|Fennec|wOSBrowser|BrowserNG|WebOS|Symbian|Windows Phone)/i
     );

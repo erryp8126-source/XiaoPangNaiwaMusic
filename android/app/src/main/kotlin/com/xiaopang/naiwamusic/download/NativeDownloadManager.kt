@@ -2,6 +2,7 @@ package com.xiaopang.naiwamusic.download
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
@@ -22,6 +23,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
@@ -36,6 +38,23 @@ class NativeDownloadManager(
     companion object {
         private const val TAG = "NativeDownloadManager"
         private const val MAX_DOWNLOAD_BYTES = 200L * 1024L * 1024L // 单曲上限 200MB
+
+        internal fun uniqueTarget(file: File): File {
+            var candidate = file
+            var suffix = 2
+            while (candidate.exists()) {
+                candidate = File(file.parentFile, "${file.nameWithoutExtension} (${suffix++}).${file.extension}")
+            }
+            return candidate
+        }
+
+        internal fun acceptsResponse(code: Int, range: String?, mime: String?): Boolean =
+            code == 200 && range == null && mime?.lowercase()?.let {
+                !it.startsWith("text/") && !it.contains("json") && !it.contains("html")
+            } != false
+
+        internal fun acceptsAudio(hasAudio: Boolean, actualMs: Long, expectedMs: Long, podcast: Boolean): Boolean =
+            hasAudio && actualMs > 0 && (podcast || expectedMs < 90_000L || actualMs.toDouble() / expectedMs >= 0.55)
 
         internal fun buildDownloadRecord(
             safeName: String,
@@ -114,7 +133,7 @@ class NativeDownloadManager(
 
     private fun getIndexFile(): File = File(getDownloadDir(), ".alger_downloads_index.json")
 
-    fun enqueueDownload(payload: JsonObject) {
+    fun enqueueDownload(payload: JsonObject): Boolean {
         val url = payload.get("url")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim() ?: ""
         val rawFilename = payload.get("filename")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
             ?: "unknown_${System.currentTimeMillis()}"
@@ -123,7 +142,7 @@ class NativeDownloadManager(
 
         if (url.isBlank() || !isSafePublicHttpUrl(url)) {
             emitError(rawFilename, "无效或不安全的下载地址")
-            return
+            return false
         }
 
         // 推送入队事件
@@ -138,8 +157,8 @@ class NativeDownloadManager(
                 val safeName = sanitizeFilename(rawFilename)
                 val ext = resolveExt(url, typeHint)
                 val downloadDir = getDownloadDir()
-                val targetFile = File(downloadDir, "$safeName.$ext")
-                val tempFile = File(downloadDir, "$safeName.$ext.${System.nanoTime()}.part")
+                val requestedFile = File(downloadDir, "$safeName.$ext")
+                val tempFile = File.createTempFile("music-", ".$ext.part", downloadDir)
                 partFile = tempFile
 
                 val reqBuilder = Request.Builder()
@@ -157,7 +176,7 @@ class NativeDownloadManager(
                     reqBuilder.build(),
                     SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
                 ).use { resp ->
-                    if (!resp.isSuccessful) {
+                    if (!acceptsResponse(resp.code, resp.header("Content-Range"), resp.header("Content-Type"))) {
                         throw IllegalStateException("HTTP ${resp.code}")
                     }
                     val body = resp.body ?: throw IllegalStateException("Empty response body")
@@ -191,7 +210,7 @@ class NativeDownloadManager(
                                                 "progress" to progress,
                                                 "loaded" to downloaded,
                                                 "total" to if (totalBytes > 0) totalBytes else downloaded,
-                                                "path" to targetFile.absolutePath,
+                                                "path" to "",
                                                 "status" to "downloading",
                                                 "songInfo" to songInfo
                                             )
@@ -206,38 +225,41 @@ class NativeDownloadManager(
                     if (downloaded <= 0L) {
                         throw IllegalStateException("下载内容为空")
                     }
-                    if (totalBytes > 0L && downloaded < totalBytes) {
+                    if (totalBytes >= 0L && downloaded != totalBytes) {
                         throw IllegalStateException("下载流提前中断 ($downloaded/$totalBytes)")
                     }
 
+                    val metadata = MediaMetadataRetriever()
                     try {
-                        Files.move(
-                            tempFile.toPath(),
-                            targetFile.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING,
-                            StandardCopyOption.ATOMIC_MOVE
-                        )
-                    } catch (_: Exception) {
-                        runCatching {
-                            Files.move(
-                                tempFile.toPath(),
-                                targetFile.toPath(),
-                                StandardCopyOption.REPLACE_EXISTING
-                            )
-                        }.getOrElse {
-                            if (targetFile.exists()) targetFile.delete()
-                            if (!tempFile.renameTo(targetFile)) {
-                                throw IllegalStateException("写入目标音频文件失败")
-                            }
-                        }
+                        metadata.setDataSource(tempFile.absolutePath)
+                        val hasAudio = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+                        val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        val expected = songInfo?.get("dt")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
+                        val podcast = songInfo?.get("isPodcast")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+                        check(acceptsAudio(hasAudio, duration, expected, podcast)) { "下载的音频无效或为试听片段" }
+                    } finally {
+                        metadata.release()
                     }
 
-                    // 同步导出一份到公共 Music/AlgerMusicPlayer 便于其他系统音乐软件识别
+                    val targetFile = synchronized(indexLock) {
+                        val destination = uniqueTarget(requestedFile)
+                        // 先独占创建目标，原子替换只针对本次下载的空占位文件。
+                        Files.createFile(destination.toPath())
+                        try {
+                            try {
+                                Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                            } catch (_: AtomicMoveNotSupportedException) {
+                                Files.delete(destination.toPath())
+                                Files.move(tempFile.toPath(), destination.toPath())
+                            }
+                        } catch (failure: Exception) {
+                            if (destination.length() == 0L) destination.delete()
+                            throw failure
+                        }
+                        saveRecord(buildDownloadRecord(destination.nameWithoutExtension, destination, songInfo))
+                        destination
+                    }
                     runCatching { exportCopyToPublicMusic(targetFile, ext) }
-
-                    // 记录到本地下载索引
-                    val record = buildDownloadRecord(safeName, targetFile, songInfo)
-                    saveRecord(record)
 
                     eventEmitter(
                         "music-download-progress",
@@ -273,6 +295,7 @@ class NativeDownloadManager(
                 runCatching { partFile?.takeIf { it.exists() }?.delete() }
             }
         }
+        return true
     }
 
     private fun exportCopyToPublicMusic(sourceFile: File, ext: String) {

@@ -22,6 +22,7 @@ import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { AudioOutputDevice } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
+import { preferDownloadedTrack } from '@/services/downloadClient';
 import {
   isAndroid,
   isAndroidAudioCached,
@@ -615,6 +616,13 @@ export const usePlayerCoreStore = defineStore(
               });
 
         const idStr = String(originalMusic.id || '').trim();
+        if (isElectron && window.electron?.ipcRenderer) {
+          await preferDownloadedTrack(originalMusic, window.electron.ipcRenderer);
+          if (!playbackRequestManager.isRequestValid(requestId)) {
+            lastPlaybackOutcome.value = 'cancelled';
+            return 'cancelled';
+          }
+        }
         const isLocalInput =
           Boolean(originalMusic.playMusicUrl?.startsWith('local://')) ||
           originalMusic.source === 'local' ||
@@ -663,7 +671,7 @@ export const usePlayerCoreStore = defineStore(
           !hitAndroidDiskCacheEarly &&
           !isOfflineNow();
 
-        if (useCoordinatorPipeline) {
+        const refreshCoverColors = () => {
           // 异步提取主题色，绝不阻塞音频首包起播
           if (!originalMusic.backgroundColor || !originalMusic.primaryColor) {
             void Promise.all([import('@/utils/linearColor'), import('@/utils')])
@@ -684,7 +692,10 @@ export const usePlayerCoreStore = defineStore(
               })
               .catch(() => {});
           }
+        };
 
+        if (useCoordinatorPipeline) {
+          refreshCoverColors();
           const isExtTrack = isExternalSong(originalMusic) || isExternalTrackId(originalMusic.id);
           const isNumericNetease = /^\d+$/.test(idStr) && !isExtTrack;
           const numericId = isNumericNetease ? parseInt(idStr, 10) : NaN;
@@ -871,7 +882,8 @@ export const usePlayerCoreStore = defineStore(
                 ? songTarget.ar.map((a) => a.name).join(' / ')
                 : '';
               const diskRes = await window.electron.ipcRenderer.invoke('resolve-cached-music-url', {
-                songId: Number(songTarget.id),
+                songId: songTarget.id,
+                expectedDurationMs,
                 source: songTarget.source,
                 url: rawUrl,
                 title: songTarget.name,
@@ -1209,7 +1221,12 @@ export const usePlayerCoreStore = defineStore(
 
         playMusic.value = updatedPlayMusic;
         playMusicUrl.value = updatedPlayMusic.playMusicUrl as string;
-        music.playMusicUrl = updatedPlayMusic.playMusicUrl as string;
+        if (isElectron && updatedPlayMusic.isDownloadedTrack) {
+          // 不把本机路径回写到可同步的在线歌曲。断网时跳过网络封面请求。
+          if (!isOfflineNow()) refreshCoverColors();
+        } else {
+          music.playMusicUrl = updatedPlayMusic.playMusicUrl as string;
+        }
 
         // 在拆分后补充：触发预加载下一首/下下首（与 playlist store 保持一致）
         try {
@@ -1379,14 +1396,23 @@ export const usePlayerCoreStore = defineStore(
         if (!isAndroid()) {
           try {
             // 先尝试消耗预加载的 sound
-            const preloadedSound = preloadService.consume(playMusic.value.id);
+            const target = playMusic.value;
+            const targetUrl = playMusicUrl.value;
+            const preloadedSound = preloadService.consume(target.id, targetUrl);
             if (preloadedSound && preloadedSound.state() === 'loaded') {
               console.log(`[playAudio] 使用预加载的音频: ${playMusic.value.name}`);
               sound = preloadedSound;
             } else {
               // 没有预加载或预加载状态不正常，需要加载
               console.log(`[playAudio] 没有预加载，开始加载: ${playMusic.value.name}`);
-              sound = await preloadService.load(playMusic.value);
+              sound = await preloadService.load(target);
+              // 播放器接管该实例。之后换源或清理预加载时不能卸载正在播放的音频。
+              preloadService.consume(target.id, targetUrl);
+            }
+            if ((requestId && !playbackRequestManager.isRequestValid(requestId)) ||
+                playMusicUrl.value !== targetUrl || playMusic.value.id !== target.id) {
+              if (sound !== audioService.getCurrentSound()) sound?.unload();
+              return null;
             }
           } catch (error) {
             console.error('PreloadService 加载失败:', error);

@@ -1,6 +1,8 @@
 import { electronAPI } from '@electron-toolkit/preload';
 import type { IpcRendererEvent } from 'electron';
 import { contextBridge, ipcRenderer } from 'electron';
+import { join } from 'path';
+import { fileURLToPath } from 'url';
 
 import type { AppUpdateState } from '../shared/appUpdate';
 
@@ -82,7 +84,20 @@ const api = {
   scanLocalMusicWithStats: (folderPath: string) =>
     ipcRenderer.invoke('scan-local-music-with-stats', folderPath),
   parseLocalMusicMetadata: (filePaths: string[]) =>
-    ipcRenderer.invoke('parse-local-music-metadata', filePaths)
+    ipcRenderer.invoke('parse-local-music-metadata', filePaths),
+
+  // 桌面端系统安全凭据存储（safeStorage）
+  isSecureStorageAvailable: () => Boolean(ipcRenderer.sendSync('secure-secret:is-available')),
+  secureGetSecretSync: (key: string) => String(ipcRenderer.sendSync('secure-secret:get-sync', key) || ''),
+  secureSetSecretSync: (key: string, value: string) =>
+    Boolean(ipcRenderer.sendSync('secure-secret:set-sync', key, value)),
+  secureRemoveSecretSync: (key: string) =>
+    Boolean(ipcRenderer.sendSync('secure-secret:remove-sync', key)),
+  secureGetSecret: (key: string) => ipcRenderer.invoke('secure-secret:get', key) as Promise<string>,
+  secureSetSecret: (key: string, value: string) =>
+    ipcRenderer.invoke('secure-secret:set', key, value) as Promise<boolean>,
+  secureRemoveSecret: (key: string) =>
+    ipcRenderer.invoke('secure-secret:remove', key) as Promise<boolean>
 };
 
 // 创建带类型的ipcRenderer对象，暴露给渲染进程
@@ -109,10 +124,17 @@ const ipc = {
   }
 };
 
-// Use `contextBridge` APIs to expose Electron APIs to
-// renderer only if context isolation is enabled, otherwise
-// just add to the DOM global.
-if (process.contextIsolated) {
+function isTrustedRenderer() {
+  if (!process.isMainFrame) return false;
+  const page = new URL(location.href);
+  if (page.protocol === 'file:') {
+    return fileURLToPath(page) === join(__dirname, '../renderer/index.html');
+  }
+  const devURL = process.env.ELECTRON_RENDERER_URL;
+  return Boolean(process.defaultApp && devURL && page.origin === new URL(devURL).origin);
+}
+
+if (process.contextIsolated && isTrustedRenderer()) {
   try {
     contextBridge.exposeInMainWorld('electron', electronAPI);
     contextBridge.exposeInMainWorld('api', api);
@@ -120,11 +142,4 @@ if (process.contextIsolated) {
   } catch (error) {
     console.error(error);
   }
-} else {
-  // @ts-ignore (define in dts)
-  window.electron = electronAPI;
-  // @ts-ignore (define in dts)
-  window.api = api;
-  // @ts-ignore (define in dts)
-  window.ipcRenderer = ipc;
 }

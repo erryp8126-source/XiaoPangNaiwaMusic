@@ -44,6 +44,13 @@ interface API {
   parseLocalMusicMetadata: (
     filePaths: string[]
   ) => Promise<import('../renderer/types/localMusic').LocalMusicMeta[]>;
+  isSecureStorageAvailable: () => boolean;
+  secureGetSecretSync: (key: string) => string;
+  secureSetSecretSync: (key: string, value: string) => boolean;
+  secureRemoveSecretSync: (key: string) => boolean;
+  secureGetSecret: (key: string) => Promise<string>;
+  secureSetSecret: (key: string, value: string) => Promise<boolean>;
+  secureRemoveSecret: (key: string) => Promise<boolean>;
 }
 
 // 自定义IPC渲染进程通信接口

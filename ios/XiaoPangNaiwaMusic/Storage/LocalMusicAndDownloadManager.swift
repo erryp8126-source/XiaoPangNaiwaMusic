@@ -102,7 +102,25 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
 
     // MARK: - 离线下载（异步 URLSessionDownloadDelegate + 真实节流进度 + 超时取消 + SSRF 逐跳拦截）
 
-    func enqueueDownload(_ payload: [String: Any]) {
+    static func acceptsResponse(_ response: HTTPURLResponse?) -> Bool {
+        guard let response = response, response.statusCode == 200,
+              response.value(forHTTPHeaderField: "Content-Range") == nil else { return false }
+        let mime = response.mimeType?.lowercased() ?? ""
+        return !mime.hasPrefix("text/") && !mime.contains("html") && !mime.contains("json")
+    }
+
+    static func uniqueTarget(_ file: URL) -> URL {
+        var candidate = file
+        var suffix = 2
+        let base = file.deletingPathExtension().lastPathComponent
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = file.deletingLastPathComponent().appendingPathComponent("\(base) (\(suffix)).\(file.pathExtension)")
+            suffix += 1
+        }
+        return candidate
+    }
+
+    func enqueueDownload(_ payload: [String: Any]) -> Bool {
         let urlStr = (payload["url"] as? String) ?? ""
         let rawName = ((payload["filename"] as? String) ?? (payload["name"] as? String) ?? "song_\(Int(Date().timeIntervalSince1970))")
         let safeName = sanitizeFilename(rawName)
@@ -118,7 +136,7 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
                 songInfo: songInfo,
                 error: "无效或不安全的音频下载链接"
             )
-            return
+            return false
         }
 
         downloadQueue.async { [weak self] in
@@ -177,6 +195,7 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
             self.downloadQueue.asyncAfter(deadline: .now() + Self.downloadTimeoutSeconds, execute: timeoutWork)
             task.resume()
         }
+        return true
     }
 
     /// 供 XCTest 在模拟器内直接驱动 URLSessionDownloadDelegate 真实回调链（不发起外部网络请求）
@@ -294,27 +313,37 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
             return
         }
 
-        if let httpResp = downloadTask.response as? HTTPURLResponse,
-           !(200...299).contains(httpResp.statusCode) {
-            emitDownloadFailed(
-                songId: ctx.songId,
-                filename: ctx.finalFilename,
-                songInfo: ctx.songInfo,
-                error: "下载响应异常 (HTTP \(httpResp.statusCode))"
-            )
+        let response = downloadTask.response as? HTTPURLResponse
+        // 测试任务只读本地生成的音频，网络任务必须收到整份 HTTP 响应。
+        if downloadTask.originalRequest?.url?.scheme != "about" && !Self.acceptsResponse(response) {
+            emitDownloadFailed(songId: ctx.songId, filename: ctx.finalFilename,
+                               songInfo: ctx.songInfo, error: "服务器未返回完整的音频文件")
             return
         }
 
         do {
-            let destUrl = ctx.destUrl
-            let parentDir = destUrl.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: destUrl.path) {
-                try FileManager.default.removeItem(at: destUrl)
+            let fm = FileManager.default
+            let parentDir = ctx.destUrl.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let staging = parentDir.appendingPathComponent(".\(UUID().uuidString)").appendingPathExtension(ctx.destUrl.pathExtension)
+            try fm.moveItem(at: location, to: staging)
+            defer { try? fm.removeItem(at: staging) }
+            let size = ((try fm.attributesOfItem(atPath: staging.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            let expectedBytes = response?.expectedContentLength ?? -1
+            let asset = AVURLAsset(url: staging)
+            let duration = asset.duration.seconds
+            let expectedMs = (ctx.songInfo["dt"] as? NSNumber)?.doubleValue ?? 0
+            guard size > 0, expectedBytes < 0 || size == expectedBytes,
+                  duration.isFinite, duration > 0, !asset.tracks(withMediaType: .audio).isEmpty,
+                  !AudioPlayerManager.isPreview(actualMs: duration * 1000, expectedMs: expectedMs,
+                                                isPodcast: ctx.songInfo["isPodcast"] as? Bool == true) else {
+                emitDownloadFailed(songId: ctx.songId, filename: ctx.finalFilename,
+                                   songInfo: ctx.songInfo, error: "下载的音频无效、不完整或为试听片段")
+                return
             }
-            try FileManager.default.moveItem(at: location, to: destUrl)
+            let destUrl = Self.uniqueTarget(ctx.destUrl)
+            try fm.moveItem(at: staging, to: destUrl)
             recordDownloadedSongIndex(filename: destUrl.lastPathComponent, songId: ctx.songId)
-            let size = ((try? FileManager.default.attributesOfItem(atPath: destUrl.path)[.size]) as? NSNumber)?.int64Value ?? 0
             emitEvent("music-download-progress", [
                 "filename": ctx.finalFilename,
                 "progress": 100,

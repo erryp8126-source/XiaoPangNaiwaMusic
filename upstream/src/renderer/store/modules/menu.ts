@@ -9,6 +9,15 @@ import { isElectron } from '@/utils';
 const mobileMenuPaths = new Set(['/', '/list', '/toplist', '/library']);
 
 function buildInitialMenus() {
+  if (isElectron) {
+    const desktopRoutes = [...homeRouter, ...otherRouter];
+    const paths = [
+      '/', '/search', '/list', '/album', '/toplist', '/mv', '/podcast',
+      '/library', '/history', '/local-music', '/downloads', '/listening-stats',
+      '/user', '/set'
+    ];
+    return paths.flatMap((path) => desktopRoutes.filter((route) => route.path === path));
+  }
   const libraryRoute = otherRouter.find((item) => item.path === '/library');
   if (!libraryRoute) return homeRouter;
 
@@ -29,10 +38,10 @@ export const useMenuStore = defineStore('menu', () => {
 
   const menus = computed(() => {
     return allMenus.value.filter((item) => {
-      if (item.meta?.electronOnly && !isElectron) {
+      if ('electronOnly' in item.meta && item.meta.electronOnly && !isElectron) {
         return false;
       }
-      if (item.meta?.hideInSidebar) {
+      if ('hideInSidebar' in item.meta && item.meta.hideInSidebar && !isElectron) {
         return false;
       }
       if (settingsStore.isMobile) {

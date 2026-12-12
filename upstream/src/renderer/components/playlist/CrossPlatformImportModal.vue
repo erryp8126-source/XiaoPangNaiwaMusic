@@ -743,9 +743,7 @@ const handleConfirmImport = () => {
     return;
   }
 
-  if (cloudSyncStore.isConfigured && cloudSyncStore.config.autoSync) {
-    cloudSyncStore.scheduleAutoSyncAfterPlay();
-  }
+  cloudSyncStore.scheduleAutoSyncAfterPlay();
 
   message.success(`已成功导入「${finalName}」（共 ${saved.count} 首）`);
   emit('imported', { id: saved.id, name: finalName, count: saved.count });

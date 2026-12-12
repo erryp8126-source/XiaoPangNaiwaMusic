@@ -167,7 +167,6 @@ import { useI18n } from 'vue-i18n';
 
 import SongItem from '@/components/common/SongItem.vue';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
-import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { SleepTimerType, usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { isMobile } from '@/utils';
@@ -177,7 +176,6 @@ const { t } = useI18n();
 const message = useMessage();
 const dialog = useDialog();
 const playerStore = usePlayerStore();
-const offlineStore = useOfflineAvailabilityStore();
 
 // 内部状态控制组件的可见性
 const internalVisible = ref(false);

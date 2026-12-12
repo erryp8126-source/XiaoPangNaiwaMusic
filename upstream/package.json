@@ -17,9 +17,10 @@
     "dev": "electron-vite dev",
     "dev:web": "vite dev",
     "build": "electron-vite build",
+    "test:desktop": "node --test scripts/desktop.test.mjs scripts/download-playback.test.mjs",
     "postinstall": "electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
-    "build:win": "npm run build && electron-builder --win --publish never",
+    "build:win": "npm run build && electron-builder --win nsis --x64 --publish never",
     "build:mac": "npm run build && electron-builder --mac --x64 --publish never && cp dist/latest-mac.yml dist/latest-mac-x64.yml && electron-builder --mac --arm64 --publish never && cp dist/latest-mac.yml dist/latest-mac-arm64.yml && node scripts/merge_latest_mac_yml.mjs dist/latest-mac-x64.yml dist/latest-mac-arm64.yml dist/latest-mac.yml",
     "build:mac:x64": "npm run build && electron-builder --mac --x64 --publish never && cp dist/latest-mac.yml dist/latest-mac-x64.yml",
     "build:mac:arm64": "npm run build && electron-builder --mac --arm64 --publish never && cp dist/latest-mac.yml dist/latest-mac-arm64.yml",
@@ -120,6 +121,13 @@
   "build": {
     "appId": "com.xiaopang.naiwamusic",
     "productName": "XiaoPangNaiwaMusic",
+    "files": [
+      "out/**/*",
+      "resources/icon.png",
+      "resources/icons/**/*",
+      "resources/icon.icns",
+      "LICENSE"
+    ],
     "publish": [
       {
         "provider": "github",
@@ -162,7 +170,7 @@
       ]
     },
     "win": {
-      "icon": "resources/icon.ico",
+      "icon": "resources/icon.png",
       "target": [
         {
           "target": "nsis",
@@ -208,14 +216,11 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "installerIcon": "resources/icon.ico",
-      "uninstallerIcon": "resources/icon.ico",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "XiaoPangNaiwaMusic",
-      "include": "build/installer.nsh",
-      "deleteAppDataOnUninstall": true,
-      "uninstallDisplayName": "XiaoPangNaiwaMusic"
+      "shortcutName": "小庞奶娃音乐",
+      "deleteAppDataOnUninstall": false,
+      "uninstallDisplayName": "小庞奶娃音乐"
     }
   },
   "overrides": {

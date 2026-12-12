@@ -73,6 +73,7 @@ export function hydrateAndMigrateCloudSyncConfig<T extends CloudSyncConfigLike>(
   isNativeEnv: boolean;
   secretStore: SecretStoreAdapter;
   writeStorage: (sanitizedJson: string) => void;
+  onPersistenceError?: () => void;
 }): T {
   const { rawStoredJson, defaultConfig, isNativeEnv, secretStore, writeStorage } = params;
 
@@ -106,23 +107,28 @@ export function hydrateAndMigrateCloudSyncConfig<T extends CloudSyncConfigLike>(
   }
 
   if (isNativeEnv) {
-    if (legacyQuickCode) {
-      secretStore.setSecret(SECRET_KEY_QUICK_SYNC_CODE, legacyQuickCode);
+    let failed = false;
+    for (const [key, value] of [
+      [SECRET_KEY_QUICK_SYNC_CODE, legacyQuickCode],
+      [SECRET_KEY_WEBDAV_PASSWORD, legacyWebdavPassword],
+      [SECRET_KEY_GITHUB_TOKEN, legacyGithubToken]
+    ]) {
+      if (!value) continue;
+      try {
+        if (!secretStore.setSecret(key, value)) failed = true;
+      } catch {
+        failed = true;
+      }
     }
-    if (legacyWebdavPassword) {
-      secretStore.setSecret(SECRET_KEY_WEBDAV_PASSWORD, legacyWebdavPassword);
-    }
-    if (legacyGithubToken) {
-      secretStore.setSecret(SECRET_KEY_GITHUB_TOKEN, legacyGithubToken);
-    }
+    if (failed) params.onPersistenceError?.();
 
     const storedQuickCode = secretStore.getSecret(SECRET_KEY_QUICK_SYNC_CODE);
     const storedWebdavPassword = secretStore.getSecret(SECRET_KEY_WEBDAV_PASSWORD);
     const storedGithubToken = secretStore.getSecret(SECRET_KEY_GITHUB_TOKEN);
 
-    merged.quick.syncCode = storedQuickCode || legacyQuickCode || '';
-    merged.webdav.password = storedWebdavPassword || legacyWebdavPassword || '';
-    merged.github.token = storedGithubToken || legacyGithubToken || '';
+    merged.quick.syncCode = legacyQuickCode || storedQuickCode || '';
+    merged.webdav.password = legacyWebdavPassword || storedWebdavPassword || '';
+    merged.github.token = legacyGithubToken || storedGithubToken || '';
   }
 
   // 一旦发现旧 localStorage 残留明文敏感凭据，立即覆写为脱敏配置
@@ -142,6 +148,7 @@ export function persistCloudSyncConfigSecurely<T extends CloudSyncConfigLike>(pa
   isNativeEnv: boolean;
   secretStore: SecretStoreAdapter;
   writeStorage: (sanitizedJson: string) => void;
+  onPersistenceError?: () => void;
 }): string {
   const { config, isNativeEnv, secretStore, writeStorage } = params;
 
@@ -150,14 +157,19 @@ export function persistCloudSyncConfigSecurely<T extends CloudSyncConfigLike>(pa
     const webdavPwd = String(config.webdav?.password || '');
     const githubToken = String(config.github?.token || '');
 
-    if (syncCode) secretStore.setSecret(SECRET_KEY_QUICK_SYNC_CODE, syncCode);
-    else secretStore.removeSecret(SECRET_KEY_QUICK_SYNC_CODE);
-
-    if (webdavPwd) secretStore.setSecret(SECRET_KEY_WEBDAV_PASSWORD, webdavPwd);
-    else secretStore.removeSecret(SECRET_KEY_WEBDAV_PASSWORD);
-
-    if (githubToken) secretStore.setSecret(SECRET_KEY_GITHUB_TOKEN, githubToken);
-    else secretStore.removeSecret(SECRET_KEY_GITHUB_TOKEN);
+    let failed = false;
+    for (const [key, value] of [
+      [SECRET_KEY_QUICK_SYNC_CODE, syncCode],
+      [SECRET_KEY_WEBDAV_PASSWORD, webdavPwd],
+      [SECRET_KEY_GITHUB_TOKEN, githubToken]
+    ]) {
+      try {
+        if (!(value ? secretStore.setSecret(key, value) : secretStore.removeSecret(key))) failed = true;
+      } catch {
+        failed = true;
+      }
+    }
+    if (failed) params.onPersistenceError?.();
   }
 
   const sanitizedJson = JSON.stringify(sanitizeCloudSyncConfigForStorage(config));

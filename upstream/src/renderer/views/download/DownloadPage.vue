@@ -118,7 +118,7 @@
             <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <div
                 v-for="item in downloadList"
-                :key="item.path"
+                :key="item.requestId || item.filename"
                 class="downloading-item group p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800/50 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
               >
                 <div class="flex items-center gap-4">
@@ -455,35 +455,27 @@
 </template>
 
 <script setup lang="ts">
+import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { useMessage } from 'naive-ui';
 import { computed, onDeactivated, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
 import { getMusicDetail } from '@/api/music';
+import { type DownloadItem, useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { getNativeIpc } from '@/utils/androidBridge';
 import { buildPlaybackMeta } from '@/utils/playbackMeta';
 
+const offlineStore = useOfflineAvailabilityStore();
 const nativeIpc = getNativeIpc();
 
 const { t } = useI18n();
 const route = useRoute();
 const playerStore = usePlayerStore();
 const message = useMessage();
-
-interface DownloadItem {
-  filename: string;
-  progress: number;
-  loaded: number;
-  total: number;
-  path: string;
-  status: 'downloading' | 'completed' | 'error';
-  error?: string;
-  songInfo?: any;
-}
 
 interface DownloadedItem {
   filename: string;
@@ -496,7 +488,7 @@ interface DownloadedItem {
 }
 const tabName = ref('downloading');
 
-const downloadList = ref<DownloadItem[]>([]);
+const { downloadList, lastCompletion } = useDownloadStatus();
 const downloadedList = ref<DownloadedItem[]>(
   JSON.parse(localStorage.getItem('downloadedList') || '[]')
 );
@@ -508,12 +500,6 @@ const totalProgress = computed(() => {
   if (downloadList.value.length === 0) return 0;
   const total = downloadList.value.reduce((sum, item) => sum + item.progress, 0);
   return total / downloadList.value.length;
-});
-
-watch(totalProgress, (newVal) => {
-  if (newVal === 100) {
-    refreshDownloadedList();
-  }
 });
 
 // 获取状态文本
@@ -671,7 +657,8 @@ const confirmDelete = async () => {
     const success = await nativeIpc?.invoke('delete-downloaded-music', item.path);
 
     if (success) {
-      const newList = downloadedList.value.filter((i) => i.id !== item.id);
+      void offlineStore.refresh();
+      const newList = downloadedList.value.filter((i) => i.path !== item.path);
       downloadedList.value = newList;
       localStorage.setItem('downloadedList', JSON.stringify(newList));
       message.success(t('download.delete.success'));
@@ -696,6 +683,7 @@ const clearDownloadRecords = async () => {
     downloadedList.value = [];
     localStorage.setItem('downloadedList', '[]');
     await nativeIpc?.invoke('clear-downloaded-music');
+    void offlineStore.refresh();
     message.success(t('download.clear.success'));
   } catch (error) {
     console.error('Failed to clear download records:', error);
@@ -728,8 +716,12 @@ const formatSongName = (songInfo) => {
 };
 
 // 获取已下载音乐列表
+let needsRefresh = false;
 const refreshDownloadedList = async () => {
-  if (isLoadingDownloaded.value) return; // 防止重复加载
+  if (isLoadingDownloaded.value) {
+    needsRefresh = true;
+    return;
+  } // 防止重复加载
 
   try {
     isLoadingDownloaded.value = true;
@@ -794,6 +786,10 @@ const refreshDownloadedList = async () => {
     localStorage.setItem('downloadedList', '[]');
   } finally {
     isLoadingDownloaded.value = false;
+    if (needsRefresh) {
+      needsRefresh = false;
+      void refreshDownloadedList();
+    }
   }
 };
 
@@ -806,102 +802,17 @@ watch(
   }
 );
 
-// 初始化
-onMounted(() => {
-  refreshDownloadedList();
-
-  // 记录已处理的下载项，避免重复触发事件
-  const processedDownloads = new Set<string>();
-
-  // 监听下载进度
-  nativeIpc?.on('music-download-progress', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-
-    // 如果进度为100%，将状态设置为已完成
-    if (data.progress === 100) {
-      data.status = 'completed';
-    }
-
-    if (existingItem) {
-      Object.assign(existingItem, {
-        ...data,
-        songInfo: data.songInfo || existingItem.songInfo
-      });
-
-      // 如果下载完成，从列表中移除，但不触发完成通知
-      // 通知由 music-download-complete 事件处理
-      if (data.status === 'completed') {
-        downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-      }
-    } else {
-      downloadList.value.push({
-        ...data,
-        songInfo: data.songInfo
-      });
-    }
-  });
-
-  // 监听下载完成
-  nativeIpc?.on('music-download-complete', async (_, data) => {
-    // 如果已经处理过此文件的完成事件，则跳过
-    if (processedDownloads.has(data.filename)) {
-      return;
-    }
-
-    // 标记为已处理
-    processedDownloads.add(data.filename);
-
-    // 下载成功处理
-    if (data.success) {
-      // 从下载列表中移除
-      downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-
-      // 延迟刷新已下载列表，避免文件系统未完全写入
-      setTimeout(() => refreshDownloadedList(), 500);
-
-      // 只在下载页面显示一次下载成功通知
-      message.success(t('download.message.downloadComplete', { filename: data.filename }));
-
-      // 避免通知过多占用内存，设置一个超时来清理已处理的标记
-      setTimeout(() => {
-        processedDownloads.delete(data.filename);
-      }, 10000); // 10秒后清除
-    } else {
-      // 下载失败处理
-      const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-      if (existingItem) {
-        Object.assign(existingItem, {
-          status: 'error',
-          error: data.error,
-          progress: 0
-        });
-        setTimeout(() => {
-          downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-          processedDownloads.delete(data.filename);
-        }, 3000);
-      }
-
-      message.error(
-        t('download.message.downloadFailed', { filename: data.filename, error: data.error })
-      );
-    }
-  });
-
-  // 监听下载队列
-  nativeIpc?.on('music-download-queued', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-    if (!existingItem) {
-      downloadList.value.push({
-        filename: data.filename,
-        progress: 0,
-        loaded: 0,
-        total: 0,
-        path: '',
-        status: 'downloading',
-        songInfo: data.songInfo
-      });
-    }
-  });
+onMounted(refreshDownloadedList);
+watch(lastCompletion, (data) => {
+  if (!data) return;
+  if (data.success) void refreshDownloadedList();
+  // 桌面端在发起操作处统一汇总，避免批量下载时逐首重复弹窗。
+  if (data.requestId) return;
+  if (data.success) {
+    message.success(t('download.message.downloadComplete', { filename: data.filename }));
+  } else {
+    message.error(t('download.message.downloadFailed', { filename: data.filename, error: data.error }));
+  }
 });
 
 // 下载设置

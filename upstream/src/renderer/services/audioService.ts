@@ -14,8 +14,10 @@ import {
   syncNativeMediaFavoriteState
 } from '@/utils/androidBridge';
 import { isAutoplayBlockedError } from '@/utils/launchPolicy';
+import { isTruncatedAudioDuration } from '@/utils/audioPreview';
 import { isOfflineQuietError, notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { showBottomToast } from '@/utils/shortcutToast';
+import { createDesktopAudioGuard, prepareDesktopAudio } from './desktopAudio';
 
 export const isPlaybackCancelledError = (err: unknown): boolean =>
   Boolean((err as any)?.isCancelled || (err as any)?.name === 'PlaybackCancelledError');
@@ -51,7 +53,8 @@ class AudioService {
 
   private currentSinkId: string = 'default';
 
-  private contextStateMonitoringInitialized = false;
+  private readonly desktopAudioGuard = isElectron ? createDesktopAudioGuard(Howler) : null;
+  private monitoredContext: AudioContext | null = null;
 
   // 预设的 EQ 频段
   private readonly frequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -179,13 +182,12 @@ class AudioService {
 
       const artists = track.ar
         ? track.ar.map((a) => a.name)
-        : track.song.artists?.map((a) => a.name);
-      const album = track.al ? track.al.name : track.song.album.name;
-      const artwork = ['96', '128', '192', '256', '384', '512'].map((size) => ({
-        src: `${track.picUrl}?param=${size}y${size}`,
-        type: 'image/jpg',
-        sizes: `${size}x${size}`
-      }));
+        : track.song?.artists?.map((a) => a.name);
+      const album = track.al ? track.al.name : track.song?.album?.name;
+      // Chromium 不接受 file: 封面，内嵌图片或带签名的 URL 也不能追加缩放参数。
+      const artwork = /^(https?:|data:image\/|blob:)/i.test(track.picUrl || '')
+        ? [{ src: track.picUrl }]
+        : [];
       const metadata = {
         title: track.name || '',
         artist: artists ? artists.join(',') : '',
@@ -345,8 +347,11 @@ class AudioService {
       // 如果不需要保持上下文，则关闭它
       if (!keepContext && this.context) {
         try {
-          await this.context.close();
+          const context = this.context;
           this.context = null;
+          this.detachContextMonitor();
+          this.desktopAudioGuard?.release();
+          await context.close();
         } catch (e) {
           console.warn('关闭音频上下文时出错:', e);
         }
@@ -727,6 +732,7 @@ class AudioService {
               clearTimeout(this.seekDebounceTimer);
               this.seekLock = false;
             }
+            this.desktopAudioGuard?.release();
             this.currentSound.stop();
             this.currentSound.unload();
             this.currentSound = null;
@@ -767,6 +773,7 @@ class AudioService {
               rate: this.playbackRate,
               format: ['mp3', 'aac']
             });
+            if (isElectron) prepareDesktopAudio(newSound);
           }
 
           // 统一设置事件处理
@@ -881,6 +888,23 @@ class AudioService {
                   }
                   if (this.pendingSound === newSound) this.pendingSound = null;
                   reject(createPlaybackCancelledError());
+                  return;
+                }
+
+                // 部分 CDN 只返回提示音，直到解码才知道真实时长。让播放协调器继续尝试下一候选。
+                if (
+                  isElectron && !track.isPodcast && track.source !== 'local' &&
+                  track.source !== 'bilibili' && !/^(?:dl_|local_)/.test(String(track.id)) &&
+                  isTruncatedAudioDuration(
+                    newSound.duration() * 1000,
+                    Number(track.dt || track.duration || track.song?.duration || 0)
+                  )
+                ) {
+                  if (this.currentSound === newSound) this.currentSound = null;
+                  if (this.pendingSound === newSound) this.pendingSound = null;
+                  newSound.unload();
+                  this.emit('buffering', false);
+                  reject(new Error('音频时长明显不足'));
                   return;
                 }
 
@@ -1004,8 +1028,6 @@ class AudioService {
             }
           };
 
-          setupEvents();
-
           if (isHotSwap) {
             this.pendingSound = newSound;
           } else {
@@ -1023,6 +1045,10 @@ class AudioService {
 
             soundInstance.on('play', () => {
               if (this.currentSound === soundInstance) {
+                if (this.context && this.source) {
+                  this.desktopAudioGuard?.start();
+                  void this.resumeDesktopContext();
+                }
                 if (!isAndroid() && !this.gainNode) {
                   const targetVol = this.getEffectiveWebVolume();
                   if (this.crossfadeEnabled && this.crossfadeDurationSec > 0 && targetVol > 0.02) {
@@ -1040,6 +1066,7 @@ class AudioService {
 
             soundInstance.on('pause', () => {
               if (this.currentSound === soundInstance) {
+                this.desktopAudioGuard?.release();
                 this.updateMediaSessionState(false);
                 this.emit('pause');
               }
@@ -1047,6 +1074,7 @@ class AudioService {
 
             soundInstance.on('end', () => {
               if (this.currentSound === soundInstance) {
+                this.desktopAudioGuard?.release();
                 this.emit('end');
               }
             });
@@ -1058,6 +1086,8 @@ class AudioService {
               }
             });
           }
+          // 预加载的音频会同步进入 onLoaded，先完成实例登记再校验。
+          setupEvents();
         } catch (error) {
           console.error('Error creating audio instance:', error);
           this.releaseOperationLock();
@@ -1427,13 +1457,13 @@ class AudioService {
    */
   public async getAudioOutputDevices(): Promise<AudioOutputDevice[]> {
     try {
-      // 先尝试获取一个临时音频流来触发权限授予
-      // 确保 enumerateDevices 返回完整的设备信息（包括 label）
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        stream.getTracks().forEach((track) => track.stop());
-      } catch {
-        // 即使失败也继续，可能已有权限
+      if (!isElectron) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach((track) => track.stop());
+        } catch {
+          // Browser permission may already be available.
+        }
       }
 
       const devices = await navigator.mediaDevices.enumerateDevices();
@@ -1458,8 +1488,15 @@ class AudioService {
    */
   public async setAudioOutputDevice(deviceId: string): Promise<boolean> {
     try {
-      if (this.context && typeof (this.context as any).setSinkId === 'function') {
-        await (this.context as any).setSinkId(deviceId);
+      if (isElectron && !this.context) {
+        Howler.ctx ??= new AudioContext();
+        this.context = Howler.ctx;
+      }
+      const context = this.context as (AudioContext & {
+        setSinkId?: (id: string) => Promise<void>;
+      }) | null;
+      if (typeof context?.setSinkId === 'function') {
+        await context.setSinkId(deviceId === 'default' ? '' : deviceId);
         this.currentSinkId = deviceId;
         localStorage.setItem('audioOutputDeviceId', deviceId);
         console.log('音频输出设备已切换:', deviceId);
@@ -1488,7 +1525,8 @@ class AudioService {
     const savedDeviceId = localStorage.getItem('audioOutputDeviceId');
     if (savedDeviceId && savedDeviceId !== 'default') {
       try {
-        await this.setAudioOutputDevice(savedDeviceId);
+        if (await this.setAudioOutputDevice(savedDeviceId)) return;
+        await this.setAudioOutputDevice('default');
       } catch (error) {
         console.warn('恢复音频输出设备失败，回退到默认设备:', error);
         localStorage.removeItem('audioOutputDeviceId');
@@ -1502,28 +1540,37 @@ class AudioService {
    * 监听上下文状态变化，自动恢复 suspended 状态
    */
   private setupContextStateMonitoring() {
-    if (!this.context || this.contextStateMonitoringInitialized) return;
+    if (this.monitoredContext === this.context) return;
+    this.detachContextMonitor();
+    this.monitoredContext = this.context;
+    this.monitoredContext?.addEventListener('statechange', this.onContextStateChange);
+  }
 
-    this.context.addEventListener('statechange', async () => {
-      console.log('AudioContext state changed:', this.context?.state);
+  private detachContextMonitor() {
+    this.monitoredContext?.removeEventListener('statechange', this.onContextStateChange);
+    this.monitoredContext = null;
+  }
 
-      if (this.context?.state === 'suspended' && this.currentSound?.playing()) {
-        console.log('AudioContext suspended while playing, attempting to resume...');
-        try {
-          await this.context.resume();
-          console.log('AudioContext resumed successfully');
-        } catch (e) {
-          console.error('Failed to resume AudioContext:', e);
-          this.emit('audio_error', { type: 'context_suspended', error: e });
-        }
-      } else if (this.context?.state === 'closed') {
-        console.warn('AudioContext was closed unexpectedly');
-        this.emit('audio_error', { type: 'context_closed' });
+  private readonly onContextStateChange = () => {
+    if (this.monitoredContext !== this.context) return;
+    if (this.context?.state === 'closed') {
+      this.desktopAudioGuard?.release();
+      this.emit('audio_error', { type: 'context_closed' });
+      return;
+    }
+    void this.resumeDesktopContext();
+  };
+
+  private async resumeDesktopContext() {
+    const context = this.context;
+    if (context?.state !== 'suspended' || !this.currentSound?.playing()) return;
+    try {
+      await context.resume();
+    } catch (error) {
+      if (this.context === context && this.currentSound?.playing()) {
+        this.emit('audio_error', { type: 'context_suspended', error });
       }
-    });
-
-    this.contextStateMonitoringInitialized = true;
-    console.log('AudioContext state monitoring initialized');
+    }
   }
 
   /**

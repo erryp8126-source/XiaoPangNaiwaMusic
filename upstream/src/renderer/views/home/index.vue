@@ -23,6 +23,7 @@
 
         <!-- 移动端顶部暖阳快捷搜索胶囊 -->
         <button
+          v-if="!isElectron"
           type="button"
           class="home-search-pill md:hidden"
           @click="router.push('/mobile-search')"
@@ -73,6 +74,7 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
 import { useSettingsStore } from '@/store/modules/settings';
+import { isElectron } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
 
 import HomeAlbumSection from './components/HomeAlbumSection.vue';

@@ -44,7 +44,7 @@
           <span class="opacity-40">·</span>
           <span class="whitespace-nowrap">已下载 {{ formatBytes(downloadedTotalBytes) }}</span>
           <span class="opacity-40">·</span>
-          <span class="whitespace-nowrap">手机本地 {{ formatBytes(localTotalBytes) }}</span>
+          <span class="whitespace-nowrap">{{ isElectron ? '本机音乐' : '手机本地' }} {{ formatBytes(localTotalBytes) }}</span>
           <template v-if="nativeCapabilities.supportsAudioCache">
             <span class="opacity-40">·</span>
             <span class="whitespace-nowrap">缓存 {{ audioCacheBytes === null ? '—' : formatBytes(audioCacheBytes) }}</span>
@@ -173,7 +173,7 @@
     </div>
 
     <!-- 内容区 -->
-    <div class="flex-1 min-h-0 overflow-hidden page-padding pb-32">
+    <div class="flex-1 min-h-0 overflow-hidden page-padding" :class="isElectron ? 'pb-4' : 'pb-32'">
       <!-- Tab 1: 收藏（复用现有 Favorite 视图并统一来源徽标，永不受批量删文件影响） -->
       <div
         v-if="activeTab === 'favorite'"
@@ -245,7 +245,7 @@
       <n-scrollbar v-else-if="activeTab === 'local'" class="h-full">
         <div v-if="localItems.length === 0" class="py-16 text-center space-y-3">
           <i class="ri-folder-music-line text-4xl text-slate-300 dark:text-[#71717A]"></i>
-          <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">还没有导入手机音乐</p>
+          <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">还没有导入{{ isElectron ? '本地音乐' : '手机音乐' }}</p>
           <button
             type="button"
             class="px-5 py-2 rounded-full text-xs font-extrabold text-white shadow-md"
@@ -562,7 +562,8 @@ import { usePlayerStore } from '@/store/modules/player';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
+import { getImgUrl, isElectron } from '@/utils';
+import { toSongResult } from '@/utils/localMusicUtils';
 import { getNativeCapabilities, getNativeIpc, isAndroid, triggerHaptic } from '@/utils/androidBridge';
 import { inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import FavoriteView from '@/views/favorite/index.vue';
@@ -730,7 +731,9 @@ const loadDownloadedFiles = async () => {
 const downloadedItems = computed<LibraryFileRow[]>(() =>
   rawDownloadedList.value.map((item: any, idx: number) => {
     const filePath = String(item.path || item.filePath || '');
-    const playUrl = item.playMusicUrl || (filePath ? `local:///${encodeURIComponent(filePath)}` : '');
+    const playUrl = isElectron && filePath
+      ? `local:///${encodeURIComponent(filePath)}`
+      : item.playMusicUrl || (filePath ? `local:///${encodeURIComponent(filePath)}` : '');
     const name = item.displayName || item.name || item.filename || `已下载歌曲 ${idx + 1}`;
     const size = Number(item.size) || 0;
     const isInvalid = !filePath || size <= 0 || invalidPathSet.value.has(filePath);
@@ -766,18 +769,7 @@ const localItems = computed<LibraryFileRow[]>(() =>
     const filePath = entry.filePath || '';
     const size = Number(entry.fileSize) || 0;
     const isInvalid = !filePath || invalidPathSet.value.has(filePath);
-    const playUrl = `local:///${encodeURIComponent(filePath)}`;
-    const rawSong: SongResult = {
-      id: entry.id,
-      name: entry.title || '未知歌曲',
-      picUrl: entry.cover || '',
-      ar: [{ id: 0, name: entry.artist || '本地歌手' }] as any,
-      al: { id: 0, name: entry.album || '本地音乐', picUrl: entry.cover || '' } as any,
-      dt: entry.duration || 0,
-      count: 0,
-      playMusicUrl: playUrl,
-      source: 'netease'
-    };
+    const rawSong = toSongResult(entry);
     return {
       key: `local:${entry.id}`,
       id: entry.id,
@@ -854,8 +846,8 @@ const libraryTabs = computed<Array<{ id: LibraryTab; label: string; count: numbe
   },
   { id: 'downloaded', label: '已下载', count: downloadedItems.value.length },
   { id: 'favorite', label: '我喜欢的歌曲', count: favoriteStore.favoriteList.length },
-  { id: 'local', label: '手机音乐', count: localItems.value.length },
-  { id: 'cached', label: '已缓存', count: cachedItems.value.length }
+  { id: 'local', label: isElectron ? '本地音乐' : '手机音乐', count: localItems.value.length },
+  ...isElectron ? [] : [{ id: 'cached' as const, label: '已缓存', count: cachedItems.value.length }]
 ]);
 
 const canBatchDeleteCurrentTab = computed(
@@ -1026,22 +1018,20 @@ const pickAndPlayBrowserLocalAudio = () => {
     if (!file) return;
     const blobUrl = URL.createObjectURL(file);
     const baseName = file.name.replace(/\.[^/.]+$/, '').trim() || file.name;
-    const localSong: SongResult = {
+    const localSong = toSongResult({
       id: `local_blob_${Date.now()}`,
-      name: baseName,
-      picUrl: '',
-      ar: [{ id: 0, name: '本地导入音频' }],
-      al: { id: 0, name: '本地文件', picUrl: '' },
-      dt: 0,
-      source: 'local' as any,
-      playMusicUrl: blobUrl,
-      song: {
-        name: baseName,
-        artists: [{ id: 0, name: '本地导入音频' }],
-        album: { id: 0, name: '本地文件', picUrl: '' },
-        duration: 0
-      } as any
-    };
+      filePath: file.name,
+      title: baseName,
+      artist: '本地导入音频',
+      album: '本地文件',
+      duration: 0,
+      cover: null,
+      lyrics: null,
+      fileSize: file.size,
+      modifiedTime: file.lastModified
+    });
+    localSong.source = 'local';
+    localSong.playMusicUrl = blobUrl;
     playerStore.setPlayList([localSong]);
     await playerStore.setPlay(localSong);
     message.success(`正在播放本地音频：${baseName}`);
@@ -1121,15 +1111,16 @@ const confirmBatchDelete = () => {
         for (const item of downloadedItems.value) {
           if (!selectedKeys.value.has(item.key)) continue;
           try {
-            await ipc?.invoke('delete-downloaded-music', item.filePath);
-            removed++;
+            const deleted = await ipc?.invoke('delete-downloaded-music', item.filePath);
+            if (deleted) removed++;
           } catch {
             // continue deleting remaining items
           }
         }
         await loadDownloadedFiles();
         await offlineStore.refresh();
-        message.success(`已删除 ${removed} 首下载文件，红心记录已保留`);
+        if (removed === count) message.success(`已删除 ${removed} 首下载文件，红心记录已保留`);
+        else message.warning(`已删除 ${removed} 首，另有 ${count - removed} 首未能删除`);
       } else if (activeTab.value === 'local') {
         const idsToRemove = localItems.value
           .filter((i) => selectedKeys.value.has(i.key))
@@ -1155,7 +1146,9 @@ watch(
   () => [route.query.tab, route.query.autoScan, route.query.ts],
   ([tab, autoScan], prev) => {
     const val = String(tab || '') as LibraryTab;
-    if (['favorite', 'downloaded', 'local', 'cached', 'recent', 'playlists'].includes(val)) {
+    if (isElectron && val === 'cached') {
+      activeTab.value = 'downloaded';
+    } else if (['favorite', 'downloaded', 'local', 'cached', 'recent', 'playlists'].includes(val)) {
       activeTab.value = val;
     }
     if (autoScan === '1' && prev && prev[2] !== route.query.ts) {

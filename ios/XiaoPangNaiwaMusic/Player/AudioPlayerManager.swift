@@ -19,7 +19,21 @@ final class AudioPlayerManager: NSObject {
         let url: String
         let source: String
         let dt: Int64
+        var isPodcast = false
     }
+
+    static func isPreview(actualMs: Double, expectedMs: Double, isPodcast: Bool) -> Bool {
+        !isPodcast && expectedMs >= 90_000 && actualMs.isFinite && actualMs > 0 && actualMs / expectedMs < 0.55
+    }
+
+    static func isPreviewResponse(_ entry: [String: Any], expectedMs: Int64, isPodcast: Bool) -> Bool {
+        if let trial = entry["freeTrialInfo"], !(trial is NSNull) { return true }
+        let actual = Double(String(describing: entry["time"] ?? 0)) ?? 0
+        let expected = expectedMs > 0 ? Double(expectedMs) : Double(String(describing: entry["dt"] ?? 0)) ?? 0
+        return isPreview(actualMs: actual, expectedMs: expected, isPodcast: isPodcast)
+    }
+
+    private var expectedSongMs: Double = 0
 
     private let ncmClient: NeteaseApiClient
     private let unblockEngine: MusicUnblockEngine
@@ -243,7 +257,9 @@ final class AudioPlayerManager: NSObject {
             }
             self.initialSeekTime = (payload["seekTime"] as? Double) ?? 0
             let expectedDur = (payload["durationSec"] as? Double) ?? 0
-            if expectedDur > 0 { self.cachedDurationSec = expectedDur }
+            self.cachedDurationSec = max(0, expectedDur)
+            self.expectedSongMs = (payload["isPodcast"] as? Bool == true || urlStr.hasPrefix("local:") || urlStr.hasPrefix("file:"))
+                ? 0 : self.cachedDurationSec * 1000
 
             self.startPlayerWithUrl(urlStr)
         }
@@ -294,8 +310,17 @@ final class AudioPlayerManager: NSObject {
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] playerItem, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.currentInstanceId == instanceForCallbacks else { return }
+                guard self.player?.currentItem === playerItem else { return }
                 switch playerItem.status {
                 case .readyToPlay:
+                    if Self.isPreview(actualMs: playerItem.duration.seconds * 1000,
+                                      expectedMs: self.expectedSongMs, isPodcast: false) {
+                        self.player?.pause()
+                        self.player?.replaceCurrentItem(with: nil)
+                        self.cachedIsPlaying = false
+                        self.handleItemFailure("音频为试听片段，无法完整播放")
+                        return
+                    }
                     self.nativeConsecutiveFails = 0
                     self.isTransitioningTrack = false
                     self.endTransitionBackgroundTask()
@@ -332,16 +357,7 @@ final class AudioPlayerManager: NSObject {
                     self.updateNowPlayingInfo()
                 case .failed:
                     let msg = playerItem.error?.localizedDescription ?? "AVPlayer load failed"
-                    self.emitAudioEvent(type: self.hasNotifiedLoaded ? "playerror" : "loaderror", errorMsg: msg)
-                    if !self.userPaused && (!self.isAppInForeground || self.isNativeManagedTrack) && self.nativeConsecutiveFails < 8 {
-                        self.nativeConsecutiveFails += 1
-                        self.isTransitioningTrack = true
-                        self.beginTransitionBackgroundTask()
-                        self.advanceNativeQueue(delta: 1, fromEnded: false)
-                    } else {
-                        self.isTransitioningTrack = false
-                        self.endTransitionBackgroundTask()
-                    }
+                    self.handleItemFailure(msg)
                 default:
                     break
                 }
@@ -393,12 +409,29 @@ final class AudioPlayerManager: NSObject {
         fetchCoverArtworkAsync(urlStr: currentCoverUrl, instanceId: instanceForCallbacks)
     }
 
+    private func handleItemFailure(_ msg: String) {
+        self.emitAudioEvent(type: self.hasNotifiedLoaded ? "playerror" : "loaderror", errorMsg: msg)
+        if !self.userPaused && (!self.isAppInForeground || self.isNativeManagedTrack) &&
+            (self.nativeQueue.count > 1 || self.nativeIsFm || self.player?.currentItem != nil) &&
+            self.nativeConsecutiveFails < 8 {
+            self.nativeConsecutiveFails += 1
+            self.isTransitioningTrack = true
+            self.beginTransitionBackgroundTask()
+            self.advanceNativeQueue(delta: 1, fromEnded: false)
+        } else {
+            self.isTransitioningTrack = false
+            self.endTransitionBackgroundTask()
+        }
+    }
+
     func play() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let p = self.player else { return }
+            guard p.currentItem != nil else { return }
             self.configureAudioSession()
             self.userPaused = false
             self.desiredAutoplay = true
+            guard self.hasNotifiedLoaded else { return }
             self.cancelVolumeFade()
             // 如果已播到结尾，回到起点重播
             if self.cachedDurationSec > 0 && self.cachedPositionSec >= self.cachedDurationSec - 0.5 {
@@ -657,7 +690,8 @@ final class AudioPlayerManager: NSObject {
                         cover: (o["cover"] as? String) ?? "",
                         url: (o["url"] as? String) ?? "",
                         source: (o["source"] as? String) ?? "netease",
-                        dt: (o["dt"] as? NSNumber)?.int64Value ?? 0
+                        dt: (o["dt"] as? NSNumber)?.int64Value ?? 0,
+                        isPodcast: o["isPodcast"] as? Bool == true
                     )
                 }
                 if self.pendingTrackSyncJson != nil && self.isNativeManagedTrack && !self.currentSongId.isEmpty {
@@ -1139,7 +1173,7 @@ final class AudioPlayerManager: NSObject {
 
             guard !workingQueue.isEmpty else {
                 DispatchQueue.main.async {
-                    if !self.userPaused && self.currentInstanceId == tokenId, let p = self.player {
+                    if !self.userPaused && self.currentInstanceId == tokenId, let p = self.player, p.currentItem != nil {
                         let loopInstanceId = tokenId
                         p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak p] _ in
                             DispatchQueue.main.async {
@@ -1213,7 +1247,7 @@ final class AudioPlayerManager: NSObject {
             }
 
             DispatchQueue.main.async {
-                if !self.userPaused && self.currentInstanceId == tokenId && count == 1, let p = self.player {
+                if !self.userPaused && self.currentInstanceId == tokenId && count == 1, let p = self.player, p.currentItem != nil {
                     let loopInstanceId = tokenId
                     p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak p] _ in
                         DispatchQueue.main.async {
@@ -1259,6 +1293,7 @@ final class AudioPlayerManager: NSObject {
             return item.url
         }
 
+        var rejectedUrl: String?
         let isExternalSource = item.source.lowercased() == "external"
         if item.source.isEmpty || item.source == "netease" || isExternalSource {
             if !isExternalSource, !item.id.isEmpty, item.id.allSatisfy({ $0.isNumber }) {
@@ -1270,8 +1305,8 @@ final class AudioPlayerManager: NSObject {
                    let arr = root["data"] as? [[String: Any]],
                    let first = arr.first,
                    let url = first["url"] as? String, url.hasPrefix("http") {
-                    let isTrial = (first["freeTrialInfo"] != nil && !(first["freeTrialInfo"] is NSNull))
-                    if !isTrial { return url }
+                    if !Self.isPreviewResponse(first, expectedMs: item.dt, isPodcast: item.isPodcast) { return url }
+                    rejectedUrl = url
                 }
             }
             if let unblocked = unblockEngine.unblock(
@@ -1281,12 +1316,12 @@ final class AudioPlayerManager: NSObject {
                 enabledSources: sources,
                 expectedDurationMs: item.dt
             ),
-               unblocked.url.hasPrefix("http") {
+               unblocked.url.hasPrefix("http"), unblocked.url != rejectedUrl {
                 return unblocked.url
             }
         }
 
-        if item.url.hasPrefix("http") {
+        if item.url.hasPrefix("http"), item.url != rejectedUrl {
             return item.url
         }
         return nil
@@ -1318,6 +1353,8 @@ final class AudioPlayerManager: NSObject {
         desiredAutoplay = true
         initialSeekTime = 0
         cachedDurationSec = Double(item.dt) / 1000.0
+        expectedSongMs = item.isPodcast || item.source == "local" || url.hasPrefix("local:") || url.hasPrefix("file:")
+            ? 0 : Double(item.dt)
 
         startPlayerWithUrl(url)
 

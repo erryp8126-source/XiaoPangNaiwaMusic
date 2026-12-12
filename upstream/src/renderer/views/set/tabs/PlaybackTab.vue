@@ -114,6 +114,7 @@
       </setting-item>
 
       <setting-item
+        v-if="!isElectron"
         title="启动首页模式"
         description="选择移动端打开 App 时默认进入全屏沉浸黑胶页或经典发现首页"
       >
@@ -193,7 +194,7 @@
         >
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <span class="text-[11px] text-slate-500 dark:text-zinc-400">
-              可按需开关单个备用解析通道或执行连通性测速
+              {{ isElectron ? '可单独开关备用解析通道，或检查本机音乐服务' : '可按需开关单个备用解析通道或执行连通性测速' }}
             </span>
             <div class="flex items-center gap-2">
               <s-btn :disabled="speedTesting" @click="runSourceSpeedTest">
@@ -201,7 +202,7 @@
                   class="mr-1"
                   :class="speedTesting ? 'ri-loader-4-line animate-spin' : 'ri-speed-up-line'"
                 ></i>
-                {{ speedTesting ? '测速中...' : '通道测速' }}
+                {{ speedTesting ? '检测中...' : isElectron ? '检查本机服务' : '通道测速' }}
               </s-btn>
               <s-btn @click="showMusicSourcesModal = true">
                 LX 脚本 / 自定义源
@@ -414,6 +415,7 @@ import {
   type LaunchHomeMode
 } from '@/utils/launchPolicy';
 import { showBottomToast } from '@/utils/shortcutToast';
+import { desktopMusicApi } from '@/utils/desktopMusicApi';
 
 import { SETTINGS_DATA_KEY } from '../keys';
 import SBtn from '../SBtn.vue';
@@ -514,6 +516,19 @@ const runSourceSpeedTest = async () => {
   speedTesting.value = true;
   const nextLatencies: Record<string, number> = {};
   try {
+    if (isElectron) {
+      try {
+        if (!desktopMusicApi) throw new Error();
+        const response = await fetch(desktopMusicApi.baseURL + '/health', {
+          headers: { 'X-Alger-Token': desktopMusicApi.token },
+          signal: AbortSignal.timeout(3000)
+        });
+        showBottomToast(response.ok && (await response.json()).ok ? '本机音乐服务正常' : '本机音乐服务异常');
+      } catch {
+        showBottomToast('无法连接本机音乐服务');
+      }
+      return;
+    }
     const basePort = setData.value.musicApiPort || 30488;
     const probeUrl = isAndroid
       ? `http://127.0.0.1:${basePort}/__alger_health`

@@ -5,6 +5,39 @@ import JavaScriptCore
 final class Batch3VerificationTests: XCTestCase {
     private var createdFilesToCleanup: [URL] = []
 
+    private func writeSampleAudio(to url: URL) throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1)!
+        let wav = try AVAudioFile(forWriting: url, settings: format.settings)
+        let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000)!
+        samples.frameLength = 8_000
+        for frame in 0..<8_000 {
+            samples.floatChannelData![0][frame] = sin(Float(frame) * 0.25) * 0.1
+        }
+        try wav.write(from: samples)
+    }
+
+    func testPreviewAndDownloadValidation() throws {
+        XCTAssertTrue(AudioPlayerManager.isPreviewResponse(["freeTrialInfo": ["start": 0]], expectedMs: 0, isPodcast: false))
+        let preview: [String: Any] = ["time": 52_000, "freeTrialInfo": NSNull()]
+        XCTAssertTrue(AudioPlayerManager.isPreviewResponse(preview, expectedMs: 270_000, isPodcast: false))
+        XCTAssertFalse(AudioPlayerManager.isPreviewResponse(preview, expectedMs: 270_000, isPodcast: true))
+        XCTAssertFalse(AudioPlayerManager.isPreview(actualMs: 55_000, expectedMs: 100_000, isPodcast: false))
+        XCTAssertFalse(AudioPlayerManager.isPreview(actualMs: 8_000, expectedMs: 70_000, isPodcast: false))
+        let url = URL(string: "https://example.org/song.mp3")!
+        for status in [200, 206, 403] {
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+            XCTAssertEqual(LocalMusicAndDownloadManager.acceptsResponse(response), status == 200)
+        }
+        let range = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Range": "bytes 0-50/100"])
+        XCTAssertFalse(LocalMusicAndDownloadManager.acceptsResponse(range))
+        let original = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        try writeSampleAudio(to: original)
+        createdFilesToCleanup.append(original)
+        let second = LocalMusicAndDownloadManager.uniqueTarget(original)
+        XCTAssertNotEqual(original, second)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+    }
+
     override func tearDown() {
         for url in createdFilesToCleanup {
             try? FileManager.default.removeItem(at: url)
@@ -39,7 +72,7 @@ final class Batch3VerificationTests: XCTestCase {
             }
         }
 
-        let filename = "sim_verify_progress_\(Int(Date().timeIntervalSince1970)).mp3"
+        let filename = "sim_verify_progress_\(Int(Date().timeIntervalSince1970)).wav"
         let expectedDest = manager.getDownloadDir().appendingPathComponent(filename)
         createdFilesToCleanup.append(expectedDest)
 
@@ -61,8 +94,8 @@ final class Batch3VerificationTests: XCTestCase {
         }
 
         let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sim_dl_tmp_\(UUID().uuidString).mp3")
-        try Data(repeating: 0x5A, count: Int(totalBytes)).write(to: tempFile)
+            .appendingPathComponent("sim_dl_tmp_\(UUID().uuidString).wav")
+        try writeSampleAudio(to: tempFile)
         createdFilesToCleanup.append(tempFile)
 
         manager.urlSession(session, downloadTask: task, didFinishDownloadingTo: tempFile)
@@ -368,7 +401,7 @@ final class Batch3VerificationTests: XCTestCase {
             tokenProvider: { "tok" }
         ) { _, _ in }
 
-        let dlFilename = "phase2_offline_verify_\(Int(Date().timeIntervalSince1970)).mp3"
+        let dlFilename = "phase2_offline_verify_\(Int(Date().timeIntervalSince1970)).wav"
         let expectedDest = manager.getDownloadDir().appendingPathComponent(dlFilename)
         createdFilesToCleanup.append(expectedDest)
 
@@ -378,8 +411,8 @@ final class Batch3VerificationTests: XCTestCase {
             songInfo: ["id": 99887766, "name": "Offline Verify Track"]
         )
         let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("p2_tmp_\(UUID().uuidString).mp3")
-        try Data(repeating: 0x33, count: 1024).write(to: tempFile)
+            .appendingPathComponent("p2_tmp_\(UUID().uuidString).wav")
+        try writeSampleAudio(to: tempFile)
         createdFilesToCleanup.append(tempFile)
 
         manager.urlSession(session, downloadTask: task, didFinishDownloadingTo: tempFile)

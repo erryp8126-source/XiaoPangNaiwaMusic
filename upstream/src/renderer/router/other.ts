@@ -105,6 +105,7 @@ const otherRouter = [
     name: 'listeningStats',
     meta: {
       title: '听歌统计',
+      icon: 'ri-bar-chart-2-line',
       keepAlive: false,
       showInMenu: false,
       back: true

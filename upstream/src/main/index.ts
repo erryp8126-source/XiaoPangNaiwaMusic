@@ -1,12 +1,12 @@
 import { electronApp, optimizer } from '@electron-toolkit/utils';
-import { app, ipcMain, nativeImage, session } from 'electron';
+import { app, dialog, ipcMain, nativeImage, protocol, session } from 'electron';
 import { join } from 'path';
 
 import type { Language } from '../i18n/main';
 import i18n from '../i18n/main';
 import { loadLyricWindow } from './lyric';
 import { initializeCacheManager } from './modules/cache';
-import { initializeConfig } from './modules/config';
+import { getStore, initializeConfig } from './modules/config';
 import { initializeFileManager } from './modules/fileManager';
 import { initializeFonts } from './modules/fonts';
 import { initializeLocalMusicScanner } from './modules/localMusicScanner';
@@ -14,6 +14,7 @@ import { initializeLoginWindow } from './modules/loginWindow';
 import { initLxMusicHttp } from './modules/lxMusicHttp';
 import { initializeOtherApi } from './modules/otherApi';
 import { initializeRemoteControl } from './modules/remoteControl';
+import { initializeSecureSecretStore } from './modules/secureSecretStore';
 import { initializeShortcuts } from './modules/shortcuts';
 import { initializeTray, updateCurrentSong, updatePlayState, updateTrayMenu } from './modules/tray';
 import { setupUpdateHandlers } from './modules/update';
@@ -29,10 +30,61 @@ const icon = nativeImage.createFromPath(
 
 let mainWindow: Electron.BrowserWindow;
 
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'local', privileges: { secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }
+]);
+
+function configureDesktopSession() {
+  const currentSession = session.defaultSession;
+  const isPlayer = (contents: Electron.WebContents | null) =>
+    Boolean(mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents);
+  const permitted = new Set(['fullscreen', 'clipboard-sanitized-write', 'speaker-selection']);
+
+  currentSession.setPermissionCheckHandler((contents, permission, _origin, details) => {
+    if (!isPlayer(contents) || !details.isMainFrame) return false;
+    return permitted.has(permission) || (permission === 'media' && details.mediaType === 'audio');
+  });
+  currentSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    if (!isPlayer(contents) || !details.isMainFrame) return callback(false);
+    if (permission === 'media' && 'mediaTypes' in details) {
+      const types = details.mediaTypes ?? [];
+      if (types.length === 1 && types[0] === 'video') {
+        void dialog.showMessageBox(mainWindow, {
+          type: 'question',
+          message: '允许小庞奶娃音乐使用摄像头扫描同步二维码吗？',
+          buttons: ['允许', '取消'],
+          cancelId: 1,
+          defaultId: 1
+        }).then(({ response }) => callback(response === 0), () => callback(false));
+        return;
+      }
+    }
+    callback(permitted.has(permission));
+  });
+
+  // Chromium requires a CORS-readable stream when connecting HTML audio to the EQ.
+  // Only the player's media requests to music CDNs can receive this header.
+  const hosts = ['music.126.net', 'music.163.com', 'music.126.com', 'qq.com', 'kuwo.cn',
+    'kugou.com', 'migu.cn', 'miguvideo.com', 'bilivideo.com', 'bilivideo.cn', 'joox.com'];
+  currentSession.webRequest.onHeadersReceived(
+    { urls: hosts.map((host) => `*://*.${host}/*`) },
+    (details, callback) => {
+      if (details.resourceType !== 'media' || !isPlayer(details.webContents ?? null)) {
+        return callback({});
+      }
+      const headers = { ...details.responseHeaders };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'access-control-allow-origin') delete headers[key];
+      }
+      headers['Access-Control-Allow-Origin'] = ['*'];
+      callback({ responseHeaders: headers });
+    }
+  );
+}
+
 // 初始化应用
-function initialize(configStore: any) {
-  // 使用已初始化的配置存储
-  const store = configStore;
+async function initialize() {
+  const store = getStore();
 
   // 设置初始语言
   const savedLanguage = store.get('set.language') as Language;
@@ -54,15 +106,25 @@ function initialize(configStore: any) {
   initializeLoginWindow();
   // 初始化本地音乐扫描模块
   initializeLocalMusicScanner();
+  // 初始化系统安全凭据存储（早于创建主窗口注册 IPC，避免渲染进程启动读取同步口令时漏接）
+  initializeSecureSecretStore(() => mainWindow || null);
 
-  // 创建主窗口
+  // The renderer reads the selected port at startup. Wait for the loopback API to bind.
+  try {
+    await startMusicApi();
+  } catch (error) {
+    console.error('本机音乐服务启动失败，可继续播放本地文件', error);
+    void dialog.showMessageBox({
+      type: 'warning',
+      message: '本机音乐服务启动失败，在线搜索暂时不可用。仍可使用本地音乐。',
+      buttons: ['知道了']
+    });
+  }
+
   mainWindow = createMainWindow(icon);
 
   // 初始化托盘
   initializeTray(iconPath, mainWindow);
-
-  // 启动音乐API
-  startMusicApi();
 
   // 初始化落雪音乐 HTTP 请求处理
   initLxMusicHttp();
@@ -105,7 +167,7 @@ if (!isSingleInstance) {
   }
   // 当第二个实例启动时，将焦点转移到第一个实例的窗口
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
       }
@@ -115,7 +177,7 @@ if (!isSingleInstance) {
   });
 
   // 应用程序准备就绪时的处理
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     // 设置应用ID
     electronApp.setAppUserModelId('com.xiaopang.naiwamusic');
 
@@ -127,29 +189,12 @@ if (!isSingleInstance) {
     // 初始化窗口大小管理器
     initWindowSizeManager();
 
-    // 设置媒体设备权限 - 允许枚举音频输出设备
-    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-      if (permission === ('media' as any) || permission === ('audioCapture' as any)) {
-        callback(true);
-        return;
-      }
-      callback(true);
-    });
-
-    session.defaultSession.setPermissionCheckHandler(() => {
-      return true;
-    });
-
-    // 重新初始化配置管理以获取完整的配置存储
-    const store = initializeConfig();
-
-    // 初始化应用
-    initialize(store);
-
-    // macOS 激活应用时的处理
-    app.on('activate', () => {
-      if (mainWindow === null) initialize(store);
-    });
+    configureDesktopSession();
+    await initialize();
+  }).catch((error) => {
+    console.error('桌面应用初始化失败', error);
+    dialog.showErrorBox('小庞奶娃音乐启动失败', error instanceof Error ? error.message : String(error));
+    app.quit();
   });
 
   // 监听语言切换

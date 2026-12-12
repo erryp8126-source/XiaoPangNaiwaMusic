@@ -1,97 +1,78 @@
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, shallowRef } from 'vue';
 import { useRouter } from 'vue-router';
 
 import { getNativeIpc } from '@/utils/androidBridge';
 
-const downloadList = ref<any[]>([]);
-const isInitialized = ref(false);
+export interface DownloadItem {
+  requestId?: string;
+  filename: string;
+  progress: number;
+  loaded: number;
+  total: number;
+  path: string;
+  status: 'downloading' | 'completed' | 'error';
+  error?: string;
+  songInfo?: any;
+}
+
+const downloadList = ref<DownloadItem[]>([]);
+const lastCompletion = shallowRef<(DownloadItem & { success: boolean }) | null>(null);
+let initialized = false;
+
+function initDownloadListeners() {
+  if (initialized) return;
+  const ipc = getNativeIpc();
+  if (!ipc) return;
+  initialized = true;
+
+  const key = (item: DownloadItem) => item.requestId || item.filename;
+  const update = (_: unknown, data: DownloadItem) => {
+    const existing = downloadList.value.find((item) => key(item) === key(data));
+    // 即使字节进度已到 100%，校验和写入下载记录仍可能失败。
+    if (existing) {
+      Object.assign(existing, data, {
+        songInfo: data.songInfo || existing.songInfo,
+        status: 'downloading'
+      });
+    } else {
+      downloadList.value.push({
+        ...data,
+        progress: data.progress ?? 0,
+        loaded: data.loaded ?? 0,
+        total: data.total ?? 0,
+        status: 'downloading'
+      });
+    }
+  };
+  ipc.on('music-download-queued', update);
+  ipc.on('music-download-progress', update);
+  ipc.on('music-download-complete', (_, data) => {
+    const i = downloadList.value.findIndex((item) => key(item) === key(data));
+    if (i !== -1) {
+      const item = downloadList.value[i];
+      if (data.success) {
+        downloadList.value.splice(i, 1);
+      } else {
+        Object.assign(item, { status: 'error', error: data.error, progress: 0 });
+        setTimeout(() => {
+          const index = downloadList.value.indexOf(item);
+          if (index !== -1 && item.status === 'error') downloadList.value.splice(index, 1);
+        }, 3000);
+      }
+    }
+    lastCompletion.value = data;
+  });
+}
 
 export const useDownloadStatus = () => {
   const router = useRouter();
-
-  const downloadingCount = computed(() => {
-    return downloadList.value.filter((item) => item.status === 'downloading').length;
-  });
-
-  const navigateToDownloads = () => {
-    router.push('/downloads');
-  };
-
-  const initDownloadListeners = () => {
-    if (isInitialized.value) return;
-
-    const ipc = getNativeIpc();
-    if (!ipc) return;
-
-    ipc.on('music-download-progress', (_, data) => {
-      const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-
-      if (data.progress === 100) {
-        data.status = 'completed';
-      }
-
-      if (existingItem) {
-        Object.assign(existingItem, {
-          ...data,
-          songInfo: data.songInfo || existingItem.songInfo
-        });
-
-        if (data.status === 'completed') {
-          downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-        }
-      } else {
-        downloadList.value.push({
-          ...data,
-          songInfo: data.songInfo
-        });
-      }
-    });
-
-    ipc.on('music-download-complete', async (_, data) => {
-      if (data.success) {
-        downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-      } else {
-        const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-        if (existingItem) {
-          Object.assign(existingItem, {
-            status: 'error',
-            error: data.error,
-            progress: 0
-          });
-          setTimeout(() => {
-            downloadList.value = downloadList.value.filter(
-              (item) => item.filename !== data.filename
-            );
-          }, 3000);
-        }
-      }
-    });
-
-    ipc.on('music-download-queued', (_, data) => {
-      const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-      if (!existingItem) {
-        downloadList.value.push({
-          filename: data.filename,
-          progress: 0,
-          loaded: 0,
-          total: 0,
-          path: '',
-          status: 'downloading',
-          songInfo: data.songInfo
-        });
-      }
-    });
-
-    isInitialized.value = true;
-  };
-
-  onMounted(() => {
-    initDownloadListeners();
-  });
-
+  onMounted(initDownloadListeners);
   return {
     downloadList,
-    downloadingCount,
-    navigateToDownloads
+    lastCompletion,
+    downloadingCount: computed(
+      () => downloadList.value.filter((item) => item.status === 'downloading').length
+    ),
+    navigateToDownloads: () => router.push('/downloads')
   };
 };

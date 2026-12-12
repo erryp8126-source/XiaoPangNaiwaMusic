@@ -1,9 +1,11 @@
 import axios from 'axios';
 
 import { getAndroidLocalAuthToken, getAndroidMusicApiBaseUrl, isAndroid } from '@/utils/androidBridge';
+import { authorizeDesktopRequest, desktopMusicApi } from '@/utils/desktopMusicApi';
 import { getDefaultWebApiBaseUrl } from '@/utils/request';
 
 const resolveMusicBaseUrl = () => {
+  if (window.electron) return desktopMusicApi?.baseURL || '';
   if (isAndroid()) {
     return getAndroidMusicApiBaseUrl();
   }
@@ -30,6 +32,7 @@ const request = axios.create({
 request.interceptors.request.use(
   (config) => {
     config.baseURL = resolveMusicBaseUrl();
+    if (window.electron) authorizeDesktopRequest(config);
     if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
       const localToken = getAndroidLocalAuthToken();
       if (localToken) {

@@ -7,7 +7,7 @@ import request from '@/utils/request';
 
 import { MusicParser, type MusicParseResult } from './musicParser';
 
-const { addData, getData, deleteData } = musicDB;
+const { saveData, getData } = musicDB;
 
 // 将 FM 歌曲移至垃圾桶（不喜欢）
 export const fmTrash = (id: number) => {
@@ -77,12 +77,9 @@ export const getMusicLrc = async (id: number) => {
     // 获取新的歌词数据
     const res = await request.get<ILyric>('/lyric/new', { params: { id } });
 
-    // 只有在成功获取新数据后才删除旧缓存并添加新缓存
+    // 预加载和播放可能同时请求同一首歌，原子覆盖，写缓存失败不影响已获取的歌词。
     if (res?.data) {
-      if (cachedLyric) {
-        await deleteData('music_lyric', id);
-      }
-      addData('music_lyric', { id, data: res.data, createTime: Date.now() });
+      await saveData('music_lyric', { id, data: res.data, createTime: Date.now() }).catch(() => {});
     }
 
     return res;

@@ -13,11 +13,11 @@
           <button
             type="button"
             class="tab-item"
-            :class="{ active: activeMode === LoginMode.QR }"
-            :aria-pressed="activeMode === LoginMode.QR"
-            @click="switchToMode(LoginMode.QR)"
+            :class="{ active: activeMode === primaryLoginMode }"
+            :aria-pressed="activeMode === primaryLoginMode"
+            @click="switchToMode(primaryLoginMode)"
           >
-            {{ t('login.title.qr') }}
+            {{ isElectron ? '验证码登录' : t('login.title.qr') }}
           </button>
           <button
             type="button"
@@ -43,6 +43,10 @@
             {{ tab.label }}
           </button>
         </div>
+
+        <p v-if="isElectron && activeMode === LoginMode.CAPTCHA" class="text text-center" role="status">
+          还可以在「其他登录方式」中选择扫码登录。
+        </p>
 
         <!-- 登录内容区域 -->
         <div class="login-content">
@@ -182,7 +186,7 @@ import CookieLogin from '@/components/login/CookieLogin.vue';
 import QrLogin from '@/components/login/QrLogin.vue';
 import UidLogin from '@/components/login/UidLogin.vue';
 import { useUserStore } from '@/store/modules/user';
-import { setAnimationClass } from '@/utils';
+import { isElectron, setAnimationClass } from '@/utils';
 import { persistNeteaseAuthToken } from '@/utils/auth';
 import {
   CAPTCHA_COOLDOWN_SECONDS,
@@ -217,14 +221,17 @@ const router = useRouter();
 const userStore = useUserStore();
 
 // 当前激活的登录模式
-const activeMode = ref<LoginMode>(LoginMode.QR);
+const primaryLoginMode = isElectron ? LoginMode.CAPTCHA : LoginMode.QR;
+const activeMode = ref<LoginMode>(primaryLoginMode);
 const showOtherModes = ref(false);
 // 用于控制内容切换动画
 const isTransitioning = ref(false);
 
 // 登录选项配置
 const loginTabs = computed(() => [
-  { key: LoginMode.CAPTCHA, label: '验证码登录' },
+  ...(isElectron
+    ? [{ key: LoginMode.QR, label: t('login.title.qr') }]
+    : [{ key: LoginMode.CAPTCHA, label: '验证码登录' }]),
   { key: LoginMode.COOKIE, label: t('login.title.cookie') },
   { key: LoginMode.UID, label: t('login.title.uid') }
 ]);
@@ -307,6 +314,10 @@ const loginWithCaptcha = async () => {
       check.normalizedCtcode
     );
     if (data?.code === 200 && data?.profile) {
+      if (isElectron && (typeof data.cookie !== 'string' || !data.cookie.trim())) {
+        message.error('网易云未返回登录状态，请重新获取验证码再试');
+        return;
+      }
       if (data.cookie) {
         persistNeteaseAuthToken(data.cookie);
       }

@@ -110,7 +110,7 @@ export class LxMusicStrategy {
    * 解析音乐 URL
    */
   async parse(
-    id: number,
+    id: number | string,
     data: SongResult,
     quality?: string,
     _sources?: string[]

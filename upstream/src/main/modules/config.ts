@@ -44,6 +44,9 @@ let store: Store<StoreType>;
  * 初始化配置管理
  */
 export function initializeConfig() {
+  // GPU 配置在 ready 前读取，后续初始化复用同一实例和 IPC 监听器。
+  if (store) return store;
+
   store = new Store<StoreType>({
     name: 'config',
     defaults: {
@@ -70,10 +73,10 @@ export function initializeConfig() {
     store.set(key, value);
   });
 
-  ipcMain.on('get-store-value', (_, key) => {
-    const value = store.get(key);
-    _.returnValue = value || '';
+  ipcMain.on('get-store-value', (event, key) => {
+    event.returnValue = store.get(key) ?? '';
   });
+  ipcMain.handle('get-store-value', (_, key) => store.get(key));
 
   // GPU加速设置更新处理
   // 注意：GPU加速设置必须在应用启动时在app.ready之前设置才能生效

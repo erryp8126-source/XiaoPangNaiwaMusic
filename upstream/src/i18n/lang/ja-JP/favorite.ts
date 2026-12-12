@@ -4,6 +4,7 @@ export default {
   batchDownload: '一括ダウンロード',
   download: 'ダウンロード ({count})',
   emptyTip: 'まだお気に入りの楽曲がありません',
+  downloadPartial: 'ダウンロード成功 {succeeded} 曲、失敗 {failed} 曲',
   downloadSuccess: 'ダウンロード完了',
   downloadFailed: 'ダウンロード失敗',
   downloading: 'ダウンロード中です。しばらくお待ちください...',

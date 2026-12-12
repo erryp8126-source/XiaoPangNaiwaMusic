@@ -21,6 +21,11 @@ let MIN_HEIGHT = ABSOLUTE_MIN_HEIGHT;
 
 // 标记IPC处理程序是否已注册
 let ipcHandlersRegistered = false;
+export let inMiniMode = false;
+
+export function setMiniMode(enabled: boolean) {
+  inMiniMode = enabled;
+}
 
 /**
  * 窗口状态类型定义
@@ -101,8 +106,8 @@ class WindowSizeManager {
       const { width: workAreaWidth, height: workAreaHeight } = screen.getPrimaryDisplay().workArea;
 
       // 根据工作区大小设置合理的最小尺寸，但不低于绝对最小值
-      MIN_WIDTH = Math.max(ABSOLUTE_MIN_WIDTH, Math.round(workAreaWidth * 0.3));
-      MIN_HEIGHT = Math.max(ABSOLUTE_MIN_HEIGHT, Math.round(workAreaHeight * 0.3));
+      MIN_WIDTH = Math.min(ABSOLUTE_MIN_WIDTH, workAreaWidth);
+      MIN_HEIGHT = Math.min(ABSOLUTE_MIN_HEIGHT, workAreaHeight);
 
       console.log(`设置最小窗口尺寸: ${MIN_WIDTH}x${MIN_HEIGHT}`);
     } catch (error) {
@@ -167,7 +172,7 @@ class WindowSizeManager {
    * 强制应用正确的窗口大小
    */
   private enforceCorrectSize(win: BrowserWindow): void {
-    if (!this.savedState || win.isMaximized() || win.isMinimized() || win.isDestroyed()) {
+    if (inMiniMode || !this.savedState || win.isDestroyed() || win.isMaximized() || win.isMinimized()) {
       return;
     }
 
@@ -202,7 +207,7 @@ class WindowSizeManager {
       ) {
         console.log(`窗口大小调整后仍不一致，将再次尝试调整`);
         setTimeout(() => {
-          if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
+          if (!inMiniMode && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
             win.setSize(this.savedState!.width, this.savedState!.height, false);
           }
         }, 50);
@@ -281,9 +286,10 @@ class WindowSizeManager {
     const savedState = this.getWindowState();
 
     // 准备选项
+    const { workArea } = screen.getPrimaryDisplay();
     const options: Electron.BrowserWindowConstructorOptions = {
-      width: savedState?.width || DEFAULT_MAIN_WIDTH,
-      height: savedState?.height || DEFAULT_MAIN_HEIGHT,
+      width: savedState?.width || Math.min(DEFAULT_MAIN_WIDTH, workArea.width),
+      height: savedState?.height || Math.min(DEFAULT_MAIN_HEIGHT, workArea.height),
       minWidth: MIN_WIDTH,
       minHeight: MIN_HEIGHT,
       show: false,
@@ -343,7 +349,7 @@ class WindowSizeManager {
    */
   saveWindowState(win: BrowserWindow): WindowState {
     // 如果窗口已销毁，则返回之前的状态或默认状态
-    if (win.isDestroyed()) {
+    if (win.isDestroyed() || inMiniMode) {
       return (
         this.savedState || {
           width: DEFAULT_MAIN_WIDTH,
@@ -353,31 +359,11 @@ class WindowSizeManager {
       );
     }
 
-    // 检查是否是mini模式窗口（根据窗口大小判断）
-    const [currentWidth, currentHeight] = win.getSize();
-    const isMiniMode = currentWidth === DEFAULT_MINI_WIDTH && currentHeight === DEFAULT_MINI_HEIGHT;
-
     const isMaximized = win.isMaximized();
     let state: WindowState;
 
     if (isMaximized) {
-      // 如果窗口处于最大化状态，保存最大化标志
-      // 由于 Electron 的限制，最大化状态下 getBounds() 可能不准确
-      // 所以我们尽量保留之前保存的非最大化时的大小
-      const currentBounds = win.getBounds();
-      const previousSize =
-        this.savedState && !this.savedState.isMaximized
-          ? { width: this.savedState.width, height: this.savedState.height }
-          : { width: currentBounds.width, height: currentBounds.height };
-
-      state = {
-        width: previousSize.width,
-        height: previousSize.height,
-        x: currentBounds.x,
-        y: currentBounds.y,
-        isMaximized: true
-      };
-      console.log('state IsMaximized', state);
+      state = { ...win.getNormalBounds(), isMaximized: true };
     } else if (win.isMinimized()) {
       // 最小化状态下不保存窗口大小，因为可能不准确
       console.log('state IsMinimized', this.savedState);
@@ -403,12 +389,6 @@ class WindowSizeManager {
       console.log('state IsNormal', state);
     }
 
-    // 如果是mini模式，不保存到持久化存储，只返回状态用于内存中的恢复
-    if (isMiniMode) {
-      console.log('检测到mini模式窗口，不保存到持久化存储');
-      return state;
-    }
-
     // 保存状态到存储
     this.store.set(WINDOW_STATE_KEY, state);
     console.log(`已保存窗口状态: ${JSON.stringify(state)}`);
@@ -432,11 +412,17 @@ class WindowSizeManager {
     }
 
     // 验证尺寸，确保不小于最小值
+    const hasPosition = state.x !== undefined && state.y !== undefined;
+    const { workArea } = hasPosition
+      ? screen.getDisplayNearestPoint({ x: state.x!, y: state.y! })
+      : screen.getPrimaryDisplay();
+    const width = Math.min(workArea.width, Math.max(MIN_WIDTH, state.width || DEFAULT_MAIN_WIDTH));
+    const height = Math.min(workArea.height, Math.max(MIN_HEIGHT, state.height || DEFAULT_MAIN_HEIGHT));
     const validatedState: WindowState = {
-      width: Math.max(MIN_WIDTH, state.width || DEFAULT_MAIN_WIDTH),
-      height: Math.max(MIN_HEIGHT, state.height || DEFAULT_MAIN_HEIGHT),
-      x: state.x,
-      y: state.y,
+      width,
+      height,
+      x: hasPosition ? Math.max(workArea.x, Math.min(state.x!, workArea.x + workArea.width - width)) : undefined,
+      y: hasPosition ? Math.max(workArea.y, Math.min(state.y!, workArea.y + workArea.height - height)) : undefined,
       isMaximized: !!state.isMaximized
     };
 
@@ -524,7 +510,7 @@ class WindowSizeManager {
    * 应用页面内容缩放
    */
   applyContentZoom(win: BrowserWindow): void {
-    const zoomFactor = this.calculateContentZoomFactor();
+    const zoomFactor = inMiniMode ? 1 : this.calculateContentZoomFactor();
     win.webContents.setZoomFactor(zoomFactor);
 
     if (app.isReady()) {
@@ -626,7 +612,7 @@ class WindowSizeManager {
 
     ipcMain.on('resize-mini-window', (event, showPlaylist) => {
       const win = BrowserWindow.fromWebContents(event.sender);
-      if (win && !win.isDestroyed()) {
+      if (inMiniMode && win && win === this.mainWindow && !win.isDestroyed()) {
         if (showPlaylist) {
           console.log(`扩大迷你窗口至 ${DEFAULT_MINI_WIDTH} x ${DEFAULT_MINI_EXPANDED_HEIGHT}`);
           win.setMinimumSize(DEFAULT_MINI_WIDTH, DEFAULT_MINI_HEIGHT);

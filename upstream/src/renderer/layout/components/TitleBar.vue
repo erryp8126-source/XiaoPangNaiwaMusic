@@ -2,9 +2,11 @@
   <div
     id="title-bar"
     class="flex justify-between px-6 py-2 select-none relative text-dark dark:text-[#FAFAFA] dark:bg-[#0F0F13]"
-    @mousedown="drag"
+    :class="{ 'desktop-title-bar': isElectron }"
   >
-    <div id="title" class="font-bold tracking-tight">小庞奶娃音乐</div>
+    <div id="title" class="font-bold tracking-tight" :class="{ invisible: isElectron && settingsStore.setData.isMenuExpanded }">
+      小庞奶娃音乐
+    </div>
     <div id="buttons" class="flex gap-4">
       <n-button
         v-if="!isElectron"
@@ -18,15 +20,18 @@
         下载手机版
       </n-button>
       <template v-if="isElectron">
-        <div class="text-gray-600 dark:text-gray-400 hover:text-green-500" @click="miniWindow">
-          <i class="iconfont ri-picture-in-picture-line"></i>
-        </div>
-        <div class="text-gray-600 dark:text-gray-400 hover:text-green-500" @click="minimize">
-          <i class="iconfont icon-minisize"></i>
-        </div>
-        <div class="text-gray-600 dark:text-gray-400 hover:text-green-500" @click="handleClose">
-          <i class="iconfont icon-close"></i>
-        </div>
+        <button type="button" :title="t('player.playBar.miniPlayBar')" @click="miniWindow">
+          <i class="ri-picture-in-picture-line"></i>
+        </button>
+        <button type="button" title="最小化" @click="minimize">
+          <i class="ri-subtract-line"></i>
+        </button>
+        <button type="button" title="最大化 / 还原" @click="maximize">
+          <i class="ri-checkbox-blank-line"></i>
+        </button>
+        <button type="button" class="window-close" :title="t('comp.titleBar.closeApp')" @click="handleClose">
+          <i class="ri-close-line"></i>
+        </button>
       </template>
     </div>
   </div>
@@ -46,7 +51,9 @@
         @click.self="showCloseModal = false"
       >
         <div
-          class="relative w-[360px] transform overflow-hidden rounded-2xl bg-white p-6 shadow-2xl transition-all dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800"
+          class="relative w-[420px] transform overflow-hidden rounded-2xl bg-white p-6 shadow-2xl transition-all dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800"
+          role="dialog"
+          :aria-label="t('comp.titleBar.closeApp')"
         >
           <!-- Close Icon -->
           <button
@@ -119,7 +126,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue';
+import { onBeforeUnmount, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { useSettingsStore } from '@/store/modules/settings';
@@ -149,6 +156,8 @@ const miniWindow = () => {
   window.api.miniWindow();
 };
 
+const maximize = () => window.api.maximize();
+
 const handleAction = (action: 'minimize' | 'close') => {
   if (rememberChoice.value) {
     settingsStore.setSetData({
@@ -175,18 +184,16 @@ const handleClose = () => {
   if (closeAction === 'minimize') {
     window.api.miniTray();
   } else if (closeAction === 'close') {
-    window.api.close();
+    window.api.quitApp();
   } else {
     showCloseModal.value = true;
   }
 };
 
-const drag = (event: MouseEvent) => {
-  if (!isElectron) {
-    return;
-  }
-  window.api.dragStart(event as unknown as string);
-};
+if (isElectron) {
+  const unsubscribe = window.electron.ipcRenderer.on('request-close', handleClose);
+  onBeforeUnmount(unsubscribe);
+}
 </script>
 
 <style scoped lang="scss">
@@ -197,5 +204,25 @@ const drag = (event: MouseEvent) => {
 
 #buttons {
   -webkit-app-region: no-drag;
+}
+
+#title-bar.desktop-title-bar {
+  @apply items-center flex-shrink-0 h-10 py-0 pr-0 pl-5 text-sm;
+
+  #buttons {
+    gap: 0;
+  }
+
+  button {
+    @apply grid place-items-center w-12 h-10 text-base text-slate-600 dark:text-zinc-300;
+
+    &:hover {
+      @apply bg-slate-900/5 dark:bg-white/10;
+    }
+
+    &.window-close:hover {
+      @apply bg-red-600 text-white;
+    }
+  }
 }
 </style>

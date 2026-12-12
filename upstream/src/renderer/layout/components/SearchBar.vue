@@ -1,7 +1,16 @@
 <template>
-  <div class="search-bar-shell flex items-center gap-2 pb-3 pt-2 pr-4 pl-2 mb-1 dark:bg-[#0F0F13]/[0.94] dark:border-b dark:border-white/[0.08]">
+  <div class="search-bar-shell flex items-center gap-2 pb-3 pt-2 pr-4 pl-2 mb-1 dark:bg-[#0F0F13]/[0.94] dark:border-b dark:border-white/[0.08]" :class="{ 'desktop-search': isElectron }">
+    <div v-if="isElectron" class="desktop-history">
+      <button class="back-btn" title="后退" :disabled="!canGoBack" @click="goBack">
+        <i class="ri-arrow-left-s-line"></i>
+      </button>
+      <button class="back-btn" title="前进" :disabled="!canGoForward" @click="router.forward()">
+        <i class="ri-arrow-right-s-line"></i>
+      </button>
+      <span v-if="!isSearchExpanded" class="nav-page-title">{{ desktopTitle }}</span>
+    </div>
     <!-- ── LEFT: Tabs（搜索展开时隐藏）─────────────── -->
-    <transition name="tab-slide">
+    <transition v-else name="tab-slide">
       <div
         v-if="!isSearchExpanded && !showBackButton"
         class="tabs-track flex-shrink-0"
@@ -55,6 +64,7 @@
               ref="inputRef"
               v-model="searchValue"
               class="search-input"
+              :aria-label="t('comp.search')"
               :placeholder="hotSearchKeyword"
               @input="handleInput(searchValue)"
               @keydown="handleKeydown"
@@ -99,7 +109,7 @@
     </div>
 
     <!-- 下载按钮 -->
-    <button v-if="showDownloadButton" class="action-btn" @click="navigateToDownloads">
+    <button v-if="showDownloadButton" class="action-btn" :title="t('download.title')" @click="navigateToDownloads">
       <n-badge :value="downloadingCount" :max="99" :show="downloadingCount > 0" :offset="[-2, 2]">
         <i class="ri-download-cloud-2-line" />
       </n-badge>
@@ -210,7 +220,7 @@
           <div class="menu-sep" />
           <div class="menu-row" @click="toGithubRelease">
             <i class="ri-github-fill" /><span>{{ t('comp.searchBar.currentVersion') }}</span>
-            <span class="ver-chip ml-auto">{{ updateInfo.currentVersion }}</span>
+            <span class="ver-chip ml-auto">{{ config.version }}</span>
             <n-tag v-if="hasUpdateBadge" type="success" size="small" class="ml-1">New</n-tag>
           </div>
         </div>
@@ -218,7 +228,7 @@
     </n-popover>
 
     <!-- GitHub -->
-    <button class="action-btn" @click="toGithub">
+    <button class="action-btn" title="GitHub" @click="toGithub">
       <i class="ri-github-fill" />
     </button>
   </div>
@@ -227,7 +237,7 @@
 <script lang="ts" setup>
 import { useDebounceFn } from '@vueuse/core';
 import { useDialog, useMessage } from 'naive-ui';
-import { computed, onMounted, ref, watch, watchEffect } from 'vue';
+import { computed, nextTick, onMounted, ref, watch, watchEffect } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
@@ -245,7 +255,7 @@ import { useSettingsStore } from '@/store/modules/settings';
 import { useUserStore } from '@/store/modules/user';
 import { getImgUrl, isElectron } from '@/utils';
 import { confirmAccountLogout } from '@/utils/auth';
-import { checkUpdate, UpdateResult } from '@/utils/update';
+import { hasAvailableAppUpdate } from '../../../shared/appUpdate';
 
 import { remoteReleaseSnapshot } from '@/utils/remoteRelease';
 import { compareSemver } from '@/utils/updatePromptPolicy';
@@ -263,7 +273,20 @@ const settingsStore = useSettingsStore();
 const cloudSyncStore = useCloudSyncStore();
 const userStore = useUserStore();
 const userSetOptions = ref(USER_SET_OPTIONS);
-const { t, locale } = useI18n();
+const { t, te, locale } = useI18n();
+const desktopTitle = computed(() => {
+  if (navTitleStore.isVisible && navTitleStore.title) return navTitleStore.title;
+  const title = String(route.meta.title ?? '');
+  return te(title) ? t(title) : title;
+});
+const canGoBack = ref(false);
+const canGoForward = ref(false);
+if (isElectron) {
+  watch(() => route.fullPath, () => {
+    canGoBack.value = Boolean(window.history.state?.back);
+    canGoForward.value = Boolean(window.history.state?.forward);
+  }, { immediate: true });
+}
 
 const intelligenceModeStore = useIntelligenceModeStore();
 const { downloadingCount, navigateToDownloads } = useDownloadStatus();
@@ -347,6 +370,7 @@ const handleFocus = () => {
 const handleBlur = () => {
   inputFocused.value = false;
   setTimeout(() => {
+    if (inputFocused.value) return;
     showSuggestions.value = false;
     isSearchExpanded.value = false;
   }, 150);
@@ -366,11 +390,13 @@ watch(
 );
 
 const search = () => {
-  const val = searchValue.value;
+  const val = searchValue.value.trim() || hotSearchValue.value;
   if (!val) {
-    searchValue.value = hotSearchValue.value;
+    void router.push('/search');
     return;
   }
+  searchValue.value = val;
+  suggestionBatch++;
   const q = { keyword: val, type: searchStore.searchType };
   if (router.currentRoute.value.path === '/search-result') {
     searchStore.searchValue = val;
@@ -401,20 +427,30 @@ const showSuggestions = ref(false);
 const suggestionsLoading = ref(false);
 const highlightedIndex = ref(-1);
 
-const debouncedSuggest = useDebounceFn(async (kw: string) => {
-  if (!kw.trim()) {
-    suggestions.value = [];
-    showSuggestions.value = false;
-    return;
-  }
+let suggestionBatch = 0;
+const debouncedSuggest = useDebounceFn(async (kw: string, batch: number) => {
+  if (batch !== suggestionBatch || !inputFocused.value) return;
   suggestionsLoading.value = true;
-  suggestions.value = await getSearchSuggestions(kw);
-  suggestionsLoading.value = false;
-  showSuggestions.value = suggestions.value.length > 0;
-  highlightedIndex.value = -1;
+  try {
+    const results = await getSearchSuggestions(kw);
+    if (batch !== suggestionBatch || !inputFocused.value) return;
+    suggestions.value = results;
+    showSuggestions.value = results.length > 0;
+  } catch {
+    if (batch === suggestionBatch) showSuggestions.value = false;
+  } finally {
+    if (batch === suggestionBatch) suggestionsLoading.value = false;
+  }
 }, 300);
 
-const handleInput = (v: string) => debouncedSuggest(v);
+const handleInput = (v: string) => {
+  suggestionBatch++;
+  suggestions.value = [];
+  highlightedIndex.value = -1;
+  showSuggestions.value = false;
+  suggestionsLoading.value = false;
+  if (v.trim()) void debouncedSuggest(v.trim(), suggestionBatch);
+};
 
 const selectSuggestion = (s: string) => {
   searchValue.value = s;
@@ -423,6 +459,13 @@ const selectSuggestion = (s: string) => {
 };
 
 const handleKeydown = (e: KeyboardEvent) => {
+  if (e.isComposing) return;
+  if (e.key === 'Escape') {
+    suggestionBatch++;
+    showSuggestions.value = false;
+    inputRef.value?.blur();
+    return;
+  }
   const len = suggestions.value.length;
   if (!showSuggestions.value || !len) {
     if (e.key === 'Enter') search();
@@ -442,16 +485,13 @@ const handleKeydown = (e: KeyboardEvent) => {
       ? selectSuggestion(suggestions.value[highlightedIndex.value])
       : search();
   }
-  if (e.key === 'Escape') {
-    showSuggestions.value = false;
-  }
 };
 
 // ── User / misc ───────────────────────────────────────
 const loadHotSearch = async () => {
   const { data } = await getSearchKeyword();
-  hotSearchKeyword.value = data.data.showKeyword;
-  hotSearchValue.value = data.data.realkeyword;
+  hotSearchKeyword.value = data?.data?.showKeyword || t('comp.searchBar.searchPlaceholder');
+  hotSearchValue.value = data?.data?.realkeyword || '';
 };
 const loadPage = async () => {
   if (!localStorage.getItem('token')) return;
@@ -460,7 +500,6 @@ const loadPage = async () => {
     data.profile || userStore.user || JSON.parse(localStorage.getItem('user') || '{}');
   localStorage.setItem('user', JSON.stringify(userStore.user));
 };
-loadPage();
 watchEffect(() => {
   userSetOptions.value = userStore.user
     ? USER_SET_OPTIONS
@@ -497,33 +536,45 @@ const selectItem = (key: string) => {
   }
 };
 
-const updateInfo = ref<UpdateResult>({
-  hasUpdate: false,
-  latestVersion: '',
-  currentVersion: config.version,
-  releaseInfo: null
-});
 const hasUpdateBadge = computed(() => isElectron
-  ? updateInfo.value.hasUpdate
+  ? hasAvailableAppUpdate(settingsStore.appUpdateState)
   : compareSemver(remoteReleaseSnapshot.value?.version || '', config.version) > 0);
-const checkForUpdates = async () => {
-  try {
-    const r = await checkUpdate(config.version);
-    if (r) updateInfo.value = r;
-  } catch (e) {
-    void e; // 更新检查失败时静默处理
-  }
-};
 
 onMounted(() => {
-  loadHotSearch();
-  loadPage();
-  if (isElectron) void checkForUpdates();
+  void loadHotSearch().catch(() => {});
+  void loadPage().catch(() => {});
   isElectron && initZoomFactor();
 });
 </script>
 
 <style scoped>
+.desktop-search {
+  padding-inline: var(--page-pr);
+  flex-shrink: 0;
+}
+.desktop-history {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.desktop-history .back-btn {
+  flex-shrink: 0;
+  font-size: 19px;
+}
+.desktop-history .back-btn:disabled {
+  cursor: default;
+  opacity: 0.38;
+  pointer-events: none;
+}
+.desktop-history .nav-page-title {
+  margin-left: 8px;
+}
+.desktop-search .search-wrap--idle {
+  flex: 0 1 clamp(240px, 30vw, 410px);
+  max-width: 410px;
+  min-width: 150px;
+}
 /* ── Tab track ───────────────────────────────────────── */
 .tabs-track {
   position: relative;

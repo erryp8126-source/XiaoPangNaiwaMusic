@@ -149,6 +149,25 @@ XiaoPangNaiwaMusic/
   npm run test:security
   ```
 
+### Windows 桌面端（x64）
+
+桌面端使用 Electron，共用项目中的曲库、歌单、歌词和播放逻辑。用户无需单独启动 Node 服务。侧栏的「本地音乐」可添加音乐文件夹，「下载管理」可查看已下载歌曲。点击左上角应用图标可收起或展开侧栏。右上角可切换迷你窗口，关闭窗口时可选择保留托盘播放或退出。
+
+- 安装版运行 `XiaoPangNaiwaMusic-<版本>-win-x64.exe`。免安装版需要完整解压后运行目录中的 `XiaoPangNaiwaMusic.exe`，请保留同目录的资源和 DLL。两种方式都在当前 Windows 用户的应用数据目录保存配置和缓存。
+- 在线功能通过仅监听本机的服务访问音乐接口，每次启动生成独立凭证。默认端口 30488 已占用时会自动另选可用端口。在线内容取决于网络、账号和上游服务的可用性。
+- 使用 Windows x64 和 Node.js 24，从仓库根目录执行以下命令。根目录提供共享接口依赖，`upstream` 提供 Electron 及前端工具。首次构建需要下载 Electron 和 NSIS 工具。
+
+```powershell
+npm ci
+Set-Location upstream
+npm ci --legacy-peer-deps
+npm run typecheck
+npm run test:desktop
+npm run build:win
+```
+
+安装程序位于 `upstream/dist`，免安装目录为 `upstream/dist/win-unpacked`。构建命令仅生成本地产物。桌面自动更新读取同一 GitHub Release 的 `latest.yml` 和 Windows 安装包，仅发布移动端安装包时不会触发桌面升级。
+
 ### Android 端（`.apk`）
 - **直接安装**：前往 [Releases 页面](https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/latest) 下载最新版 `.apk` 直接安装（支持 Android 8.0+）。
 - **本地构建**（Windows，需 Node.js 22.6+、JDK 17、Android SDK API 35）：

@@ -329,7 +329,7 @@ export const consumeCrashedWebLxSourceAndDisable = (
   clearLxWebExecGuard(params.storage);
 
   const scripts = Array.isArray(params.lxMusicScripts) ? params.lxMusicScripts : [];
-  let matchedScript: { id?: string; name?: string } | null = null;
+  const matches: { id?: string; name?: string }[] = [];
   const nextScripts = scripts.map((item) => {
     if (!item || typeof item !== 'object') return item;
     const matchesById = Boolean(marker.scriptId && item.id === marker.scriptId);
@@ -342,7 +342,7 @@ export const consumeCrashedWebLxSourceAndDisable = (
       !marker.scriptId && params.activeLxMusicApiId && item.id === params.activeLxMusicApiId
     );
     if (matchesById || matchesByHash || matchesActive) {
-      if (!matchedScript) matchedScript = item;
+      matches.push(item);
       return {
         ...item,
         enabled: false
@@ -351,6 +351,7 @@ export const consumeCrashedWebLxSourceAndDisable = (
     return item;
   });
 
+  const [matchedScript] = matches;
   const disabledScriptId = matchedScript?.id || marker.scriptId || null;
   const disabledScriptName = matchedScript?.name || marker.scriptName || '自定义落雪音源';
   const shouldClearActive =

@@ -331,21 +331,15 @@ handleSetLanguage(settingsStore.setData.language);
 // 监听迷你模式状态
 if (isElectron) {
   window.api.onLanguageChanged(handleSetLanguage);
+  let previousRoute = '/';
   window.electron.ipcRenderer.on('mini-mode', (_, value) => {
+    if (settingsStore.isMiniMode === value) return;
     settingsStore.setMiniMode(value);
     if (value) {
-      // 存储当前路由
-      localStorage.setItem('currentRoute', router.currentRoute.value.path);
-      router.push('/mini');
+      previousRoute = router.currentRoute.value.fullPath;
+      void router.replace('/mini');
     } else {
-      // 恢复当前路由
-      const currentRoute = localStorage.getItem('currentRoute');
-      if (currentRoute) {
-        router.push(currentRoute);
-        localStorage.removeItem('currentRoute');
-      } else {
-        router.push('/');
-      }
+      void router.replace(previousRoute);
     }
   });
 }

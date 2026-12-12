@@ -386,7 +386,6 @@ import {
   allTime,
   artistList,
   correctionTime,
-  getLrcIndex,
   lrcArray,
   lrcTimeArray,
   nowIndex,

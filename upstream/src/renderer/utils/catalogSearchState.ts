@@ -142,6 +142,7 @@ export function createCatalogResponseCache<T>(now = Date.now) {
       const item = entries.get(key);
       if (!item || item.expires > now()) return item?.value;
       entries.delete(key);
+      return undefined;
     },
     save(key: string, value: T, providers: CatalogProviders | undefined) {
       if (!Object.keys(providers || {}).length || catalogUnavailable(providers)) return;

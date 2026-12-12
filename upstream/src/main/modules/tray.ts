@@ -24,6 +24,7 @@ interface SongInfo {
 }
 
 let tray: Tray | null = null;
+let playerWindow: BrowserWindow | null = null;
 // 为macOS状态栏添加控制图标
 let playPauseTray: Tray | null = null;
 let prevTray: Tray | null = null;
@@ -39,8 +40,8 @@ const LANGUAGES = getLanguageOptions();
 // 更新播放状态
 export function updatePlayState(playing: boolean) {
   isPlaying = playing;
-  if (tray) {
-    updateTrayMenu(BrowserWindow.getAllWindows()[0]);
+  if (playerWindow) {
+    updateTrayMenu(playerWindow);
   }
   // 更新播放/暂停图标
   updateStatusBarTray();
@@ -48,13 +49,14 @@ export function updatePlayState(playing: boolean) {
 
 // 获取艺术家名称字符串
 function getArtistString(song: SongInfo | null): string {
-  if (!song || !song.song || !song.song.artists) return '';
-  return song.song.artists.map((item) => item.name).join(' / ');
+  const artists = song?.ar?.length ? song.ar : song?.song?.artists;
+  if (!Array.isArray(artists)) return '';
+  return artists.map((item) => item?.name).filter(Boolean).join(' / ');
 }
 
 // 获取歌曲完整标题（歌曲名 - 艺术家）
 function getSongTitle(song: SongInfo | null): string {
-  if (!song) return '未播放';
+  if (!song?.name) return '未播放';
   const artistStr = getArtistString(song);
   return artistStr ? `${song.name} - ${artistStr}` : song.name;
 }
@@ -69,8 +71,8 @@ function getTruncatedSongTitle(song: SongInfo | null, maxLength: number = 14): s
 // 更新当前播放的音乐信息
 export function updateCurrentSong(song: SongInfo | null) {
   currentSong = song;
-  if (tray) {
-    updateTrayMenu(BrowserWindow.getAllWindows()[0]);
+  if (playerWindow) {
+    updateTrayMenu(playerWindow);
   }
   // 更新状态栏歌曲信息
   updateStatusBarTray();
@@ -92,7 +94,7 @@ function updateStatusBarTray() {
 
   // 更新歌曲标题显示
   if (songTitleTray) {
-    if (currentSong) {
+    if (currentSong?.name) {
       // 限制歌曲名显示长度，添加作者名
       const songName = currentSong.name.slice(0, 10);
       let title = songName;
@@ -137,9 +139,16 @@ function updateStatusBarTray() {
   }
 }
 
-// 导出更新菜单的函数
+function showPlayer(win: BrowserWindow) {
+  if (win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
 export function updateTrayMenu(mainWindow: BrowserWindow) {
-  if (!tray) return;
+  if (!tray || mainWindow.isDestroyed()) return;
+  tray.setToolTip(currentSong?.name ? `小庞奶娃音乐 · ${getTruncatedSongTitle(currentSong, 50)}` : '小庞奶娃音乐');
 
   // 如果是macOS，设置TouchBar
   if (process.platform === 'darwin') {
@@ -211,7 +220,7 @@ export function updateTrayMenu(mainWindow: BrowserWindow) {
         label: i18n.global.t('common.tray.show'),
         type: 'normal',
         click: () => {
-          mainWindow.show();
+          showPlayer(mainWindow);
         }
       })
     );
@@ -268,7 +277,7 @@ export function updateTrayMenu(mainWindow: BrowserWindow) {
         label: i18n.global.t('common.tray.show'),
         type: 'normal',
         click: () => {
-          mainWindow.show();
+          showPlayer(mainWindow);
         }
       },
       {
@@ -390,7 +399,7 @@ function initializeStatusBarTray(mainWindow: BrowserWindow) {
 
   songTitleTray.setToolTip(initialText);
   songTitleTray.on('click', () => {
-    mainWindow.show();
+    showPlayer(mainWindow);
   });
 
   // 强制更新一次所有图标
@@ -404,18 +413,14 @@ function initializeStatusBarTray(mainWindow: BrowserWindow) {
  * 初始化系统托盘
  */
 export function initializeTray(iconPath: string, mainWindow: BrowserWindow) {
+  playerWindow = mainWindow;
   // 根据平台选择合适的图标
   const iconSize = process.platform === 'darwin' ? 18 : 16;
-  const iconFile = process.platform === 'darwin' ? 'icon_16x16.png' : 'icon_16x16.png';
-
   const trayIcon = nativeImage
-    .createFromPath(join(iconPath, iconFile))
+    .createFromPath(join(iconPath, 'icon.png'))
     .resize({ width: iconSize, height: iconSize });
 
   tray = new Tray(trayIcon);
-
-  // 设置托盘图标的提示文字
-  tray.setToolTip('Alger Music Player');
 
   // 初始化菜单
   updateTrayMenu(mainWindow);
@@ -433,10 +438,10 @@ export function initializeTray(iconPath: string, mainWindow: BrowserWindow) {
   } else {
     // 在其他平台上，点击图标时切换窗口显示状态
     tray.on('click', () => {
-      if (mainWindow.isVisible()) {
+      if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
         mainWindow.hide();
       } else {
-        mainWindow.show();
+        showPlayer(mainWindow);
       }
     });
   }

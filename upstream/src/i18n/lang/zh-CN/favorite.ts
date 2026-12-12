@@ -4,6 +4,7 @@ export default {
   batchDownload: '批量下载',
   download: '下载 ({count})',
   emptyTip: '还没有喜欢的歌曲，给喜欢的歌曲点个红心吧',
+  downloadPartial: '下载成功 {succeeded} 首，失败 {failed} 首',
   downloadSuccess: '下载完成',
   downloadFailed: '下载失败',
   downloading: '正在下载中，请稍候...',

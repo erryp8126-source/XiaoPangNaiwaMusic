@@ -1,21 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import axios from 'axios';
 import { app, dialog, ipcMain, nativeImage, Notification, protocol, shell } from 'electron';
 import Store from 'electron-store';
-import { fileTypeFromFile } from 'file-type';
 import { FlacTagMap, writeFlacTags } from 'flac-tagger';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
-import * as mm from 'music-metadata';
 import * as NodeID3 from 'node-id3';
 import * as os from 'os';
 import * as path from 'path';
+import { pipeline } from 'stream/promises';
 
+import { getDesktopMusicApi } from '../server';
 import { getStore } from './config';
+import { downloadKey, DownloadQueue, findDownloadedSong } from './downloadQueue';
+import { detectAudioExtension, serveLocalAudio } from './localAudio';
 
-const MAX_CONCURRENT_DOWNLOADS = 3;
-const downloadQueue: { url: string; filename: string; songInfo: any; type?: string }[] = [];
-let activeDownloads = 0;
+const downloadQueue = new DownloadQueue(3);
 
 // 创建一个store实例用于存储下载历史
 const downloadStore = new Store({
@@ -41,33 +42,10 @@ const sentNotifications = new Map();
  */
 export function initializeFileManager() {
   // 注册本地文件协议
-  protocol.registerFileProtocol('local', (request, callback) => {
-    try {
-      const url = request.url;
-      // local://C:/Users/xxx.mp3
-      let filePath = decodeURIComponent(url.replace('local:///', ''));
-
-      // 兼容 local:///C:/Users/xxx.mp3 这种情况
-      if (/^\/[a-zA-Z]:\//.test(filePath)) {
-        filePath = filePath.slice(1);
-      }
-
-      // 还原为系统路径格式
-      filePath = path.normalize(filePath);
-
-      // 检查文件是否存在
-      if (!fs.existsSync(filePath)) {
-        console.error('File not found:', filePath);
-        callback({ error: -6 }); // net::ERR_FILE_NOT_FOUND
-        return;
-      }
-
-      callback({ path: filePath });
-    } catch (error) {
-      console.error('Error handling local protocol:', error);
-      callback({ error: -2 }); // net::FAILED
-    }
-  });
+  const devOrigin = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+    ? new URL(process.env.ELECTRON_RENDERER_URL).origin
+    : undefined;
+  protocol.handle('local', (request) => serveLocalAudio(request, devOrigin));
 
   // 检查文件是否存在
   ipcMain.handle('check-file-exists', (_, filePath) => {
@@ -130,18 +108,6 @@ export function initializeFileManager() {
     return app.getPath('downloads');
   });
 
-  // 获取存储的配置值
-  ipcMain.handle('get-store-value', (_, key) => {
-    const store = new Store();
-    return store.get(key);
-  });
-
-  // 设置存储的配置值
-  ipcMain.on('set-store-value', (_, key, value) => {
-    const store = new Store();
-    store.set(key, value);
-  });
-
   // 下载音乐处理
   ipcMain.on('download-music', handleDownloadRequest);
 
@@ -156,23 +122,14 @@ export function initializeFileManager() {
   // 删除已下载的音乐
   ipcMain.handle('delete-downloaded-music', async (_, filePath: string) => {
     try {
-      if (fs.existsSync(filePath)) {
-        // 先删除文件
-        try {
-          await fs.promises.unlink(filePath);
-        } catch (error) {
-          console.error('Error deleting file:', error);
-        }
-
-        // 删除对应的歌曲信息
-        const store = new Store();
-        const songInfos = store.get('downloadedSongs', {}) as Record<string, any>;
-        delete songInfos[filePath];
-        store.set('downloadedSongs', songInfos);
-
-        return true;
-      }
-      return false;
+      const store = getStore();
+      const songs = store.get('downloadedSongs', {}) as Record<string, any>;
+      if (!Object.hasOwn(songs, filePath) || songs[filePath].path !== filePath) return false;
+      await fs.promises.unlink(filePath);
+      const latest = store.get('downloadedSongs', {}) as Record<string, any>;
+      delete latest[filePath];
+      store.set('downloadedSongs', latest);
+      return true;
     } catch (error) {
       console.error('Error deleting file:', error);
       return false;
@@ -207,14 +164,20 @@ export function initializeFileManager() {
         .filter((song) => song !== null)
         .sort((a, b) => (b.downloadTime || 0) - (a.downloadTime || 0));
 
-      // 更新存储，移除不存在的文件记录
-      const newSongInfos = validSongs.reduce((acc, song) => {
-        if (song && song.path) {
-          acc[song.path] = song;
+      // 异步检查期间可能有新下载完成，不能用旧列表覆盖最新记录。
+      const missing = entriesArray.filter((_, i) => validEntriesPromises[i] === null);
+      if (missing.length) {
+        const latest = store.get('downloadedSongs', {}) as Record<string, any>;
+        let changed = false;
+        for (const [file, previous] of missing) {
+          if (latest[file]?.downloadTime !== previous.downloadTime) continue;
+          if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+            delete latest[file];
+            changed = true;
+          }
         }
-        return acc;
-      }, {});
-      store.set('downloadedSongs', newSongInfos);
+        if (changed) store.set('downloadedSongs', latest);
+      }
 
       return validSongs;
     } catch (error) {
@@ -224,25 +187,12 @@ export function initializeFileManager() {
   });
 
   // 检查歌曲是否已下载并返回本地路径
-  ipcMain.handle('check-song-downloaded', (_, songId: number) => {
-    const store = new Store();
-    const songInfos = store.get('downloadedSongs', {}) as Record<string, any>;
-
-    // 通过ID查找已下载的歌曲
-    for (const [path, info] of Object.entries(songInfos)) {
-      if (info.id === songId && fs.existsSync(path)) {
-        return {
-          isDownloaded: true,
-          localPath: `local://${path}`,
-          songInfo: info
-        };
-      }
-    }
-
+  ipcMain.handle('check-song-downloaded', (_, songId: number | string) => {
+    const match = lookupDownload(songId);
     return {
-      isDownloaded: false,
-      localPath: '',
-      songInfo: null
+      isDownloaded: Boolean(match),
+      localPath: match ? `local:///${encodeURIComponent(match.path)}` : '',
+      songInfo: match?.info ?? null
     };
   });
 
@@ -379,70 +329,48 @@ export function initializeFileManager() {
   });
 }
 
-/**
- * 处理下载请求
- */
-function handleDownloadRequest(
-  event: Electron.IpcMainEvent,
-  {
-    url,
-    filename,
-    songInfo,
-    type
-  }: { url: string; filename: string; songInfo?: any; type?: string }
-) {
-  // 检查是否已经在队列中或正在下载
-  if (downloadQueue.some((item) => item.filename === filename)) {
-    event.reply('music-download-error', {
-      filename,
-      error: '该歌曲已在下载队列中'
-    });
-    return;
-  }
+type DownloadRequest = {
+  url: string;
+  filename: string;
+  requestId?: string;
+  songInfo?: any;
+  type?: string;
+};
 
-  // 检查是否已下载
-  const store = new Store();
-  const songInfos = store.get('downloadedSongs', {}) as Record<string, any>;
-
-  // 检查是否已下载（通过ID）
-  const isDownloaded =
-    songInfo?.id && Object.values(songInfos).some((info: any) => info.id === songInfo.id);
-
-  if (isDownloaded) {
-    event.reply('music-download-error', {
-      filename,
-      error: '该歌曲已下载'
-    });
-    return;
-  }
-
-  // 添加到下载队列
-  downloadQueue.push({ url, filename, songInfo, type });
-  event.reply('music-download-queued', {
-    filename,
-    songInfo
-  });
-
-  // 尝试开始下载
-  processDownloadQueue(event);
+function lookupDownload(id: unknown) {
+  const store = getStore();
+  const records = store.get('downloadedSongs', {}) as Record<string, any>;
+  return findDownloadedSong(records, id, (latest) => store.set('downloadedSongs', latest));
 }
 
-/**
- * 处理下载队列
- */
-async function processDownloadQueue(event: Electron.IpcMainEvent) {
-  if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS || downloadQueue.length === 0) {
-    return;
-  }
-
-  const { url, filename, songInfo, type } = downloadQueue.shift()!;
-  activeDownloads++;
+function handleDownloadRequest(event: Electron.IpcMainEvent, request: DownloadRequest) {
+  const { filename, requestId, songInfo } = request;
+  // 排队中的任务保留各自发起窗口的回复通道。窗口关闭不能导致已写好的文件被回滚。
+  const reply = (channel: string, data: Record<string, unknown>) => {
+    try {
+      if (!event.sender.isDestroyed()) event.reply(channel, { ...data, filename, requestId });
+    } catch (error) {
+      console.warn('下载窗口已关闭，无法发送状态', error);
+    }
+  };
+  const fail = (error: unknown) =>
+    reply('music-download-error', {
+      success: false,
+      error: error instanceof Error ? error.message : String(error)
+    });
 
   try {
-    await downloadMusic(event, { url, filename, songInfo, type });
-  } finally {
-    activeDownloads--;
-    processDownloadQueue(event);
+    if (!request.url || !filename?.trim()) return fail('音频地址或文件名为空');
+    if (lookupDownload(songInfo?.id)) return fail('该歌曲已下载');
+    const accepted = downloadQueue.enqueue(
+      downloadKey(request),
+      () => downloadMusic(reply, request),
+      fail
+    );
+    if (!accepted) return fail('该歌曲已在下载队列中');
+    reply('music-download-queued', { songInfo });
+  } catch (error) {
+    fail(error);
   }
 }
 
@@ -461,13 +389,8 @@ function sanitizeFilename(filename: string): string {
  * 下载音乐和歌词
  */
 async function downloadMusic(
-  event: Electron.IpcMainEvent,
-  {
-    url,
-    filename,
-    songInfo,
-    type = 'mp3'
-  }: { url: string; filename: string; songInfo: any; type?: string }
+  reply: (channel: string, data: Record<string, unknown>) => void,
+  { url, filename, songInfo }: DownloadRequest
 ) {
   let finalFilePath = '';
   let writer: fs.WriteStream | null = null;
@@ -478,7 +401,6 @@ async function downloadMusic(
     const configStore = getStore();
     const downloadPath =
       (configStore.get('set.downloadPath') as string) || app.getPath('downloads');
-    const apiPort = configStore.get('set.musicApiPort') || 30488;
 
     // 获取文件名格式设置
     const nameFormat =
@@ -510,36 +432,40 @@ async function downloadMusic(
       fs.mkdirSync(tempDir, { recursive: true });
     }
 
-    tempFilePath = path.join(tempDir, `${Date.now()}_${sanitizedFilename}.tmp`);
-
-    // 先获取文件大小
-    const headResponse = await axios.head(url);
-    const totalSize = parseInt(headResponse.headers['content-length'] || '0', 10);
+    tempFilePath = path.join(tempDir, `${randomUUID()}.tmp`);
 
     // 开始下载到临时文件
     const response = await axios({
       url,
       method: 'GET',
       responseType: 'stream',
+      headers: { 'Accept-Encoding': 'identity' },
       timeout: 30000, // 30秒超时
       httpAgent: new http.Agent({ keepAlive: true }),
       httpsAgent: new https.Agent({ keepAlive: true })
     });
 
+    if (response.status !== 200 || response.headers['content-range']) {
+      response.data.destroy();
+      throw new Error('音频源未返回完整文件');
+    }
+    // 部分 CDN 禁止 HEAD 或使用分块传输，长度以本次 GET 为准。
+    const declaredLength = Number(response.headers['content-length']);
+    const totalSize = Number.isSafeInteger(declaredLength) && declaredLength > 0 ? declaredLength : 0;
     writer = fs.createWriteStream(tempFilePath);
     let downloadedSize = 0;
 
     // 使用 data 事件来跟踪下载进度
     response.data.on('data', (chunk: Buffer) => {
       downloadedSize += chunk.length;
-      const progress = Math.round((downloadedSize / totalSize) * 100);
-      event.reply('music-download-progress', {
+      const progress = totalSize ? Math.min(99, Math.floor((downloadedSize / totalSize) * 100)) : 0;
+      reply('music-download-progress', {
         filename,
         progress,
         loaded: downloadedSize,
         total: totalSize,
         path: tempFilePath,
-        status: progress === 100 ? 'completed' : 'downloading',
+        status: 'downloading',
         songInfo: songInfo || {
           name: filename,
           ar: [{ name: '本地音乐' }],
@@ -549,95 +475,50 @@ async function downloadMusic(
     });
 
     // 等待下载完成
-    await new Promise((resolve, reject) => {
-      writer!.on('finish', () => resolve(undefined));
-      writer!.on('error', (error) => reject(error));
-      response.data.pipe(writer!);
-    });
+    await pipeline(response.data, writer);
 
     // 验证文件是否完整下载
     const stats = fs.statSync(tempFilePath);
-    if (stats.size !== totalSize) {
+    if (stats.size === 0 || (totalSize && stats.size !== totalSize)) {
       throw new Error('文件下载不完整');
     }
 
-    // 检测文件类型
-    let fileExtension = '';
-
-    try {
-      // 首先尝试使用file-type库检测
-      const fileType = await fileTypeFromFile(tempFilePath);
-      if (fileType && fileType.ext) {
-        fileExtension = `.${fileType.ext}`;
-        console.log(`文件类型检测结果: ${fileType.mime}, 扩展名: ${fileExtension}`);
-      } else {
-        // 如果file-type无法识别，尝试使用music-metadata
-        const metadata = await mm.parseFile(tempFilePath);
-        if (metadata && metadata.format) {
-          // 根据format.container或codec判断扩展名
-          const formatInfo = metadata.format;
-          const container = formatInfo.container || '';
-          const codec = formatInfo.codec || '';
-
-          // 音频格式映射表
-          const formatMap = {
-            mp3: ['MPEG', 'MP3', 'mp3'],
-            aac: ['AAC'],
-            flac: ['FLAC'],
-            ogg: ['Ogg', 'Vorbis'],
-            wav: ['WAV', 'PCM'],
-            m4a: ['M4A', 'MP4']
-          };
-
-          // 查找匹配的格式
-          const format = Object.entries(formatMap).find(([_, keywords]) =>
-            keywords.some((keyword) => container.includes(keyword) || codec.includes(keyword))
-          );
-
-          // 设置文件扩展名，如果没找到则默认为mp3
-          fileExtension = format ? `.${format[0]}` : '.mp3';
-
-          console.log(
-            `music-metadata检测结果: 容器:${container}, 编码:${codec}, 扩展名: ${fileExtension}`
-          );
-        } else {
-          // 两种方法都失败，使用传入的type或默认mp3
-          fileExtension = type ? `.${type}` : '.mp3';
-          console.log(`无法检测文件类型，使用默认扩展名: ${fileExtension}`);
-        }
-      }
-    } catch (err) {
-      console.error('检测文件类型失败:', err);
-      // 检测失败，使用传入的type或默认mp3
-      fileExtension = type ? `.${type}` : '.mp3';
-    }
+    const fileExtension = await detectAudioExtension(
+      tempFilePath,
+      songInfo?.isPodcast ? 0 : Number(songInfo?.dt || songInfo?.duration || songInfo?.song?.duration || 0)
+    );
 
     // 使用检测到的文件扩展名创建最终文件路径
     const filePath = path.join(downloadPath, `${sanitizedFilename}${fileExtension}`);
 
     // 检查文件是否已存在，如果存在则添加序号
-    finalFilePath = filePath;
+    let candidate = filePath;
     let counter = 1;
-    while (fs.existsSync(finalFilePath)) {
-      const ext = path.extname(filePath);
-      const nameWithoutExt = filePath.slice(0, -ext.length);
-      finalFilePath = `${nameWithoutExt} (${counter})${ext}`;
-      counter++;
+    while (true) {
+      try {
+        fs.copyFileSync(tempFilePath, candidate, fs.constants.COPYFILE_EXCL);
+        finalFilePath = candidate;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        candidate = path.join(downloadPath, `${sanitizedFilename} (${counter++})${fileExtension}`);
+      }
     }
-
-    // 将临时文件移动到最终位置
-    fs.copyFileSync(tempFilePath, finalFilePath);
     fs.unlinkSync(tempFilePath); // 删除临时文件
 
     // 下载歌词
     let lyricData = null;
     let lyricsContent = '';
     try {
-      if (songInfo?.id) {
-        // 下载歌词，使用配置的端口
-        const lyricsResponse = await axios.get(
-          `http://localhost:${apiPort}/lyric?id=${songInfo.id}`
-        );
+      if (songInfo?.id && /^\d+$/.test(String(songInfo.id))) {
+        const { baseURL, token } = getDesktopMusicApi();
+        const lyricsResponse = await axios.get(`${baseURL}/lyric/new`, {
+          headers: { 'X-Alger-Token': token },
+          params: { id: songInfo.id },
+          timeout: 10000,
+          proxy: false,
+          maxRedirects: 0
+        });
         if (lyricsResponse.data && (lyricsResponse.data.lrc || lyricsResponse.data.tlyric)) {
           lyricData = lyricsResponse.data;
 
@@ -843,7 +724,7 @@ async function downloadMusic(
           picUrl: songInfo?.picUrl || defaultInfo.picUrl,
           name: songInfo?.name || filename
         },
-        size: totalSize,
+        size: stats.size,
         path: finalFilePath,
         downloadTime: Date.now(),
         type: fileExtension.substring(1), // 去掉前面的点号，只保留扩展名
@@ -891,11 +772,11 @@ async function downloadMusic(
       }
 
       // 发送下载完成事件，确保只发送一次
-      event.reply('music-download-complete', {
+      reply('music-download-complete', {
         success: true,
         path: finalFilePath,
         filename,
-        size: totalSize,
+        size: stats.size,
         songInfo: newSongInfo
       });
     } catch (error) {
@@ -928,7 +809,7 @@ async function downloadMusic(
       }
     }
 
-    event.reply('music-download-complete', {
+    reply('music-download-complete', {
       success: false,
       error: error.message || '下载失败',
       filename

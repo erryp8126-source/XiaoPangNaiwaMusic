@@ -39,7 +39,37 @@
       </router-link>
     </nav>
 
-    <!-- 桌面/平板端侧边菜单（保持完整兼容，统一奶娃暖阳配色） -->
+    <nav v-else-if="isElectron" class="desktop-nav" :class="{ compact: !isExpanded }" aria-label="主导航">
+      <button
+        type="button"
+        class="desktop-brand"
+        :title="isExpanded ? '收起侧栏' : '展开侧栏'"
+        :aria-expanded="isExpanded"
+        @click="toggleMenu"
+      >
+        <img :src="icon" alt="" class="h-8 w-8 rounded-xl" />
+        <span v-if="isExpanded" class="font-semibold whitespace-nowrap">小庞奶娃音乐</span>
+        <i :class="isExpanded ? 'ri-side-bar-line' : 'ri-menu-unfold-line'"></i>
+      </button>
+      <div class="desktop-links">
+        <router-link
+          v-for="item in menus"
+          :key="item.path"
+          :to="item.path"
+          class="desktop-link"
+          :class="{
+            'section-start': item.path === '/library' || item.path === '/user',
+            'selected': route.path === item.path || (route.path === '/search-result' && item.path === '/search')
+          }"
+          :title="formatMenuTitle(item.meta.title)"
+        >
+          <i :class="[item.meta.icon, { iconfont: item.meta.icon.startsWith('icon-') }]" aria-hidden="true"></i>
+          <span v-if="isExpanded" class="truncate">{{ formatMenuTitle(item.meta.title) }}</span>
+        </router-link>
+      </div>
+    </nav>
+
+    <!-- 网页与平板侧边菜单 -->
     <div v-else class="app-menu" :class="{ 'app-menu-expanded': settingsStore.setData.isMenuExpanded }">
       <div class="app-menu-header">
         <div class="app-menu-logo" @click="toggleMenu">
@@ -84,7 +114,7 @@ import { useRoute, useRouter } from 'vue-router';
 
 import icon from '@/assets/icon.png';
 import { useSettingsStore } from '@/store';
-import { isMobile } from '@/utils';
+import { isElectron, isMobile } from '@/utils';
 import { triggerHaptic } from '@/utils/androidBridge';
 
 const props = defineProps({
@@ -109,6 +139,7 @@ const props = defineProps({
 const route = useRoute();
 const router = useRouter();
 const settingsStore = useSettingsStore();
+const isExpanded = computed(() => settingsStore.setData.isMenuExpanded);
 const isImmersiveHomeActive = inject<Ref<boolean>>('isImmersiveHomeActive', ref(false));
 
 const handleMobileDockClick = (menuPath: string) => {
@@ -346,6 +377,53 @@ html.dark .dock-active-pill,
 }
 
 /* ===== 桌面侧边栏样式 ===== */
+.desktop-nav {
+  @apply flex flex-col h-full w-[184px] px-3 pb-2;
+  @apply text-slate-600 dark:text-zinc-300 border-r border-slate-200/70 dark:border-white/[0.08];
+
+  .desktop-brand {
+    @apply flex items-center gap-1.5 px-1 h-14 shrink-0 text-sm text-slate-900 dark:text-zinc-100;
+
+    i {
+      @apply ml-auto text-base text-slate-500;
+    }
+  }
+
+  .desktop-links {
+    @apply flex-1 min-h-0 overflow-y-auto py-1;
+    scrollbar-width: thin;
+  }
+
+  .desktop-link {
+    @apply flex items-center gap-3 h-10 px-3 rounded-xl text-sm font-medium transition-colors;
+    @apply hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-white/5 dark:hover:text-white;
+
+    &.section-start {
+      @apply mt-3;
+    }
+
+    &.selected {
+      @apply bg-amber-100/70 text-amber-800 font-semibold dark:bg-amber-400/10 dark:text-amber-300;
+    }
+
+    i {
+      @apply text-lg w-5 text-center;
+    }
+  }
+
+  &.compact {
+    @apply w-[72px] px-2;
+
+    .desktop-brand, .desktop-link {
+      @apply justify-center px-0;
+    }
+
+    .desktop-brand i {
+      @apply hidden;
+    }
+  }
+}
+
 .app-menu {
   @apply flex flex-col items-stretch justify-start h-full pt-2 transition-all duration-300 w-[100px] px-1;
 }

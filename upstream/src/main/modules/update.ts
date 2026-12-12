@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, net, shell } from 'electron';
 import electronUpdater, {
   type ProgressInfo,
   type UpdateDownloadedEvent,
@@ -12,6 +12,8 @@ import {
   createDefaultAppUpdateState
 } from '../../shared/appUpdate';
 
+import { findWindowsFeed } from './windowsRelease';
+
 const { autoUpdater } = electronUpdater;
 
 type CheckUpdateOptions = {
@@ -24,9 +26,7 @@ let checkForUpdatesPromise: Promise<AppUpdateState> | null = null;
 let downloadUpdatePromise: Promise<AppUpdateState> | null = null;
 
 const isAutoUpdateSupported = (): boolean => {
-  // if (!app.isPackaged) {
-  //   return false;
-  // }
+  if (!app.isPackaged) return false;
 
   if (process.platform === 'linux') {
     return Boolean(process.env.APPIMAGE);
@@ -129,12 +129,23 @@ const checkForUpdates = async (options: CheckUpdateOptions = {}): Promise<AppUpd
         errorMessage: null,
         checkedAt: Date.now()
       });
+      if (process.platform === 'win32') {
+        const url = await findWindowsFeed((address, init) => net.fetch(address, init));
+        if (!url) {
+          setUpdateState({
+            status: options.manual ? APP_UPDATE_STATUS.error : APP_UPDATE_STATUS.idle,
+            errorMessage: options.manual ? '暂未找到可用的 Windows 更新清单' : null
+          });
+          return updateState;
+        }
+        autoUpdater.setFeedURL({ provider: 'generic', url, useMultipleRangeRequest: false });
+      }
       await autoUpdater.checkForUpdates();
       return updateState;
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : '检查更新失败';
+      const errorMessage = options.manual ? '无法检查桌面版更新，请稍后重试' : null;
       setUpdateState({
-        status: APP_UPDATE_STATUS.error,
+        status: options.manual ? APP_UPDATE_STATUS.error : APP_UPDATE_STATUS.idle,
         errorMessage,
         checkedAt: Date.now()
       });

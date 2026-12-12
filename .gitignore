@@ -30,6 +30,7 @@ android/captures/
 
 # Compiled release artifacts (distributed via GitHub Releases)
 releases/*.apk
+releases/*.exe
 releases/*.ipa
 releases/*.zip
 releases/*.mp4

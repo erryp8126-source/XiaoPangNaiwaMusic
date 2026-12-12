@@ -28,7 +28,7 @@ export function syncPlaylistIndexWithCurrentTrack<T extends QueueTrackLike>(
   const safeIdx = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0;
   const trackId = currentTrack?.id;
 
-  if (trackId === undefined || trackId === null || trackId === '') {
+  if (!currentTrack || trackId === undefined || trackId === null || trackId === '') {
     const clamped = safeList.length > 0 ? Math.max(0, Math.min(safeIdx, safeList.length - 1)) : 0;
     return { playList: safeList, playListIndex: clamped, mutated: false };
   }

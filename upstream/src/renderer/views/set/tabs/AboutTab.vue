@@ -21,7 +21,7 @@
             </span>
           </div>
           <p class="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-            基于 AlgerMusicPlayer 深度定制的 Android / iOS / PWA 跨平台音乐播放器 · 晴空暖阳治愈视觉
+            {{ isElectron ? '桌面版 · 本地音乐、在线曲库与跨设备同步' : '基于 AlgerMusicPlayer 深度定制的 Android / iOS / PWA 跨平台音乐播放器 · 晴空暖阳治愈视觉' }}
           </p>
         </div>
       </div>
@@ -36,7 +36,7 @@
             {{ t('settings.about.hasUpdate') }} {{ updateInfo.latestVersion }}
           </n-tag>
         </div>
-        <p v-if="updateCheckUnavailable" role="status" class="mt-2 text-xs text-slate-600 dark:text-zinc-300">
+        <p v-if="updateCheckUnavailable && !hasManualUpdateFallback" role="status" class="mt-2 text-xs text-slate-600 dark:text-zinc-300">
           {{ t('settings.about.messages.checkError') }}
         </p>
         <div v-if="hasManualUpdateFallback" class="mt-2 text-xs text-amber-600">

@@ -5,8 +5,10 @@ import { app, ipcMain } from 'electron';
 import Store from 'electron-store';
 import * as fs from 'fs';
 import * as path from 'path';
+import { pipeline } from 'stream/promises';
 
 import { getStore } from './config';
+import { detectAudioExtension, isAudioExtension } from './localAudio';
 
 type CacheCleanupPolicy = 'lru' | 'fifo';
 type CacheItemType = 'music' | 'lyrics';
@@ -22,7 +24,7 @@ type DiskCacheConfig = {
 
 type MusicCacheEntry = {
   key: string;
-  songId: number;
+  songId: number | string;
   source: string;
   filePath: string;
   urlHash: string;
@@ -51,7 +53,8 @@ type CacheStoreSchema = {
 };
 
 type ResolveMusicUrlPayload = {
-  songId: number;
+  songId: number | string;
+  expectedDurationMs?: number;
   source?: string;
   url: string;
   title?: string;
@@ -106,20 +109,6 @@ const DEFAULT_CLEANUP_POLICY: CacheCleanupPolicy = 'lru';
 const CACHE_ROOT_DIR_NAME = 'cache';
 const MUSIC_CACHE_DIR = 'music';
 const LYRIC_CACHE_DIR = 'lyrics';
-
-const AUDIO_EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
-  'audio/mpeg': '.mp3',
-  'audio/mp3': '.mp3',
-  'audio/mp4': '.m4a',
-  'audio/x-m4a': '.m4a',
-  'audio/aac': '.aac',
-  'audio/flac': '.flac',
-  'audio/x-flac': '.flac',
-  'audio/wav': '.wav',
-  'audio/x-wav': '.wav',
-  'audio/ogg': '.ogg',
-  'audio/webm': '.webm'
-};
 
 class DiskCacheManager {
   private metadataStore: Store<CacheStoreSchema>;
@@ -521,13 +510,14 @@ class DiskCacheManager {
     this.metadataStore.set('lyricEntries', entries);
   }
 
-  private buildMusicKey(songId: number, source?: string): string {
-    const safeSource = (source || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
-    return `${songId}_${safeSource}`;
+  private safeSongId(songId: number | string): string {
+    const id = String(songId);
+    return /^\d{1,64}$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
   }
 
-  private buildLyricKey(songId: number): string {
-    return String(songId);
+  private buildMusicKey(songId: number | string, source?: string): string {
+    const safeSource = (source || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    return `${this.safeSongId(songId)}_${safeSource}`;
   }
 
   private buildUrlHash(url: string): string {
@@ -541,39 +531,6 @@ class DiskCacheManager {
 
   private isRemoteAudioUrl(url: string): boolean {
     return /^https?:\/\//i.test(url);
-  }
-
-  private getExtensionFromUrl(url: string): string {
-    try {
-      const pathname = new URL(url).pathname;
-      const ext = path.extname(pathname).toLowerCase();
-      if (ext && ext.length <= 6) {
-        return ext;
-      }
-    } catch {
-      // 忽略 URL 解析错误，回退到默认扩展名
-    }
-    return '';
-  }
-
-  private getExtensionFromContentType(contentType?: string): string {
-    if (!contentType) {
-      return '';
-    }
-    const normalizedType = contentType.split(';')[0].trim().toLowerCase();
-    return AUDIO_EXTENSION_BY_CONTENT_TYPE[normalizedType] || '';
-  }
-
-  private resolveAudioExtension(url: string, contentType?: string): string {
-    const urlExtension = this.getExtensionFromUrl(url);
-    if (urlExtension) {
-      return urlExtension;
-    }
-    const contentTypeExtension = this.getExtensionFromContentType(contentType);
-    if (contentTypeExtension) {
-      return contentTypeExtension;
-    }
-    return '.mp3';
   }
 
   private async pruneMissingEntries(): Promise<void> {
@@ -590,11 +547,8 @@ class DiskCacheManager {
 
       try {
         const currentSize = fs.statSync(entry.filePath).size;
-        if (currentSize !== entry.size) {
-          nextMusicEntries[key] = {
-            ...entry,
-            size: currentSize
-          };
+        if (!currentSize || currentSize !== entry.size || !isAudioExtension(path.extname(entry.filePath))) {
+          delete nextMusicEntries[key];
           musicEntriesChanged = true;
         }
       } catch {
@@ -794,38 +748,29 @@ class DiskCacheManager {
     }
 
     const tempFilePath = path.join(musicDir, `${key}_${Date.now()}.tmp`);
-    let contentType: string | undefined;
-
     try {
       const response = await axios({
         url: payload.url,
         method: 'GET',
         responseType: 'stream',
+        headers: { 'Accept-Encoding': 'identity' },
         timeout: 30000,
         maxRedirects: 5
       });
 
-      contentType =
-        typeof response.headers['content-type'] === 'string'
-          ? response.headers['content-type']
-          : undefined;
-
-      const writer = fs.createWriteStream(tempFilePath);
-      await new Promise<void>((resolve, reject) => {
-        response.data.on('error', reject);
-        writer.on('error', reject);
-        writer.on('finish', resolve);
-        response.data.pipe(writer);
-      });
-
-      const extension = this.resolveAudioExtension(payload.url, contentType);
-      const filePath = path.join(musicDir, `${key}_${urlHash}${extension}`);
-
-      if (fs.existsSync(filePath)) {
-        await fs.promises.unlink(tempFilePath);
-      } else {
-        await fs.promises.rename(tempFilePath, filePath);
+      if (response.status !== 200 || response.headers['content-range']) {
+        response.data.destroy();
+        throw new Error('音频源未返回完整文件');
       }
+      await pipeline(response.data, fs.createWriteStream(tempFilePath));
+      const size = (await fs.promises.stat(tempFilePath)).size;
+      const declaredLength = response.headers['content-length'];
+      if (!size || (declaredLength != null && size !== Number(declaredLength))) {
+        throw new Error('缓存音频文件不完整');
+      }
+      const extension = await detectAudioExtension(tempFilePath, payload.expectedDurationMs);
+      const filePath = path.join(musicDir, `${key}_${urlHash}${extension}`);
+      await fs.promises.rename(tempFilePath, filePath);
 
       if (
         existingEntry?.filePath &&
@@ -835,7 +780,6 @@ class DiskCacheManager {
         await fs.promises.unlink(existingEntry.filePath);
       }
 
-      const size = fs.statSync(filePath).size;
       const now = Date.now();
 
       const entries = this.getMusicEntries();
@@ -931,7 +875,7 @@ class DiskCacheManager {
       }
 
       this.ensureDirectories(config);
-      const key = this.buildLyricKey(songId);
+      const key = this.safeSongId(songId);
       const lyricDir = this.getLyricCacheDir(config.directory);
       const filePath = path.join(lyricDir, `${key}.json`);
       const content = JSON.stringify(lyricData);
@@ -965,7 +909,7 @@ class DiskCacheManager {
         return undefined;
       }
 
-      const key = this.buildLyricKey(songId);
+      const key = this.safeSongId(songId);
       const entries = this.getLyricEntries();
       const entry = entries[key];
       if (!entry) {

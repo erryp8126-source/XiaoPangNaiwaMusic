@@ -3,10 +3,10 @@
   <mobile-layout v-if="isPhone && !settingsStore.setData?.tabletMode" :is-phone="isPhone" />
 
   <!-- PC 端 / 浏览器移动端 / 平板模式 保持原有布局 -->
-  <div v-else class="layout-page" :class="{ mobile: settingsStore.isMobile }">
+  <div v-else class="layout-page" :class="{ mobile: settingsStore.isMobile, desktop: isElectron }">
     <div id="layout-main" class="layout-main">
       <title-bar />
-      <div class="layout-main-page">
+      <div class="layout-main-page" :class="{ 'with-player': isPlay && !settingsStore.isMiniMode }">
         <!-- 侧边菜单栏 -->
         <app-menu v-if="!settingsStore.isMobile" class="menu" :menus="menuStore.menus" />
         <div class="main">
@@ -30,7 +30,7 @@
               </keep-alive>
             </router-view>
           </div>
-          <play-bottom />
+          <play-bottom v-if="!isElectron" />
           <!-- 移动端底部菜单（浏览器模拟移动端时使用） -->
           <app-menu v-if="shouldShowMobileMenu" class="menu mobile-menu" :menus="menuStore.menus" />
         </div>
@@ -154,6 +154,28 @@ provide('openPlaylistDrawer', openPlaylistDrawer);
 
 .layout-main-page {
   @apply flex h-full;
+}
+
+.desktop {
+  --page-pl: var(--page-pr);
+
+  .layout-main {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .layout-main-page {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .main-content {
+    min-height: 0;
+  }
+
+  .layout-main-page.with-player {
+    margin-bottom: 80px;
+  }
 }
 
 .menu {

@@ -1,5 +1,4 @@
 import { BrowserWindow, ipcMain, session } from 'electron';
-import { join } from 'path';
 
 import i18n from '../../i18n/main';
 
@@ -36,14 +35,18 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
     autoHideMenuBar: true,
     webPreferences: {
       session: loginSession,
-      sandbox: false,
-      webSecurity: false,
-      preload: join(__dirname, '../../preload/index.js')
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true
     }
   });
 
-  // 打开登录页面
-  loginWindow.loadURL(loginUrl);
+  const win = loginWindow;
+  win.on('closed', () => {
+    clearInterval(loginTimer);
+    if (loginWindow === win) loginWindow = null;
+  });
 
   // 阻止新窗口创建
   loginWindow.webContents.setWindowOpenHandler(() => {
@@ -53,24 +56,24 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
   // 检查是否登录
   const checkLogin = async () => {
     try {
-      if (!loginWindow || loginWindow.isDestroyed()) {
+      if (win.isDestroyed() || mainWin.isDestroyed()) {
         if (loginTimer) clearInterval(loginTimer);
         return;
       }
 
       const MUSIC_U = await loginSession.cookies.get({
+        url: 'https://music.163.com/',
         name: 'MUSIC_U'
       });
 
-      if (MUSIC_U && MUSIC_U?.length > 0) {
+      if (MUSIC_U.length && !win.isDestroyed() && !mainWin.isDestroyed()) {
         if (loginTimer) clearInterval(loginTimer);
         const value = `MUSIC_U=${MUSIC_U[0].value};`;
 
         mainWin?.webContents.send('send-cookies', value);
 
         // 关闭登录窗口
-        loginWindow.destroy();
-        loginWindow = null;
+        win.destroy();
       }
     } catch (error) {
       console.error('检查登录状态失败:', error);
@@ -78,14 +81,13 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
   };
 
   // 循环检查登录状态
-  loginWindow.webContents.once('did-finish-load', () => {
-    loginWindow?.show();
+  win.webContents.once('did-finish-load', () => {
+    win.show();
     loginTimer = setInterval(checkLogin, 500);
-
-    loginWindow?.on('closed', () => {
-      if (loginTimer) clearInterval(loginTimer);
-      loginWindow = null;
-    });
+  });
+  void win.loadURL(loginUrl).catch((error) => {
+    console.error('无法加载网易云登录页:', error);
+    if (!win.isDestroyed()) win.close();
   });
 };
 

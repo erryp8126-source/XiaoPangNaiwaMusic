@@ -69,25 +69,26 @@ export const useOfflineAvailabilityStore = defineStore('offlineAvailability', ()
           setOnlineStatus(payload);
         }
       });
-
-      onAndroidEvent('music-download-complete', (_, payload: any) => {
-        if (payload?.success) {
-          const songId = payload?.songInfo?.id ?? payload?.id;
-          if (songId !== undefined && songId !== null && String(songId).trim()) {
-            const next = new Set(downloadedIds.value);
-            next.add(String(songId));
-            downloadedIds.value = next;
-          }
-          void refresh();
-        }
-      });
     }
+
+    const onComplete = (_: unknown, payload: any) => {
+      if (!payload?.success) return;
+      const songId = payload.songInfo?.id ?? payload.id;
+      if (songId !== undefined && songId !== null && String(songId).trim()) {
+        downloadedIds.value = new Set(downloadedIds.value).add(String(songId));
+      }
+      void refresh();
+    };
+    if (isAndroid()) onAndroidEvent('music-download-complete', onComplete);
+    else getNativeIpc()?.on('music-download-complete', onComplete);
   };
 
+  let refreshId = 0;
   bindEnvironmentListeners();
 
   const refresh = async (): Promise<void> => {
     bindEnvironmentListeners();
+    const current = ++refreshId;
     const nextDownloaded = new Set<string>();
     const nextCached = new Set<string>();
     const nextLocal = new Set<string>();
@@ -128,10 +129,12 @@ export const useOfflineAvailabilityStore = defineStore('offlineAvailability', ()
         // ignore
       }
     } finally {
-      downloadedIds.value = nextDownloaded;
-      cachedIds.value = nextCached;
-      localIds.value = nextLocal;
-      initialized.value = true;
+      if (current === refreshId) {
+        downloadedIds.value = nextDownloaded;
+        cachedIds.value = nextCached;
+        localIds.value = nextLocal;
+        initialized.value = true;
+      }
     }
   };
 

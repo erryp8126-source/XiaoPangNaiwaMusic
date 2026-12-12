@@ -14096,3 +14096,96 @@ test("favorite store & Android pending queue runtime: auto-sync hook, NetEase /l
     if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
   }
 });
+
+test("desktop bridge: Electron safeStorage adapter persists cloud sync secrets across restart without plaintext localStorage", async () => {
+  const desktopBackingStore = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    api: {
+      isSecureStorageAvailable: () => true,
+      secureGetSecretSync: (k) => desktopBackingStore.get(k) || "",
+      secureSetSecretSync: (k, v) => {
+        desktopBackingStore.set(k, v);
+        return true;
+      },
+      secureRemoveSecretSync: (k) => {
+        desktopBackingStore.delete(k);
+        return true;
+      },
+      secureGetSecret: async (k) => desktopBackingStore.get(k) || "",
+      secureSetSecret: async (k, v) => {
+        desktopBackingStore.set(k, v);
+        return true;
+      },
+      secureRemoveSecret: async (k) => {
+        desktopBackingStore.delete(k);
+        return true;
+      },
+    },
+  };
+
+  try {
+    const core = await import(
+      pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/core.ts")).href
+    );
+    const secrets = await import(
+      pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/cloudSyncSecrets.ts")).href
+    );
+
+    assert.equal(core.isAndroid(), false);
+    assert.equal(core.isDesktopSecureSecretAvailable(), true);
+    assert.equal(core.hasNativeSecretStore(), true);
+
+    let storedConfigJson = null;
+    const defaultCfg = {
+      provider: "quick",
+      quick: { syncCode: "", customSupabaseUrl: "", customSupabaseAnonKey: "" },
+      webdav: { serverUrl: "", username: "", password: "", folderPath: "", fileName: "" },
+      github: { token: "", gistId: "" },
+    };
+    const secretAdapter = {
+      getSecret: core.nativeSecureGetSecret,
+      setSecret: core.nativeSecureSetSecret,
+      removeSecret: core.nativeSecureRemoveSecret,
+    };
+
+    // Save sync code on desktop -> encrypted store receives code, localStorage stays blank
+    secrets.persistCloudSyncConfigSecurely({
+      config: {
+        ...defaultCfg,
+        quick: { ...defaultCfg.quick, syncCode: "Naiwa-Desktop-Test-8888" },
+      },
+      isNativeEnv: core.hasNativeSecretStore(),
+      secretStore: secretAdapter,
+      writeStorage: (json) => {
+        storedConfigJson = json;
+      },
+    });
+    assert.ok(storedConfigJson, "Sanitized config JSON should be written to storage");
+    assert.equal(storedConfigJson.includes("Naiwa-Desktop-Test-8888"), false);
+    assert.equal(
+      desktopBackingStore.get(secrets.SECRET_KEY_QUICK_SYNC_CODE),
+      "Naiwa-Desktop-Test-8888"
+    );
+
+    // Simulated restart: hydrate from sanitized localStorage + desktop safeStorage
+    const hydrated = secrets.hydrateAndMigrateCloudSyncConfig({
+      rawStoredJson: storedConfigJson,
+      defaultConfig: defaultCfg,
+      isNativeEnv: core.hasNativeSecretStore(),
+      secretStore: secretAdapter,
+      writeStorage: (json) => {
+        storedConfigJson = json;
+      },
+    });
+    assert.equal(hydrated.quick.syncCode, "Naiwa-Desktop-Test-8888");
+
+    // Web/PWA without window.api must remain non-persistent
+    globalThis.window = {};
+    assert.equal(core.isDesktopSecureSecretAvailable(), false);
+    assert.equal(core.hasNativeSecretStore(), false);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});

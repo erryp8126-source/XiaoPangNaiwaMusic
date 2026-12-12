@@ -1,5 +1,4 @@
 import { cloneDeep } from 'lodash';
-import { createDiscreteApi } from 'naive-ui';
 import { computed, type ComputedRef, nextTick, onUnmounted, ref, watch } from 'vue';
 
 import { audioService } from '@/services/audioService';
@@ -592,8 +591,6 @@ const setupKeyboardListeners = () => {
   };
 };
 
-const { message } = createDiscreteApi(['message']);
-
 let audioListenersInitialized = false;
 
 /**
@@ -690,7 +687,7 @@ const setupMusicWatchers = () => {
 
       const hasUsableLyric =
         typeof newLyric === 'string'
-          ? newLyric.trim().length > 0
+          ? String(newLyric).trim().length > 0
           : Boolean(newLyric && Array.isArray(newLyric.lrcArray) && newLyric.lrcArray.length > 0);
       if (!hasUsableLyric) {
         if (newId !== oldId || newLyric !== oldLyric) {

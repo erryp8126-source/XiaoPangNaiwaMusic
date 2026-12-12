@@ -1,6 +1,6 @@
 import { BrowserWindow, IpcMain, screen } from 'electron';
 import Store from 'electron-store';
-import path, { join } from 'path';
+import { join } from 'path';
 
 const store = new Store();
 let lyricWindow: BrowserWindow | null = null;
@@ -79,8 +79,8 @@ const createWin = () => {
   lyricWindow = new BrowserWindow({
     width: validWidth,
     height: validHeight,
-    x: windowX,
-    y: windowY,
+    x: Math.round(windowX),
+    y: Math.round(windowY),
     frame: false,
     show: false,
     transparent: true,
@@ -100,13 +100,8 @@ const createWin = () => {
     backgroundColor: '#00000000'
   });
 
-  // 监听窗口关闭事件
-  lyricWindow.on('closed', () => {
-    if (lyricWindow) {
-      lyricWindow.destroy();
-      lyricWindow = null;
-    }
-  });
+  lyricWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  lyricWindow.webContents.on('will-navigate', (event) => event.preventDefault());
 
   // 监听窗口大小变化事件，保存新的尺寸
   lyricWindow.on('resize', () => {
@@ -155,20 +150,29 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
       return;
     }
 
-    if (process.env.NODE_ENV === 'development') {
-      win.webContents.openDevTools({ mode: 'detach' });
-      win.loadURL(`${process.env.ELECTRON_RENDERER_URL}/#/lyric`);
-    } else {
-      const distPath = path.resolve(__dirname, '../renderer');
-      win.loadURL(`file://${distPath}/index.html#/lyric`);
-    }
-
     win.setMinimumSize(600, 200);
     win.setSkipTaskbar(true);
 
+    win.once('closed', () => {
+      if (lyricWindow === win) lyricWindow = null;
+      isDragging = false;
+      if (!mainWin.isDestroyed()) {
+        mainWin.webContents.send('lyric-control-back', 'close');
+        mainWin.webContents.send('lyric-window-closed');
+      }
+    });
     win.once('ready-to-show', () => {
       console.log('Lyric window ready to show');
-      win.show();
+      if (!win.isDestroyed()) win.showInactive();
+    });
+
+    const devURL = process.env.ELECTRON_RENDERER_URL;
+    const loading = process.defaultApp && devURL
+      ? win.loadURL(new URL('/#/lyric', devURL).href)
+      : win.loadFile(join(__dirname, '../renderer/index.html'), { hash: '/lyric' });
+    void loading.catch((error) => {
+      console.error('歌词窗口加载失败:', error);
+      if (!win.isDestroyed()) win.destroy();
     });
   });
 
@@ -198,10 +202,7 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   ipcMain.on('close-lyric', () => {
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       lyricWindow.webContents.send('lyric-window-close');
-      mainWin.webContents.send('lyric-control-back', 'close');
-      mainWin.webContents.send('lyric-window-closed');
       lyricWindow.destroy();
-      lyricWindow = null;
     }
   });
 
@@ -230,6 +231,7 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
 
   // 结束拖动时清除标志
   ipcMain.on('lyric-drag-end', () => {
+    if (!isDragging) return;
     isDragging = false;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       // 确保窗口大小恢复原样

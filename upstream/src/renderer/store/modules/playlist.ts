@@ -234,7 +234,9 @@ export const usePlaylistStore = defineStore(
         // 预加载下一首歌曲的音频和封面
         if (nextSong) {
           if (nextSong.playMusicUrl) {
-            preloadService.load(nextSong);
+            void preloadService.load(nextSong).catch(() => {
+              // 真正播放时会重新解析，不让后台预加载失败打断当前歌曲。
+            });
           }
           const nextPic = nextSong.picUrl || nextSong.al?.picUrl || '';
           if (nextPic) {
