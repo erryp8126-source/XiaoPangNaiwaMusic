@@ -4,6 +4,12 @@ All notable updates to **小庞奶娃音乐（AlgerMusicPlayer-Android）** afte
 
 ---
 
+## v1.1.5 (`2026-12-13` · Announcement ID: `v1.1.5-windows-and-download-fixes`)
+
+- Windows 桌面端完整上线与安全云同步：完善 Windows 桌面端播放、文件管理、系统托盘与 GitHub Release 自动更新检测；接入 Electron `safeStorage` 硬件级密钥保险箱，重启自动静默恢复加密云同步，与手机/网页端共享同一同步口令实现歌单与收藏实时互通。
+- 跨端登录与离线播放修复：优化跨端账号登录与会话恢复链路，完善断网/离线状态下的本地音频与已下载曲目回退播放。
+- 下载中心与本地曲库体验重构：统一 Android、iOS、Windows 三端下载记录结构与媒体库状态角标，修复下载列表记录不一致、已下载标识缺失及切歌恢复异常。
+
 ## v1.1.4 (`2026-12-11` · Announcement ID: `v1.1.4-playback-and-favorite-stability`)
 
 - 播放源预校验与「先放再验」极速起播：新增 1 字节 Range 探针预校验（过滤试听片段与 404 死链）、2 路并发音源竞速与 4 分钟有效 URL 缓存；点击先出声再后台复验，失效时保持原进度无缝切至下一可用音源，彻底无可用源时提供清晰引导与「导入本地文件」入口。

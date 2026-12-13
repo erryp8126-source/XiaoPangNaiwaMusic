@@ -23,6 +23,48 @@ export interface ReleaseAnnouncement {
 
 export const RELEASE_ANNOUNCEMENTS: readonly ReleaseAnnouncement[] = [
   {
+    id: 'v1.1.5-windows-and-download-fixes',
+    version: '1.1.5',
+    date: '2026-12-13',
+    period: 'v1.1.5',
+    title: 'Windows 桌面端上线、安全云同步与三端下载/离线播放修复',
+    subtitle: '新增 Windows 桌面客户端与系统级密钥保险箱加密云同步，全面统一三端下载记录并修复登录与离线播放问题。',
+    sections: [
+      {
+        id: 'windows-desktop-sync',
+        title: 'Windows 桌面端与安全云同步',
+        icon: 'ri-computer-line',
+        accent: 'indigo',
+        items: [
+          {
+            title: 'Windows 桌面端完整体验与自动更新',
+            detail: '完善桌面端音频解码、本地音乐读取、系统托盘控制与桌面端 GitHub Release 版本检测，支持扫码/账号登录稳定恢复。'
+          },
+          {
+            title: 'Electron safeStorage 加密云同步与跨端数据互通',
+            detail: '引入桌面系统级密钥保险箱安全持久化云同步口令与密钥，重启免重新输口令；与手机端、网页版共享同一套加密云同步与收藏数据。'
+          }
+        ]
+      },
+      {
+        id: 'cross-platform-downloads',
+        title: '跨端登录、离线播放与下载中心统一',
+        icon: 'ri-download-cloud-2-line',
+        accent: 'sky',
+        items: [
+          {
+            title: '三端下载记录与曲库角标统一',
+            detail: '统一 Android、iOS、Windows 下载记录模型与曲库已下载角标判定，并发下载互不阻塞且支持删除文件后即时撤销状态。'
+          },
+          {
+            title: '跨端登录会话与离线播放恢复修复',
+            detail: '拦截扫码过期/旧页回填竞态，断网与切歌重试优先回退本地及已下载高质量音源，保障各端持续稳定播放。'
+          }
+        ]
+      }
+    ]
+  },
+  {
     id: 'v1.1.4-playback-and-favorite-stability',
     version: '1.1.4',
     date: '2026-12-11',
