@@ -15,6 +15,7 @@ import {
   syncNativeMediaFavoriteState
 } from '@/utils/androidBridge';
 import { getTextColors } from '@/utils/linearColor';
+import { readPlayingTrack } from '@/utils/bridge/playingTrack';
 import { inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { preloadNextTrackCover } from '@/utils/playerUtils';
 import {
@@ -357,6 +358,21 @@ const setupAndroidBackgroundSync = () => {
   onAndroidEvent('native-track-changed', (_, payload: any) => {
     applyNativeTrackSync(payload, true);
   });
+
+  // 原生播放与前端超时可能先后到达，两种顺序都需要恢复进度和播放控件。
+  const reconcileTimeout = () => {
+    const store = getPlayerStore();
+    if (store.playbackStatusBanner.status !== 'timeout' || !store.userPlayIntent || store.playMusic?.playLoading) return;
+    const active = readPlayingTrack(window.AlgerAndroid, store.playMusic?.id);
+    if (!active) return;
+    applyNativeTrackSync(active, false);
+    store.clearPlaybackStatusBanner();
+    store.lastPlaybackError = '';
+    store.lastFailureCode = '';
+    store.setBuffering(false);
+  };
+  watch(() => getPlayerStore().playbackStatusBanner.status, reconcileTimeout);
+  onAndroidEvent('native-play-started', reconcileTimeout);
 
   onAndroidEvent('audio-recovery-request', (_, payload: { requestId: number; songId: string }) => {
     void (async () => {

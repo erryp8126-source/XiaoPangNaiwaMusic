@@ -1,4 +1,5 @@
 export default {
+  readFailed: '讀取下載記錄失敗，請稍後重試',
   title: '下載管理',
   localMusic: '本機音樂',
   count: '共 {count} 首歌曲',

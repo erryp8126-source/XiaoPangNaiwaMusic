@@ -1,4 +1,5 @@
 export default {
+  readFailed: 'ダウンロード履歴を取得できません。後でもう一度お試しください。',
   title: 'ダウンロード管理',
   localMusic: 'ローカル音楽',
   count: '合計{count}曲',

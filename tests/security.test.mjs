@@ -4014,8 +4014,21 @@ test("mixed-content P3 & Netlify release health gate P1: HTTPS image/media upgra
     path.join(repoRoot, "upstream/src/renderer/views/library/MyMusicLibrary.vue"),
     "utf-8"
   );
-  assert.doesNotMatch(myMusicLibrary, /:src="item\.picUrl"/);
-  assert.match(myMusicLibrary, /:src="getImgUrl\(item\.picUrl,\s*'100y100'\)"/);
+  const downloadPage = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/views/download/DownloadPage.vue"),
+    "utf-8"
+  );
+  for (const view of [myMusicLibrary, downloadPage]) {
+    assert.doesNotMatch(view, /<img\b[^>]*:src="item\.(?:songInfo\?\.)?picUrl"/);
+    assert.match(view, /<playlist-cover\b[^>]*:src="item\.picUrl"[^>]*size="100y100"/);
+  }
+  const playlistCover = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/common/PlaylistCover.vue"),
+    "utf-8"
+  );
+  assert.match(playlistCover, /return getImgUrl\(props\.src,\s*props\.size\)/);
+  assert.match(playlistCover, /<img\b[^>]*:src="resolvedSrc"[^>]*@error="handleError"/);
+  assert.doesNotMatch(playlistCover, /<img\b[^>]*:src="(?:props\.)?src"/);
 
   const mobileSearch = fs.readFileSync(
     path.join(repoRoot, "upstream/src/renderer/views/mobile-search/index.vue"),
@@ -12143,6 +12156,7 @@ test("native media favorite behavioral spec: external tracks, logged-out NetEase
            stopAfterCurrent: false,
            play: false,
            userPlayIntent: false,
+           playbackStatusBanner: { status: "idle", message: "", actionLabel: "" },
            setIsPlay(v) { isPlayRef.value = Boolean(v); },
            get favoriteList() { return fav.favoriteList; },
            addToFavorite: (...args) => fav.addToFavorite(...args),
@@ -13215,13 +13229,13 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
 
   const pcHook = registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (pcModules.has(specifier)) return { url: specifier, shortCircuit: true };
       if (!context.parentURL?.includes("pc_spec") && !specifier.includes("pc_spec") && !context.parentURL?.startsWith("virtual:pc-")) {
         // Only intercept inside the playerCore spec import tree
         if (!context.parentURL?.includes("/upstream/src/renderer/")) {
           return nextResolve(specifier, context);
         }
       }
-      if (pcModules.has(specifier)) return { url: specifier, shortCircuit: true };
       if (specifier === "vue") return { url: "virtual:pc-vue", shortCircuit: true };
       if (specifier === "pinia") return { url: "virtual:pc-pinia", shortCircuit: true };
       if (specifier === "lodash") return { url: "virtual:pc-lodash", shortCircuit: true };
@@ -13299,6 +13313,23 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     assert.equal(playerCore.playbackStatusBanner.value.status, "no-source");
     assert.equal(playerCore.playbackStatusBanner.value.message, NO_AVAILABLE_SOURCE_MESSAGE);
     assert.equal(playerCore.playbackStatusBanner.value.actionLabel, IMPORT_LOCAL_FILE_LABEL);
+
+    // Pause an active lookup even if the loading animation was already cleared by a player event.
+    const { playbackRequestManager } = await import("virtual:pc-req-mgr");
+    for (const loading of [true, false]) {
+      const id = playbackRequestManager.createRequest(unplayableTrack);
+      const signal = playbackRequestManager.getAbortSignal(id);
+      playerCore.playMusic.value.playLoading = loading;
+      playerCore.userPlayIntent.value = true;
+      playerCore.isBuffering.value = true;
+      playerCore.setIsPlay(true);
+      await playerCore.handlePause();
+      assert.equal(signal.aborted, true);
+      assert.equal(playerCore.playMusic.value.playLoading, false);
+      assert.equal(playerCore.userPlayIntent.value, false);
+      assert.equal(playerCore.isBuffering.value, false);
+      assert.equal(playerCore.isPlay.value, false);
+    }
 
     // Clicking "导入本地文件" triggers the registered local file import entrypoint
     playerCore.triggerImportLocalFile();
@@ -14187,5 +14218,135 @@ test("desktop bridge: Electron safeStorage adapter persists cloud sync secrets a
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+
+test("native startup gets bounded buffering time only after a URL was selected", async (t) => {
+  const { PlaybackSourceCoordinator, NATIVE_STARTUP_WINDOW_MS } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const advance = async ms => { t.mock.timers.tick(ms); await flush(); };
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  function run({ resolveMs, loadMs, native = true, controller, cached = false }) {
+    const coordinator = new PlaybackSourceCoordinator();
+    const candidate = { url: "https://example.org/test.flac", source: "mock", verified: true };
+    if (cached) coordinator.setCachedVerifiedUrl("song", candidate);
+    const events = [];
+    const task = coordinator.playWithVerificationAndFallback({
+      cacheKey: "song",
+      startupWindowMs: native ? NATIVE_STARTUP_WINDOW_MS : 0,
+      fallbackProviders: [{ key: "mock", resolve: async () => { await wait(resolveMs); return candidate; } }],
+      probeUrl: async () => true,
+      startPlayer: async (_candidate, _position, signal) => {
+        events.push("started");
+        signal.addEventListener("abort", () => events.push("aborted"), { once: true });
+        await wait(loadMs);
+      },
+      externalSignal: controller?.signal,
+      stopPlayer: () => events.push("stopped"),
+      onStateChange: state => events.push(state.status)
+    });
+    return { task, events };
+  }
+
+  const late = run({ resolveMs: 7100, loadMs: 3200 });
+  await advance(7100);
+  await advance(900);
+  assert.deepEqual(late.events, ["loading", "started"]);
+  await advance(2300);
+  assert.equal((await late.task).outcome, "playing");
+
+  const hanging = run({ resolveMs: 7900, loadMs: 30000 });
+  await advance(7900);
+  await advance(100);
+  await advance(NATIVE_STARTUP_WINDOW_MS - 100);
+  assert.equal((await hanging.task).outcome, "timeout");
+  assert.equal(hanging.events.filter(e => e === "stopped").length, 1);
+  assert.ok(hanging.events.includes("aborted"));
+
+  for (const config of [{ resolveMs: 9500, loadMs: 100 }, { resolveMs: 7000, loadMs: 3000, native: false }]) {
+    const original = run(config);
+    await advance(7000);
+    await advance(1000);
+    assert.equal((await original.task).outcome, "timeout");
+  }
+
+  const controller = new AbortController();
+  const stale = run({ cached: true, loadMs: 9500, controller });
+  await advance(8000);
+  controller.abort();
+  assert.equal((await stale.task).outcome, "cancelled");
+  await advance(30000);
+  assert.ok(!stale.events.includes("playing") && !stale.events.includes("stopped"));
+  assert.equal(hanging.events.filter(e => e === "stopped").length, 1);
+});
+
+test("late native playback restores position only for the same live song and player instance", async () => {
+  const { readPlayingTrack } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/playingTrack.ts")).href
+  );
+  const track = { hasActiveTrack: true, songId: "42", instanceId: 11, playing: true, position: 0 };
+  const state = { playing: true, instanceId: 11, position: 87.97 };
+  const bridge = {
+    audioGetActiveTrack: () => JSON.stringify(track),
+    audioGetState: () => JSON.stringify(state)
+  };
+  assert.equal(readPlayingTrack(bridge, 42).position, 87.97);
+  assert.equal(readPlayingTrack(bridge, 43), null);
+  state.instanceId++;
+  assert.equal(readPlayingTrack(bridge, 42), null);
+  state.instanceId--;
+  state.playing = false;
+  assert.equal(readPlayingTrack(bridge, 42), null);
+  assert.equal(readPlayingTrack({ ...bridge, audioGetState: () => "bad" }, 42), null);
+  assert.equal(readPlayingTrack(undefined, 42), null);
+});
+
+test("native cold start retries once without a transient timeout banner, respecting cancellation and offline state", async (t) => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const expire = async () => { await flush(); t.mock.timers.tick(8000); await flush(); };
+  for (const mode of ["recover", "offline", "cancel", "unresponsive"]) {
+    const coordinator = new PlaybackSourceCoordinator();
+    const controller = new AbortController();
+    let count = 0;
+    const states = [];
+    const attempt = () => coordinator.playWithVerificationAndFallback({
+      cacheKey: "track-" + count,
+      canRetryColdStart: () => mode !== "offline",
+      externalSignal: controller.signal,
+      fallbackProviders: [{ key: "test", resolve: async () => {
+        count++;
+        if (mode === "recover" && count === 2) {
+          return { url: "https://example.org/test.flac", source: "test", verified: true };
+        }
+        return new Promise(() => {});
+      }}],
+      probeUrl: async () => true,
+      startPlayer: async () => {},
+      stopPlayer: () => {},
+      onStateChange: state => states.push(state.status)
+    });
+    const result = attempt();
+    await flush();
+    if (mode === "cancel") controller.abort();
+    await expire();
+    if (mode === "unresponsive") await expire();
+    assert.equal((await result).outcome, mode === "recover" ? "playing" : mode === "cancel" ? "cancelled" : "timeout");
+    assert.equal(count, mode === "cancel" || mode === "offline" ? 1 : 2);
+    assert.equal(states.filter(s => s === "timeout").length, ["offline", "unresponsive"].includes(mode) ? 1 : 0);
+    if (mode === "recover") {
+      const next = attempt();
+      await expire();
+      assert.equal((await next).outcome, "timeout");
+      assert.equal(count, 3);
+    }
   }
 });

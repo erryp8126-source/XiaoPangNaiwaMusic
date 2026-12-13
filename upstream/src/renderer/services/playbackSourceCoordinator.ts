@@ -19,6 +19,8 @@ export const PLAYBACK_PROBE_TIMEOUT_MS = 1800;
 export const PLAYBACK_MAX_CONCURRENT_SOURCES = 2;
 export const VERIFIED_PLAYBACK_URL_TTL_MS = 4 * 60 * 1000;
 export const TOTAL_PLAYBACK_BUDGET_MS = 8000;
+// 原生播放要等解码器就绪才完成。只给已选中的音频留出缓冲时间，找源本身仍限时 8 秒。
+export const NATIVE_STARTUP_WINDOW_MS = 10_000;
 export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
 
 export const NO_AVAILABLE_SOURCE_MESSAGE = '这首歌暂无可用音源';
@@ -91,6 +93,8 @@ export interface PlayWithCoordinatorOptions {
   expectedDurationMs?: number;
   initialPositionSec?: number;
   budgetMs?: number;
+  startupWindowMs?: number;
+  canRetryColdStart?: () => boolean;
   forceRefresh?: boolean;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -272,6 +276,7 @@ export class PlaybackSourceCoordinator {
   private readonly nowFn: () => number;
   private readonly verifiedCache = new Map<string, VerifiedCacheRecord>();
   private officialUnstableUntilMs = 0;
+  private coldStartPending = true;
 
   constructor(options: { nowFn?: () => number } = {}) {
     this.nowFn = options.nowFn ?? (() => Date.now());
@@ -340,6 +345,31 @@ export class PlaybackSourceCoordinator {
   public async playWithVerificationAndFallback(
     opts: PlayWithCoordinatorOptions
   ): Promise<PlayWithCoordinatorResult> {
+    if (!this.coldStartPending || !opts.canRetryColdStart || opts.externalSignal?.aborted) {
+      return this.playAttempt(opts);
+    }
+    // 仅原生端首次在线请求超时可重试一次，切歌、暂停或离线时不再启动播放器。
+    this.coldStartPending = false;
+    const first = await this.playAttempt({
+      ...opts,
+      onStateChange: state => {
+        if (state.status !== 'timeout') opts.onStateChange?.(state);
+      }
+    });
+    if (first.outcome !== 'timeout') return first;
+    if (opts.externalSignal?.aborted || !opts.canRetryColdStart()) {
+      if (!opts.externalSignal?.aborted) opts.onStateChange?.(first.uiState);
+      return first;
+    }
+    const retry = await this.playAttempt({
+      ...opts,
+      initialPositionSec: first.preservedPositionSec,
+      forceRefresh: true
+    });
+    return { ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs };
+  }
+
+  private async playAttempt(opts: PlayWithCoordinatorOptions): Promise<PlayWithCoordinatorResult> {
     const startedAt = this.nowFn();
     const budgetMs = Math.max(200, Number(opts.budgetMs) || TOTAL_PLAYBACK_BUDGET_MS);
     const expectedDurationMs = Number(opts.expectedDurationMs) || 0;
@@ -403,16 +433,36 @@ export class PlaybackSourceCoordinator {
       resolveBudgetTimeout = () => resolve('__BUDGET_TIMEOUT__');
     });
 
-    const budgetTimer = setTimeout(() => {
-      if (!masterAbort.signal.aborted) {
-        budgetTimedOut = true;
-        masterAbort.abort();
+    const startupWindow = Math.min(NATIVE_STARTUP_WINDOW_MS, Math.max(0, Number(opts.startupWindowMs) || 0));
+    const hardDeadline = startedAt + budgetMs + startupWindow;
+    let starting: { deadline: number; signal: AbortSignal } | undefined;
+    const startCandidate: PlayWithCoordinatorOptions['startPlayer'] = async (candidate, position, signal) => {
+      const attempt = { deadline: Math.min(this.nowFn() + startupWindow, hardDeadline), signal };
+      starting = attempt;
+      try {
+        await opts.startPlayer(candidate, position, signal);
+      } finally {
+        if (starting === attempt) starting = undefined;
       }
+    };
+
+    const expireBudget = () => {
+      if (masterAbort.signal.aborted) return;
+      budgetTimedOut = true;
+      masterAbort.abort();
       resolveBudgetTimeout();
+    };
+    // 只在原时限到达且播放器仍在加载时补足一次。后续换源不能无限延长等待。
+    let budgetTimer = setTimeout(() => {
+      const remaining = starting && !starting.signal.aborted ? starting.deadline - this.nowFn() : 0;
+      if (startupWindow && remaining > 0) {
+        budgetTimer = setTimeout(expireBudget, remaining);
+        (budgetTimer as any).unref?.();
+        return;
+      }
+      expireBudget();
     }, budgetMs);
-    if (typeof (budgetTimer as any)?.unref === 'function') {
-      (budgetTimer as any).unref();
-    }
+    (budgetTimer as any).unref?.();
 
     const onExternalAbort = () => {
       if (!masterAbort.signal.aborted) {
@@ -428,7 +478,7 @@ export class PlaybackSourceCoordinator {
       opts.externalSignal?.removeEventListener('abort', onExternalAbort);
     };
 
-    const makeTerminalResult = (): PlayWithCoordinatorResult => {
+    const buildTerminalResult = (): PlayWithCoordinatorResult => {
       if (externallyCancelled || opts.externalSignal?.aborted) {
         const cancelledState: CoordinatorUiState = {
           status: 'cancelled',
@@ -490,13 +540,17 @@ export class PlaybackSourceCoordinator {
       };
     };
 
+    // 主计时器和工作任务可能同时结束，只清理一次播放器和界面。
+    let terminalResult: PlayWithCoordinatorResult | undefined;
+    const makeTerminalResult = () => (terminalResult ??= buildTerminalResult());
+
     const runMainFlow = async (): Promise<PlayWithCoordinatorResult> => {
       // 1. Short-TTL Verified URL Cache Hit (instant < 5ms open)
       if (!opts.forceRefresh) {
         const cached = this.getCachedVerifiedUrl(opts.cacheKey);
         if (cached) {
           try {
-            await opts.startPlayer(cached, captureCurrentPosition(), masterAbort.signal);
+            await startCandidate(cached, captureCurrentPosition(), masterAbort.signal);
             if (!masterAbort.signal.aborted) {
               const playingState: CoordinatorUiState = {
                 status: 'playing',
@@ -642,7 +696,7 @@ export class PlaybackSourceCoordinator {
               const switchCtrl = new AbortController();
               activeWorkerControllers.add(switchCtrl);
               try {
-                await opts.startPlayer(nextCand, seekSec, switchCtrl.signal);
+                await startCandidate(nextCand, seekSec, switchCtrl.signal);
                 activeWorkerControllers.delete(switchCtrl);
                 if (!settled && !masterAbort.signal.aborted) {
                   finishWithWinner(nextCand, undefined, switchedAfterFailure);
@@ -742,7 +796,7 @@ export class PlaybackSourceCoordinator {
                   optimisticVerifiedAndFinishing = true;
                   abortOtherWorkers(workerCtrl);
                   try {
-                    await opts.startPlayer(
+                    await startCandidate(
                       { ...cand, verified: true },
                       captureCurrentPosition(),
                       workerCtrl.signal
@@ -774,13 +828,15 @@ export class PlaybackSourceCoordinator {
                   workerCtrl.signal.addEventListener('abort', forwardAbort, { once: true });
 
                   const playPromise = Promise.resolve()
-                    .then(() => opts.startPlayer(cand, initialSeekSec, workerCtrl.signal))
+                    .then(() => startCandidate(cand, initialSeekSec, workerCtrl.signal))
                     .catch((err) => {
                       playErrorOccurred = true;
                       probeAbort.abort();
                       throw err;
                     });
 
+                  // 播放失败可能早于探测结束，立刻接住拒绝，下面仍等待原 Promise 判断是否切源。
+                  void playPromise.catch(() => {});
                   const probePromise = opts
                     .probeUrl(cand.url, {
                       expectedDurationMs,
@@ -794,7 +850,6 @@ export class PlaybackSourceCoordinator {
                   workerCtrl.signal.removeEventListener('abort', forwardAbort);
 
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) {
-                    playPromise.catch(() => {});
                     return;
                   }
 
@@ -818,7 +873,6 @@ export class PlaybackSourceCoordinator {
                     }
                   } else {
                     // Verification failed (e.g. 404, non-audio, short trial, or 1.8s probe timeout)
-                    playPromise.catch(() => {});
                     enqueueServerVerifiedRetry();
                     captureCurrentPosition();
                     if (!workerCtrl.signal.aborted) {

@@ -14,6 +14,7 @@ import {
   playbackSourceCoordinator,
   type ResolvedCandidateAudio,
   type SourceProviderDescriptor,
+  NATIVE_STARTUP_WINDOW_MS,
   TOTAL_PLAYBACK_BUDGET_MS,
   VERIFIED_PLAYBACK_URL_TTL_MS
 } from '@/services/playbackSourceCoordinator';
@@ -661,7 +662,7 @@ export const usePlayerCoreStore = defineStore(
           !discardPartialAudioCache &&
           isAndroidAudioCached(originalMusic.id, currentQuality);
 
-        // 在线网易云与全网曲库曲目：启用「2 路并行竞速 + 先放再验 + 失败保持进度切源 + 4 分钟验证缓存 + 8 秒总预算」
+        // 在线网易云与全网曲库曲目：启用「2 路并行竞速 + 先放再验 + 失败保持进度切源 + 4 分钟验证缓存 + 8 秒找源时限」
         const useCoordinatorPipeline =
           shouldPlay &&
           !originalMusic.isPodcast &&
@@ -901,6 +902,11 @@ export const usePlayerCoreStore = defineStore(
             expectedDurationMs,
             initialPositionSec: sameTrackPosition,
             budgetMs: TOTAL_PLAYBACK_BUDGET_MS,
+            startupWindowMs: isAndroid() ? NATIVE_STARTUP_WINDOW_MS : 0,
+            canRetryColdStart: isAndroid()
+              ? () => userPlayIntent.value && !isOfflineNow() && playbackRequestManager.isRequestValid(requestId) &&
+                  String(playMusic.value?.id) === String(originalMusic.id) && !autoplayBlockedDuringCoord
+              : undefined,
             externalSignal: playbackRequestManager.getAbortSignal(requestId),
             officialProvider,
             fallbackProviders,
@@ -1078,9 +1084,12 @@ export const usePlayerCoreStore = defineStore(
             setIsPlay(false);
             if (!isOfflineNow() && typeof window !== 'undefined') {
               void import('@/utils/shortcutToast')
-                .then(({ showFloatingToast }) =>
-                  showFloatingToast(PLAYBACK_BUDGET_TIMEOUT_MESSAGE, 'ri-time-line', 4200)
-                )
+                .then(({ showFloatingToast }) => {
+                  if (playbackStatusBanner.value.status === 'timeout' &&
+                      String(playMusic.value?.id) === String(originalMusic.id)) {
+                    showFloatingToast(PLAYBACK_BUDGET_TIMEOUT_MESSAGE, 'ri-time-line', 4200);
+                  }
+                })
                 .catch(() => {});
             }
             playbackRequestManager.failRequest(requestId);
@@ -1511,14 +1520,16 @@ export const usePlayerCoreStore = defineStore(
      * 暂停播放
      */
     const handlePause = async () => {
+      userPlayIntent.value = false;
+      setIsPlay(false);
+      cancelPlaybackCheck();
+      // load、playerror 事件可能已经取消加载动画，但找源与探测仍在进行。
+      playbackRequestManager.cancelAllRequests();
       try {
-        isBuffering.value = false;
-        const currentSound = audioService.getCurrentSound();
-        if (currentSound) {
-          currentSound.pause();
+        if (playMusic.value?.playLoading) {
+          playMusic.value.playLoading = false;
         }
-        setPlayMusic(false);
-        userPlayIntent.value = false;
+        audioService.pause();
       } catch (error) {
         console.error('暂停播放失败:', error);
       }
@@ -1533,9 +1544,6 @@ export const usePlayerCoreStore = defineStore(
         userPlayIntent.value = value;
       } else {
         await handlePlayMusic(value);
-        play.value = true;
-        isPlay.value = true;
-        userPlayIntent.value = true;
       }
     };
 

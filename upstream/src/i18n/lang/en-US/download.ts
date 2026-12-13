@@ -1,4 +1,5 @@
 export default {
+  readFailed: 'Could not read downloads. Please try again later.',
   title: 'Download Manager',
   localMusic: 'Local Music',
   count: '{count} songs in total',

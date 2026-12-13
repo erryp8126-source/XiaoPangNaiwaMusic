@@ -8,6 +8,27 @@ import java.io.File
 
 class NativeDownloadManagerRecordTest {
     @Test
+    fun clearingIndexPreservesAudioLyricsAndBackup() {
+        val dir = java.nio.file.Files.createTempDirectory("download-test").toFile()
+        try {
+            val index = File(dir, "index.json")
+            val files = listOf("track.wav", "track.lrc", "Backups/list.json").map {
+                File(dir, it).apply { parentFile?.mkdirs(); writeText(it) }
+            }
+            val records = com.google.gson.JsonArray()
+            records.add(NativeDownloadManager.buildDownloadRecord("track", files.first(), null))
+            NativeDownloadManager.replaceIndex(index, records)
+            NativeDownloadManager.replaceIndex(index, com.google.gson.JsonArray())
+            assertEquals("[]", index.readText())
+            files.forEach { assertEquals(it.relativeTo(dir).invariantSeparatorsPath, it.readText()) }
+            NativeDownloadManager.replaceIndex(index, records)
+            assertEquals(records, JsonParser.parseString(index.readText()))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun buildDownloadRecordHandlesStringIdsAndJsonNullSafely() {
         val dummyFile = File("dummy_track.mp3")
 
@@ -43,6 +64,9 @@ class NativeDownloadManagerRecordTest {
 
         val nullInfoRecord = NativeDownloadManager.buildDownloadRecord("未知曲目", dummyFile, null)
         assertEquals("未知曲目", nullInfoRecord.get("name").asString)
+        assertEquals("local", nullInfoRecord.get("source").asString)
+        val other = JsonParser.parseString("""{"id":881,"source":"external"}""").asJsonObject
+        assertEquals("external", NativeDownloadManager.buildDownloadRecord("外部", dummyFile, other).get("source").asString)
     }
 
     @Test

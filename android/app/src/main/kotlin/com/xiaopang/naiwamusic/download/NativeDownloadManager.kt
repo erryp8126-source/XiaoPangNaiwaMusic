@@ -39,6 +39,18 @@ class NativeDownloadManager(
         private const val TAG = "NativeDownloadManager"
         private const val MAX_DOWNLOAD_BYTES = 200L * 1024L * 1024L // 单曲上限 200MB
 
+        // 仅替换索引，写入失败时保留旧索引和所有媒体文件。
+        internal fun replaceIndex(index: File, records: JsonArray) {
+            val temp = File.createTempFile(".download-index-", ".tmp", index.parentFile)
+            try {
+                temp.writeText(records.toString(), Charsets.UTF_8)
+                Files.move(temp.toPath(), index.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+        }
+
         internal fun uniqueTarget(file: File): File {
             var candidate = file
             var suffix = 2
@@ -94,6 +106,8 @@ class NativeDownloadManager(
                     ?: ""
                 addProperty("name", nameVal)
                 addProperty("picUrl", picUrlVal)
+                songInfo?.get("source")?.takeIf { it.isJsonPrimitive }?.let { add("source", it) }
+                if (idPrim?.asString.isNullOrBlank()) addProperty("source", "local")
                 val arEl = songInfo?.get("ar")
                 if (arEl != null && !arEl.isJsonNull) {
                     add("ar", arEl)
@@ -450,9 +464,6 @@ class NativeDownloadManager(
                     valid.add(obj)
                 }
             }
-            if (valid.size() != raw.size()) {
-                writeIndexArray(valid)
-            }
             return valid
         }
     }
@@ -477,19 +488,8 @@ class NativeDownloadManager(
         }
     }
 
-    fun clearDownloaded(): Boolean {
-        synchronized(indexLock) {
-            val arr = loadIndexArray()
-            for (el in arr) {
-                val p = el.asJsonObject.get("path")?.asString ?: continue
-                val f = File(p)
-                if (isInsideDownloadDir(f)) {
-                    runCatching { f.delete() }
-                }
-            }
-            writeIndexArray(JsonArray())
-            return true
-        }
+    fun clearDownloaded(): Boolean = synchronized(indexLock) {
+        runCatching { writeIndexArray(JsonArray()) }.isSuccess
     }
 
     private fun saveRecord(record: JsonObject) {
@@ -510,12 +510,11 @@ class NativeDownloadManager(
     private fun loadIndexArray(): JsonArray {
         val f = getIndexFile()
         if (!f.exists()) return JsonArray()
-        return runCatching { JsonParser.parseString(f.readText(Charsets.UTF_8)).asJsonArray }
-            .getOrElse { JsonArray() }
+        return JsonParser.parseString(f.readText(Charsets.UTF_8)).asJsonArray
     }
 
     private fun writeIndexArray(arr: JsonArray) {
-        runCatching { getIndexFile().writeText(gson.toJson(arr), Charsets.UTF_8) }
+        replaceIndex(getIndexFile(), arr)
     }
 
     private fun emitError(filename: String, errorMsg: String) {

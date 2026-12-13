@@ -3,6 +3,22 @@ import XCTest
 import JavaScriptCore
 
 final class Batch3VerificationTests: XCTestCase {
+    func testClearRecordsKeepsMusicLyricsAndBackups() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir.appendingPathComponent("Backups"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let index = dir.appendingPathComponent(".index.json")
+        let names = ["local.wav", "local.lrc", "Backups/copy.json"]
+        for name in names { try Data(name.utf8).write(to: dir.appendingPathComponent(name)) }
+        XCTAssertTrue(LocalMusicAndDownloadManager.clearRecords(in: dir, indexFile: index))
+        let records = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: index))
+        XCTAssertEqual(records, ["local.wav": ""])
+        for name in names {
+            XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(name)), Data(name.utf8))
+        }
+    }
+
     private var createdFilesToCleanup: [URL] = []
 
     private func writeSampleAudio(to url: URL) throws {

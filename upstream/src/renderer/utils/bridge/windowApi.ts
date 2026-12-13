@@ -42,6 +42,8 @@ export function installAndroidWindowApi(): void {
       } else if (activeHowl) {
         activeHowl.handleNativeEvent(payload);
       }
+      // 超时后旧的 Howl 可能已经解绑，仍须让页面获知原生恢复播放。
+      if (payload?.type === 'play') emitAndroidEvent('native-play-started', payload);
       return;
     }
 
@@ -80,7 +82,8 @@ export function installAndroidWindowApi(): void {
           method: params.options?.method || 'GET',
           headers: params.options?.headers || {},
           body: normalizedBody,
-          form: params.options?.form || null,
+          // Gson 的 getAsJsonObject 不接受显式 JsonNull。没有表单时省略字段。
+          form: params.options?.form ?? undefined,
           timeout: params.options?.timeout || 15000
         },
         (params.options?.timeout || 15000) + 5000

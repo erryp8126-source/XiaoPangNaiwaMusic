@@ -59,29 +59,33 @@
         <section
           class="action-bar sticky top-0 z-20 page-padding-x py-3 bg-[#f6fafd]/85 dark:bg-[#0f141c]/85 backdrop-blur-xl border-b border-sky-100/70 dark:border-white/5"
         >
-          <div class="flex items-center justify-between gap-4">
+          <div class="flex flex-wrap items-center gap-2 md:gap-4">
             <!-- Tabs (Segment Control) -->
-            <div class="flex items-center gap-2 bg-neutral-100 dark:bg-neutral-900 p-1 rounded-xl">
+            <div
+              class="flex flex-auto md:flex-none items-center gap-1 md:gap-2 bg-neutral-100 dark:bg-neutral-900 p-1 rounded-xl"
+            >
               <button
                 v-for="tab in ['downloading', 'downloaded']"
                 :key="tab"
-                class="px-6 py-1.5 rounded-lg text-sm font-medium transition-all"
+                class="flex-1 whitespace-nowrap px-2 md:px-6 py-1.5 rounded-lg text-sm font-medium transition-all"
                 :class="
                   tabName === tab
                     ? 'bg-white dark:bg-neutral-800 text-primary shadow-sm'
                     : 'text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-300'
                 "
                 @click="tabName = tab"
+                :aria-pressed="tabName === tab"
               >
                 {{ t(`download.tabs.${tab}`) }}
               </button>
             </div>
 
             <!-- Right Actions -->
-            <div class="flex items-center gap-3">
+            <div class="ml-auto flex shrink-0 items-center gap-1.5 md:gap-3">
               <button
                 v-if="tabName === 'downloaded' && downloadedList.length > 0"
-                class="action-btn-pill flex items-center gap-2 px-4 py-2 rounded-full font-semibold text-sm transition-all hover:bg-red-50 dark:hover:bg-red-900/10 text-red-500 border border-neutral-200 dark:border-neutral-800"
+                class="action-btn-pill flex items-center justify-center gap-2 w-10 h-10 md:w-auto md:h-auto md:px-4 md:py-2 rounded-full font-semibold text-sm transition-all hover:bg-red-50 dark:hover:bg-red-900/10 text-red-500 border border-neutral-200 dark:border-neutral-800"
+                :aria-label="t('download.clearAll')"
                 @click="showClearConfirm = true"
               >
                 <i class="ri-delete-bin-line text-lg" />
@@ -90,6 +94,7 @@
 
               <button
                 class="action-btn-icon w-10 h-10 rounded-full flex items-center justify-center bg-neutral-100 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 transition-all"
+                :aria-label="t('download.settingsPanel.open')"
                 @click="openDownloadPath"
               >
                 <i class="ri-folder-open-line text-lg" />
@@ -97,6 +102,7 @@
 
               <button
                 class="action-btn-icon w-10 h-10 rounded-full flex items-center justify-center bg-neutral-100 dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 transition-all"
+                :aria-label="t('download.settingsPanel.title')"
                 @click="showSettingsDrawer = true"
               >
                 <i class="ri-settings-3-line text-lg" />
@@ -122,11 +128,9 @@
                 class="downloading-item group p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800/50 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
               >
                 <div class="flex items-center gap-4">
-                  <n-image
-                    :src="getImgUrl(item.songInfo?.picUrl, '100y100')"
-                    class="w-12 h-12 rounded-xl flex-shrink-0"
-                    preview-disabled
-                  />
+                  <div class="w-12 h-12 rounded-xl overflow-hidden flex-shrink-0">
+                    <playlist-cover :src="item.songInfo?.picUrl" size="100y100" compact />
+                  </div>
                   <div class="flex-1 min-w-0">
                     <div class="flex items-center justify-between mb-2">
                       <div class="truncate pr-4">
@@ -189,12 +193,9 @@
                   <div
                     class="relative w-12 h-12 rounded-xl overflow-hidden shadow-lg flex-shrink-0"
                   >
-                    <img
-                      :src="getImgUrl(item.picUrl, '100y100')"
-                      class="w-full h-full object-cover"
-                    />
+                    <playlist-cover :src="item.picUrl" size="100y100" compact />
                     <div
-                      class="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-all cursor-pointer"
+                      class="absolute inset-0 z-10 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-all cursor-pointer"
                       @click="handlePlayMusic(item)"
                     >
                       <i class="ri-play-fill text-white text-xl" />
@@ -462,10 +463,11 @@ import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
 import { getMusicDetail } from '@/api/music';
+import { createDownloadRecords, type DownloadedItem } from '@/services/downloadRecords';
 import { type DownloadItem, useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
+import PlaylistCover from '@/components/common/PlaylistCover.vue';
 import { getNativeIpc } from '@/utils/androidBridge';
 import { buildPlaybackMeta } from '@/utils/playbackMeta';
 
@@ -477,21 +479,10 @@ const route = useRoute();
 const playerStore = usePlayerStore();
 const message = useMessage();
 
-interface DownloadedItem {
-  filename: string;
-  path: string;
-  size: number;
-  id: number;
-  picUrl: string;
-  ar: { name: string }[];
-  displayName?: string;
-}
 const tabName = ref('downloading');
 
 const { downloadList, lastCompletion } = useDownloadStatus();
-const downloadedList = ref<DownloadedItem[]>(
-  JSON.parse(localStorage.getItem('downloadedList') || '[]')
-);
+const downloadedList = ref<DownloadedItem[]>([]);
 
 const downList = computed(() => downloadedList.value);
 
@@ -582,7 +573,7 @@ const handlePlayMusic = async (item: DownloadedItem) => {
     }
 
     const toDownloadedSong = (dlItem: DownloadedItem): SongResult => ({
-      id: dlItem.id,
+      id: dlItem.id || 'dl_' + dlItem.path,
       name: dlItem.displayName || dlItem.filename,
       ar:
         dlItem.ar?.map((a) => ({
@@ -606,7 +597,7 @@ const handlePlayMusic = async (item: DownloadedItem) => {
         pic: 0,
         picId: 0
       } as any,
-      picUrl: dlItem.picUrl,
+      picUrl: dlItem.picUrl || '',
       // 使用本地文件协议
       playMusicUrl: getLocalFilePath(dlItem.path),
       isDownloadedTrack: true,
@@ -627,11 +618,11 @@ const handlePlayMusic = async (item: DownloadedItem) => {
     console.log('开始播放本地音乐:', song.name, '路径:', song.playMusicUrl);
 
     // 播放歌曲
-    await playerStore.setPlay(song);
-    playerStore.setPlayMusic(true);
-    playerStore.setIsPlay(true);
-
-    message.success(t('download.playStarted', { name: item.displayName || item.filename }));
+    // setPlay 同时处理暂停、取消和失败。由播放器事件更新按钮，避免覆盖真实状态。
+    const started = await playerStore.setPlay(song);
+    if (started === true && playerStore.isPlay && String(playerStore.playMusic.id) === String(song.id)) {
+      message.success(t('download.playStarted', { name: item.displayName || item.filename }));
+    }
   } catch (error) {
     console.error('播放音乐失败:', error);
     message.error(t('download.playFailed', { name: item.displayName || item.filename }));
@@ -658,16 +649,15 @@ const confirmDelete = async () => {
 
     if (success) {
       void offlineStore.refresh();
-      const newList = downloadedList.value.filter((i) => i.path !== item.path);
-      downloadedList.value = newList;
-      localStorage.setItem('downloadedList', JSON.stringify(newList));
+      records.invalidate();
+      downloadedList.value = downloadedList.value.filter((i) => i.path !== item.path);
       message.success(t('download.delete.success'));
     } else {
-      message.warning(t('download.delete.fileNotFound'));
+      message.warning(t('download.delete.failed'));
     }
   } catch (error) {
     console.error('Failed to delete music:', error);
-    message.warning(t('download.delete.recordRemoved'));
+    message.warning(t('download.delete.failed'));
   } finally {
     showDeleteConfirm.value = false;
     itemToDelete.value = null;
@@ -680,9 +670,11 @@ const showClearConfirm = ref(false);
 // 清空下载记录
 const clearDownloadRecords = async () => {
   try {
+    const cleared = await nativeIpc?.invoke('clear-downloaded-music');
+    if (cleared !== true) throw new Error('Download index was not cleared');
+    records.invalidate();
     downloadedList.value = [];
-    localStorage.setItem('downloadedList', '[]');
-    await nativeIpc?.invoke('clear-downloaded-music');
+    void refreshDownloadedList();
     void offlineStore.refresh();
     message.success(t('download.clear.success'));
   } catch (error) {
@@ -716,74 +708,30 @@ const formatSongName = (songInfo) => {
 };
 
 // 获取已下载音乐列表
+const records = createDownloadRecords(
+  async () => nativeIpc?.invoke('get-downloaded-music'),
+  rows => {
+    downloadedList.value = rows.map(item => ({
+      ...item,
+      displayName: formatSongName(item) || item.filename
+    }));
+  },
+  async ids => (await getMusicDetail(ids)).data.songs,
+  () => navigator.onLine !== false
+);
+
 let needsRefresh = false;
 const refreshDownloadedList = async () => {
   if (isLoadingDownloaded.value) {
     needsRefresh = true;
     return;
-  } // 防止重复加载
-
+  }
   try {
     isLoadingDownloaded.value = true;
-    const list = await nativeIpc?.invoke('get-downloaded-music');
-
-    if (!Array.isArray(list) || list.length === 0) {
-      downloadedList.value = [];
-      localStorage.setItem('downloadedList', '[]');
-      return;
-    }
-
-    const songIds = list.filter((item) => item.id).map((item) => item.id);
-    if (songIds.length === 0) {
-      // 处理显示格式化文件名
-      const updatedList = list.map((item) => ({
-        ...item,
-        displayName: formatSongName(item) || item.filename
-      }));
-
-      downloadedList.value = updatedList;
-      localStorage.setItem('downloadedList', JSON.stringify(updatedList));
-      return;
-    }
-
-    try {
-      const detailRes = await getMusicDetail(songIds);
-      const songDetails = detailRes.data.songs.reduce((acc, song) => {
-        acc[song.id] = song;
-        return acc;
-      }, {});
-
-      const updatedList = list.map((item) => {
-        const songDetail = songDetails[item.id];
-        const updatedItem = {
-          ...item,
-          picUrl: songDetail?.al?.picUrl || item.picUrl || '/images/default_cover.png',
-          ar: songDetail?.ar || item.ar || [{ name: t('download.localMusic') }],
-          name: songDetail?.name || item.name || item.filename
-        };
-
-        // 添加格式化的显示名称
-        updatedItem.displayName = formatSongName(updatedItem) || updatedItem.filename;
-        return updatedItem;
-      });
-
-      downloadedList.value = updatedList;
-      localStorage.setItem('downloadedList', JSON.stringify(updatedList));
-    } catch (error) {
-      console.error('Failed to get music details:', error);
-      // 处理显示格式化文件名
-      const updatedList = list.map((item) => ({
-        ...item,
-        displayName: formatSongName(item) || item.filename
-      }));
-
-      downloadedList.value = updatedList;
-      localStorage.setItem('downloadedList', JSON.stringify(updatedList));
-    }
+    await records.refresh();
   } catch (error) {
-    console.error('Failed to get downloaded music list:', error);
-    downloadedList.value = [];
-    localStorage.setItem('downloadedList', '[]');
+    console.warn('Failed to read download index:', error);
+    if (tabName.value === 'downloaded') message.warning(t('download.readFailed'));
   } finally {
     isLoadingDownloaded.value = false;
     if (needsRefresh) {
@@ -1015,8 +963,6 @@ watch(
         displayName: formatSongName(item) || item.filename
       }));
 
-      // 保存到本地存储
-      localStorage.setItem('downloadedList', JSON.stringify(downloadedList.value));
     }
   }
 );
@@ -1029,6 +975,7 @@ watch(
 );
 
 onDeactivated(() => {
+  records.invalidate();
   showSettingsDrawer.value = false;
 });
 

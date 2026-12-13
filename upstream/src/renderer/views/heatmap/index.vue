@@ -411,7 +411,6 @@ const handlePlaySong = async (songId: string | number) => {
       playerStore.setPlayList(playHistoryStore.musicHistory);
     }
     await playerStore.setPlay(song);
-    playerStore.setPlayMusic(true);
   }
 };
 

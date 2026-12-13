@@ -182,7 +182,7 @@ export function initializeFileManager() {
       return validSongs;
     } catch (error) {
       console.error('Error getting downloaded music:', error);
-      return [];
+      throw error;
     }
   });
 
@@ -711,11 +711,12 @@ async function downloadMusic(
       const defaultInfo = {
         name: filename,
         ar: [{ name: '本地音乐' }],
-        picUrl: '/images/default_cover.png'
+        picUrl: ''
       };
 
       const newSongInfo = {
         id: songInfo?.id || 0,
+        source: songInfo?.source,
         name: songInfo?.name || filename,
         filename,
         picUrl: songInfo?.picUrl || songInfo?.al?.picUrl || defaultInfo.picUrl,

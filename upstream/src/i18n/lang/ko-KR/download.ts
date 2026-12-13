@@ -1,4 +1,5 @@
 export default {
+  readFailed: '다운로드 내역을 읽을 수 없습니다. 나중에 다시 시도하세요.',
   title: '다운로드 관리',
   localMusic: '로컬 음악',
   count: '총 {count}곡',

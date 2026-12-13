@@ -431,13 +431,16 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
         ])
     }
 
-    func getDownloadedList() -> [[String: Any]] {
+    func getDownloadedList() -> [[String: Any]]? {
         let dir = getDownloadDir()
+        tasksLock.lock()
+        let index = loadDownloadIndexMap()
+        tasksLock.unlock()
         guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: .skipsHiddenFiles) else {
-            return []
+            return nil
         }
         return files
-            .filter { Self.audioExtensions.contains($0.pathExtension.lowercased()) }
+            .filter { Self.audioExtensions.contains($0.pathExtension.lowercased()) && index[$0.lastPathComponent] != "" }
             .sorted { a, b in
                 let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -462,15 +465,26 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     func clearDownloaded() -> Bool {
-        let dir = getDownloadDir()
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+        tasksLock.lock()
+        defer { tasksLock.unlock() }
+        return Self.clearRecords(in: getDownloadDir(), indexFile: getDownloadIndexFile())
+    }
+
+    // 兼容没有索引的旧下载。空 ID 表示文件保留但记录已清除，新下载会覆盖该标记。
+    static func clearRecords(in dir: URL, indexFile: URL) -> Bool {
+        do {
+            let files = try FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            var cleared = [String: String]()
+            for file in files where audioExtensions.contains(file.pathExtension.lowercased()) {
+                cleared[file.lastPathComponent] = ""
+            }
+            let data = try JSONSerialization.data(withJSONObject: cleared)
+            try data.write(to: indexFile, options: .atomic)
             return true
+        } catch {
+            return false
         }
-        for f in files {
-            try? FileManager.default.removeItem(at: f)
-        }
-        try? FileManager.default.removeItem(at: getDownloadIndexFile())
-        return true
     }
 
     /// 聚合 iOS Documents 下已下载曲目（含原始 songId 与确定性 dl_* ID）和已导入本地曲目 ID
@@ -490,6 +504,7 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
             var existingFilenames = Set<String>()
             for file in files where Self.audioExtensions.contains(file.pathExtension.lowercased()) {
                 existingFilenames.insert(file.lastPathComponent)
+                if indexMap[file.lastPathComponent] == "" { continue }
                 downloadedIdSet.insert(deterministicTrackId(prefix: "dl", path: file.path))
                 if let mappedSongId = indexMap[file.lastPathComponent], !mappedSongId.isEmpty {
                     downloadedIdSet.insert(mappedSongId)
@@ -498,7 +513,7 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
             if existingFilenames.count < indexMap.count {
                 tasksLock.lock()
                 let latestMap = loadDownloadIndexMap()
-                let pruned = latestMap.filter { existingFilenames.contains($0.key) }
+                let pruned = latestMap.filter { existingFilenames.contains($0.key) || indexMap[$0.key] != $0.value }
                 if pruned.count != latestMap.count {
                     saveDownloadIndexMap(pruned)
                 }

@@ -10,7 +10,52 @@ import howler from 'howler';
 
 import { downloadKey, DownloadQueue, findDownloadedSong } from '../src/main/modules/downloadQueue.ts';
 import { createDesktopAudioGuard } from '../src/renderer/services/desktopAudio.ts';
+import { createDownloadRecords } from '../src/renderer/services/downloadRecords.ts';
 import { createDownloadClient, downloadBatch, queueMobileDownload, prepareDownload, preferDownloadedTrack } from '../src/renderer/services/downloadClient.ts';
+
+test('弱网先显示本地记录，外部和已完整条目不补查，清空后旧响应不回填', async () => {
+  const lookup = Promise.withResolvers();
+  const requests = [];
+  let visible;
+  let local = [{ id: 42 }, { id: 'ext_qq_1' }, { id: 9, source: 'external' },
+    { id: 'dl_3' }, { id: 0 }, { id: 42 }, { id: 23, name: 'A', picUrl: 'cover', ar: [{ name: 'B' }] }];
+  const records = createDownloadRecords(async () => local, rows => { visible = rows; },
+    ids => { requests.push(ids); return lookup.promise; }, () => true);
+  await records.refresh();
+  assert.equal(visible.length, 7);
+  assert.deepEqual(requests, [[42]]);
+  records.invalidate();
+  local = [];
+  await records.refresh();
+  lookup.resolve([{ id: 42, name: 'late' }]);
+  await setImmediate();
+  assert.deepEqual(visible, []);
+});
+
+test('离线、存储不可访问和刷新失败均保留设备下载记录', async () => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() {
+    throw new DOMException('full', 'QuotaExceededError');
+  }});
+  try {
+    let visible;
+    let fail = false;
+    let requests = 0;
+    const records = createDownloadRecords(async () => {
+      if (fail) throw new Error('index unavailable');
+      return [{ id: 7, name: 'sample', path: 'song.wav' }];
+    }, rows => { visible = rows; }, async () => { requests++; return []; }, () => false);
+    await records.refresh();
+    assert.equal(requests, 0);
+    assert.equal(visible[0].path, 'song.wav');
+    fail = true;
+    await assert.rejects(records.refresh(), /index unavailable/);
+    assert.equal(visible[0].name, 'sample');
+  } finally {
+    if (before) Object.defineProperty(globalThis, 'localStorage', before);
+    else delete globalThis.localStorage;
+  }
+});
 
 test('同名文件乱序完成、重复回调和其他窗口的消息不能提前结束批量下载', async () => {
   const ipc = new EventEmitter();

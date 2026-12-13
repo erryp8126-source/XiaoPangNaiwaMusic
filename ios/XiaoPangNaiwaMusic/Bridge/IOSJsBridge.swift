@@ -498,8 +498,11 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
                 let queued = self.storageManager.enqueueDownload(payload)
                 self.callbackDispatcher(callbackId, true, self.jsonString(["queued": queued]))
             case "get-downloaded-music":
-                let list = self.storageManager.getDownloadedList()
-                self.callbackDispatcher(callbackId, true, self.jsonString(list))
+                if let list = self.storageManager.getDownloadedList() {
+                    self.callbackDispatcher(callbackId, true, self.jsonString(list))
+                } else {
+                    self.callbackDispatcher(callbackId, false, self.jsonString(["error": "读取下载目录失败"]))
+                }
             case "check-file-exists":
                 let path = (payload["path"] as? String) ?? ""
                 self.callbackDispatcher(callbackId, true, self.storageManager.checkFileExists(path) ? "true" : "false")

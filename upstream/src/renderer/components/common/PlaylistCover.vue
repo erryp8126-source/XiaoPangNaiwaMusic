@@ -24,6 +24,7 @@
 
     <img
       v-if="resolvedSrc && !hasError"
+      :key="resolvedSrc"
       :src="resolvedSrc"
       :alt="alt"
       :crossorigin="crossorigin || undefined"

@@ -982,6 +982,13 @@ export const usePlaylistStore = defineStore(
           song.expiredAt = undefined;
         }
 
+        // 首次加载的曲目也允许直接取消，无需等到拿到播放地址。
+        if (String(playerCore.playMusic.id) === String(song.id) &&
+            playerCore.playMusic.playLoading && playerCore.userPlayIntent) {
+          await playerCore.handlePause();
+          return;
+        }
+
         // 如果是当前正在播放/暂停的同一首音乐，且非首次冷启动未加载状态，则尝试切换播放/暂停
         if (
           String(playerCore.playMusic.id) === String(song.id) &&
@@ -989,10 +996,7 @@ export const usePlaylistStore = defineStore(
           !playerCore.playMusic.isFirstPlay
         ) {
           if (playerCore.play) {
-            playerCore.setPlayMusic(false);
-            const { audioService } = await import('@/services/audioService');
-            audioService.getCurrentSound()?.pause();
-            playerCore.userPlayIntent = false;
+            await playerCore.handlePause();
           } else {
             const { audioService } = await import('@/services/audioService');
             const sound = audioService.getCurrentSound();

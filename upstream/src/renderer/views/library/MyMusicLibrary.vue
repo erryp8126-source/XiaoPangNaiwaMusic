@@ -211,8 +211,7 @@
               <i v-if="selectedKeys.has(item.key)" class="ri-check-line text-xs"></i>
             </div>
             <div class="w-11 h-11 rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-300 flex items-center justify-center flex-shrink-0 overflow-hidden">
-              <img v-if="item.picUrl" :src="getImgUrl(item.picUrl, '100y100')" class="w-full h-full object-cover" />
-              <i v-else class="ri-music-2-fill text-lg"></i>
+              <playlist-cover :src="item.picUrl" size="100y100" compact />
             </div>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -274,8 +273,7 @@
               <i v-if="selectedKeys.has(item.key)" class="ri-check-line text-xs"></i>
             </div>
             <div class="w-11 h-11 rounded-xl bg-amber-500/10 text-amber-600 dark:text-[#FFC533] flex items-center justify-center flex-shrink-0 overflow-hidden">
-              <img v-if="item.picUrl" :src="getImgUrl(item.picUrl, '100y100')" class="w-full h-full object-cover" />
-              <i v-else class="ri-disc-line text-lg"></i>
+              <playlist-cover :src="item.picUrl" size="100y100" compact />
             </div>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -336,8 +334,7 @@
               <i v-if="selectedKeys.has(item.key)" class="ri-check-line text-xs"></i>
             </div>
             <div class="w-11 h-11 rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-300 flex items-center justify-center flex-shrink-0 overflow-hidden">
-              <img v-if="item.picUrl" :src="getImgUrl(item.picUrl, '100y100')" class="w-full h-full object-cover" />
-              <i v-else class="ri-flashlight-fill text-lg"></i>
+              <playlist-cover :src="item.picUrl" size="100y100" compact />
             </div>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -373,10 +370,7 @@
             @click="playRecentSong(song)"
           >
             <div class="w-11 h-11 rounded-xl overflow-hidden bg-slate-100 dark:bg-[#1C1C22] flex-shrink-0">
-              <img v-if="song.picUrl || song.al?.picUrl" :src="getImgUrl(song.picUrl || song.al?.picUrl, '100y100')" class="w-full h-full object-cover" />
-              <div v-else class="w-full h-full flex items-center justify-center text-slate-400">
-                <i class="ri-music-line"></i>
-              </div>
+              <playlist-cover :src="song.picUrl || song.al?.picUrl" size="100y100" compact />
             </div>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -458,12 +452,11 @@
               @click="openCustomPlaylist(pl)"
             >
               <div class="w-12 h-12 rounded-xl overflow-hidden bg-amber-500/10 text-amber-500 dark:text-[#FFC533] flex items-center justify-center flex-shrink-0">
-                <img
-                  v-if="pl.tracks?.[0]?.picUrl || pl.tracks?.[0]?.al?.picUrl"
-                  :src="getImgUrl(pl.tracks[0].picUrl || pl.tracks[0].al?.picUrl, '100y100')"
-                  class="w-full h-full object-cover"
+                <playlist-cover
+                  :src="pl.tracks?.[0]?.picUrl || pl.tracks?.[0]?.al?.picUrl"
+                  size="100y100"
+                  compact
                 />
-                <i v-else class="ri-play-list-2-fill text-xl"></i>
               </div>
               <div class="flex-1 min-w-0">
                 <div class="flex items-center gap-1.5 min-w-0">
@@ -718,11 +711,12 @@ const loadDownloadedFiles = async () => {
   loadingDownloaded.value = true;
   try {
     const res = await ipc.invoke('get-downloaded-music');
-    const list = Array.isArray(res) ? res : [];
+    if (!Array.isArray(res)) return;
+    const list = res;
     rawDownloadedList.value = list;
     void verifyFileExistence(list.map((i: any) => String(i?.path || i?.filePath || '')).filter(Boolean));
-  } catch {
-    rawDownloadedList.value = [];
+  } catch (error) {
+    console.warn('Failed to refresh downloaded tracks:', error);
   } finally {
     loadingDownloaded.value = false;
   }
