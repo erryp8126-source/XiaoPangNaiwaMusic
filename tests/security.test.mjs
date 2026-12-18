@@ -13709,6 +13709,34 @@ test("favorite persistence & quota reclamation: QuotaExceededError reclaims redu
   assert.equal(diskParsed.itemTimestamps.favorites?.["889"], 2100);
 });
 
+test("quota reclamation requires a completed migration and retains the newest rollback", async () => {
+  const q = await import("../upstream/src/renderer/utils/storageQuota.ts");
+  const map = new Map([
+    [q.PLAY_HISTORY_STORE_KEY, '{"musicHistory":[]}'],
+    ["musicHistory", '[{"id":123}]'],
+    [q.LOCAL_BACKUPS_STORAGE_KEY, '[{"createdAt":3},{"createdAt":12},{"createdAt":7}]']
+  ]);
+  const storage = {
+    getItem: k => map.get(k) ?? null,
+    removeItem: k => map.delete(k),
+    setItem: (k,v) => {
+      if (k === "favoriteList") throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+      map.set(k,v);
+    }
+  };
+  assert.equal(q.safeSetStorageString(storage, "favoriteList", "[2]"), false);
+  assert.equal(map.get("musicHistory"), '[{"id":123}]');
+  assert.deepEqual(JSON.parse(map.get(q.LOCAL_BACKUPS_STORAGE_KEY)), [{createdAt:12}]);
+  map.set(q.PLAY_HISTORY_MIGRATED_KEY, "0");
+  q.reclaimLocalStorageSpace(storage);
+  assert.ok(map.has("musicHistory"));
+  assert.ok(map.has(q.LOCAL_BACKUPS_STORAGE_KEY));
+  map.set(q.PLAY_HISTORY_MIGRATED_KEY, "1");
+  q.reclaimLocalStorageSpace(storage);
+  assert.equal(map.has("musicHistory"), false);
+  assert.ok(map.has(q.LOCAL_BACKUPS_STORAGE_KEY));
+});
+
 test("favorite store & Android pending queue runtime: auto-sync hook, NetEase /like risk-control, tombstone guard, pending native toggle & cross-source matching", async () => {
   const { registerHooks } = await import("node:module");
   const { fileURLToPath } = await import("node:url");
@@ -14108,6 +14136,65 @@ test("favorite store & Android pending queue runtime: auto-sync hook, NetEase /l
     assert.equal(favoriteStore.isFavorite(qqId, qqTrack), false);
     assert.equal(favoriteStore.isFavorite(jooxId, jooxTrack), false);
     assert.equal(favoriteStore.getFavoriteTrackSnapshot(qqId), null);
+
+    // Same provider, distinct recordings. Both survive addition and sync. No mass deletion.
+    const secondId = extMod.encodeExternalTrackId("qq", "second_take");
+    const second = { ...qqTrack, id: secondId, dt: qqTrack.dt + 3000,
+      externalTrack: { provider: "qq", trackId: "second_take" } };
+    await favoriteStore.addToFavorite(qqId, qqTrack);
+    assert.equal(favoriteStore.isFavorite(secondId, second), false);
+    assert.equal(favoriteStore.isFavorite(jooxId, { ...jooxTrack, dt: 0 }), false);
+    await favoriteStore.addToFavorite(secondId, second);
+    assert.ok(favoriteStore.favoriteList.includes(secondId));
+    favoriteStore.mergeRemoteFavorites([qqId, secondId], [], "replace", { [qqId]: qqTrack, [secondId]: second });
+    assert.equal(favoriteStore.isFavorite(jooxId, jooxTrack), false, "ambiguous cross-provider match");
+    await favoriteStore.removeFromFavorite(qqId, qqTrack);
+    assert.deepEqual(favoriteStore.favoriteList, [secondId]);
+    assert.equal(favoriteStore.getFavoriteTrackSnapshot(secondId).dt, second.dt);
+    assert.ok(!JSON.parse(storageMap.get("xiaopang_cloud_sync_tombstones_v1")).tombstones.favorites[secondId]);
+
+    // A purely numeric file ID can coexist with an online ID. Cloud replace cannot remove it.
+    const local = {id:"186016", name:"Device only", ar:[{name:"Test"}], dt:70000,
+      playMusicUrl:"local:///Music%2Ftrack.mp3", playbackMeta:{isLocal:true}};
+    const syncCount = autoSyncTriggers;
+    const apiCount = likeSongCalls.length;
+    assert.equal(await favoriteStore.addToFavorite(local.id, local), true);
+    assert.equal(favoriteStore.isFavorite(local.id, local), true);
+    assert.equal(favoriteStore.isFavorite(186016, {id:186016}), false);
+    assert.equal(JSON.parse(storageMap.get("deviceFavoriteTracks_v1"))[0].playMusicUrl, local.playMusicUrl);
+    assert.ok(!storageMap.get("favoriteList").includes("186016"));
+    favoriteStore.mergeRemoteFavorites([186016], [], "replace");
+    assert.equal(favoriteStore.isFavorite(local.id, local), true);
+    await favoriteStore.removeFromFavorite(local.id, local);
+    assert.equal(favoriteStore.isFavorite(186016), true);
+    assert.equal(favoriteStore.isFavorite(local.id, local), false);
+    assert.equal(autoSyncTriggers, syncCount);
+    assert.equal(likeSongCalls.length, apiCount);
+
+    // A failed WebView write leaves the Android action available on the next drain.
+    let waiting = [{songId:qqId, isFavorite:true, token:"retry-1"}];
+    window.AlgerAndroid.peekPendingFavoriteActions = () => JSON.stringify(waiting);
+    window.AlgerAndroid.acknowledgeFavoriteAction = (id, token) => {
+      assert.equal(id, qqId);
+      assert.equal(token, "retry-1");
+      waiting = [];
+      return true;
+    };
+    playerStore.playMusic = qqTrack;
+    const write = localStorage.setItem;
+    localStorage.setItem = (key, value) => {
+      if (key === "favoriteList") throw Object.assign(new Error("full"), {name:"QuotaExceededError"});
+      write(key, value);
+    };
+    try {
+      await audioService.drainPendingNativeFavoriteActions();
+      assert.equal(waiting.length, 1);
+    } finally {
+      localStorage.setItem = write;
+    }
+    await audioService.drainPendingNativeFavoriteActions();
+    assert.equal(waiting.length, 0);
+    assert.ok(JSON.parse(storageMap.get("favoriteList")).includes(qqId));
 
     // Static UI consistency check: all 5 surfaces use unified isFavorite( instead of raw favoriteList.some(
     const uiFilesToCheck = [

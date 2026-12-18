@@ -515,7 +515,12 @@ function loadLocalBackups(): LocalSyncBackupRecord[] {
   }
 }
 
-function persistLocalBackups(records: LocalSyncBackupRecord[]): void {
+function persistLocalBackups(records: LocalSyncBackupRecord[]): LocalSyncBackupRecord[] | null {
+  // 只有用户明确删除最后一份备份时才允许清空。
+  if (!records.length) {
+    localStorage.removeItem(LOCAL_BACKUPS_STORAGE_KEY);
+    return [];
+  }
   const pruned = pruneBackupSnapshots(records, MAX_LOCAL_BACKUP_SNAPSHOTS);
   const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   const measureBytes = (str: string) => (encoder ? encoder.encode(str).length : str.length * 2);
@@ -528,18 +533,14 @@ function persistLocalBackups(records: LocalSyncBackupRecord[]): void {
         continue;
       }
       localStorage.setItem(LOCAL_BACKUPS_STORAGE_KEY, serialized);
-      return;
+      return candidate;
     } catch {
       // 空间不足时继续裁减份数
     }
   }
 
-  // 若单份快照仍触发配额上限，移除回滚缓存以保证收藏/墓碑等核心写入不受阻
-  try {
-    localStorage.removeItem(LOCAL_BACKUPS_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
+  console.warn('[CloudSync] 无法保存新回滚快照，已保留原有备份');
+  return null;
 }
 
 function detectDeviceName(): string {
@@ -560,6 +561,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
   const lastSyncedRevision = ref<number>(meta.lastSyncedRevision || 0);
   const lastRemoteUpdatedAt = ref<number>(meta.lastRemoteUpdatedAt || 0);
   const lastSyncedLocalDigest = ref<string>(meta.lastSyncedLocalDigest || '');
+  const backupWriteFailed = ref(false);
   const localBackups = ref<LocalSyncBackupRecord[]>(loadLocalBackups());
   const pendingConflict = ref<PendingSyncConflict | null>(null);
   const pendingSyncPreview = ref<PendingSyncPreview | null>(null);
@@ -834,8 +836,13 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         snapshot: snap
       };
       const next = pruneBackupSnapshots([record, ...localBackups.value], MAX_LOCAL_BACKUP_SNAPSHOTS);
-      localBackups.value = next;
-      persistLocalBackups(next);
+      const saved = persistLocalBackups(next);
+      backupWriteFailed.value = !saved;
+      if (!saved) {
+        localBackups.value = loadLocalBackups();
+        return null;
+      }
+      localBackups.value = saved;
       return record.id;
     } catch {
       // ignore backup failure, never block sync
@@ -4151,8 +4158,8 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
 
   const deleteLocalBackup = (backupId: string) => {
     const next = localBackups.value.filter((b) => b.id !== backupId);
-    localBackups.value = next;
-    persistLocalBackups(next);
+    const saved = persistLocalBackups(next);
+    if (saved) localBackups.value = saved;
   };
 
   const runAutoSyncOnLaunch = () => {
@@ -4213,6 +4220,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     lastSyncedRevision,
     effectiveDeviceName,
     localBackups,
+    backupWriteFailed,
     pendingConflict,
     pendingSyncPreview,
     pendingRemoteDeletion,

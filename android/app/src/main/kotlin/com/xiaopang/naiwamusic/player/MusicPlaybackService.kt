@@ -299,56 +299,25 @@ class MusicPlaybackService : MediaSessionService() {
         @Volatile
         var isWebViewReady: Boolean = false
 
-        private val pendingFavoriteLock = Any()
-        private val pendingFavoriteActions = LinkedHashMap<String, Boolean>()
-        private val pendingFavoriteGson = Gson()
+        private val pendingFavorites = PendingFavoriteQueue()
 
-        internal fun enqueuePendingFavoriteAction(songId: String, isFavorite: Boolean) {
-            val cleanId = songId.trim()
-            if (cleanId.isEmpty()) return
-            synchronized(pendingFavoriteLock) {
-                pendingFavoriteActions.remove(cleanId)
-                pendingFavoriteActions[cleanId] = isFavorite
-            }
+        internal fun initPendingFavorites(context: Context) {
+            val prefs = context.applicationContext.getSharedPreferences("media_favorites", Context.MODE_PRIVATE)
+            pendingFavorites.attach(
+                { prefs.getString("pending", "[]") ?: "[]" },
+                { prefs.edit().putString("pending", it).apply() }
+            )
         }
 
-        internal fun hasPendingFavoriteAction(songId: String? = null): Boolean {
-            synchronized(pendingFavoriteLock) {
-                if (songId == null) return pendingFavoriteActions.isNotEmpty()
-                val cleanId = songId.trim()
-                if (cleanId.isEmpty()) return false
-                return pendingFavoriteActions.containsKey(cleanId)
-            }
-        }
+        internal fun hasPendingFavoriteAction(songId: String? = null) = pendingFavorites.contains(songId)
 
-        internal fun shouldIgnoreStaleFavoriteSync(songId: String): Boolean {
-            val cleanId = songId.trim()
-            return cleanId.isNotEmpty() && hasPendingFavoriteAction(cleanId)
-        }
+        internal fun shouldIgnoreStaleFavoriteSync(songId: String) =
+            songId.isNotBlank() && hasPendingFavoriteAction(songId)
 
-        internal fun consumePendingFavoriteActionsList(): List<Pair<String, Boolean>> {
-            synchronized(pendingFavoriteLock) {
-                if (pendingFavoriteActions.isEmpty()) return emptyList()
-                val out = pendingFavoriteActions.entries.map { (k, v) -> k to v }
-                pendingFavoriteActions.clear()
-                return out
-            }
-        }
+        internal fun peekPendingFavoriteActionsJson() = pendingFavorites.json()
 
-        internal fun consumePendingFavoriteActionsJson(): String {
-            val list = consumePendingFavoriteActionsList()
-            if (list.isEmpty()) return "[]"
-            val payload = list.map { (songId, isFav) ->
-                mapOf("songId" to songId, "isFavorite" to isFav)
-            }
-            return pendingFavoriteGson.toJson(payload)
-        }
-
-        internal fun clearPendingFavoriteActionsForTest() {
-            synchronized(pendingFavoriteLock) {
-                pendingFavoriteActions.clear()
-            }
-        }
+        internal fun acknowledgeFavoriteAction(songId: String, token: String) =
+            pendingFavorites.acknowledge(songId, token)
 
         internal fun isSupportedCustomCommand(action: String): Boolean {
             return action == CUSTOM_CMD_TOGGLE_FAVORITE || action == CUSTOM_CMD_TOGGLE_LYRIC
@@ -593,6 +562,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        initPendingFavorites(this)
         setMediaNotificationProvider(object : MediaNotification.Provider {
             override fun createNotification(
                 mediaSession: MediaSession,
@@ -1256,7 +1226,7 @@ class MusicPlaybackService : MediaSessionService() {
                 currentIsFavorite = nextState
                 latestFavoriteSongId = toggledSongId
                 latestFavoriteState = nextState
-                enqueuePendingFavoriteAction(toggledSongId, nextState)
+                pendingFavorites.enqueue(toggledSongId, nextState)
                 refreshMediaSessionCustomLayout()
                 if (isWebViewReady) {
                     val emitter = eventEmitter

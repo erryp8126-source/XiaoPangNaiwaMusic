@@ -6,6 +6,8 @@ import type { DjProgram } from '@/types/podcast';
 import {
   clearMigratedLegacyPlayHistoryKeys,
   compactStoredTrackRecord,
+  LEGACY_PLAY_HISTORY_KEYS,
+  PLAY_HISTORY_STORE_KEY,
   safeSetStorageString
 } from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
@@ -391,7 +393,7 @@ export const usePlayHistoryStore = defineStore(
      */
     const migrateFromLocalStorage = (): void => {
       const migrated = localStorage.getItem('playHistory-migrated');
-      if (migrated) {
+      if (migrated === '1') {
         clearMigratedLegacyPlayHistoryKeys(localStorage);
         return;
       }
@@ -446,6 +448,17 @@ export const usePlayHistoryStore = defineStore(
           }
         }
 
+        // Pinia 的持久化订阅可能尚未运行。先确认新记录落盘，再允许清理旧键。
+        if (LEGACY_PLAY_HISTORY_KEYS.some((key) => localStorage.getItem(key) !== null)) {
+          const snapshot = JSON.stringify({
+            musicHistory: musicHistory.value,
+            podcastHistory: podcastHistory.value,
+            playlistHistory: playlistHistory.value,
+            albumHistory: albumHistory.value,
+            podcastRadioHistory: podcastRadioHistory.value
+          });
+          if (!safeSetStorageString(localStorage, PLAY_HISTORY_STORE_KEY, snapshot)) return;
+        }
         localStorage.setItem('playHistory-migrated', '1');
         clearMigratedLegacyPlayHistoryKeys(localStorage);
         console.log('[PlayHistory] 数据迁移完成');

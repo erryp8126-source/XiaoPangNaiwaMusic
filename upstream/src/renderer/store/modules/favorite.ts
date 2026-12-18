@@ -23,6 +23,8 @@ import { showBottomToast } from '@/utils/shortcutToast';
 import { safeSetStorageString } from '@/utils/storageQuota';
 import { registerTombstoneStorageQuotaHandler, syncTombstoneStore } from '@/utils/syncTombstones';
 
+// 文件路径只存在本机，绝不混入同步 ID、快照或删除记录。
+const DEVICE_FAVORITES_KEY = 'deviceFavoriteTracks_v1';
 const FAVORITE_SNAPSHOTS_STORAGE_KEY = 'favoriteTrackSnapshots_v1';
 
 // 为墓碑持久化挂载配额回收回调，防止 localStorage 满额时墓碑静默回退到旧磁盘状态
@@ -165,6 +167,42 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const dislikeList = ref<Array<number | string>>(getLocalStorageItem('dislikeList', []));
   const favoriteSnapshots = ref<Record<string, SongResult>>(readFavoriteSnapshots());
   const favoriteSnapshotRevision = ref(0);
+  const storedFiles = getLocalStorageItem<SongResult[]>(DEVICE_FAVORITES_KEY, []);
+  const deviceFavorites = ref<SongResult[]>(
+    Array.isArray(storedFiles) ? storedFiles.filter((item) => item?.playMusicUrl?.startsWith('local://')) : []
+  );
+
+  const saveDeviceFavorite = (track: Partial<SongResult>, liked: boolean) => {
+    const url = track.playMusicUrl;
+    if (!url?.startsWith('local://') || !url.slice(8).replace(/^\/+/, '').trim()) {
+      showBottomToast('本地文件路径已失效，请重新扫描');
+      return false;
+    }
+    const next = deviceFavorites.value.filter((item) => item.playMusicUrl !== url);
+    if (liked) {
+      if (track.id === undefined || track.id === null) return false;
+      const meta = compactFavoriteSnapshotForStorage(track as SongResult);
+      // 内嵌封面和歌词容易占满 WebView 存储，仅持久化最小播放信息。
+      const file: SongResult = {
+        id: track.id,
+        name: meta.name,
+        ar: meta.ar,
+        dt: meta.dt,
+        count: 0,
+        source: track.source,
+        playMusicUrl: url,
+        picUrl: './icon-192.png',
+        al: { ...meta.al, picUrl: '' }
+      };
+      next.push(file);
+    }
+    if (!setLocalStorageItem(DEVICE_FAVORITES_KEY, next)) {
+      showBottomToast('无法保存本机喜欢记录，请检查存储空间');
+      return false;
+    }
+    deviceFavorites.value = next;
+    return true;
+  };
 
   const persistFavoriteList = (): boolean => {
     const ok = setLocalStorageItem('favoriteList', favoriteList.value);
@@ -175,9 +213,13 @@ export const useFavoriteStore = defineStore('favorite', () => {
   };
 
   const saveFavoriteSnapshots = (snapshots: Record<string, SongResult>) => {
+    if (!writeFavoriteSnapshots(snapshots)) {
+      showBottomToast('无法保存歌曲信息，请检查本机存储空间');
+      return false;
+    }
     favoriteSnapshots.value = { ...snapshots };
-    writeFavoriteSnapshots(favoriteSnapshots.value);
     favoriteSnapshotRevision.value++;
+    return true;
   };
 
   const findMatchingFavoriteIds = (
@@ -198,6 +240,8 @@ export const useFavoriteStore = defineStore('favorite', () => {
       }
     }
 
+    // 已有精确记录时只操作该记录。跨平台回退只用于没有精确 ID 的查询。
+    if (matches.length) return matches;
     const candidate = track ? { ...track, id: normalizedId } : null;
     if (candidate && (isExternalSong(candidate) || isExternalTrackId(normalizedId))) {
       for (const existingId of favoriteList.value) {
@@ -211,7 +255,8 @@ export const useFavoriteStore = defineStore('favorite', () => {
       }
     }
 
-    return matches;
+    // 多个录音都满足近似匹配时，不能根据一次点击批量删除。
+    return matches.length === 1 ? matches : [];
   };
 
   const exportExternalFavoriteSnapshots = (history: SongResult[]) => {
@@ -239,8 +284,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const addToFavorite = async (id: number | string, track?: SongResult) => {
     const candidate = track ?? { id };
     if (!isLocalFavoriteSupportedSong(candidate)) {
-      showBottomToast('本地文件歌曲暂不支持收藏');
-      return false;
+      return saveDeviceFavorite(candidate, true);
     }
 
     const normalizedId = normalizeFavoriteTrackId(id);
@@ -252,14 +296,17 @@ export const useFavoriteStore = defineStore('favorite', () => {
       const expanded = expandFavoriteSnapshot(compactFavoriteSnapshotForStorage(track));
       if (expanded) {
         nextSnapshots[normalizedId] = expanded;
-        saveFavoriteSnapshots(nextSnapshots);
+        if (!saveFavoriteSnapshots(nextSnapshots)) return false;
       }
     }
 
     // 检查是否已存在（含全网曲库跨源同曲等价匹配，避免重复收藏）
     if (matchedIds.length === 0) {
       favoriteList.value.push(normalizedId);
-      persistFavoriteList();
+      if (!persistFavoriteList()) {
+        favoriteList.value.pop();
+        return false;
+      }
       syncTombstoneStore.recordFavoriteAdd(normalizedId);
       notifyFavoriteMutated();
 
@@ -298,11 +345,13 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const removeFromFavorite = async (id: number | string, track?: SongResult) => {
     const normalizedId = normalizeFavoriteTrackId(id);
     const candidate = track ?? { id: normalizedId };
+    if (!isLocalFavoriteSupportedSong(candidate)) return saveDeviceFavorite(candidate, false);
     const matchedIds = findMatchingFavoriteIds(normalizedId, track);
     const removedIds: Array<number | string> = [normalizedId, ...matchedIds];
     const removedKeySet = new Set(removedIds.map((rid) => String(normalizeFavoriteTrackId(rid))));
 
-    const prevLength = favoriteList.value.length;
+    const previous = favoriteList.value;
+    const prevLength = previous.length;
     favoriteList.value = favoriteList.value.filter((existingId) => {
       if (removedKeySet.has(String(normalizeFavoriteTrackId(existingId)))) return false;
       if (typeof normalizedId === 'string' && normalizedId.includes('--')) {
@@ -325,11 +374,11 @@ export const useFavoriteStore = defineStore('favorite', () => {
         snapshotsChanged = true;
       }
     }
-    if (snapshotsChanged) {
-      saveFavoriteSnapshots(nextSnapshots);
+    if (!persistFavoriteList()) {
+      favoriteList.value = previous;
+      return false;
     }
-
-    persistFavoriteList();
+    if (snapshotsChanged) saveFavoriteSnapshots(nextSnapshots);
     syncTombstoneStore.recordFavoriteDelete(removedIds);
     if (favoriteList.value.length !== prevLength || matchedIds.length > 0) {
       notifyFavoriteMutated();
@@ -361,6 +410,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
         }
       }
     }
+    return true;
   };
 
   /**
@@ -438,6 +488,9 @@ export const useFavoriteStore = defineStore('favorite', () => {
    */
   const isFavorite = (id: number | string, track?: Partial<SongResult>): boolean => {
     if (id === undefined || id === null || id === '') return false;
+    if (track && !isLocalFavoriteSupportedSong({ ...track, id })) {
+      return deviceFavorites.value.some((item) => item.playMusicUrl === track.playMusicUrl);
+    }
     return findMatchingFavoriteIds(id, track).length > 0;
   };
 
@@ -537,6 +590,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
   return {
     // 状态
     favoriteList,
+    deviceFavorites,
     dislikeList,
 
     // Actions

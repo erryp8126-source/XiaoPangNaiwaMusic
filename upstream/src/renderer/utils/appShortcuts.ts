@@ -110,11 +110,6 @@ export async function handleShortcutAction(action: ShortcutAction) {
         if (!song || song.id === undefined || song.id === null || String(song.id).trim() === '') {
           return;
         }
-        const { isLocalFavoriteSupportedSong } = await import('@/utils/androidBridge');
-        if (!isLocalFavoriteSupportedSong(song)) {
-          showToast('本地文件歌曲暂不支持收藏', 'ri-heart-line');
-          return;
-        }
         const { useFavoriteStore } = await import('@/store/modules/favorite');
         const favoriteStore = useFavoriteStore();
         const isFavorite = favoriteStore.isFavorite(song.id, song);

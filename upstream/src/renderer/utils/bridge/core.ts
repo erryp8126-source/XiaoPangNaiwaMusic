@@ -560,18 +560,25 @@ export function isNeteaseFavoriteSyncSupportedSong(
   return Number.isSafeInteger(numericId) && numericId > 0;
 }
 
+export function acknowledgeNativeFavoriteAction(action: PendingNativeFavoriteAction): boolean {
+  if (!action.token) return true;
+  return window.AlgerAndroid?.acknowledgeFavoriteAction?.(action.songId, action.token) === true;
+}
+
 export interface PendingNativeFavoriteAction {
+  token?: string;
   songId: string;
   isFavorite: boolean;
 }
 
 /**
- * 拉取并清空原生端挂起的锁屏/通知栏红心收藏动作队列
+ * 读取待处理的红心动作。旧版原生桥接只支持一次性取出。
  */
 export function consumePendingNativeFavoriteActions(): PendingNativeFavoriteAction[] {
   if (!isAndroid()) return [];
   try {
-    const raw = window.AlgerAndroid?.consumePendingFavoriteActions?.();
+    const bridge = window.AlgerAndroid;
+    const raw = bridge?.peekPendingFavoriteActions?.() ?? bridge?.consumePendingFavoriteActions?.();
     if (!raw || typeof raw !== 'string') return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -579,7 +586,8 @@ export function consumePendingNativeFavoriteActions(): PendingNativeFavoriteActi
     for (const item of parsed) {
       const songId = String(item?.songId ?? '').trim();
       if (!songId || typeof item?.isFavorite !== 'boolean') continue;
-      out.push({ songId, isFavorite: item.isFavorite });
+      const token = typeof item.token === 'string' ? item.token : undefined;
+      out.push({ songId, isFavorite: item.isFavorite, token });
     }
     return out;
   } catch {

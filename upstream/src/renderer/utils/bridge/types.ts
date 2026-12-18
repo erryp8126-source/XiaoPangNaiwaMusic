@@ -55,6 +55,8 @@ export interface AndroidBridgeInterface {
   audioSyncQueue(queueJson: string): void;
   audioSetAudioEnhancement?(configJson: string): void;
   setMediaFavoriteState?(songId: string, isFavorite: boolean): void;
+  peekPendingFavoriteActions?(): string;
+  acknowledgeFavoriteAction?(songId: string, token: string): boolean;
   consumePendingFavoriteActions?(): string;
   // Hardware Equalizer (Android only; iOS supportsEq=false)
   eqSetEnabled(enabled: boolean): void | boolean;

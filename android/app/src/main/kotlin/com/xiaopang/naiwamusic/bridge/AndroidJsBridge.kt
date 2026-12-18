@@ -587,8 +587,14 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
-    fun consumePendingFavoriteActions(): String {
-        return MusicPlaybackService.consumePendingFavoriteActionsJson()
+    fun peekPendingFavoriteActions(): String {
+        MusicPlaybackService.initPendingFavorites(activity)
+        return MusicPlaybackService.peekPendingFavoriteActionsJson()
+    }
+
+    @JavascriptInterface
+    fun acknowledgeFavoriteAction(songId: String, token: String): Boolean {
+        return MusicPlaybackService.acknowledgeFavoriteAction(songId, token)
     }
 
     @JavascriptInterface

@@ -193,11 +193,15 @@ export function areExternalTracksEquivalent(
   b: any,
   textNormalizer: (value: string) => string = normalizeExternalMatchText
 ): boolean {
+  // 精确 ID 由收藏列表单独匹配。同平台的不同 ID 可能是不同录音。
+  const left = decodeExternalTrackId(a?.id);
+  const right = decodeExternalTrackId(b?.id);
+  if (!left || !right || left.provider === right.provider) return false;
   const sigA = buildExternalTrackMatchSignature(a, textNormalizer);
   const sigB = buildExternalTrackMatchSignature(b, textNormalizer);
   if (!sigA || !sigB) return false;
   if (sigA.key !== sigB.key) return false;
-  if (sigA.durationMs > 0 && sigB.durationMs > 0 && Math.abs(sigA.durationMs - sigB.durationMs) > 4000) {
+  if (!sigA.durationMs || !sigB.durationMs || Math.abs(sigA.durationMs - sigB.durationMs) > 4000) {
     return false;
   }
   return true;

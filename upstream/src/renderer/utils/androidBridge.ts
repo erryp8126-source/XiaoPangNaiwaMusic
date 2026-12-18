@@ -23,6 +23,7 @@ export {
   AUDIO_CACHE_MAX_MB_OPTIONS,
   clearNativeNeteaseCookies,
   clearNativeLastCrashLog,
+  acknowledgeNativeFavoriteAction,
   consumePendingNativeFavoriteActions,
   DEFAULT_AUDIO_CACHE_MAX_MB,
   dispatchAndroidBackHandlers,

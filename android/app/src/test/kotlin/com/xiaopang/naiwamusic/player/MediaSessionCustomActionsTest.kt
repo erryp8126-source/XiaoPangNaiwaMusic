@@ -80,32 +80,32 @@ class MediaSessionCustomActionsTest {
     }
 
     @Test
-    fun pendingFavoriteQueueCoalescesDoubleTapAndPreventsStaleOverwrite() {
-        MusicPlaybackService.clearPendingFavoriteActionsForTest()
-        assertFalse(MusicPlaybackService.hasPendingFavoriteAction())
-        assertEquals("[]", MusicPlaybackService.consumePendingFavoriteActionsJson())
-
-        // Rapid double-tap on same song keeps latest target state, while preserving insertion order across songs
-        MusicPlaybackService.enqueuePendingFavoriteAction("ext_qq_abc", true)
-        MusicPlaybackService.enqueuePendingFavoriteAction("186016", true)
-        MusicPlaybackService.enqueuePendingFavoriteAction("ext_qq_abc", false)
-        MusicPlaybackService.enqueuePendingFavoriteAction("   ", true) // blank ID ignored
-
-        assertTrue(MusicPlaybackService.hasPendingFavoriteAction())
-        assertTrue(MusicPlaybackService.hasPendingFavoriteAction("186016"))
-        assertTrue(MusicPlaybackService.hasPendingFavoriteAction("ext_qq_abc"))
-        assertTrue(MusicPlaybackService.shouldIgnoreStaleFavoriteSync("ext_qq_abc"))
-        assertFalse(MusicPlaybackService.shouldIgnoreStaleFavoriteSync("other_song"))
-
-        val json = MusicPlaybackService.consumePendingFavoriteActionsJson()
-        assertEquals(
-            """[{"songId":"186016","isFavorite":true},{"songId":"ext_qq_abc","isFavorite":false}]""",
-            json
-        )
-
-        // Atomic drain clears pending state and stops blocking subsequent normal syncs
-        assertFalse(MusicPlaybackService.hasPendingFavoriteAction())
-        assertFalse(MusicPlaybackService.shouldIgnoreStaleFavoriteSync("ext_qq_abc"))
-        assertEquals("[]", MusicPlaybackService.consumePendingFavoriteActionsJson())
+    fun pendingFavoriteQueueCoalescesAndSurvivesRestartUntilAcknowledged() {
+        var storage = "[]"
+        fun open() = PendingFavoriteQueue().apply { attach({ storage }, { storage = it }) }
+        val first = open()
+        first.enqueue("ext_qq_abc", true)
+        first.enqueue("186016", true)
+        first.enqueue("ext_qq_abc", false)
+        first.enqueue("   ", true)
+        val json = first.json()
+        assertEquals(json, first.json())
+        val queue = open()
+        assertEquals(json, queue.json())
+        val pending = com.google.gson.JsonParser.parseString(json).asJsonArray
+        assertEquals(2, pending.size())
+        assertEquals("186016", pending[0].asJsonObject.get("songId").asString)
+        val external = pending[1].asJsonObject
+        assertEquals("ext_qq_abc", external.get("songId").asString)
+        assertFalse(external.get("isFavorite").asBoolean)
+        assertTrue(queue.acknowledge("186016", pending[0].asJsonObject.get("token").asString))
+        assertFalse(open().contains("186016"))
+        assertTrue(open().contains("ext_qq_abc"))
+        queue.enqueue("ext_qq_abc", true)
+        assertFalse(queue.acknowledge("ext_qq_abc", external.get("token").asString))
+        val latest = com.google.gson.JsonParser.parseString(queue.json()).asJsonArray[0].asJsonObject
+        assertTrue(latest.get("isFavorite").asBoolean)
+        assertTrue(queue.acknowledge("ext_qq_abc", latest.get("token").asString))
+        assertEquals("[]", open().json())
     }
 }

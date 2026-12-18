@@ -839,7 +839,7 @@ const libraryTabs = computed<Array<{ id: LibraryTab; label: string; count: numbe
     count: customPlaylists.value.length + cloudPlaylists.value.length
   },
   { id: 'downloaded', label: '已下载', count: downloadedItems.value.length },
-  { id: 'favorite', label: '我喜欢的歌曲', count: favoriteStore.favoriteList.length },
+  { id: 'favorite', label: '我喜欢的歌曲', count: favoriteStore.favoriteList.length + favoriteStore.deviceFavorites.length },
   { id: 'local', label: isElectron ? '本地音乐' : '手机音乐', count: localItems.value.length },
   ...isElectron ? [] : [{ id: 'cached' as const, label: '已缓存', count: cachedItems.value.length }]
 ]);

@@ -705,6 +705,9 @@
       </div>
 
       <!-- 本地同步快照一键回滚（每次覆盖/合并前自动保存最近 5 份） -->
+      <p v-if="cloudSyncStore.backupWriteFailed" role="status" class="mb-2 text-sm text-amber-700 dark:text-amber-300">
+        本次同步前未能保存新备份，已有备份仍保留。请检查设备存储空间。
+      </p>
       <div
         v-if="cloudSyncStore.localBackups.length > 0"
         class="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2"

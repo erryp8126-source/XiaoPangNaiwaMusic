@@ -95,23 +95,35 @@
         </div>
 
         <div v-else class="space-y-1 pb-40" :class="{ 'max-w-[400px]': isComponent }">
-          <song-item
-            v-for="(song, index) in favoriteSongs"
-            :key="song.id"
-            :item="song"
-            :favorite="false"
-            :show-origin="showOrigin"
-            class="rounded-xl hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors"
-            :class="[
-              setAnimationClass('animate__bounceInLeft'),
-              { '!bg-primary/10': selectedSongs.includes(song.id as number) }
-            ]"
-            :style="getItemAnimationDelay(index)"
-            :selectable="isSelecting"
-            :selected="selectedSongs.includes(song.id as number)"
-            @play="handlePlay"
-            @select="handleSelect"
-          />
+          <template v-for="(song, index) in favoriteSongs" :key="song.playMusicUrl || song.id">
+            <div
+              v-if="song.playMusicUrl && unavailableFiles.has(song.playMusicUrl)"
+              class="flex items-center justify-between gap-3 p-3"
+            >
+              <div class="min-w-0">
+                <div class="truncate">{{ song.name }}</div>
+                <div class="text-sm text-neutral-500">本地文件已失效，请检查文件位置或重新扫描</div>
+              </div>
+              <button class="shrink-0 p-2" @click="favoriteStore.removeFromFavorite(song.id, song)">
+                取消喜欢
+              </button>
+            </div>
+            <song-item v-else
+              :item="song"
+              :favorite="false"
+              :show-origin="showOrigin"
+              class="rounded-xl hover:bg-gray-100 dark:hover:bg-neutral-800 transition-colors"
+              :class="[
+                setAnimationClass('animate__bounceInLeft'),
+                { '!bg-primary/10': selectedSongs.includes(song.id as number) }
+              ]"
+              :style="getItemAnimationDelay(index)"
+              :selectable="isSelecting"
+              :selected="selectedSongs.includes(song.id as number)"
+              @play="handlePlay"
+              @select="handleSelect"
+            />
+          </template>
 
           <div v-if="isComponent" class="pt-4 text-center">
             <n-button text type="primary" @click="handleMore">
@@ -157,13 +169,37 @@ import { usePlayerStore } from '@/store';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import type { SongResult } from '@/types/music';
+import { getNativeIpc } from '@/utils/androidBridge';
 import { isElectron, setAnimationClass, setAnimationDelay } from '@/utils';
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
 const favoriteStore = useFavoriteStore();
 const playHistoryStore = usePlayHistoryStore();
-const favoriteList = computed(() => playerStore.favoriteList);
+// 文件记录与线上 ID 分开，避免把纯数字文件哈希请求到网易云。
+const favoriteList = computed(() => [
+  ...playerStore.favoriteList,
+  ...favoriteStore.deviceFavorites
+]);
+const unavailableFiles = ref(new Set<string>());
+const checkLocalFiles = async (songs: SongResult[], requestId: number) => {
+  const ipc = getNativeIpc();
+  if (!ipc) return;
+  const unavailable = new Set(unavailableFiles.value);
+  for (const song of songs) {
+    if (requestId !== favoriteRequestId) return;
+    const url = song.playMusicUrl;
+    if (!url?.startsWith('local:///')) continue;
+    try {
+      const exists = await ipc.invoke('check-file-exists', decodeURIComponent(url.slice(9)));
+      if (exists === false) unavailable.add(url);
+      if (exists === true) unavailable.delete(url);
+    } catch {
+      // 没有文件访问权限不代表文件已删除。
+    }
+  }
+  if (requestId === favoriteRequestId) unavailableFiles.value = unavailable;
+};
 const favoriteSongs = ref<SongResult[]>([]);
 const loading = ref(false);
 const noMore = ref(false);
@@ -199,7 +235,7 @@ const handleBatchDownload = async () => {
   // 获取选中歌曲的信息
   const selectedSongsList = selectedSongs.value
     .map((songId) => favoriteSongs.value.find((s) => s.id === songId))
-    .filter((song) => song) as SongResult[];
+    .filter((song) => song && !song.playMusicUrl?.startsWith('local://')) as SongResult[];
 
   // 使用hook中的批量下载功能
   await batchDownloadMusic(selectedSongsList);
@@ -266,6 +302,7 @@ const getFavoriteSongs = async () => {
   loading.value = true;
   try {
     const currentIds = getCurrentPageIds();
+    void checkLocalFiles(currentIds.filter((id): id is SongResult => typeof id === 'object'), requestId);
 
     const musicIds = currentIds.filter(
       (id) => (typeof id === 'number' && Number.isSafeInteger(id)) || (typeof id === 'string' && /^\d+$/.test(id))
@@ -296,6 +333,7 @@ const getFavoriteSongs = async () => {
     // 合并数据（含网易云曲目与外部全网曲库快照），保持原有顺序
     const newSongs = currentIds
       .map((id) => {
+        if (typeof id === 'object') return id;
         const strId = String(id);
         const found = neteaseSongs.find((song) => String(song.id) === strId);
         if (found) return found;
@@ -358,7 +396,9 @@ watch(
 );
 
 const handlePlay = () => {
-  playerStore.setPlayList(favoriteSongs.value);
+  playerStore.setPlayList(favoriteSongs.value.filter(
+    (song) => !song.playMusicUrl || !unavailableFiles.value.has(song.playMusicUrl)
+  ));
 };
 
 const getItemAnimationDelay = (index: number) => {

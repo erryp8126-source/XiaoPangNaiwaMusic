@@ -24,6 +24,7 @@ export const NON_CRITICAL_CACHE_KEYS = [
 
 export const DEFAULT_PROTECTED_STORAGE_KEYS = new Set<string>([
   'favoriteList',
+  'deviceFavoriteTracks_v1',
   'dislikeList',
   'favoriteTrackSnapshots_v1',
   'xiaopang_cloud_sync_tombstones_v1',
@@ -159,40 +160,28 @@ function removeKeySafely(storage: QuotaStorageLike, key: string): number {
 export function clearMigratedLegacyPlayHistoryKeys(storage: QuotaStorageLike | null): number {
   if (!storage) return 0;
   let freed = 0;
-  let hasNewStore = false;
   try {
-    const migratedFlag = storage.getItem(PLAY_HISTORY_MIGRATED_KEY) === '1';
-    const rawNewStore = storage.getItem(PLAY_HISTORY_STORE_KEY);
-    hasNewStore = Boolean(migratedFlag || rawNewStore);
+    if (storage.getItem(PLAY_HISTORY_MIGRATED_KEY) !== '1') return 0;
   } catch {
     return 0;
   }
-  if (!hasNewStore) return 0;
   for (const legacyKey of LEGACY_PLAY_HISTORY_KEYS) {
     freed += removeKeySafely(storage, legacyKey);
   }
   return freed;
 }
 
-function shrinkLocalBackups(storage: QuotaStorageLike, maxRecords: number): number {
+function keepLatestLocalBackup(storage: QuotaStorageLike): number {
   try {
     const raw = storage.getItem(LOCAL_BACKUPS_STORAGE_KEY);
     if (!raw) return 0;
-    if (maxRecords <= 0) {
-      return removeKeySafely(storage, LOCAL_BACKUPS_STORAGE_KEY);
-    }
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length <= maxRecords) {
-      return 0;
-    }
-    const nextJson = JSON.stringify(parsed.slice(0, maxRecords));
-    if (nextJson.length >= raw.length) return 0;
-    storage.setItem(LOCAL_BACKUPS_STORAGE_KEY, nextJson);
-    return raw.length - nextJson.length;
+    const records = JSON.parse(raw);
+    if (!Array.isArray(records) || records.length <= 1) return 0;
+    const latest = records.reduce((a, b) => Number(b.createdAt) > Number(a.createdAt) ? b : a);
+    const next = JSON.stringify([latest]);
+    storage.setItem(LOCAL_BACKUPS_STORAGE_KEY, next);
+    return raw.length - next.length;
   } catch {
-    if (maxRecords <= 0) {
-      return removeKeySafely(storage, LOCAL_BACKUPS_STORAGE_KEY);
-    }
     return 0;
   }
 }
@@ -234,10 +223,9 @@ export function reclaimLocalStorageSpace(
     freed += clearMigratedLegacyPlayHistoryKeys(storage);
   }
 
-  // Stage 2: 先裁剪本地回滚快照至最多 1 份，仍不足时整体移除回滚缓存
+  // Stage 2: 保留最新的回滚快照
   if (!protectedKeys?.has(LOCAL_BACKUPS_STORAGE_KEY)) {
-    freed += shrinkLocalBackups(storage, 1);
-    freed += shrinkLocalBackups(storage, 0);
+    freed += keepLatestLocalBackup(storage);
   }
 
   // Stage 3: 原地瘦身 play-history-store 中的大字段
@@ -295,21 +283,17 @@ export function safeSetStorageString(
 
       // 阶段 2：将本地回滚快照压缩至仅 1 份
       if (!protectedKeys.has(LOCAL_BACKUPS_STORAGE_KEY)) {
-        shrinkLocalBackups(storage, 1);
-        if (tryWrite()) return true;
-
-        // 阶段 3：彻底清除本地回滚快照，保护核心收藏与同步数据
-        shrinkLocalBackups(storage, 0);
+        keepLatestLocalBackup(storage);
         if (tryWrite()) return true;
       }
 
-      // 阶段 4：瘦身 play-history-store 去除 lyric 等冗余大字段
+      // 阶段 3：瘦身 play-history-store 去除 lyric 等冗余大字段
       if (key !== PLAY_HISTORY_STORE_KEY && !options?.protectedKeys?.has(PLAY_HISTORY_STORE_KEY)) {
         compactPlayHistoryStoreInStorage(storage);
         if (tryWrite()) return true;
       }
 
-      // 阶段 5：清理可再生 UI 缓存
+      // 阶段 4：清理可再生 UI 缓存
       for (const cacheKey of NON_CRITICAL_CACHE_KEYS) {
         if (!DEFAULT_PROTECTED_STORAGE_KEYS.has(cacheKey) && !protectedKeys.has(cacheKey)) {
           removeKeySafely(storage, cacheKey);

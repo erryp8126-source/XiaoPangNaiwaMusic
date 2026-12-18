@@ -4,6 +4,7 @@ import type { AudioOutputDevice } from '@/types/audio';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils'; // 导入isElectron常量
 import {
+  acknowledgeNativeFavoriteAction,
   consumePendingNativeFavoriteActions,
   getNativeCapabilities,
   isAndroid,
@@ -1802,16 +1803,18 @@ class AudioService {
           if (!songIdStr) continue;
           const track = resolveTrackBySongId(songIdStr);
           if (!isLocalFavoriteSupportedSong(track)) {
+            if (!acknowledgeNativeFavoriteAction(action)) continue;
             syncNativeMediaFavoriteState(songIdStr, false);
             showBottomToast('本地文件歌曲暂不支持收藏');
             continue;
           }
           try {
-            if (action.isFavorite) {
-              await favoriteStore.addToFavorite(track.id, track);
-            } else {
-              await favoriteStore.removeFromFavorite(track.id, track);
-            }
+            // WebView 重建后，外部曲目的快照可能尚未恢复，不能仅凭 ID 确认。
+            if (action.isFavorite && songIdStr.startsWith('ext_') && !track.name) continue;
+            const saved = action.isFavorite
+              ? await favoriteStore.addToFavorite(track.id, track)
+              : await favoriteStore.removeFromFavorite(track.id, track);
+            if (saved === false || !acknowledgeNativeFavoriteAction(action)) continue;
             const appliedFavorite = Boolean(favoriteStore.isFavorite(track.id, track));
             syncNativeMediaFavoriteState(songIdStr, appliedFavorite);
             showBottomToast(appliedFavorite ? '已添加到我喜欢的歌曲' : '已取消喜欢');
@@ -1825,6 +1828,8 @@ class AudioService {
           }
         }
       } while (this.favoriteDrainPending);
+    } catch (error) {
+      console.warn('[AudioService] 未能处理通知栏红心，下次恢复时重试', error);
     } finally {
       this.favoriteDrainInFlight = false;
       this.favoriteDrainPending = false;
