@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -46,14 +47,24 @@ export function createSecureSecretVault(options: {
     }
   };
 
-  const readEntriesMap = (): Record<string, string> => {
+  // null 表示无法安全读取或隔离，禁止按空保险箱继续写入。
+  const readEntriesMap = (): Record<string, string> | null => {
+    let raw: string;
     try {
-      if (!fs.existsSync(filePath)) return {};
-      const raw = fs.readFileSync(filePath, 'utf8');
-      if (!raw || !raw.trim()) return {};
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      console.warn('无法读取凭据保险箱，已阻止覆盖');
+      return null;
+    }
+    try {
       const parsed = JSON.parse(raw) as Partial<StoredSecretEnvelope>;
-      if (!parsed || parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') {
-        return {};
+      if (
+        parsed?.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object' ||
+        Array.isArray(parsed.entries) ||
+        Object.values(parsed.entries).some(value => typeof value !== 'string' || !value)
+      ) {
+        throw new Error('Invalid vault format');
       }
       const clean: Record<string, string> = {};
       for (const [k, v] of Object.entries(parsed.entries)) {
@@ -68,7 +79,16 @@ export function createSecureSecretVault(options: {
       }
       return clean;
     } catch {
-      return {};
+      try {
+        let stamp = Date.now();
+        while (fs.existsSync(`${filePath}.corrupt-${stamp}`)) stamp++;
+        fs.renameSync(filePath, `${filePath}.corrupt-${stamp}`);
+        console.warn('凭据保险箱损坏或版本不兼容，已将原文件移至备份');
+        return {};
+      } catch {
+        console.warn('无法备份异常的凭据保险箱，已阻止覆盖');
+        return null;
+      }
     }
   };
 
@@ -84,9 +104,19 @@ export function createSecureSecretVault(options: {
       const dir = path.dirname(filePath);
       fs.mkdirSync(dir, { recursive: true });
       const payload: StoredSecretEnvelope = { version: 1, entries };
-      const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, filePath);
+      const tmpPath = `${filePath}.tmp.${randomUUID()}`;
+      const fd = fs.openSync(tmpPath, 'wx', 0o600);
+      try {
+        try {
+          fs.writeFileSync(fd, JSON.stringify(payload), 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmpPath, filePath);
+      } catch {
+        fs.rmSync(tmpPath, { force: true });
+        return false;
+      }
       return true;
     } catch {
       return false;
@@ -101,7 +131,7 @@ export function createSecureSecretVault(options: {
       return '';
     }
     const entries = readEntriesMap();
-    const b64 = entries[key];
+    const b64 = entries?.[key];
     if (!b64) return '';
     try {
       const buf = Buffer.from(b64, 'base64');
@@ -118,6 +148,7 @@ export function createSecureSecretVault(options: {
       return false;
     }
     const entries = readEntriesMap();
+    if (!entries) return false;
     if (!Object.prototype.hasOwnProperty.call(entries, key)) {
       return true;
     }
@@ -144,6 +175,7 @@ export function createSecureSecretVault(options: {
         return false;
       }
       const entries = readEntriesMap();
+      if (!entries) return false;
       entries[key] = encryptedBuf.toString('base64');
       return writeEntriesAtomically(entries);
     } catch {

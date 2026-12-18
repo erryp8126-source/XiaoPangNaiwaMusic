@@ -294,6 +294,18 @@ const nativeSecretStore: AsyncSecretStoreAdapter = {
   removeSecretAsync: nativeSecureRemoveSecretAsync
 };
 
+function configStorageOptions() {
+  // 桌面保险箱暂时不可用时仍按原生端处理，保留未迁移的凭据供下次重试。
+  const desktop =
+    typeof window !== 'undefined' && typeof window.api?.isSecureStorageAvailable === 'function';
+  return {
+    isNativeEnv: desktop || hasNativeSecretStore(),
+    secretStore: nativeSecretStore,
+    readStorage: () => localStorage.getItem(CONFIG_STORAGE_KEY),
+    writeStorage: (json: string) => localStorage.setItem(CONFIG_STORAGE_KEY, json)
+  };
+}
+
 function loadConfig(): CloudSyncConfig {
   try {
     const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
@@ -301,11 +313,7 @@ function loadConfig(): CloudSyncConfig {
       onPersistenceError: warnSecretPersistence,
       rawStoredJson: raw,
       defaultConfig: DEFAULT_CONFIG,
-      isNativeEnv: hasNativeSecretStore(),
-      secretStore: nativeSecretStore,
-      writeStorage: (sanitizedJson) => {
-        localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
-      }
+      ...configStorageOptions()
     });
   } catch {
     return structuredCloneCompat(DEFAULT_CONFIG);
@@ -1011,11 +1019,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     persistCloudSyncConfigSecurely<CloudSyncConfig>({
       onPersistenceError: warnSecretPersistence,
       config: config.value,
-      isNativeEnv: hasNativeSecretStore(),
-      secretStore: nativeSecretStore,
-      writeStorage: (sanitizedJson) => {
-        localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
-      }
+      ...configStorageOptions()
     });
     void syncNativeAllowedHosts({ interactive: false });
   };
@@ -2268,11 +2272,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const persisted = await persistSwitchedSyncCodeAsync({
       newCode: code,
       config: nextConfig,
-      isNativeEnv: hasNativeSecretStore(),
-      secretStore: nativeSecretStore,
-      writeStorage: (sanitizedJson) => {
-        localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
-      }
+      ...configStorageOptions()
     });
     if (!persisted) {
       return {
@@ -2588,11 +2588,7 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           const saved = await persistSwitchedSyncCodeAsync({
             newCode,
             config: nextConfig,
-            isNativeEnv: hasNativeSecretStore(),
-            secretStore: nativeSecretStore,
-            writeStorage: (sanitizedJson) => {
-              localStorage.setItem(CONFIG_STORAGE_KEY, sanitizedJson);
-            }
+            ...configStorageOptions()
           });
           if (!saved) {
             return false;

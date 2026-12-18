@@ -1,7 +1,7 @@
 /**
  * 云同步敏感凭据隔离与迁移工具
  * - 将 github.token / webdav.password / quick.syncCode 从明文 localStorage 中剥离
- * - 原生端（Android Keystore / iOS Keychain）自动兼容迁移旧明文并抹除 localStorage，此后仅存硬件加密存储
+ * - 原生端逐项迁移旧明文，安全存储写入成功后才清除对应旧值
  * - Web / PWA 端敏感凭据仅驻留当次会话内存，绝不回写 localStorage
  */
 
@@ -67,12 +67,31 @@ export function sanitizeCloudSyncConfigForStorage<T extends CloudSyncConfigLike>
   return cloned;
 }
 
+// 仅沿用磁盘上尚未迁移的旧值，绝不从当前输入或内存配置中提取明文。
+function retainLegacySecrets(
+  sanitized: CloudSyncConfigLike,
+  raw: string | null,
+  keys: Set<string>
+): void {
+  if (!raw || !keys.size) return;
+  const old = JSON.parse(raw);
+  if (keys.has(SECRET_KEY_QUICK_SYNC_CODE) && typeof old?.quick?.syncCode === 'string') {
+    sanitized.quick.syncCode = old.quick.syncCode;
+  }
+  if (keys.has(SECRET_KEY_WEBDAV_PASSWORD) && typeof old?.webdav?.password === 'string') {
+    sanitized.webdav.password = old.webdav.password;
+  }
+  if (keys.has(SECRET_KEY_GITHUB_TOKEN) && typeof old?.github?.token === 'string') {
+    sanitized.github.token = old.github.token;
+  }
+}
+
 export function hydrateAndMigrateCloudSyncConfig<T extends CloudSyncConfigLike>(params: {
   rawStoredJson: string | null;
   defaultConfig: T;
   isNativeEnv: boolean;
   secretStore: SecretStoreAdapter;
-  writeStorage: (sanitizedJson: string) => void;
+  writeStorage: (json: string) => void;
   onPersistenceError?: () => void;
 }): T {
   const { rawStoredJson, defaultConfig, isNativeEnv, secretStore, writeStorage } = params;
@@ -106,8 +125,8 @@ export function hydrateAndMigrateCloudSyncConfig<T extends CloudSyncConfigLike>(
     }
   }
 
+  const failed = new Set<string>();
   if (isNativeEnv) {
-    let failed = false;
     for (const [key, value] of [
       [SECRET_KEY_QUICK_SYNC_CODE, legacyQuickCode],
       [SECRET_KEY_WEBDAV_PASSWORD, legacyWebdavPassword],
@@ -115,30 +134,35 @@ export function hydrateAndMigrateCloudSyncConfig<T extends CloudSyncConfigLike>(
     ]) {
       if (!value) continue;
       try {
-        if (!secretStore.setSecret(key, value)) failed = true;
+        if (secretStore.setSecret(key, value) !== true) failed.add(key);
       } catch {
-        failed = true;
+        failed.add(key);
       }
     }
-    if (failed) params.onPersistenceError?.();
-
-    const storedQuickCode = secretStore.getSecret(SECRET_KEY_QUICK_SYNC_CODE);
-    const storedWebdavPassword = secretStore.getSecret(SECRET_KEY_WEBDAV_PASSWORD);
-    const storedGithubToken = secretStore.getSecret(SECRET_KEY_GITHUB_TOKEN);
-
-    merged.quick.syncCode = legacyQuickCode || storedQuickCode || '';
-    merged.webdav.password = legacyWebdavPassword || storedWebdavPassword || '';
-    merged.github.token = legacyGithubToken || storedGithubToken || '';
+    const readSecret = (key: string) => {
+      try {
+        return secretStore.getSecret(key) || '';
+      } catch {
+        failed.add(key);
+        return '';
+      }
+    };
+    merged.quick.syncCode = legacyQuickCode || readSecret(SECRET_KEY_QUICK_SYNC_CODE);
+    merged.webdav.password = legacyWebdavPassword || readSecret(SECRET_KEY_WEBDAV_PASSWORD);
+    merged.github.token = legacyGithubToken || readSecret(SECRET_KEY_GITHUB_TOKEN);
   }
 
-  // 一旦发现旧 localStorage 残留明文敏感凭据，立即覆写为脱敏配置
+  let writeFailed = false;
   if (hadLegacyPlaintextSecrets) {
     try {
-      writeStorage(JSON.stringify(sanitizeCloudSyncConfigForStorage(merged)));
+      const sanitized = sanitizeCloudSyncConfigForStorage(merged);
+      retainLegacySecrets(sanitized, rawStoredJson, failed);
+      writeStorage(JSON.stringify(sanitized));
     } catch {
-      // ignore storage errors
+      writeFailed = true;
     }
   }
+  if (failed.size || writeFailed) params.onPersistenceError?.();
 
   return merged;
 }
@@ -147,37 +171,51 @@ export function persistCloudSyncConfigSecurely<T extends CloudSyncConfigLike>(pa
   config: T;
   isNativeEnv: boolean;
   secretStore: SecretStoreAdapter;
-  writeStorage: (sanitizedJson: string) => void;
+  readStorage?: () => string | null;
+  writeStorage: (json: string) => void;
   onPersistenceError?: () => void;
 }): string {
   const { config, isNativeEnv, secretStore, writeStorage } = params;
 
+  const failedWrites = new Set<string>();
+  let persistenceError = false;
   if (isNativeEnv) {
     const syncCode = String(config.quick?.syncCode || '');
     const webdavPwd = String(config.webdav?.password || '');
     const githubToken = String(config.github?.token || '');
 
-    let failed = false;
     for (const [key, value] of [
       [SECRET_KEY_QUICK_SYNC_CODE, syncCode],
       [SECRET_KEY_WEBDAV_PASSWORD, webdavPwd],
       [SECRET_KEY_GITHUB_TOKEN, githubToken]
     ]) {
+      let saved = false;
       try {
-        if (!(value ? secretStore.setSecret(key, value) : secretStore.removeSecret(key))) failed = true;
+        saved = value ? secretStore.setSecret(key, value) : secretStore.removeSecret(key);
       } catch {
-        failed = true;
+        saved = false;
+      }
+      if (saved !== true) {
+        persistenceError = true;
+        // 用户主动清空时，即使保险箱暂不可用，也不能恢复旧明文。
+        if (value) failedWrites.add(key);
       }
     }
-    if (failed) params.onPersistenceError?.();
   }
 
-  const sanitizedJson = JSON.stringify(sanitizeCloudSyncConfigForStorage(config));
+  const sanitized = sanitizeCloudSyncConfigForStorage(config);
+  const sanitizedJson = JSON.stringify(sanitized);
   try {
-    writeStorage(sanitizedJson);
+    if (failedWrites.size && params.readStorage) {
+      retainLegacySecrets(sanitized, params.readStorage(), failedWrites);
+      writeStorage(JSON.stringify(sanitized));
+    } else {
+      writeStorage(sanitizedJson);
+    }
   } catch {
-    // ignore storage errors
+    persistenceError = true;
   }
+  if (persistenceError) params.onPersistenceError?.();
   return sanitizedJson;
 }
 
@@ -363,7 +401,8 @@ export async function persistSwitchedSyncCodeAsync<T extends CloudSyncConfigLike
   config: T;
   isNativeEnv: boolean;
   secretStore: AsyncSecretStoreAdapter;
-  writeStorage: (sanitizedJson: string) => void;
+  readStorage?: () => string | null;
+  writeStorage: (json: string) => void;
 }): Promise<boolean> {
   const code = String(params.newCode || '').trim();
   if (!code) return false;
@@ -377,17 +416,14 @@ export async function persistSwitchedSyncCodeAsync<T extends CloudSyncConfigLike
     if (verified !== code) return false;
   }
 
-  const sanitizedJson = JSON.stringify(
-    sanitizeCloudSyncConfigForStorage({
-      ...params.config,
-      quick: {
-        ...params.config.quick,
-        syncCode: code
-      }
-    })
-  );
   try {
-    params.writeStorage(sanitizedJson);
+    const sanitized = sanitizeCloudSyncConfigForStorage(params.config);
+    if (params.isNativeEnv && params.readStorage) {
+      retainLegacySecrets(sanitized, params.readStorage(), new Set([
+        SECRET_KEY_WEBDAV_PASSWORD, SECRET_KEY_GITHUB_TOKEN
+      ]));
+    }
+    params.writeStorage(JSON.stringify(sanitized));
   } catch {
     return false;
   }

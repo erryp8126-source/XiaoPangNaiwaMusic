@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { findWindowsFeed } from '../src/main/modules/windowsRelease.ts';
 import {
-  SECRET_KEY_QUICK_SYNC_CODE, persistCloudSyncConfigSecurely, hydrateAndMigrateCloudSyncConfig
+  SECRET_KEY_QUICK_SYNC_CODE, SECRET_KEY_GITHUB_TOKEN, SECRET_KEY_WEBDAV_PASSWORD,
+  persistCloudSyncConfigSecurely, hydrateAndMigrateCloudSyncConfig, persistSwitchedSyncCodeAsync
 } from '../src/renderer/utils/cloudSyncSecrets.ts';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -234,6 +236,137 @@ test('桌面端系统安全存储拒绝非法 key/超长值，且在系统加密
     'utf8'
   );
   assert.equal(okVault.getSecret('cloud_sync_quick_code'), '');
+});
+
+test('保险箱损坏或版本不兼容时先保留原文件，多次备份互不覆盖', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vault-backup-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const name = 'cloud-sync-secrets.v1.json';
+  const filePath = join(dir, name);
+  const vault = createSecureSecretVault({ filePath, cryptoBackend: createMockSafeStorageBackend() });
+  t.mock.method(Date, 'now', () => 123456);
+  const broken = '{"version":1,"entries":';
+  await writeFile(filePath, broken);
+  assert.equal(vault.setSecret(SECRET_KEY_QUICK_SYNC_CODE, 'new-code'), true);
+  assert.equal(vault.getSecret(SECRET_KEY_QUICK_SYNC_CODE), 'new-code');
+  const future = JSON.stringify({ version: 2, entries: {} });
+  await writeFile(filePath, future);
+  assert.equal(vault.removeSecret(SECRET_KEY_QUICK_SYNC_CODE), true);
+  assert.equal(await readFile(filePath + '.corrupt-123456', 'utf8'), broken);
+  assert.equal(await readFile(filePath + '.corrupt-123457', 'utf8'), future);
+});
+
+test('保险箱重命名失败时保留原文件，清理临时文件，备份失败时禁止增删', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vault-rename-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, 'vault.json');
+  const vault = createSecureSecretVault({ filePath, cryptoBackend: createMockSafeStorageBackend() });
+  assert.equal(vault.setSecret(SECRET_KEY_QUICK_SYNC_CODE, 'original'), true);
+  const rename = t.mock.method(fs, 'renameSync', () => { throw new Error('rename failed'); });
+  assert.equal(vault.setSecret(SECRET_KEY_QUICK_SYNC_CODE, 'new'), false);
+  assert.equal(vault.getSecret(SECRET_KEY_QUICK_SYNC_CODE), 'original');
+  assert.deepEqual(await readdir(dir), ['vault.json']);
+  await writeFile(filePath, '{broken');
+  assert.equal(vault.setSecret(SECRET_KEY_GITHUB_TOKEN, 'token'), false);
+  assert.equal(vault.removeSecret(SECRET_KEY_QUICK_SYNC_CODE), false);
+  rename.mock.restore();
+  assert.equal(await readFile(filePath, 'utf8'), '{broken');
+  assert.deepEqual(await readdir(dir), ['vault.json']);
+});
+
+test('旧凭据逐项迁移，失败保留旧值，保存配置和切换口令不会泄露新值或抹掉失败项', async () => {
+  const original = {
+    quick: { syncCode: 'legacy-code' },
+    github: { token: 'legacy-token' },
+    webdav: { password: 'legacy-password' }
+  };
+  let stored = JSON.stringify(original);
+  let warnings = 0;
+  const secrets = new Map();
+  let retry = false;
+  const secretStore = {
+    getSecret: key => secrets.get(key) || '',
+    setSecret(key, value) {
+      if (!retry && key === SECRET_KEY_GITHUB_TOKEN) return false;
+      if (!retry && key === SECRET_KEY_WEBDAV_PASSWORD) throw new Error('locked');
+      secrets.set(key, value);
+      return true;
+    },
+    setSecretAsync: async (key, value) => secretStore.setSecret(key, value),
+    getSecretAsync: async key => secretStore.getSecret(key)
+  };
+  const options = {
+    isNativeEnv: true, secretStore,
+    readStorage: () => stored,
+    writeStorage: json => { stored = json; },
+    onPersistenceError: () => warnings++
+  };
+  const load = () => hydrateAndMigrateCloudSyncConfig({
+    ...options, defaultConfig: { quick: {}, webdav: {}, github: {} }, rawStoredJson: stored
+  });
+  const config = load();
+  assert.deepEqual(config, original);
+  assert.equal(warnings, 1);
+  const remaining = { ...original, quick: { syncCode: '' } };
+  assert.deepEqual(JSON.parse(stored), remaining);
+  config.github.token = 'new-token';
+  const sanitized = persistCloudSyncConfigSecurely({ ...options, config });
+  assert.equal(warnings, 2);
+  assert.equal(JSON.parse(sanitized).github.token, '');
+  assert.deepEqual(JSON.parse(stored), remaining);
+  assert.equal(await persistSwitchedSyncCodeAsync({ ...options, config, newCode: 'new-code' }), true);
+  assert.deepEqual(JSON.parse(stored), remaining);
+  retry = true;
+  assert.deepEqual(load(), { ...original, quick: { syncCode: 'new-code' } });
+  assert.equal(secrets.get(SECRET_KEY_GITHUB_TOKEN), 'legacy-token');
+  assert.equal(secrets.get(SECRET_KEY_WEBDAV_PASSWORD), 'legacy-password');
+  assert.deepEqual(JSON.parse(stored), {
+    quick: { syncCode: '' }, github: { token: '' }, webdav: { password: '' }
+  });
+  assert.equal(warnings, 2);
+});
+
+test('凭据读取异常不影响其他迁移，主动清空后不再恢复旧明文', () => {
+  let stored = JSON.stringify({ quick: { syncCode: 'old' }, github: { token: 'old-token' } });
+  let warnings = 0;
+  const options = {
+    isNativeEnv: true,
+    readStorage: () => stored,
+    writeStorage: json => { stored = json; },
+    onPersistenceError: () => warnings++,
+    secretStore: {
+      getSecret: () => { throw new Error('locked'); },
+      setSecret: key => key === SECRET_KEY_GITHUB_TOKEN,
+      removeSecret: () => false
+    }
+  };
+  const config = hydrateAndMigrateCloudSyncConfig({
+    ...options, rawStoredJson: stored, defaultConfig: { quick: {}, github: {}, webdav: {} }
+  });
+  assert.equal(warnings, 1);
+  assert.equal(JSON.parse(stored).quick.syncCode, 'old');
+  assert.equal(JSON.parse(stored).github.token, '');
+  config.quick.syncCode = '';
+  persistCloudSyncConfigSecurely({ ...options, config });
+  assert.equal(warnings, 2);
+  assert.equal(JSON.parse(stored).quick.syncCode, '');
+});
+
+test('桌面加密不可用时保留旧口令，Web 端仍清除旧明文', () => {
+  const secretStore = createSecureSecretVault({
+    filePath: 'unused', cryptoBackend: createMockSafeStorageBackend(false)
+  });
+  let stored = JSON.stringify({ quick: { syncCode: 'old' } });
+  let warnings = 0;
+  for (const isNativeEnv of [true, false]) {
+    hydrateAndMigrateCloudSyncConfig({
+      rawStoredJson: stored, defaultConfig: { quick: {}, github: {}, webdav: {} },
+      isNativeEnv, secretStore, writeStorage: json => { stored = json; },
+      onPersistenceError: () => warnings++
+    });
+    assert.equal(JSON.parse(stored).quick.syncCode, isNativeEnv ? 'old' : '');
+    assert.equal(warnings, 1);
+  }
 });
 
 test('云同步口令从渲染端写入桌面保险箱，旧键可读可清除，写入失败有反馈', async t => {
