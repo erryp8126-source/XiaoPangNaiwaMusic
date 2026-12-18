@@ -1,4 +1,5 @@
-import { statSync } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 interface Identity {
   filename: string;
@@ -15,7 +16,20 @@ export function downloadKey({ filename, songInfo }: Identity) {
   return id ? `id:${id}` : `name:${filename.trim().toLowerCase()}`;
 }
 
-// 只清理明确已丢失的记录。遇到权限或磁盘错误，保留记录并把错误交给调用方。
+// 单曲查询和列表刷新共用。盘符失联时，文件和父目录都可能返回 ENOENT。
+export function downloadFileState(file: string): 'present' | 'missing' | 'unavailable' {
+  try {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (stat) return stat.isFile() ? 'present' : 'unavailable';
+    const dir = dirname(file);
+    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 'unavailable';
+    accessSync(dir, constants.R_OK | constants.X_OK);
+    return 'missing';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 export function findDownloadedSong<T extends { id?: unknown }>(
   records: Record<string, T>,
   id: unknown,
@@ -27,15 +41,20 @@ export function findDownloadedSong<T extends { id?: unknown }>(
   let found: { path: string; info: T } | undefined;
   for (const [path, info] of Object.entries(records)) {
     if (songId(info.id) !== wanted) continue;
-    if (statSync(path, { throwIfNoEntry: false })?.isFile()) {
+    const state = downloadFileState(path);
+    if (state === 'present') {
       found ??= { path, info };
-    } else {
+    } else if (state === 'missing') {
       delete records[path];
       changed = true;
     }
   }
   if (changed) save(records);
   return found;
+}
+
+export function existingDownloadResult<T>(match: { path: string; info: T }) {
+  return { success: true, alreadyDownloaded: true, path: match.path, songInfo: match.info };
 }
 
 // 从排队到写入历史一直占用同一个键，任务结束后无论成功失败都释放。

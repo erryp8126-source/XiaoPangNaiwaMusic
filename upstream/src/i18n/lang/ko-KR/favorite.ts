@@ -1,4 +1,6 @@
 export default {
+  alreadyDownloaded: '이미 기기에 저장된 곡입니다',
+  downloadSummary: '새로 다운로드 {succeeded}곡, 이미 저장됨 {alreadyDownloaded}곡, 실패 {failed}곡',
   title: '내 수집',
   count: '총 {count}곡',
   batchDownload: '일괄 다운로드',

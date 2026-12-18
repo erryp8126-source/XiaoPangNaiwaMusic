@@ -1,4 +1,6 @@
 export default {
+  alreadyDownloaded: 'Already available on this device',
+  downloadSummary: 'Downloaded {succeeded}, already on device {alreadyDownloaded}, failed {failed}',
   title: 'Favorites',
   count: 'Total {count}',
   batchDownload: 'Batch Download',

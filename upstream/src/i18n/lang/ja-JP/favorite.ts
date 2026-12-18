@@ -1,4 +1,6 @@
 export default {
+  alreadyDownloaded: 'この曲は端末に保存済みです',
+  downloadSummary: '新規ダウンロード {succeeded} 曲、保存済み {alreadyDownloaded} 曲、失敗 {failed} 曲',
   title: 'お気に入り',
   count: '合計{count}曲',
   batchDownload: '一括ダウンロード',

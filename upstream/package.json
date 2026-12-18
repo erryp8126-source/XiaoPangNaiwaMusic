@@ -17,7 +17,7 @@
     "dev": "electron-vite dev",
     "dev:web": "vite dev",
     "build": "electron-vite build",
-    "test:desktop": "node --test scripts/desktop.test.mjs scripts/download-playback.test.mjs",
+    "test:desktop": "node --test scripts/desktop.test.mjs scripts/download-playback.test.mjs scripts/download-safety.test.mjs",
     "postinstall": "electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win nsis --x64 --publish never",

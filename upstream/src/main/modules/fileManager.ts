@@ -4,16 +4,16 @@ import { app, dialog, ipcMain, nativeImage, Notification, protocol, shell } from
 import Store from 'electron-store';
 import { FlacTagMap, writeFlacTags } from 'flac-tagger';
 import * as fs from 'fs';
-import * as http from 'http';
-import * as https from 'https';
 import * as NodeID3 from 'node-id3';
 import * as os from 'os';
 import * as path from 'path';
-import { pipeline } from 'stream/promises';
 
 import { getDesktopMusicApi } from '../server';
 import { getStore } from './config';
-import { downloadKey, DownloadQueue, findDownloadedSong } from './downloadQueue';
+import {
+  downloadFileState, downloadKey, DownloadQueue, existingDownloadResult, findDownloadedSong
+} from './downloadQueue';
+import { downloadCover, downloadResource, MAX_AUDIO_BYTES, MAX_COVER_BYTES } from './downloadResource';
 import { detectAudioExtension, serveLocalAudio } from './localAudio';
 
 const downloadQueue = new DownloadQueue(3);
@@ -171,7 +171,7 @@ export function initializeFileManager() {
         let changed = false;
         for (const [file, previous] of missing) {
           if (latest[file]?.downloadTime !== previous.downloadTime) continue;
-          if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+          if (downloadFileState(file) === 'missing') {
             delete latest[file];
             changed = true;
           }
@@ -360,8 +360,9 @@ function handleDownloadRequest(event: Electron.IpcMainEvent, request: DownloadRe
     });
 
   try {
+    const existing = lookupDownload(songInfo?.id);
+    if (existing) return reply('music-download-complete', existingDownloadResult(existing));
     if (!request.url || !filename?.trim()) return fail('音频地址或文件名为空');
-    if (lookupDownload(songInfo?.id)) return fail('该歌曲已下载');
     const accepted = downloadQueue.enqueue(
       downloadKey(request),
       () => downloadMusic(reply, request),
@@ -393,7 +394,6 @@ async function downloadMusic(
   { url, filename, songInfo }: DownloadRequest
 ) {
   let finalFilePath = '';
-  let writer: fs.WriteStream | null = null;
   let tempFilePath = '';
 
   try {
@@ -435,53 +435,27 @@ async function downloadMusic(
     tempFilePath = path.join(tempDir, `${randomUUID()}.tmp`);
 
     // 开始下载到临时文件
-    const response = await axios({
-      url,
-      method: 'GET',
-      responseType: 'stream',
-      headers: { 'Accept-Encoding': 'identity' },
-      timeout: 30000, // 30秒超时
-      httpAgent: new http.Agent({ keepAlive: true }),
-      httpsAgent: new https.Agent({ keepAlive: true })
+    const received = await downloadResource(url, () => fs.createWriteStream(tempFilePath, { flags: 'wx' }), {
+      timeout: 30000,
+      maxBytes: MAX_AUDIO_BYTES,
+      onProgress(loaded, total) {
+        reply('music-download-progress', {
+          filename,
+          progress: total ? Math.min(99, Math.floor((loaded / total) * 100)) : 0,
+          loaded,
+          total,
+          path: tempFilePath,
+          status: 'downloading',
+          songInfo: songInfo || {
+            name: filename,
+            ar: [{ name: '本地音乐' }],
+            picUrl: '/images/default_cover.png'
+          }
+        });
+      }
     });
-
-    if (response.status !== 200 || response.headers['content-range']) {
-      response.data.destroy();
-      throw new Error('音频源未返回完整文件');
-    }
-    // 部分 CDN 禁止 HEAD 或使用分块传输，长度以本次 GET 为准。
-    const declaredLength = Number(response.headers['content-length']);
-    const totalSize = Number.isSafeInteger(declaredLength) && declaredLength > 0 ? declaredLength : 0;
-    writer = fs.createWriteStream(tempFilePath);
-    let downloadedSize = 0;
-
-    // 使用 data 事件来跟踪下载进度
-    response.data.on('data', (chunk: Buffer) => {
-      downloadedSize += chunk.length;
-      const progress = totalSize ? Math.min(99, Math.floor((downloadedSize / totalSize) * 100)) : 0;
-      reply('music-download-progress', {
-        filename,
-        progress,
-        loaded: downloadedSize,
-        total: totalSize,
-        path: tempFilePath,
-        status: 'downloading',
-        songInfo: songInfo || {
-          name: filename,
-          ar: [{ name: '本地音乐' }],
-          picUrl: '/images/default_cover.png'
-        }
-      });
-    });
-
-    // 等待下载完成
-    await pipeline(response.data, writer);
-
-    // 验证文件是否完整下载
     const stats = fs.statSync(tempFilePath);
-    if (stats.size === 0 || (totalSize && stats.size !== totalSize)) {
-      throw new Error('文件下载不完整');
-    }
+    if (stats.size !== received) throw new Error('文件下载不完整');
 
     const fileExtension = await detectAudioExtension(
       tempFilePath,
@@ -555,19 +529,12 @@ async function downloadMusic(
           // 处理 base64 Data URL（本地音乐扫描提取的封面）
           if (picUrl.startsWith('data:')) {
             const base64Match = picUrl.match(/^data:[^;]+;base64,(.+)$/);
-            if (base64Match) {
+            if (base64Match && Buffer.byteLength(base64Match[1], 'base64') <= MAX_COVER_BYTES) {
               coverImageBuffer = Buffer.from(base64Match[1], 'base64');
               console.log('从 base64 Data URL 提取封面');
             }
           } else {
-            const coverResponse = await axios({
-              url: picUrl.replace('http://', 'https://'),
-              method: 'GET',
-              responseType: 'arraybuffer',
-              timeout: 10000
-            });
-
-            const originalCoverBuffer = Buffer.from(coverResponse.data);
+            const originalCoverBuffer = await downloadCover(picUrl.replace(/^http:/, 'https:'));
             const TWO_MB = 2 * 1024 * 1024;
             // 检查图片大小是否超过2MB
             if (originalCoverBuffer.length > TWO_MB) {
@@ -788,11 +755,6 @@ async function downloadMusic(
     console.error('Download error:', error);
 
     // 清理未完成的下载
-    if (writer) {
-      writer.end();
-    }
-
-    // 清理临时文件
     if (tempFilePath && fs.existsSync(tempFilePath)) {
       try {
         fs.unlinkSync(tempFilePath);

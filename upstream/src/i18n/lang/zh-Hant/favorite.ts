@@ -1,4 +1,6 @@
 export default {
+  alreadyDownloaded: '歌曲已在本機，無需重複下載',
+  downloadSummary: '新下載 {succeeded} 首，已在本機 {alreadyDownloaded} 首，失敗 {failed} 首',
   title: '我的收藏',
   count: '共 {count} 首',
   batchDownload: '批次下載',

@@ -1,14 +1,14 @@
 import type { NativeIpcAdapter } from '@/utils/bridge/types';
 
 type Request = { filename: string; url: string; songInfo: unknown; type?: string };
-type Result = { success: boolean; error?: string };
-type Pending = { finish: (result: Result) => void; queued?: () => void };
+export type DownloadResult = { success: boolean; error?: string; alreadyDownloaded?: boolean };
+type Pending = { finish: (result: DownloadResult) => void; queued?: () => void };
 
 // One listener pair per window. A filename can belong to multiple recordings,
 // and the same recording may be retried immediately after an error.
 export function createDownloadClient(ipc: Pick<NativeIpcAdapter, 'on' | 'send'>) {
   const pending = new Map<string, Pending>();
-  const finish = (requestId: string, result: Result) => {
+  const finish = (requestId: string, result: DownloadResult) => {
     const task = pending.get(requestId);
     if (!task) return;
     pending.delete(requestId);
@@ -19,14 +19,18 @@ export function createDownloadClient(ipc: Pick<NativeIpcAdapter, 'on' | 'send'>)
     task?.queued?.();
   });
   ipc.on('music-download-complete', (_, data) => {
-    finish(data?.requestId, { success: data?.success === true, error: data?.error });
+    finish(data?.requestId, {
+      success: data?.success === true,
+      error: data?.error,
+      ...(data?.alreadyDownloaded === true && { alreadyDownloaded: true })
+    });
   });
   ipc.on('music-download-error', (_, data) => {
     finish(data?.requestId, { success: false, error: data?.error });
   });
 
   return (input: Request, queued?: () => void) =>
-    new Promise<Result>((resolve, reject) => {
+    new Promise<DownloadResult>((resolve, reject) => {
       const requestId = crypto.randomUUID();
       pending.set(requestId, { finish: resolve, queued });
       try {
@@ -42,7 +46,7 @@ export function createDownloadClient(ipc: Pick<NativeIpcAdapter, 'on' | 'send'>)
 // provider or leave short-lived URLs queued for the entire download.
 export async function downloadBatch<T>(
   songs: T[],
-  download: (song: T) => Promise<Result>,
+  download: (song: T) => Promise<DownloadResult>,
   busy: { value: boolean }
 ) {
   if (busy.value || !songs.length) return;
@@ -50,12 +54,15 @@ export async function downloadBatch<T>(
   let next = 0;
   let succeeded = 0;
   let failed = 0;
+  let alreadyDownloaded = 0;
   const worker = async () => {
     while (next < songs.length) {
       const song = songs[next++];
       try {
-        if ((await download(song)).success) succeeded++;
-        else failed++;
+        const result = await download(song);
+        if (!result.success) failed++;
+        else if (result.alreadyDownloaded) alreadyDownloaded++;
+        else succeeded++;
       } catch {
         failed++;
       }
@@ -63,7 +70,7 @@ export async function downloadBatch<T>(
   };
   try {
     await Promise.all(Array.from({ length: Math.min(songs.length, 3) }, worker));
-    return { succeeded, failed };
+    return alreadyDownloaded ? { succeeded, failed, alreadyDownloaded } : { succeeded, failed };
   } finally {
     busy.value = false;
   }
@@ -73,7 +80,7 @@ export async function queueMobileDownload(
   ipc: Pick<NativeIpcAdapter, 'invoke'>,
   input: Request,
   queued?: () => void
-): Promise<Result> {
+): Promise<DownloadResult> {
   if (!/^https?:\/\//i.test(input.url)) return { success: false };
   const response = await ipc.invoke('download-music', input);
   if (response?.queued !== true) return { success: false };

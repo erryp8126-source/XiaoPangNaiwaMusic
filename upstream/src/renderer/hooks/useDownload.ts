@@ -4,7 +4,10 @@ import { ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { getMusicLrc } from '@/api/music';
-import { createDownloadClient, downloadBatch, prepareDownload, queueMobileDownload } from '@/services/downloadClient';
+import {
+  createDownloadClient, downloadBatch, type DownloadResult, preferDownloadedTrack,
+  prepareDownload, queueMobileDownload
+} from '@/services/downloadClient';
 import { getSongUrl } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { getNativeIpc } from '@/utils/androidBridge';
@@ -21,10 +24,15 @@ export const useDownload = () => {
   const message = useMessage();
   const isDownloading = ref(false);
 
-  const download = async (song: SongResult, queued?: () => void) => {
+  const download = async (song: SongResult, queued?: () => void): Promise<DownloadResult> => {
     const songData = cloneDeep(song);
+    if (sendDesktopDownload && ipcRenderer) {
+      await preferDownloadedTrack(songData, ipcRenderer);
+    }
     if (!prepareDownload(songData)) {
-      return { success: false, error: '歌曲已在本机，无需重复下载' };
+      return sendDesktopDownload
+        ? { success: true, alreadyDownloaded: true }
+        : { success: false, error: t('favorite.alreadyDownloaded') };
     }
     const source = await getSongUrl(song.id, songData, true);
     const url = typeof source === 'string' ? source : source?.url;
@@ -55,6 +63,8 @@ export const useDownload = () => {
       const result = await download(song, () => message.info(t('songItem.message.downloadQueued')));
       if (!result.success) {
         message.error(result.error || t('songItem.message.downloadFailed'));
+      } else if (result.alreadyDownloaded) {
+        message.info(t('favorite.alreadyDownloaded'));
       }
     } catch {
       message.error(t('songItem.message.downloadFailed'));
@@ -71,7 +81,11 @@ export const useDownload = () => {
     message.info(t('favorite.downloading'));
     const result = await downloadBatch(songs, (song) => download(song), isDownloading);
     if (!result) return;
-    if (!result.failed) {
+    if (result.alreadyDownloaded) {
+      const summary = t('favorite.downloadSummary', result);
+      if (result.failed) message.warning(summary);
+      else message.info(summary);
+    } else if (!result.failed) {
       message.success(t(sendDesktopDownload ? 'favorite.downloadSuccess' : 'songItem.message.downloadQueued'));
     } else if (result.succeeded) {
       message.warning(t('favorite.downloadPartial', result));
