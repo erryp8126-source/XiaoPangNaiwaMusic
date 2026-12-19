@@ -242,8 +242,14 @@ const naiveThemeOverrides = computed(() =>
   theme.value === 'dark' ? darkThemeOverrides : lightThemeOverrides
 );
 
-// 同步 Android / iOS 系统状态栏与导航栏图标颜色（沉浸黑胶首页强制深底亮图标）
 if (isAndroid) {
+  // 播放页已有 24px 边距。部分机型的系统返回区会覆盖端点，额外保留至少 12px。
+  document.documentElement.style.setProperty(
+    '--player-seek-gutter',
+    'clamp(12px, var(--side-gesture-inset, 0px) - 12px, 24px)'
+  );
+
+  // 同步系统状态栏与导航栏图标颜色（沉浸黑胶首页强制深底亮图标）
   watch(
     () => [
       settingsStore.theme,

@@ -1631,8 +1631,7 @@ onBeforeUnmount(() => {
 /* 带音质/音源文字的进度条 */
 .progress-block {
   margin-bottom: 10px;
-  // 外层已有 24px 边距，再给系统返回手势内侧的滑块留出 12px。
-  padding-inline: clamp(0px, var(--side-gesture-inset, 0px) - 12px, 24px);
+  padding-inline: var(--player-seek-gutter, 0px);
 }
 
 .immersive-progress-hit {
@@ -1642,6 +1641,13 @@ onBeforeUnmount(() => {
   align-items: center;
   cursor: pointer;
   touch-action: none;
+
+  // 滑块中心位于端点时，外侧半圆也可按住。定位仍按轨道实际宽度计算。
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 0 -10px;
+  }
 
   .progress-track {
     position: relative;
