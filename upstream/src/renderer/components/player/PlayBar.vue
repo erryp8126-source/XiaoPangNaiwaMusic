@@ -18,7 +18,7 @@
           : '#000000'
     }"
   >
-    <div v-if="!musicFullVisible" class="absolute -top-11 left-0 right-0 flex justify-center pointer-events-none z-30">
+    <div v-if="!musicFullVisible" class="absolute bottom-full mb-2 left-0 right-0 px-3 flex justify-center pointer-events-none z-30">
       <playback-unavailable-notice variant="bar" />
     </div>
     <div class="music-time custom-slider">

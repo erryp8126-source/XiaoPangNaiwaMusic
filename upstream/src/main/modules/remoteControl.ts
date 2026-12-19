@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 
 import { getStore } from './config';
+import { saveOptionalPreference } from './startupPreferences';
 
 // 定义远程控制相关接口
 export interface RemoteControlConfig {
@@ -55,7 +56,9 @@ export function initializeRemoteControl(mainWindow: Electron.BrowserWindow) {
   // 如果配置不存在，使用默认配置
   if (!config) {
     config = defaultRemoteControlConfig;
-    store.set('remoteControl', config);
+    saveOptionalPreference(() => {
+      if (!store.get('remoteControl')) store.set('remoteControl', defaultRemoteControlConfig);
+    });
   }
 
   // 监听当前歌曲变化

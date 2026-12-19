@@ -9,9 +9,63 @@ import { setImmediate } from 'node:timers/promises';
 import howler from 'howler';
 
 import { downloadKey, DownloadQueue, findDownloadedSong } from '../src/main/modules/downloadQueue.ts';
+import { MusicCacheQueue } from '../src/main/modules/musicCacheQueue.ts';
+import { saveOptionalPreference } from '../src/main/modules/startupPreferences.ts';
 import { createDesktopAudioGuard } from '../src/renderer/services/desktopAudio.ts';
 import { createDownloadRecords } from '../src/renderer/services/downloadRecords.ts';
 import { createDownloadClient, downloadBatch, queueMobileDownload, prepareDownload, preferDownloadedTrack } from '../src/renderer/services/downloadClient.ts';
+import {
+  buildDownloadItemMenuDescriptors,
+  createDownloadTabController,
+  resolveDownloadItemDisplay
+} from '../src/renderer/utils/downloadPageHelpers.ts';
+import {
+  canClearAllAudioCache,
+  filterAndSortLibraryItems,
+  getAvailableLibrarySortOptions,
+  pruneSelectedKeys,
+  resolveEffectiveLibrarySort,
+  resolveLibraryBatchDeletePlan
+} from '../src/renderer/utils/libraryFilter.ts';
+import {
+  createPlaybackNoticeRegistry,
+  resolvePlaybackNoticeModel
+} from '../src/renderer/utils/playbackNoticeState.ts';
+import {
+  assertValidNormalSearchResponse,
+  createEmptySearchBuckets,
+  createNormalSearchController,
+  mergeSearchBuckets,
+  resolveSearchPlayAll,
+  resolveSearchSinglePlay,
+  resolveSearchViewFlags
+} from '../src/renderer/utils/searchResultHelpers.ts';
+
+test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cache = new MusicCacheQueue();
+  const calls = [];
+  cache.schedule(async () => calls.push('skipped'), true);
+  t.mock.timers.tick(7999);
+  assert.deepEqual(calls, []);
+  cache.cancel();
+  const running = Promise.withResolvers();
+  cache.schedule(async signal => {
+    calls.push('playing');
+    signal.addEventListener('abort', () => running.resolve('aborted'));
+    await running.promise;
+  }, true);
+  t.mock.timers.tick(8000);
+  assert.deepEqual(calls, ['playing']);
+  assert.equal(cache.schedule(async () => calls.push('prefetch'), false), false);
+  cache.cancel();
+  cache.schedule(async () => calls.push('next'), true);
+  assert.equal(await running.promise, 'aborted');
+  await setImmediate();
+  assert.equal(cache.schedule(async () => calls.push('prefetch'), false), false);
+  t.mock.timers.tick(8000);
+  assert.deepEqual(calls, ['playing', 'next']);
+});
 
 test('弱网先显示本地记录，外部和已完整条目不补查，清空后旧响应不回填', async () => {
   const lookup = Promise.withResolvers();
@@ -319,4 +373,593 @@ test('桌面下载完成时立即标记，延迟的旧列表不能覆盖新下�
   list = [];
   await store.refresh();
   assert.equal(store.getOfflineBadge(song), null);
+});
+
+test('搜索筛选队列仅使用可见歌曲，三首中仅第二首可离线时只入队第二首，零命中不回退原列表', () => {
+  const songs = [
+    { id: 101, name: 'Online Only', ar: [{ name: 'A' }], al: { picUrl: 'p1' } },
+    { id: 102, name: 'Offline Ready', ar: [{ name: 'B' }], al: { picUrl: 'p2' } },
+    { id: 103, name: 'Also Online', ar: [{ name: 'C' }], al: { picUrl: 'p3' } }
+  ];
+  const visible = [songs[1]];
+  const formatSong = (item) => ({
+    ...item,
+    picUrl: item.al?.picUrl,
+    song: { artists: item.ar, name: item.name, id: item.id }
+  });
+
+  const singleDesktop = resolveSearchSinglePlay({
+    isSongSearch: true,
+    visibleSongs: visible,
+    clickedItem: formatSong(songs[1]),
+    formatSong
+  });
+  assert.equal(singleDesktop.action, 'set-queue');
+  assert.deepEqual(singleDesktop.queue.map((s) => s.id), [102]);
+  assert.equal(singleDesktop.target.picUrl, 'p2');
+
+  const singleMobile = resolveSearchSinglePlay({
+    isSongSearch: true,
+    visibleSongs: visible,
+    clickedItem: songs[1]
+  });
+  assert.equal(singleMobile.action, 'set-queue');
+  assert.deepEqual(singleMobile.queue.map((s) => s.id), [102]);
+
+  const playAllDesktop = resolveSearchPlayAll({
+    isSongSearch: true,
+    visibleSongs: visible,
+    formatSong
+  });
+  assert.deepEqual(playAllDesktop?.queue.map((s) => s.id), [102]);
+  assert.equal(playAllDesktop?.first.id, 102);
+
+  assert.equal(
+    resolveSearchSinglePlay({
+      isSongSearch: true,
+      visibleSongs: [],
+      clickedItem: songs[0],
+      formatSong
+    }).action,
+    'none'
+  );
+  assert.equal(
+    resolveSearchPlayAll({
+      isSongSearch: true,
+      visibleSongs: [],
+      formatSong
+    }),
+    null
+  );
+});
+
+test('普通搜索区分失败与真空结果，翻页失败保留已加载页并同页重试、去重与拦截陈旧响应', async () => {
+  assert.throws(() => assertValidNormalSearchResponse({ code: 500, result: {} }), /500/);
+  assert.throws(() => assertValidNormalSearchResponse({ code: 200 }), /missing/);
+
+  let ctx = ['searchResult', 'jay', 1];
+  const controller = createNormalSearchController({
+    pageSize: 2,
+    readContext: () => ctx,
+    emptyState: createEmptySearchBuckets,
+    mergeState: mergeSearchBuckets
+  });
+
+  // 1. 首次搜索失败 -> 明确报错状态，不伪装为空结果
+  const firstFail = await controller.run('fresh', async () => {
+    throw new Error('network down');
+  });
+  assert.equal(firstFail.ok, false);
+  let snap = controller.getState();
+  const songFlags = (snap, overrides = {}) => resolveSearchViewFlags({
+    isExternal: false,
+    isSongSearch: true,
+    loading: snap.loading,
+    isLoadingMore: snap.isLoadingMore,
+    rawCount: snap.data.songs.length,
+    visibleCount: snap.data.songs.length,
+    hasMore: snap.hasMore,
+    catalogFailed: false,
+    normalErrorMode: snap.errorMode,
+    onlyOfflinePlayable: false,
+    hasCompletedRequest: snap.hasCompletedRequest,
+    ...overrides
+  });
+  let flags = songFlags(snap);
+  assert.equal(flags.showInitialError, true);
+  assert.equal(flags.showEmptyState, false);
+  assert.equal(flags.showCatalogSuggestion, false);
+
+  // 2. 重试第 0 页成功（同一页 offset=0），返回 2 首且 hasMore=true
+  const requestedPages = [];
+  await controller.run('retry', async ({ pageIndex, offset }) => {
+    requestedPages.push({ pageIndex, offset });
+    return {
+      data: {
+        ...createEmptySearchBuckets(),
+        songs: [{ id: 1, name: 'S1' }, { id: 2, name: 'S2' }]
+      },
+      hasMore: true
+    };
+  });
+  assert.deepEqual(requestedPages, [{ pageIndex: 0, offset: 0 }]);
+  snap = controller.getState();
+  assert.deepEqual(snap.data.songs.map((s) => s.id), [1, 2]);
+  assert.equal(snap.errorMode, 'none');
+  assert.equal(songFlags(snap).showCatalogSuggestion, true);
+  for (const override of [
+    { loading: true }, { hasCompletedRequest: false }, { isExternal: true }, { isSongSearch: false }
+  ]) {
+    assert.equal(songFlags(snap, override).showCatalogSuggestion, false);
+  }
+
+  // 3. 翻页第 1 页失败 -> 保留第 0 页，并阻止错误态下重复触发 load-more
+  await controller.run('load-more', async ({ pageIndex, offset }) => {
+    requestedPages.push({ pageIndex, offset });
+    throw new Error('page 1 timeout');
+  });
+  snap = controller.getState();
+  assert.deepEqual(snap.data.songs.map((s) => s.id), [1, 2]);
+  assert.equal(snap.errorMode, 'load-more');
+  assert.equal(songFlags(snap).showCatalogSuggestion, false);
+  assert.equal(songFlags(snap).showLoadMoreError, true);
+  const blockedLoadMore = await controller.run('load-more', async () => {
+    throw new Error('should not run while load-more error active');
+  });
+  assert.equal(blockedLoadMore.skipped, true);
+
+  // 4. 点击翻页重试 -> 仍请求第 1 页（offset=2），去重重叠 ID 并合并到底部
+  await controller.run('retry', async ({ pageIndex, offset }) => {
+    const retryFlags = songFlags(controller.getState());
+    assert.equal(retryFlags.showCatalogSuggestion, false);
+    assert.equal(retryFlags.showLoadMoreError, false);
+    requestedPages.push({ pageIndex, offset });
+    return {
+      data: {
+        ...createEmptySearchBuckets(),
+        songs: [{ id: 2, name: 'S2-dup' }, { id: 3, name: 'S3' }]
+      },
+      hasMore: false
+    };
+  });
+  assert.deepEqual(requestedPages.slice(-2), [
+    { pageIndex: 1, offset: 2 },
+    { pageIndex: 1, offset: 2 }
+  ]);
+  snap = controller.getState();
+  assert.deepEqual(snap.data.songs.map((s) => s.id), [1, 2, 3]);
+  flags = songFlags(snap);
+  assert.equal(flags.showCatalogSuggestion, true);
+  assert.equal(flags.showNoMore, true);
+  assert.equal(flags.showLoadMoreError, false);
+
+  // 5. 上下文切换后旧响应不能覆盖新搜索，真空结果正确展示空状态
+  const deferredOld = Promise.withResolvers();
+  const staleRun = controller.run('fresh', () => deferredOld.promise);
+  ctx = ['searchResult', 'empty-album', 10];
+  await controller.run('fresh', async () => ({
+    data: createEmptySearchBuckets(),
+    hasMore: false
+  }));
+  deferredOld.resolve({
+    data: { ...createEmptySearchBuckets(), albums: [{ id: 999, name: 'Old Album' }] },
+    hasMore: true
+  });
+  assert.equal((await staleRun).stale, true);
+  snap = controller.getState();
+  assert.equal(snap.data.albums.length, 0);
+  const emptyFlags = resolveSearchViewFlags({
+    isExternal: false,
+    isSongSearch: false,
+    loading: snap.loading,
+    isLoadingMore: snap.isLoadingMore,
+    rawCount: 0,
+    visibleCount: 0,
+    hasMore: false,
+    catalogFailed: false,
+    normalErrorMode: snap.errorMode,
+    onlyOfflinePlayable: false,
+    hasCompletedRequest: snap.hasCompletedRequest
+  });
+  assert.equal(emptyFlags.showEmptyState, true);
+  assert.equal(emptyFlags.showInitialError, false);
+  assert.equal(emptyFlags.showCatalogSuggestion, false);
+  assert.equal(songFlags(snap).showCatalogSuggestion, true);
+});
+
+test('批量操作区分永久删除下载文件、移出曲库和清空缓存，各语言提供对应确认按钮', async () => {
+  for (const lang of ['zh-CN', 'zh-Hant', 'en-US', 'ja-JP', 'ko-KR']) {
+    const { batch } = (await import(`../src/i18n/lang/${lang}/download.ts`)).default;
+    const actions = [batch.downloaded, batch.local, batch.cached];
+    assert.equal(new Set(actions.map((item) => item.confirm)).size, 3);
+    for (const item of actions) assert.ok(item.message && item.title && item.confirm);
+    for (const item of [batch.downloaded, batch.local]) assert.ok(item.title.includes('{count}'));
+    if (lang === 'zh-CN') {
+      assert.match(batch.downloaded.message, /永久删除.*音乐文件.*无法撤销/);
+      assert.match(batch.local.message, /音乐文件会保留/);
+      assert.match(batch.cached.message, /保留已下载的音乐文件/);
+    }
+  }
+});
+
+test('PlaybackUnavailableNotice 模型优先突出重试、保留导入/关闭，并避免重复超时提示', () => {
+  const timeoutModel = resolvePlaybackNoticeModel({
+    trackId: 88,
+    isBuffering: false,
+    playLoading: false,
+    banner: {
+      status: 'timeout',
+      message: '播放加载超时，请点击重试',
+      actionLabel: '导入本地文件'
+    }
+  });
+  assert.equal(timeoutModel.visible, true);
+  assert.equal(timeoutModel.isTimeout, true);
+  assert.equal(timeoutModel.showRetry, true);
+  assert.equal(timeoutModel.retryPrimary, true);
+  assert.equal(timeoutModel.importPrimary, false);
+  assert.equal(timeoutModel.importLabel, '导入本地文件');
+
+  const noSourceModel = resolvePlaybackNoticeModel({
+    trackId: 88,
+    isBuffering: false,
+    playLoading: false,
+    banner: {
+      status: 'no-source',
+      message: '这首歌暂无可用音源'
+    }
+  });
+  assert.equal(noSourceModel.visible, true);
+  assert.equal(noSourceModel.showRetry, false);
+  assert.equal(noSourceModel.importPrimary, true);
+
+  const registry = createPlaybackNoticeRegistry();
+  const unmount = registry.mount();
+  assert.equal(
+    registry.shouldEmitTimeoutToast({
+      isOffline: false,
+      bannerStatus: 'timeout',
+      expectedTrackId: 88,
+      currentTrackId: 88
+    }),
+    false
+  );
+  unmount();
+  assert.equal(
+    registry.shouldEmitTimeoutToast({
+      isOffline: false,
+      bannerStatus: 'timeout',
+      expectedTrackId: 88,
+      currentTrackId: 88
+    }),
+    true
+  );
+  assert.equal(registry.shouldEmitUnavailableFallbackToast('timeout'), false);
+  assert.equal(registry.shouldEmitUnavailableFallbackToast('no-source'), false);
+  assert.equal(registry.shouldEmitUnavailableFallbackToast('network'), true);
+});
+
+test('下载管理默认优先下载中（含在途/失败），无任务进已下载，手动切换后不被刷新抢占；移动端展示去重', () => {
+  const idleCtrl = createDownloadTabController([]);
+  assert.equal(idleCtrl.getTab(), 'downloaded');
+  assert.equal(idleCtrl.enter([{ status: 'error' }]), 'downloading');
+  assert.equal(idleCtrl.select('downloaded'), 'downloaded');
+  assert.equal(idleCtrl.syncWithTasks([{ status: 'downloading' }]), 'downloaded');
+
+  const activeCtrl = createDownloadTabController([{ status: 'downloading' }]);
+  assert.equal(activeCtrl.getTab(), 'downloading');
+  assert.equal(activeCtrl.select('downloaded'), 'downloaded');
+  assert.equal(activeCtrl.syncWithTasks([{ status: 'downloading' }]), 'downloaded');
+  assert.equal(activeCtrl.enter([{ status: 'downloading' }]), 'downloading');
+
+  assert.deepEqual(
+    resolveDownloadItemDisplay({
+      displayName: '晴天 - 周杰伦',
+      filename: '晴天 - 周杰伦.mp3',
+      ar: [{ name: '周杰伦' }]
+    }),
+    { title: '晴天', artist: '周杰伦' }
+  );
+  assert.deepEqual(
+    resolveDownloadItemDisplay({
+      filename: '周杰伦 - 稻香.flac',
+      artist: '周杰伦'
+    }),
+    { title: '稻香', artist: '周杰伦' }
+  );
+
+  const menu = buildDownloadItemMenuDescriptors({
+    copyPath: '复制路径',
+    openFolder: '打开文件夹',
+    deleteLabel: '删除'
+  });
+  assert.deepEqual(
+    menu.map((m) => m.key),
+    ['copy-path', 'open-folder', 'delete']
+  );
+  assert.equal(menu[2].danger, true);
+});
+
+test('我的音乐本地搜索与排序不改原数组、按真实字段显示大小/时间，队列与批删仅作用于可见项并保护缓存清空', () => {
+  const downloaded = [
+    { key: 'dl:1', name: '夜曲', artist: '周杰伦', album: '十一月的萧邦', size: 4_000_000, timestamp: 100 },
+    { key: 'dl:2', name: '青花瓷', artist: '周杰伦', album: '我很忙', size: 9_000_000, timestamp: 300 },
+    { key: 'dl:3', name: '十年', artist: '陈奕迅', album: '黑白灰', size: 6_000_000, timestamp: 200 }
+  ];
+  const snapshotBefore = JSON.stringify(downloaded);
+
+  // 支持按专辑检索与按大小/时间倒序，且保持原数组未被就地排序
+  const byAlbum = filterAndSortLibraryItems(downloaded, '我很忙', 'default');
+  assert.deepEqual(byAlbum.map((i) => i.key), ['dl:2']);
+  const byArtistAndSize = filterAndSortLibraryItems(downloaded, '周杰伦', 'size');
+  assert.deepEqual(byArtistAndSize.map((i) => i.key), ['dl:2', 'dl:1']);
+  const byTime = filterAndSortLibraryItems(downloaded, '', 'time');
+  assert.deepEqual(byTime.map((i) => i.key), ['dl:2', 'dl:3', 'dl:1']);
+  assert.equal(JSON.stringify(downloaded), snapshotBefore);
+
+  // 已缓存没有真实文件 size 时，隐藏 size 排序并自动回退为默认顺序
+  const cachedNoSize = [
+    { key: 'cache:1', name: 'B Track', artist: 'Singer', album: '', size: 0, timestamp: 0 },
+    { key: 'cache:2', name: 'A Track', artist: 'Singer', album: '', size: 0, timestamp: 0 }
+  ];
+  assert.deepEqual(
+    getAvailableLibrarySortOptions(cachedNoSize).map((o) => o.value),
+    ['default', 'name']
+  );
+  assert.equal(resolveEffectiveLibrarySort('size', cachedNoSize), 'default');
+  assert.deepEqual(
+    filterAndSortLibraryItems(cachedNoSize, '', 'name').map((i) => i.key),
+    ['cache:2', 'cache:1']
+  );
+
+  // 筛选收窄后裁剪已选键，批删计划仅作用当前可见已选项，筛选态阻止缓存全清
+  const pruned = pruneSelectedKeys(new Set(['dl:1', 'dl:2', 'dl:3']), ['dl:2']);
+  assert.deepEqual([...pruned], ['dl:2']);
+  const dlPlan = resolveLibraryBatchDeletePlan({
+    tab: 'downloaded',
+    visibleItems: byAlbum,
+    totalItems: downloaded,
+    selectedKeys: new Set(['dl:1', 'dl:2']),
+    isFiltered: true
+  });
+  assert.equal(dlPlan.mode, 'delete-selected');
+  assert.deepEqual(dlPlan.targets.map((t) => t.key), ['dl:2']);
+
+  assert.equal(
+    resolveLibraryBatchDeletePlan({
+      tab: 'cached',
+      visibleItems: [cachedNoSize[0]],
+      totalItems: cachedNoSize,
+      selectedKeys: new Set(['cache:1']),
+      isFiltered: true
+    }).mode,
+    'blocked-partial-cache'
+  );
+  assert.equal(
+    resolveLibraryBatchDeletePlan({
+      tab: 'cached',
+      visibleItems: cachedNoSize,
+      totalItems: cachedNoSize,
+      selectedKeys: new Set(['cache:1', 'cache:2']),
+      isFiltered: false
+    }).mode,
+    'clear-all-cache'
+  );
+  assert.equal(canClearAllAudioCache({ isFiltered: true, audioCacheBytes: 1024 }), false);
+  assert.equal(canClearAllAudioCache({ isFiltered: false, audioCacheBytes: 1024 }), true);
+});
+
+
+test('只预备下一首已核验的音频，命中后直接起播，弱网与省流量模式不争抢带宽', async () => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const pc = new PlaybackSourceCoordinator();
+  assert.equal(pc.canPrepareNext({ effectiveType: '4g' }), true);
+  assert.equal(pc.canPrepareNext({ effectiveType: '3g' }), false);
+  assert.equal(pc.canPrepareNext({ saveData: true }), false);
+  assert.equal(pc.canPrepareNext({ rtt: 500 }), false);
+  const calls = [];
+  const controller = new AbortController();
+  const options = {
+    cacheKey: 'song2|high', expectedDurationMs: 240000, signal: controller.signal,
+    valid: () => true, preserveSourceOrder: false,
+    officialProvider: { key: 'official', resolve: async () => {
+      calls.push('trial');
+      return { url: 'https://example.org/preview', source: 'official', time: 52000 };
+    } },
+    fallbackProviders: [{ key: 'migu', resolve: async () => {
+      calls.push('full');
+      return { url: 'https://example.org/full.mp3', source: 'migu' };
+    } }],
+    probe: async url => { calls.push('probe'); return url.endsWith('full.mp3'); }
+  };
+  await pc.prepareNext(options);
+  assert.deepEqual(calls, ['trial', 'full', 'probe']);
+  assert.equal(pc.getCachedVerifiedUrl('song2|other'), null);
+  const result = await pc.playWithVerificationAndFallback({
+    ...options, externalSignal: controller.signal,
+    startPlayer: async candidate => calls.push(candidate.url), stopPlayer() {}
+  });
+  assert.equal(result.outcome, 'playing');
+  assert.equal(result.fromCache, true);
+  assert.deepEqual(calls, ['trial', 'full', 'probe', 'https://example.org/full.mp3']);
+});
+
+test('切换队列、暂停或校验失败后，旧预加载不能覆盖新结果', async () => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  for (const reason of ['queue', 'abort', 'invalid']) {
+    const pc = new PlaybackSourceCoordinator();
+    const controller = new AbortController();
+    let current = true;
+    await pc.prepareNext({
+      signal: controller.signal, cacheKey: 'id', valid: () => current,
+      expectedDurationMs: 260000, officialProvider: null, preserveSourceOrder: true,
+      fallbackProviders: [{ key: 'a', resolve: async () => ({ url: 'https://example.org/a', source: 'a' }) }],
+      probe: async () => {
+        if (reason === 'queue') current = false;
+        if (reason === 'abort') controller.abort();
+        return reason !== 'invalid';
+      }
+    });
+    assert.equal(pc.getCachedVerifiedUrl('id'), null);
+  }
+});
+
+test('自动选源保留一路慢请求，另一路轮换后马上起播，诊断不记录链接和歌曲', async t => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pc = new PlaybackSourceCoordinator();
+  const events = [];
+  const slow = key => ({ key, resolve: ({ signal }) => new Promise(resolve => {
+    events.push(key);
+    signal.addEventListener('abort', () => { events.push('stop-' + key); resolve(null); });
+  }) });
+  const job = pc.playWithVerificationAndFallback({
+    cacheKey: 'private-song', budgetMs: 10000, expectedDurationMs: 200000,
+    officialProvider: { ...slow('one'), isOfficial: true },
+    fallbackProviders: [slow('two'), { key: 'three', resolve: async () => {
+      events.push('three');
+      return { url: 'https://example.org/song.mp3?token=secret' };
+    } }],
+    probeUrl: async () => true,
+    onPhase: phase => events.push(phase),
+    startPlayer: async () => events.push('play')
+  });
+  await setImmediate();
+  t.mock.timers.tick(2499);
+  assert.deepEqual(events, ['resolving', 'one', 'two']);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  const result = await job;
+  assert.equal(result.outcome, 'playing');
+  assert.equal(result.maxObservedConcurrency, 2);
+  assert.deepEqual(events.slice(3), ['stop-one', 'switching', 'three', 'starting', 'play', 'stop-two']);
+  assert.deepEqual(pc.recentTimings(), [{ outcome: 'playing', firstStartMs: 2500,
+    elapsedMs: 2500, rotations: 1, retry: false, fromCache: false }]);
+});
+
+test('手动选源不提前轮换，取消时停止两路并清理计时器', async t => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pc = new PlaybackSourceCoordinator();
+  const controller = new AbortController();
+  const calls = [];
+  const job = pc.playWithVerificationAndFallback({
+    cacheKey: 'manual', preserveSourceOrder: true, externalSignal: controller.signal,
+    fallbackProviders: ['a', 'b', 'c'].map(key => ({ key, resolve: ({ signal }) =>
+      new Promise(resolve => {
+        calls.push(key);
+        signal.addEventListener('abort', () => resolve(null));
+      }) })),
+    probeUrl: async () => true, startPlayer: async () => assert.fail('cancelled')
+  });
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  controller.abort();
+  await setImmediate();
+  assert.equal((await job).outcome, 'cancelled');
+  assert.deepEqual(calls, ['a', 'b']);
+  assert.equal(pc.recentTimings()[0].rotations, 0);
+});
+
+test('只有新校验的预加载链接可替代过期队列项，显式刷新与过期缓存不复用', async () => {
+  const { PlaybackSourceCoordinator, VERIFIED_PLAYBACK_URL_TTL_MS } =
+    await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  let now = 50000;
+  const pc = new PlaybackSourceCoordinator({ nowFn: () => now });
+  await pc.prepareNext({
+    cacheKey: 'test', expectedDurationMs: 210000, signal: new AbortController().signal,
+    valid: () => true, preserveSourceOrder: false, officialProvider: null,
+    fallbackProviders: [{ key: 'a', resolve: async () => ({ url: 'https://example.org/a.mp3' }) }],
+    probe: async () => true
+  });
+  assert.equal(pc.hasNewerPreparation('test', 49000), true);
+  assert.equal(pc.hasNewerPreparation('test', 1), false);
+  assert.equal(pc.hasNewerPreparation('test', now), false);
+  now += VERIFIED_PLAYBACK_URL_TTL_MS;
+  assert.equal(pc.hasNewerPreparation('test', 49000), false);
+});
+
+test('手机探测超时只接受同一实例持续前进且时长匹配的播放', async t => {
+  const { confirmLiveAudio } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sound = {};
+  for (const [after, ok] of [[{ sound, position: 1.6 }, true], [{ sound, position: 1 }, false],
+    [{ sound: {}, position: 1.6 }, false], [{ sound, position: 1.6, duration: 52 }, false]]) {
+    let current = { sound, duration: 260, position: 1 };
+    const result = confirmLiveAudio(260000, () => current, 650);
+    current = { ...current, ...after };
+    t.mock.timers.tick(650);
+    assert.equal(await result, ok);
+  }
+});
+
+test('启动配置临时占用后可恢复，持续失败有上限且不覆盖新设置', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const warning = t.mock.method(console, 'warn', () => {});
+  for (const mode of ['recover', 'changed', 'locked', 'other']) {
+    let calls = 0;
+    let saved;
+    saveOptionalPreference(() => {
+      if (saved) return;
+      calls++;
+      if (mode === 'other') throw Object.assign(new Error(), { code: 'ENOSPC' });
+      if (mode === 'locked' || calls === 1) throw Object.assign(new Error(), { code: 'EPERM', syscall: 'rename' });
+      saved = 'default';
+    });
+    if (mode === 'changed') saved = 'user';
+    t.mock.timers.tick(150);
+    t.mock.timers.tick(600);
+    t.mock.timers.tick(6000);
+    assert.equal(calls, { recover: 2, changed: 1, locked: 3, other: 1 }[mode]);
+    assert.equal(saved, { recover: 'default', changed: 'user' }[mode]);
+  }
+  assert.equal(warning.mock.callCount(), 2);
+});
+
+test('短暂联网后继续等待，网络稳定后只恢复一次，暂停和切歌取消等待', async () => {
+  const { waitForPlaybackNetwork } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    let update, removed = 0;
+    const result = waitForPlaybackNetwork(fn => {
+      update = fn;
+      return () => removed++;
+    }, controller.signal, 12);
+    update(true);
+    update(false);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(removed, 0);
+    update(true);
+    if (cancel) controller.abort();
+    assert.equal(await result, !cancel);
+    assert.equal(removed, 1);
+  }
+});
+
+test('断网不清缓存，恢复网络后卡住才原位重试，正常缓冲、手动暂停和切歌都不重播', async () => {
+  const { watchRemotePlayback } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const previousWindow = globalThis.window;
+  try {
+    globalThis.window = new EventTarget();
+    for (const scenario of ['stalled', 'continued', 'cancel', 'pause', 'weak']) {
+      let online = scenario === 'weak';
+      const audio = Object.assign(new EventTarget(), { currentTime: 196, paused: false, readyState: 1 });
+      const attempts = [];
+      const stop = watchRemotePlayback(audio, () => online, pos => attempts.push(pos), 10, 10);
+      audio.dispatchEvent(new Event('waiting'));
+      await new Promise(resolve => setTimeout(resolve, 18));
+      if (!online) assert.deepEqual(attempts, []);
+      online = true;
+      window.dispatchEvent(new Event('online'));
+      if (scenario === 'continued') audio.currentTime += 1;
+      if (scenario === 'cancel') stop();
+      if (scenario === 'pause') audio.paused = true;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(attempts, ['weak', 'stalled'].includes(scenario) ? [196] : []);
+      stop();
+    }
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 });

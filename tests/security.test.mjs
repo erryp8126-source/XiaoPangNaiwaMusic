@@ -23,6 +23,115 @@ const safeFetchWithRedirects = musicApiMod.safeFetchWithRedirects;
 
 const TRUSTED_ORIGIN = "https://erryp8126-source.github.io";
 
+test("OpenCC shared offline matching and native dictionary parity", async () => {
+  const { normalizeCatalogText } = await import("../upstream/src/renderer/utils/catalogSearchState.ts");
+  for (const [traditional, simplified] of [["園遊會", "园游会"], ["乾隆 乾杯", "乾隆 干杯"], ["周杰倫", "周杰伦"]]) {
+    assert.equal(normalizeCatalogText(traditional), normalizeCatalogText(simplified));
+    assert.equal(musicApiMod.normalizeTrackText(traditional), simplified);
+  }
+  const table = JSON.parse(fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/utils/openccData.json")));
+  for (const file of ["ios/XiaoPangNaiwaMusic/Server/OpenCCData.swift",
+    "android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/OpenCCData.kt"]) {
+    const chunks = fs.readFileSync(path.join(repoRoot, file), "utf8").split(/\r?\n/)
+      .filter(line => line.trimStart().startsWith('"')).map(line => JSON.parse(line.replace(/,$/, "")));
+    assert.equal(crypto.createHash("sha256").update(chunks.join(" ")).digest("hex"), table.hash);
+  }
+});
+
+test("the probe socket uses the checked addresses for each redirect and keeps the TLS hostname", async () => {
+  const { probeTransport } = await import("../netlify/lib/pinned-probe.mts");
+  const resolved = [], connected = [];
+  const transport = probeTransport(async host => {
+    resolved.push(host);
+    return [{ address: resolved.length === 1 ? "1.1.1.1" : "8.8.8.8", family: 4 }];
+  }, (url, opts, receive) => ({
+    once() {},
+    end() {
+      opts.lookup(url.hostname, { all: true }, (err, records) => {
+        assert.ifError(err);
+        connected.push([url.host, records[0].address]);
+      });
+      assert.equal(opts.agent, false);
+      const first = connected.length === 1;
+      receive({ statusCode: first ? 302 : 206, headers: first ? { location: "https://two.example/song" } : {},
+        destroy() {} });
+    }
+  }));
+  const response = await safeFetchWithRedirects("https://one.example/song", {}, {
+    ...transport, allowAnyPublicHost: true, requireHttps: true
+  });
+  assert.equal(response.status, 206);
+  assert.deepEqual(resolved, ["one.example", "two.example"]);
+  assert.deepEqual(connected, [["one.example", "1.1.1.1"], ["two.example", "8.8.8.8"]]);
+});
+
+test("GD routes share a cooldown, keep independent slots, and can recover", async () => {
+  const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
+  let now = 1000;
+  const pc = new PlaybackSourceCoordinator({ nowFn: () => now });
+  const run = async (keys, manual = false) => {
+    const calls = [];
+    await pc.playWithVerificationAndFallback({
+      cacheKey: "song", forceRefresh: true, preserveSourceOrder: manual,
+      fallbackProviders: keys.map(key => ({ key, resolve: async () => {
+        calls.push(key);
+        if (key === "pyncmd") throw new Error("network timeout");
+        return null;
+      } })),
+      startPlayer: async () => assert.fail("no audio"), probeUrl: async () => false
+    });
+    return calls;
+  };
+  for (let i = 0; i < 3; i++) await run(["pyncmd"]);
+  const list = ["gdmusic", "pyncmd", "migu", "kuwo"];
+  assert.deepEqual((await run(list)).slice(0, 2), ["migu", "kuwo"]);
+  assert.deepEqual((await run(list, true)).slice(0, 2), ["gdmusic", "pyncmd"]);
+  now += 301000;
+  assert.deepEqual((await run(list)).slice(0, 2), ["gdmusic", "migu"]);
+});
+
+test("desktop song playback uses the web transport and preserves account, quality and trial flags", async (t) => {
+  const api = require("netease-cloud-music-api-alger");
+  const playback = t.mock.method(api, "song_url_v1", async ({ crypto }) => {
+    if (crypto !== "weapi") throw { status: 400, body: { code: -460 } };
+    return { status: 200, body: { code: 200, data: [
+      { url: "http://m701.music.126.net/song", time: 219350, freeTrialInfo: null },
+      { url: "http://m802.music.126.net/preview", time: 35040, freeTrialInfo: { start: 0, end: 35 } }
+    ] } };
+  });
+  const request = (route, settings, extra = "") => musicApiMod.dispatchMusicApiRequest(
+    new Request("http://127.0.0.1" + route + "?id=1386259535,2740858325&level=higher" + extra, {
+      headers: { "x-netease-cookie": "MUSIC_U=test-session" }
+    }), route, {}, settings
+  );
+  const route = "/song/url/v1";
+  const settings = { proxy: "http://127.0.0.1:9999" };
+  const response = await request(route, settings, "&domain=https://example.invalid&crypto=eapi");
+  assert.equal(response.status, 200);
+  assert.equal(playback.mock.callCount(), 1);
+  const [params] = playback.mock.calls[0].arguments;
+  assert.equal(params.domain, undefined);
+  assert.equal(params.proxy, settings.proxy);
+  assert.match(params.cookie, /MUSIC_U=test-session/);
+  assert.equal(params.id, "1386259535,2740858325");
+  assert.equal(params.level, "higher");
+  const { data } = await response.json();
+  assert.equal(data[0].url, "https://m701.music.126.net/song");
+  assert.deepEqual(data[1].freeTrialInfo, { start: 0, end: 35 });
+  assert.equal(data[1].time, 35040);
+  const { isRestrictedAudioPreview } = await import("../upstream/src/renderer/utils/audioPreview.ts");
+  assert.equal(isRestrictedAudioPreview(data[0], 219350), false);
+  assert.equal(isRestrictedAudioPreview(data[1], 205000), true);
+
+  // Other desktop routes and the cloud handler keep their existing transport.
+  const detail = t.mock.method(api, "song_detail", async () => ({ status: 200, body: {} }));
+  await request("/song/detail", settings);
+  assert.equal(detail.mock.calls[0].arguments[0].crypto, undefined);
+  const cloud = await request(route, undefined);
+  assert.equal((await cloud.json()).code, -460);
+  assert.equal(playback.mock.calls[1].arguments[0].crypto, undefined);
+});
+
 const updatePolicy = await import("../upstream/src/renderer/utils/updatePromptPolicy.ts");
 
 test("APK mirror requires an exact release version, asset name, digest, and HTTPS APK URL", () => {
@@ -11482,14 +11591,12 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
   assert.match(importModalSrc, /createFallbackImportItem/);
 
   const musicApiSrc = read("netlify/functions/music-api.mts");
-  assert.match(musicApiSrc, /TRAD_TO_SIMP_MAP/);
   assert.match(musicApiSrc, /async function fetchGdStudioJson\(/);
   assert.match(musicApiSrc, /for \(const source of \["joox", "netease"\]\)/);
 
   const androidUnblockSrc = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/MusicUnblockEngine.kt");
   assert.match(androidUnblockSrc, /internal fun decodeExternalTrackId\(/);
   assert.match(androidUnblockSrc, /fun searchMiguCatalogPage\(/);
-  assert.match(androidUnblockSrc, /TRAD_TO_SIMP_MAP/);
   assert.match(androidUnblockSrc, /CATALOG_HTTP_TIMEOUT_MS\s*=\s*6_500L/);
   assert.match(androidUnblockSrc, /val targetClient = if \(strict\) catalogClient else searchClient/);
   assert.match(androidUnblockSrc, /httpGetGdText\(searchUrl\)/);
@@ -11500,7 +11607,6 @@ test("Plan A + Plan B: external catalog search, direct joox playback/lyrics, fav
   const iosUnblockSrc = read("ios/XiaoPangNaiwaMusic/Server/MusicUnblockEngine.swift");
   assert.match(iosUnblockSrc, /static func decodeExternalTrackId\(/);
   assert.match(iosUnblockSrc, /func searchMiguCatalogPage\(/);
-  assert.match(iosUnblockSrc, /tradToSimpMap/);
   assert.match(iosUnblockSrc, /httpGetGdText\(searchUrl\)/);
   const iosServerSrc = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
 });
@@ -12643,7 +12749,7 @@ test("playback URL verification & Netlify unblock behavioral spec: 1-byte Range 
     if (activeCount > maxObservedActive) maxObservedActive = activeCount;
     try {
       if (src === "pyncmd") {
-        // Fails fast (e.g. 404/trial rejected) -> frees slot so 3rd source ("migu") enters race
+        // A fast failure frees a slot for the second GD route.
         await new Promise((r) => setTimeout(r, 15));
         return null;
       }
@@ -12709,6 +12815,7 @@ test("playback URL verification & Netlify unblock behavioral spec: 1-byte Range 
   assert.equal(body1.code, 200);
   assert.equal(body1.data.source, "migu");
   assert.equal(body1.data.url, "https://cdn.example.net/fast-migu.mp3");
+  assert.deepEqual(sourceCalls.slice(0, 2), ["pyncmd", "migu"]);
   assert.ok(maxObservedActive <= 2, `Max concurrency must be <= 2, got ${maxObservedActive}`);
   assert.equal(slowSourceAborted, true, "Slow losing sibling source must be aborted immediately");
   assert.ok(raceElapsed < 800, `Race must finish well before 2s slow source, took ${raceElapsed}ms`);
@@ -13197,7 +13304,9 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     ],
     [
       "virtual:pc-preload",
-      `export const preloadService = { consume: () => undefined, load: async () => ({}) };`,
+      `export const preloadService = {
+         consume: () => undefined, cancel() {}, load: async () => ({ unload() {} })
+       };`,
     ],
     [
       "virtual:pc-song-cfg",
@@ -14402,6 +14511,200 @@ test("late native playback restores position only for the same live song and pla
   assert.equal(readPlayingTrack(bridge, 42), null);
   assert.equal(readPlayingTrack({ ...bridge, audioGetState: () => "bad" }, 42), null);
   assert.equal(readPlayingTrack(undefined, 42), null);
+});
+
+test("online playback refreshes expired candidates and retries once per track without replay after cancel", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const coordinator = new PlaybackSourceCoordinator();
+  const fresh = { url: "https://example.org/fresh.mp3", source: "a" };
+  const stale = { ...fresh, url: "https://example.org/stale.mp3" };
+  const base = {
+    cacheKey: "stale", budgetMs: 600, canRetryTimeout: () => true,
+    startPlayer: async () => {}, probeUrl: async () => true
+  };
+  coordinator.setCachedVerifiedUrl("stale", stale);
+  const refresh = [];
+  const replaced = await coordinator.playWithVerificationAndFallback({
+    ...base,
+    fallbackProviders: [{ key: "a", resolve: async ctx => { refresh.push(ctx.forceRefresh); return fresh; } }],
+    startPlayer: async track => { if (track.url === stale.url) throw Error("HTTP 403"); }
+  });
+  assert.equal(replaced.winner.url, fresh.url);
+  assert.deepEqual(refresh, [true]);
+  assert.equal(coordinator.getCachedVerifiedUrl("stale").url, fresh.url);
+
+  for (const mode of ["second-song", "stuck", "paused", "cancel", "stale-cache"]) {
+    const abort = new AbortController();
+    const attempts = [], states = [], starts = [];
+    if (mode === "stale-cache") coordinator.setCachedVerifiedUrl(mode, stale);
+    const job = coordinator.playWithVerificationAndFallback({
+      ...base, cacheKey: mode, externalSignal: abort.signal,
+      canRetryTimeout: () => mode !== "paused",
+      initialPositionSec: 17,
+      onStateChange: state => states.push(state.status),
+      fallbackProviders: [{ key: "a", resolve: async ctx => {
+        attempts.push(ctx.forceRefresh);
+        if (ctx.forceRefresh && mode !== "stuck") return fresh;
+        return new Promise(() => {});
+      }}],
+      startPlayer: async (track, position) => {
+        if (track.url === stale.url) return new Promise(() => {});
+        starts.push(position);
+      }
+    });
+    await flush();
+    if (mode === "cancel") abort.abort();
+    t.mock.timers.tick(600); await flush();
+    t.mock.timers.tick(600); await flush();
+    const result = await job;
+    const success = mode === "second-song" || mode === "stale-cache";
+    assert.equal(result.outcome, success ? "playing" : mode === "cancel" ? "cancelled" : "timeout");
+    assert.deepEqual(starts, success ? [17] : []);
+    assert.deepEqual(attempts, mode === "stale-cache" ? [true] :
+      mode === "cancel" || mode === "paused" ? [false] : [false, true]);
+    assert.equal(states.filter(x => x === "timeout").length, result.outcome === "timeout" ? 1 : 0);
+  }
+});
+
+test("a slow desktop probe can only be corroborated by advancing full-length audio on the same player", async t => {
+  const { confirmLiveAudio } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const start = { sound: {}, position: 22, duration: 266 };
+  for (const [first, next, valid] of [
+    [start, { ...start, position: 22.32 }, true],
+    [start, start, false],
+    [start, null, false],
+    [start, { ...start, position: 23, sound: {} }, false],
+    [start, { ...start, position: 70 }, false],
+    [{ ...start, duration: 52 }, { ...start, duration: 52, position: 22.33 }, false]
+  ]) {
+    const samples = [first, next];
+    const outcome = confirmLiveAudio(266000, () => samples.shift());
+    t.mock.timers.tick(320);
+    assert.equal(await outcome, valid);
+  }
+});
+
+test("a complete local recording survives link expiry and a broken file falls back to fresh resolution", async () => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  const offline = { url: "local:///cached.flac", source: "cache", verified: true };
+  const fresh = { url: "https://example.org/new.flac", source: "online" };
+  const requests = [];
+  const coordinator = new PlaybackSourceCoordinator();
+  const run = broken => coordinator.playWithVerificationAndFallback({
+    cacheKey: "id|quality", forceRefresh: true, localCandidate: offline,
+    initialPositionSec: 23,
+    fallbackProviders: [{ key: "online", resolve: async ctx => {
+      requests.push(ctx.forceRefresh);
+      return fresh;
+    }}],
+    probeUrl: async url => url === fresh.url,
+    startPlayer: async (candidate, seek) => {
+      assert.equal(seek, 23);
+      if (broken && candidate.url === offline.url) throw Error("cannot decode");
+    }
+  });
+  const hit = await run(false);
+  assert.equal(hit.winner.url, offline.url);
+  assert.equal(hit.fromCache, true);
+  assert.deepEqual(requests, []);
+  const recovered = await run(true);
+  assert.equal(recovered.winner.url, fresh.url);
+  assert.deepEqual(requests, [true]);
+});
+
+test("retry refreshes the source that delivered a candidate before a stalled probe", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  const coordinator = new PlaybackSourceCoordinator();
+  const calls = [];
+  const provider = key => ({ key, resolve: async ({ forceRefresh }) => {
+    calls.push([key, forceRefresh]);
+    if (key === "official") return null;
+    if (key !== "fast") return new Promise(() => {});
+    return { url: "https://example.org/" + (forceRefresh ? "fresh" : "expired") + ".mp3", source: key };
+  }});
+  const job = coordinator.playWithVerificationAndFallback({
+    cacheKey: "retry", budgetMs: 500, canRetryTimeout: () => true,
+    officialProvider: { ...provider("official"), isOfficial: true },
+    fallbackProviders: ["fast", "slow", "unused"].map(provider),
+    probeUrl: async url => url.endsWith("fresh.mp3"), startPlayer: async () => {}
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(500);
+  const result = await job;
+  assert.equal(result.winner.url, "https://example.org/fresh.mp3");
+  assert.equal(calls.filter(([key]) => key === "official").length, 1);
+  assert.deepEqual(calls.filter(([, refresh]) => refresh)[0], ["fast", true]);
+});
+
+test("source ranking respects pinned order, recent success and latency, then expires", async () => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  let now = 1000;
+  const coordinator = new PlaybackSourceCoordinator({ nowFn: () => now });
+  const run = async (keys, winner, elapsed, preserveSourceOrder = false) => {
+    const seen = [];
+    const result = await coordinator.playWithVerificationAndFallback({
+      cacheKey: "", preserveSourceOrder,
+      fallbackProviders: keys.map(key => ({ key, resolve: async () => {
+        seen.push(key);
+        if (key !== winner) return null;
+        now += elapsed;
+        return { source: key, url: "https://example.org/" + key + ".mp3" };
+      }})),
+      probeUrl: async () => true, startPlayer: async () => {}
+    });
+    assert.equal(result.outcome, "playing");
+    assert.ok(result.maxObservedConcurrency <= 2);
+    return seen;
+  };
+  await run(["bad", "slow"], "slow", 5000);
+  await run(["fast"], "fast", 300);
+  const list = ["bad", "slow", "fast"];
+  assert.deepEqual((await run(list, "fast", 100)).slice(0, 2), ["fast", "slow"]);
+  assert.equal((await run(["custom", ...list], "fast", 100))[0], "custom");
+  assert.equal((await run(list, "fast", 100, true))[0], "bad");
+  now += 310000;
+  assert.equal((await run(list, "fast", 100))[0], "bad");
+});
+
+test("slow network increases the search window and allows a late desktop player to become ready", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  const coordinator = new PlaybackSourceCoordinator();
+  const advance = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const timeouts = [];
+  const run = (resolveMs, loadMs) => coordinator.playWithVerificationAndFallback({
+    cacheKey: "", canRetryTimeout: () => false, startupWindowMs: 6500,
+    fallbackProviders: [{ key: "test", resolve: async ctx => {
+      timeouts.push(ctx.timeoutMs);
+      await wait(resolveMs);
+      return { source: "test", url: "https://example.org/test.mp3" };
+    }}], probeUrl: async () => true, startPlayer: () => wait(loadMs)
+  });
+  const first = run(7100, 4200);
+  await advance(7100); await advance(2900); await advance(1300);
+  assert.equal((await first).outcome, "playing");
+  const next = run(11000, 1500);
+  await advance(11000); await advance(1000); await advance(500);
+  assert.equal((await next).outcome, "playing");
+  assert.equal(timeouts.length, 2);
+  assert.ok(timeouts.every(ms => ms > 4500));
 });
 
 test("native cold start retries once without a transient timeout banner, respecting cancellation and offline state", async (t) => {

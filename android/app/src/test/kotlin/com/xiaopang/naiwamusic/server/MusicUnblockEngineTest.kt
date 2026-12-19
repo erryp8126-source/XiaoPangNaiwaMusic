@@ -19,6 +19,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
+    @Test
+    fun sharedServiceUsesOneCooldownAndIndependentFirstPair() {
+        assertEquals("园游会 乾隆 干杯", MusicUnblockEngine.normalizeTrackText("園遊會 乾隆 乾杯"))
+        assertEquals(listOf("pyncmd", "migu", "gdmusic"),
+            MusicUnblockEngine.independentFirst(listOf("pyncmd", "gdmusic", "migu")))
+        var time = 100L
+        val health = MusicUnblockEngine.Companion.SourceHealthTracker(2, 1000L) { time }
+        health.recordGdConnection(false)
+        health.recordGdConnection(false)
+        assertTrue(health.isCoolingDown("pyncmd"))
+        assertFalse(health.isCoolingDown("migu"))
+        time += 1001L
+        assertFalse(health.isCoolingDown("gdmusic"))
+    }
+
     private lateinit var server: HttpServer
     private lateinit var baseUrl: String
     private val probeRequests = Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
@@ -512,8 +527,9 @@ class MusicUnblockEngineTest {
         assertEquals("https://cdn.example.invalid/gdmusic-fast.mp3", res.url)
         assertTrue("Expected concurrent race to finish well under 1500ms, took ${elapsedMs}ms", elapsedMs < 1_500L)
         assertTrue("Max concurrent sources must not exceed 2, observed ${maxObservedActive.get()}", maxObservedActive.get() <= 2)
-        assertEquals(2, invoked.size)
-        assertEquals(setOf("pyncmd", "gdmusic"), invoked.toSet())
+        assertEquals(3, invoked.size)
+        assertEquals(setOf("pyncmd", "migu"), invoked.take(2).toSet())
+        assertEquals("gdmusic", invoked.last())
         // Cancelled slow siblings must NOT be penalized
         assertFalse(racingEngine.healthTracker.isCoolingDown("pyncmd"))
         assertFalse(racingEngine.healthTracker.isCoolingDown("kugou"))
@@ -609,11 +625,11 @@ class MusicUnblockEngineTest {
                         }
                         null
                     }
-                    "gdmusic" -> {
+                    "migu" -> {
                         Thread.sleep(40L)
                         MusicUnblockEngine.UnblockResult(
-                            url = "https://cdn.example.invalid/gd-fast-win.mp3",
-                            platform = "gdmusic"
+                            url = "https://cdn.example.invalid/migu-fast-win.mp3",
+                            platform = "migu"
                         )
                     }
                     else -> null
@@ -626,12 +642,12 @@ class MusicUnblockEngineTest {
             songId = "99",
             songName = "Fast Song",
             artists = "Singer",
-            enabledSources = listOf("pyncmd", "gdmusic", "kugou")
+            enabledSources = listOf("pyncmd", "migu", "kugou")
         )
         val elapsedMs = System.currentTimeMillis() - t0
 
         assertNotNull(winner)
-        assertEquals("gdmusic", winner!!.platform)
+        assertEquals("migu", winner!!.platform)
         assertTrue("Expected race to return immediately (<800ms) despite 2s uninterruptible sibling, took ${elapsedMs}ms", elapsedMs < 800L)
         assertTrue("Expected losing sibling's active Call cancel callback to fire immediately", callCancelFired.get())
         assertFalse(engineRef.healthTracker.isCoolingDown("pyncmd"))

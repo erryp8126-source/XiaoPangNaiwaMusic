@@ -18,6 +18,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify-windows:
+    name: Windows desktop tests and build
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+        working-directory: .
+      - run: npm ci --legacy-peer-deps --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run test:desktop
+      - run: npm run build
+
   security-tests:
     name: Security, Audit & Runtime Tests
     runs-on: ubuntu-latest

@@ -108,67 +108,128 @@
         </div>
       </div>
 
-      <!-- 批量管理条（仅在已下载 / 手机音乐 / 已缓存标签显示） -->
+      <!-- 批量管理条与本地筛选/排序条（仅在已下载 / 手机音乐 / 已缓存标签显示） -->
       <div
         v-if="canBatchDeleteCurrentTab"
-        class="flex items-center justify-between gap-2 px-1"
+        class="space-y-2 px-1"
       >
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="px-3 py-1 rounded-full text-xs font-bold transition-colors border"
-            :class="
-              batchMode
-                ? 'bg-amber-500/15 border-amber-400/50 text-amber-700 dark:text-[#FFC533]'
-                : 'bg-white/80 dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
-            "
-            @click="toggleBatchMode"
-          >
-            <i class="ri-checkbox-multiple-line mr-1"></i>
-            {{ batchMode ? '完成管理' : '批量删除' }}
-          </button>
-
-          <button
-            v-if="batchMode && currentSelectableKeys.length > 0"
-            type="button"
-            class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 dark:bg-[#1C1C22] text-slate-600 dark:text-[#A1A1AA]"
-            @click="toggleSelectAll"
-          >
-            {{ isAllSelected ? '取消全选' : '全选' }}
-          </button>
-
-          <button
-            v-if="!batchMode && activeTab === 'local'"
-            type="button"
-            class="px-2.5 py-1 rounded-full text-xs font-semibold bg-white/80 dark:bg-[#1C1C22] border border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]"
-            :disabled="localMusicStore.scanning"
-            @click="handleImportOrScanLocal"
-          >
+        <div
+          v-if="currentRawItems.length > 0 || isCurrentTabFiltered"
+          class="flex flex-col sm:flex-row sm:items-center gap-2"
+        >
+          <div class="relative flex-1 min-w-0">
             <i
-              class="mr-1"
-              :class="localMusicStore.scanning ? 'ri-loader-4-line animate-spin' : 'ri-folder-add-line'"
+              class="ri-search-line absolute left-3 top-1/2 -translate-y-1/2 text-sm text-slate-400 dark:text-[#71717A] pointer-events-none"
+              aria-hidden="true"
             ></i>
-            {{ localMusicStore.scanning ? '扫描中...' : '导入/扫描' }}
-          </button>
+            <input
+              v-model="currentFilterQuery"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              :aria-label="`筛选${currentTabDisplayName}`"
+              placeholder="搜索歌名、歌手或专辑"
+              class="w-full h-9 pl-9 pr-8 rounded-full text-xs bg-white/88 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] placeholder:text-slate-400 dark:placeholder:text-[#71717A] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-amber-400 dark:focus:border-[#FFC533] transition-colors"
+            />
+            <button
+              v-if="currentFilterQuery"
+              type="button"
+              aria-label="清除搜索"
+              class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-600 dark:text-[#A1A1AA] dark:hover:text-white transition-colors"
+              @click="clearCurrentFilter"
+            >
+              <i class="ri-close-line text-sm" aria-hidden="true"></i>
+            </button>
+          </div>
 
-          <button
-            v-if="!batchMode && activeTab === 'cached' && (audioCacheBytes ?? 0) > 0"
-            type="button"
-            class="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300"
-            @click="handleClearAllAudioCache"
+          <div
+            class="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-shrink-0"
+            role="group"
+            aria-label="排序方式"
           >
-            <i class="ri-delete-bin-line mr-1"></i>一键清空缓存
-          </button>
+            <button
+              v-for="option in availableSortOptions"
+              :key="option.value"
+              type="button"
+              :aria-pressed="effectiveSortBy === option.value"
+              class="px-2.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95 border"
+              :class="
+                effectiveSortBy === option.value
+                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#FFC533] dark:text-[#1E1404] dark:border-[#FFC533]'
+                  : 'bg-white/80 dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272F]'
+              "
+              @click="setCurrentSort(option.value)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
         </div>
 
-        <button
-          v-if="batchMode && selectedKeys.size > 0"
-          type="button"
-          class="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-500 hover:bg-rose-600 text-white shadow-sm active:scale-95 transition-all"
-          @click="confirmBatchDelete"
-        >
-          删除所选 ({{ selectedKeys.size }})
-        </button>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="px-3 py-1 rounded-full text-xs font-bold transition-colors border"
+              :class="
+                batchMode
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-700 dark:text-[#FFC533]'
+                  : 'bg-white/80 dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
+              "
+              @click="toggleBatchMode"
+            >
+              <i class="ri-checkbox-multiple-line mr-1"></i>
+              {{ batchMode ? '完成管理' : activeTab === 'downloaded' ? '批量删除' : '批量管理' }}
+            </button>
+
+            <button
+              v-if="batchMode && currentSelectableKeys.length > 0"
+              type="button"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 dark:bg-[#1C1C22] text-slate-600 dark:text-[#A1A1AA]"
+              @click="toggleSelectAll"
+            >
+              {{ isAllSelected ? '取消全选' : isCurrentTabFiltered ? '全选当前结果' : '全选' }}
+            </button>
+
+            <button
+              v-if="!batchMode && activeTab === 'local'"
+              type="button"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-white/80 dark:bg-[#1C1C22] border border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]"
+              :disabled="localMusicStore.scanning"
+              @click="handleImportOrScanLocal"
+            >
+              <i
+                class="mr-1"
+                :class="localMusicStore.scanning ? 'ri-loader-4-line animate-spin' : 'ri-folder-add-line'"
+              ></i>
+              {{ localMusicStore.scanning ? '扫描中...' : '导入/扫描' }}
+            </button>
+
+            <button
+              v-if="!batchMode && activeTab === 'cached' && showClearAllCacheButton"
+              type="button"
+              class="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300"
+              @click="handleClearAllAudioCache"
+            >
+              <i class="ri-delete-bin-line mr-1"></i>一键清空缓存
+            </button>
+
+            <span
+              v-if="isCurrentTabFiltered && currentRawItems.length > 0"
+              class="text-[11px] text-slate-500 dark:text-[#A1A1AA] tabular-nums"
+            >
+              已筛选 {{ currentVisibleItems.length }} / {{ currentRawItems.length }}
+            </span>
+          </div>
+
+          <button
+            v-if="batchMode && selectedKeys.size > 0"
+            type="button"
+            class="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-500 hover:bg-rose-600 text-white shadow-sm active:scale-95 transition-all"
+            @click="confirmBatchDelete"
+          >
+            {{ t(`download.batch.${activeTab}.confirm`) }} ({{ selectedKeys.size }})
+          </button>
+        </div>
       </div>
     </div>
 
@@ -192,9 +253,20 @@
           <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">暂无已下载歌曲</p>
           <p class="text-xs text-slate-400 dark:text-[#71717A]">在播放页或歌单菜单中点击下载，即可离线随心畅听</p>
         </div>
+        <div v-else-if="visibleDownloadedItems.length === 0" class="py-16 text-center space-y-3">
+          <i class="ri-search-line text-4xl text-slate-300 dark:text-[#71717A]"></i>
+          <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">未找到匹配的已下载歌曲</p>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-full text-xs font-bold bg-slate-900 text-white dark:bg-[#FFC533] dark:text-[#1E1404] active:scale-95 transition-all"
+            @click="clearCurrentFilter"
+          >
+            清除筛选
+          </button>
+        </div>
         <div v-else class="space-y-2 pb-16">
           <div
-            v-for="item in downloadedItems"
+            v-for="item in visibleDownloadedItems"
             :key="item.key"
             class="flex items-center gap-3 p-3 rounded-2xl bg-white/85 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.08] hover:bg-white dark:hover:bg-[#1C1C22] transition-all cursor-pointer"
             @click="batchMode ? toggleSelect(item.key) : playDownloadedItem(item)"
@@ -254,9 +326,20 @@
             <i class="ri-folder-add-line mr-1"></i>扫描 / 导入本地音乐
           </button>
         </div>
+        <div v-else-if="visibleLocalItems.length === 0" class="py-16 text-center space-y-3">
+          <i class="ri-search-line text-4xl text-slate-300 dark:text-[#71717A]"></i>
+          <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">未找到匹配的{{ isElectron ? '本地音乐' : '手机音乐' }}</p>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-full text-xs font-bold bg-slate-900 text-white dark:bg-[#FFC533] dark:text-[#1E1404] active:scale-95 transition-all"
+            @click="clearCurrentFilter"
+          >
+            清除筛选
+          </button>
+        </div>
         <div v-else class="space-y-2 pb-16">
           <div
-            v-for="item in localItems"
+            v-for="item in visibleLocalItems"
             :key="item.key"
             class="flex items-center gap-3 p-3 rounded-2xl bg-white/85 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.08] hover:bg-white dark:hover:bg-[#1C1C22] transition-all cursor-pointer"
             @click="batchMode ? toggleSelect(item.key) : playLocalItem(item)"
@@ -315,9 +398,20 @@
             }}
           </p>
         </div>
+        <div v-else-if="visibleCachedItems.length === 0" class="py-16 text-center space-y-3">
+          <i class="ri-search-line text-4xl text-slate-300 dark:text-[#71717A]"></i>
+          <p class="text-sm text-slate-500 dark:text-[#A1A1AA]">未找到匹配的已缓存歌曲</p>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-full text-xs font-bold bg-slate-900 text-white dark:bg-[#FFC533] dark:text-[#1E1404] active:scale-95 transition-all"
+            @click="clearCurrentFilter"
+          >
+            清除筛选
+          </button>
+        </div>
         <div v-else class="space-y-2 pb-16">
           <div
-            v-for="item in cachedItems"
+            v-for="item in visibleCachedItems"
             :key="item.key"
             class="flex items-center gap-3 p-3 rounded-2xl bg-white/85 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.08] hover:bg-white dark:hover:bg-[#1C1C22] transition-all cursor-pointer"
             @click="batchMode ? toggleSelect(item.key) : playCachedItem(item)"
@@ -539,6 +633,7 @@
 <script setup lang="ts">
 import { useDialog, useMessage } from 'naive-ui';
 import { computed, onActivated, onMounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
 import { getUserPlaylist } from '@/api/user';
@@ -558,6 +653,16 @@ import type { SongResult } from '@/types/music';
 import { getImgUrl, isElectron } from '@/utils';
 import { toSongResult } from '@/utils/localMusicUtils';
 import { getNativeCapabilities, getNativeIpc, isAndroid, triggerHaptic } from '@/utils/androidBridge';
+import {
+  canClearAllAudioCache,
+  filterAndSortLibraryItems,
+  getAvailableLibrarySortOptions,
+  pruneSelectedKeys,
+  resolveEffectiveLibrarySort,
+  resolveLibraryBatchDeletePlan,
+  type FilterableLibraryTab,
+  type LibrarySortKey
+} from '@/utils/libraryFilter';
 import { inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import FavoriteView from '@/views/favorite/index.vue';
 
@@ -579,8 +684,10 @@ interface LibraryFileRow {
   id: string | number;
   name: string;
   artist: string;
+  album: string;
   picUrl: string;
   size: number;
+  timestamp: number;
   filePath: string;
   qualityLabel: string;
   isInvalid: boolean;
@@ -593,6 +700,7 @@ const route = useRoute();
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
+const { t } = useI18n();
 const playerStore = usePlayerStore();
 const platformAccountsStore = usePlatformAccountsStore();
 const offlineStore = useOfflineAvailabilityStore();
@@ -616,6 +724,16 @@ const handlePlatformPlaylistImported = () => {
 };
 const batchMode = ref(false);
 const selectedKeys = ref<Set<string>>(new Set());
+const libraryFilterQuery = ref<Record<FilterableLibraryTab, string>>({
+  downloaded: '',
+  local: '',
+  cached: ''
+});
+const librarySortBy = ref<Record<FilterableLibraryTab, LibrarySortKey>>({
+  downloaded: 'default',
+  local: 'default',
+  cached: 'default'
+});
 const loadingDownloaded = ref(false);
 const loadingPlaylists = ref(false);
 const rawDownloadedList = ref<any[]>([]);
@@ -730,13 +848,16 @@ const downloadedItems = computed<LibraryFileRow[]>(() =>
       : item.playMusicUrl || (filePath ? `local:///${encodeURIComponent(filePath)}` : '');
     const name = item.displayName || item.name || item.filename || `已下载歌曲 ${idx + 1}`;
     const size = Number(item.size) || 0;
+    const album = String(item.al?.name || item.album || '');
+    const timestamp =
+      Number(item.downloadTime || item.downloadedAt || item.modifiedTime || item.mtime || 0) || 0;
     const isInvalid = !filePath || size <= 0 || invalidPathSet.value.has(filePath);
     const rawSong: SongResult = {
       id: item.id || `dl_${idx}_${name}`,
       name,
       picUrl: item.picUrl || '',
       ar: item.ar || [{ id: 0, name: item.artist || '已下载音乐' }],
-      al: item.al || { id: 0, name: item.album || '已下载', picUrl: item.picUrl || '' },
+      al: item.al || { id: 0, name: album || '已下载', picUrl: item.picUrl || '' },
       dt: Number(item.duration || item.dt || 0),
       count: 0,
       playMusicUrl: playUrl,
@@ -748,8 +869,10 @@ const downloadedItems = computed<LibraryFileRow[]>(() =>
       id: rawSong.id,
       name,
       artist: formatArtists(rawSong),
+      album,
       picUrl: rawSong.picUrl || '',
       size,
+      timestamp,
       filePath,
       qualityLabel: inferQualityTag(filePath || playUrl),
       isInvalid,
@@ -762,6 +885,7 @@ const localItems = computed<LibraryFileRow[]>(() =>
   localMusicStore.musicList.map((entry) => {
     const filePath = entry.filePath || '';
     const size = Number(entry.fileSize) || 0;
+    const timestamp = Number(entry.modifiedTime) || 0;
     const isInvalid = !filePath || invalidPathSet.value.has(filePath);
     const rawSong = toSongResult(entry);
     return {
@@ -769,8 +893,10 @@ const localItems = computed<LibraryFileRow[]>(() =>
       id: entry.id,
       name: entry.title || '未知歌曲',
       artist: entry.artist || '本地歌手',
+      album: String(entry.album || ''),
       picUrl: entry.cover || '',
       size,
+      timestamp,
       filePath,
       qualityLabel: inferQualityTag(filePath),
       isInvalid,
@@ -794,13 +920,23 @@ const cachedItems = computed<LibraryFileRow[]>(() => {
   for (const cachedId of offlineStore.cachedIds) {
     const matched = historyMap.get(String(cachedId));
     if (matched) {
+      const album = String(
+        matched.al?.name ||
+          (typeof (matched as any).album === 'string'
+            ? (matched as any).album
+            : (matched as any).album?.name) ||
+          ''
+      );
+      const timestamp = Number((matched as any).lastPlayTime || 0) || 0;
       rows.push({
         key: `cache:${cachedId}`,
         id: matched.id,
         name: matched.name || `缓存曲目 #${cachedId}`,
         artist: formatArtists(matched),
+        album,
         picUrl: matched.picUrl || matched.al?.picUrl || '',
         size: 0,
+        timestamp,
         filePath: '',
         qualityLabel: inferQualityTag(matched.playMusicUrl, matched.playbackMeta),
         isInvalid: false,
@@ -810,6 +946,30 @@ const cachedItems = computed<LibraryFileRow[]>(() => {
   }
   return rows;
 });
+
+const visibleDownloadedItems = computed<LibraryFileRow[]>(() =>
+  filterAndSortLibraryItems(
+    downloadedItems.value,
+    libraryFilterQuery.value.downloaded,
+    librarySortBy.value.downloaded
+  )
+);
+
+const visibleLocalItems = computed<LibraryFileRow[]>(() =>
+  filterAndSortLibraryItems(
+    localItems.value,
+    libraryFilterQuery.value.local,
+    librarySortBy.value.local
+  )
+);
+
+const visibleCachedItems = computed<LibraryFileRow[]>(() =>
+  filterAndSortLibraryItems(
+    cachedItems.value,
+    libraryFilterQuery.value.cached,
+    librarySortBy.value.cached
+  )
+);
 
 const recentItems = computed(() => playHistoryStore.musicHistory || []);
 const cloudPlaylists = computed(() => userStore.playList || []);
@@ -848,11 +1008,88 @@ const canBatchDeleteCurrentTab = computed(
   () => activeTab.value === 'downloaded' || activeTab.value === 'local' || activeTab.value === 'cached'
 );
 
-const currentSelectableKeys = computed<string[]>(() => {
-  if (activeTab.value === 'downloaded') return downloadedItems.value.map((i) => i.key);
-  if (activeTab.value === 'local') return localItems.value.map((i) => i.key);
-  if (activeTab.value === 'cached') return cachedItems.value.map((i) => i.key);
+const currentFilterableTab = computed<FilterableLibraryTab | null>(() =>
+  canBatchDeleteCurrentTab.value ? (activeTab.value as FilterableLibraryTab) : null
+);
+
+const currentTabDisplayName = computed(() => {
+  if (activeTab.value === 'downloaded') return '已下载';
+  if (activeTab.value === 'local') return isElectron ? '本地音乐' : '手机音乐';
+  if (activeTab.value === 'cached') return '已缓存';
+  return '';
+});
+
+const currentRawItems = computed<LibraryFileRow[]>(() => {
+  if (activeTab.value === 'downloaded') return downloadedItems.value;
+  if (activeTab.value === 'local') return localItems.value;
+  if (activeTab.value === 'cached') return cachedItems.value;
   return [];
+});
+
+const currentVisibleItems = computed<LibraryFileRow[]>(() => {
+  if (activeTab.value === 'downloaded') return visibleDownloadedItems.value;
+  if (activeTab.value === 'local') return visibleLocalItems.value;
+  if (activeTab.value === 'cached') return visibleCachedItems.value;
+  return [];
+});
+
+const currentFilterQuery = computed({
+  get: () => (currentFilterableTab.value ? libraryFilterQuery.value[currentFilterableTab.value] : ''),
+  set: (value: string) => {
+    if (!currentFilterableTab.value) return;
+    libraryFilterQuery.value = {
+      ...libraryFilterQuery.value,
+      [currentFilterableTab.value]: value
+    };
+  }
+});
+
+const currentSortBy = computed<LibrarySortKey>(() =>
+  currentFilterableTab.value ? librarySortBy.value[currentFilterableTab.value] : 'default'
+);
+
+const availableSortOptions = computed(() => getAvailableLibrarySortOptions(currentRawItems.value));
+const effectiveSortBy = computed(() =>
+  resolveEffectiveLibrarySort(currentSortBy.value, currentRawItems.value)
+);
+const isCurrentTabFiltered = computed(
+  () => Boolean(currentFilterableTab.value) && currentFilterQuery.value.trim().length > 0
+);
+const showClearAllCacheButton = computed(() =>
+  canClearAllAudioCache({
+    isFiltered: isCurrentTabFiltered.value,
+    audioCacheBytes: audioCacheBytes.value
+  })
+);
+
+const setCurrentSort = (nextSort: LibrarySortKey) => {
+  if (!currentFilterableTab.value) return;
+  triggerHaptic('selection');
+  librarySortBy.value = {
+    ...librarySortBy.value,
+    [currentFilterableTab.value]: nextSort
+  };
+};
+
+const clearCurrentFilter = () => {
+  if (!currentFilterableTab.value) return;
+  triggerHaptic('light');
+  libraryFilterQuery.value = {
+    ...libraryFilterQuery.value,
+    [currentFilterableTab.value]: ''
+  };
+};
+
+const currentSelectableKeys = computed<string[]>(() =>
+  currentVisibleItems.value.map((i) => i.key)
+);
+
+watch(currentSelectableKeys, (visibleKeys) => {
+  if (selectedKeys.value.size === 0) return;
+  const pruned = pruneSelectedKeys(selectedKeys.value, visibleKeys);
+  if (pruned.size !== selectedKeys.value.size) {
+    selectedKeys.value = pruned;
+  }
 });
 
 const isAllSelected = computed(
@@ -863,9 +1100,12 @@ const isAllSelected = computed(
 
 const primaryActionLabel = computed(() => {
   if (activeTab.value === 'playlists') return '导入外部歌单';
-  if (activeTab.value === 'downloaded' && downloadedItems.value.length > 0) return '播放全部';
-  if (activeTab.value === 'local') return localItems.value.length > 0 ? '播放全部' : '导入本地';
-  if (activeTab.value === 'cached' && cachedItems.value.length > 0) return '播放全部';
+  if (activeTab.value === 'downloaded' && visibleDownloadedItems.value.length > 0) return '播放全部';
+  if (activeTab.value === 'local') {
+    if (localItems.value.length === 0) return '导入本地';
+    return visibleLocalItems.value.length > 0 ? '播放全部' : '';
+  }
+  if (activeTab.value === 'cached' && visibleCachedItems.value.length > 0) return '播放全部';
   if (activeTab.value === 'recent' && recentItems.value.length > 0) return '播放全部';
   return '';
 });
@@ -930,11 +1170,11 @@ const handlePrimaryAction = async () => {
   }
   const songs: SongResult[] =
     activeTab.value === 'downloaded'
-      ? downloadedItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong)
+      ? visibleDownloadedItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong)
       : activeTab.value === 'local'
-        ? localItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong)
+        ? visibleLocalItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong)
         : activeTab.value === 'cached'
-          ? cachedItems.value.map((i) => i.rawSong)
+          ? visibleCachedItems.value.map((i) => i.rawSong)
           : recentItems.value;
   if (songs.length === 0) {
     message.info('当前分类下没有可播放的曲目');
@@ -949,7 +1189,8 @@ const playDownloadedItem = async (item: LibraryFileRow) => {
     message.warning('该音频文件已失效或被移除，建议勾选删除记录');
     return;
   }
-  const valid = downloadedItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong);
+  const valid = visibleDownloadedItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong);
+  if (valid.length === 0) return;
   playerStore.setPlayList(valid);
   await playerStore.setPlay(item.rawSong);
 };
@@ -959,13 +1200,16 @@ const playLocalItem = async (item: LibraryFileRow) => {
     message.warning('该本地音频文件已失效或被移动');
     return;
   }
-  const valid = localItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong);
+  const valid = visibleLocalItems.value.filter((i) => !i.isInvalid).map((i) => i.rawSong);
+  if (valid.length === 0) return;
   playerStore.setPlayList(valid);
   await playerStore.setPlay(item.rawSong);
 };
 
 const playCachedItem = async (item: LibraryFileRow) => {
-  playerStore.setPlayList(cachedItems.value.map((i) => i.rawSong));
+  const queue = visibleCachedItems.value.map((i) => i.rawSong);
+  if (queue.length === 0) return;
+  playerStore.setPlayList(queue);
   await playerStore.setPlay(item.rawSong);
 };
 
@@ -1073,6 +1317,10 @@ const handleImportOrScanLocal = async () => {
 };
 
 const handleClearAllAudioCache = () => {
+  if (isCurrentTabFiltered.value) {
+    message.info('请先清除筛选后再清空全部缓存');
+    return;
+  }
   dialog.warning({
     title: '清空音频缓存',
     content: '清理边听边缓存的临时文件，保留已下载音乐与「我喜欢的歌曲」。确定清空吗？',
@@ -1089,21 +1337,34 @@ const handleClearAllAudioCache = () => {
 };
 
 const confirmBatchDelete = () => {
-  const count = selectedKeys.value.size;
-  if (count === 0) return;
+  const tab = currentFilterableTab.value;
+  if (!tab) return;
+  const plan = resolveLibraryBatchDeletePlan({
+    tab,
+    visibleItems: currentVisibleItems.value,
+    totalItems: currentRawItems.value,
+    selectedKeys: selectedKeys.value,
+    isFiltered: isCurrentTabFiltered.value
+  });
+  if (plan.mode === 'none') return;
+  if (plan.mode === 'blocked-partial-cache') {
+    message.warning('音频缓存暂仅支持全量清空，请先清除筛选并全选，或直接点击“一键清空缓存”');
+    return;
+  }
 
+  const count = plan.targets.length;
+  const key = `download.batch.${tab}`;
   dialog.warning({
-    title: `批量删除 ${count} 项文件`,
-    content:
-      '删除所选的本地、下载或缓存文件记录，保留「我喜欢的歌曲」和云同步记录。是否继续？',
-    positiveText: '确认删除',
-    negativeText: '取消',
+    title: t(`${key}.title`, { count }),
+    content: t(`${key}.message`),
+    positiveText: t(`${key}.confirm`),
+    positiveButtonProps: { type: tab === 'downloaded' ? 'error' : 'warning' },
+    negativeText: t('download.delete.cancel'),
     onPositiveClick: async () => {
-      if (activeTab.value === 'downloaded') {
+      if (tab === 'downloaded') {
         const ipc = getNativeIpc();
         let removed = 0;
-        for (const item of downloadedItems.value) {
-          if (!selectedKeys.value.has(item.key)) continue;
+        for (const item of plan.targets) {
           try {
             const deleted = await ipc?.invoke('delete-downloaded-music', item.filePath);
             if (deleted) removed++;
@@ -1115,14 +1376,12 @@ const confirmBatchDelete = () => {
         await offlineStore.refresh();
         if (removed === count) message.success(`已删除 ${removed} 首下载文件，红心记录已保留`);
         else message.warning(`已删除 ${removed} 首，另有 ${count - removed} 首未能删除`);
-      } else if (activeTab.value === 'local') {
-        const idsToRemove = localItems.value
-          .filter((i) => selectedKeys.value.has(i.key))
-          .map((i) => String(i.id));
+      } else if (tab === 'local') {
+        const idsToRemove = plan.targets.map((i) => String(i.id));
         const removed = await localMusicStore.removeEntries(idsToRemove);
         await offlineStore.refresh();
         message.success(`已从本地库移除 ${removed} 首条目，红心记录已保留`);
-      } else if (activeTab.value === 'cached') {
+      } else if (plan.mode === 'clear-all-cache') {
         if (nativeCapabilities.supportsAudioCache) {
           (window as any).AlgerAndroid?.clearAudioCache?.();
         }
@@ -1186,6 +1445,15 @@ onActivated(() => {
 </script>
 
 <style lang="scss" scoped>
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 .recent-track-row.is-offline-unavailable {
   opacity: 0.46;
 

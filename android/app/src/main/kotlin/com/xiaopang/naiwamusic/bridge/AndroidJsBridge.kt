@@ -516,6 +516,14 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun audioTryPreparedNext(from: String, target: String): Boolean =
+        MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = false) == true
+
+    @JavascriptInterface
+    fun audioTryPreparedPrevious(from: String, target: String): Boolean =
+        MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = true) == true
+
+    @JavascriptInterface
     fun audioSyncQueue(queueJson: String) {
         val obj = runCatching { JsonParser.parseString(queueJson).asJsonObject }.getOrNull() ?: return
         MusicPlaybackService.latestSyncedQueue = obj

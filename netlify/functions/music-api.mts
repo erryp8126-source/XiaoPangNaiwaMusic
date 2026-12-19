@@ -1,3 +1,4 @@
+import { foldTraditionalChinese } from "../../upstream/src/renderer/utils/catalogSearchState.ts";
 import { createCatalogSearch, jooxCover, parseCatalogPages, type CatalogPage, type CatalogSong as ExternalCatalogSongDto } from '../lib/external-catalog.mts';
 import type { Config, Context } from "@netlify/functions";
 import crypto from "node:crypto";
@@ -7,6 +8,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { probeTransport } from "../lib/pinned-probe.mts";
 
 // netease-cloud-music-api-alger 在模块加载时会同步读取 tmpdir/anonymous_token
 const anonTokenPath = path.resolve(os.tmpdir(), "anonymous_token");
@@ -1219,6 +1221,8 @@ export async function checkAudioUrlReachable(
     timeoutMs?: number;
     signal?: AbortSignal;
     strictProbeEndpoint?: boolean;
+    desktopProbe?: boolean;
+    onProbeTimeout?: () => void;
     fetchImpl?: typeof fetch;
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   } = {}
@@ -1228,7 +1232,9 @@ export async function checkAudioUrlReachable(
   }
   if (isSuspiciousKuwoPlaceholderUrl(rawUrl)) return false;
   if (options.signal?.aborted) return false;
-  const timeoutMs = Math.max(500, Math.min(2000, Number(options.timeoutMs) || PROBE_HTTP_TIMEOUT_MS));
+  const timeoutMs = options.desktopProbe
+    ? 4000
+    : Math.max(500, Math.min(2000, Number(options.timeoutMs) || PROBE_HTTP_TIMEOUT_MS));
   const fetchOptions: SafeFetchOptions =
     options.strictProbeEndpoint === true
       ? {
@@ -1245,6 +1251,7 @@ export async function checkAudioUrlReachable(
           fetchImpl: options.fetchImpl,
           dnsLookup: options.dnsLookup,
         };
+  if (!options.fetchImpl) Object.assign(fetchOptions, probeTransport(options.dnsLookup));
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const combinedSignal = options.signal
     ? AbortSignal.any([timeoutSignal, options.signal])
@@ -1281,6 +1288,7 @@ export async function checkAudioUrlReachable(
       options.bitrateBps ?? 0
     );
   } catch {
+    if (timeoutSignal.aborted && !options.signal?.aborted) options.onProbeTimeout?.();
     return false;
   }
 }
@@ -1311,14 +1319,6 @@ const SEVERE_VERSION_PATTERNS = [
   /高潮版/,
 ];
 
-const TRAD_CHINESE_CHARS =
-  "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇發蕭範絲臺檯颱藉儘衝嚮鬱豔甦臟齣妝掛灑淵潛灘爐爭牆猶獅獎環療眾礎禮禱稱穀競籌簽紀純紙級紛細紳紹絨莊蒼蓋蓮蔣蔭陳陸霧麵麪頃項頌預頒顆額顛島簡單蝸捲鳩鬥義綱術喬機塵棧廢課";
-const SIMP_CHINESE_CHARS =
-  "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧发萧范丝台台台借尽冲向郁艳苏脏出妆挂洒渊潜滩炉争墙犹狮奖环疗众础礼祷称谷竞筹签纪纯纸级纷细绅绍绒庄苍盖莲蒋荫陈陆雾面面顷项颂预颁颗额颠岛简单蜗卷鸠斗义纲术乔机尘栈废课";
-const TRAD_TO_SIMP_MAP = new Map<string, string>(
-  Array.from(TRAD_CHINESE_CHARS).map((ch, idx) => [ch, SIMP_CHINESE_CHARS[idx] ?? ch])
-);
-
 export function normalizeTrackText(raw: string): string {
   if (!raw || !raw.trim()) return "";
   const decoded = raw
@@ -1327,7 +1327,7 @@ export function normalizeTrackText(raw: string): string {
     .replace(/&quot;/gi, '"')
     .replace(/&nbsp;/gi, " ");
   let mapped = "";
-  for (const ch of decoded) {
+  for (const ch of foldTraditionalChinese(decoded)) {
     const code = ch.charCodeAt(0);
     if (code >= 0xff01 && code <= 0xff5e) {
       mapped += String.fromCharCode(code - 0xfee0);
@@ -1338,7 +1338,7 @@ export function normalizeTrackText(raw: string): string {
     } else if (ch === "】" || ch === "」") {
       mapped += "]";
     } else {
-      mapped += TRAD_TO_SIMP_MAP.get(ch) ?? ch;
+      mapped += ch;
     }
   }
   return mapped.toLowerCase().replace(/\s+/g, " ").trim();
@@ -1784,6 +1784,7 @@ export async function handleMusicProbe(
   params: Record<string, any>,
   corsHeaders: Record<string, string>,
   runtimeOpts: {
+    desktopProbe?: boolean;
     fetchImpl?: typeof fetch;
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   } = {}
@@ -1797,16 +1798,19 @@ export async function handleMusicProbe(
   }
   const expectedDurationMs = Number(params.dt || params.duration || 0) || 0;
   const bitrateBps = Number(params.br || 0) || 0;
+  let timedOut = false;
   const ok = await checkAudioUrlReachable(rawUrl, {
     expectedDurationMs,
     bitrateBps,
     timeoutMs: PROBE_HTTP_TIMEOUT_MS,
     strictProbeEndpoint: true,
+    desktopProbe: runtimeOpts.desktopProbe,
+    onProbeTimeout: () => { timedOut = true; },
     fetchImpl: runtimeOpts.fetchImpl,
     dnsLookup: runtimeOpts.dnsLookup,
   });
   return Response.json(
-    { code: 200, ok },
+    { code: 200, ok, ...(timedOut && runtimeOpts.desktopProbe ? { reason: 'timeout' } : {}) },
     { status: 200, headers: corsHeaders }
   );
 }
@@ -2245,6 +2249,11 @@ export async function handleMusicUnblock(
       ? ["gdmusic", ...normalizedSources.filter((s) => s !== "gdmusic")]
       : normalizedSources;
 
+  if (['gdmusic', 'pyncmd'].includes(orderedRaceSources[0]) &&
+      ['gdmusic', 'pyncmd'].includes(orderedRaceSources[1])) {
+    const other = orderedRaceSources.findIndex(key => ['migu', 'kugou', 'kuwo'].includes(key));
+    if (other > 1) orderedRaceSources.splice(1, 0, ...orderedRaceSources.splice(other, 1));
+  }
   const totalSignal = AbortSignal.timeout(6500);
   const winner = await raceSourcesWithMaxConcurrency(
     orderedRaceSources,
@@ -3953,7 +3962,7 @@ export async function dispatchMusicApiRequest(
   }
 
   if (AUDIO_PROBE_ROUTES.has(apiPath)) {
-    return handleMusicProbe(params, rateHeaders);
+    return handleMusicProbe(params, rateHeaders, { desktopProbe: Boolean(desktopNetwork) });
   }
 
   if (UNBLOCK_ROUTES.has(apiPath)) {
@@ -4017,6 +4026,13 @@ export async function dispatchMusicApiRequest(
   callParams.cookie = cookieStr;
   callParams.realIP = desktopNetwork?.realIP || DEFAULT_CN_IP;
   if (desktopNetwork?.proxy) callParams.proxy = desktopNetwork.proxy;
+  // Electron's default EAPI request can return -460 even for public full tracks.
+  // Use the library's web player transport for desktop playback only. Keep the
+  // same account, quality and preview metadata for the renderer's source checks.
+  if (desktopNetwork && apiPath === "/song/url/v1") {
+    callParams.crypto = "weapi";
+    delete callParams.domain;
+  }
 
   try {
     const result = await apiFn(callParams);

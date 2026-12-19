@@ -16,7 +16,9 @@ export default {
   },
   noMore: '没有更多了',
   error: {
-    searchFailed: '搜索失败'
+    searchFailed: '搜索失败',
+    retryHint: '请检查网络后点击重试',
+    loadMoreFailed: '加载更多失败，点击重试'
   },
   search: {
     single: '单曲',

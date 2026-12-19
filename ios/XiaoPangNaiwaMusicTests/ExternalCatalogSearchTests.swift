@@ -2,6 +2,42 @@ import Foundation
 import XCTest
 
 final class ExternalCatalogSearchTests: XCTestCase {
+    func testPinnedRedirectRechecksEachHostAndStopsBeforeBlockedTarget() throws {
+        var addresses = ["1.1.1.1", "8.8.8.8"]
+        var connected: [String] = []
+        let response = PinnedAudioProbe.follow(try XCTUnwrap(URL(string: "https://a.example/song")), resolve: { _ in
+            [addresses.removeFirst()]
+        }, send: { target, ip in
+            connected.append(ip)
+            let next = connected.count == 1 ? "https://b.example/song" : "https://127.0.0.1/song"
+            return HTTPURLResponse(url: target, statusCode: 302, httpVersion: nil, headerFields: ["Location": next])
+        })
+        XCTAssertNil(response)
+        XCTAssertEqual(connected, ["1.1.1.1", "8.8.8.8"])
+    }
+
+    func testStrictProbeAcceptsOnlyValidatedNumericAddresses() throws {
+        let valid = try XCTUnwrap(URL(string: "https://1.1.1.1/song"))
+        XCTAssertEqual(SafeHttpGuard.strictProbeAddresses(valid), ["1.1.1.1"])
+        let blocked = try XCTUnwrap(URL(string: "https://127.0.0.1/song"))
+        XCTAssertTrue(SafeHttpGuard.strictProbeAddresses(blocked).isEmpty)
+    }
+
+    func testSharedServiceAndOfflineDictionary() {
+        XCTAssertEqual(MusicUnblockEngine.normalizeTrackText("園遊會 乾隆 乾杯"), "园游会 乾隆 干杯")
+        let sources = ["gdmusic", "pyncmd", "migu"]
+        XCTAssertEqual(MusicUnblockEngine.SourceHealthTracker.independentFirst(sources),
+                       ["gdmusic", "migu", "pyncmd"])
+        var time: Int64 = 100
+        let tracker = MusicUnblockEngine.SourceHealthTracker(failureThreshold: 2, cooldownMs: 1000, clockMs: { time })
+        tracker.recordGdConnection(false)
+        tracker.recordGdConnection(false)
+        XCTAssertTrue(tracker.isCoolingDown("pyncmd"))
+        XCTAssertFalse(tracker.isCoolingDown("migu"))
+        time += 1001
+        XCTAssertFalse(tracker.isCoolingDown("gdmusic"))
+    }
+
     func testPartialFailuresRetryAndKeepIndependentCursors() {
         var clock: TimeInterval = 0
         let lock = NSLock()

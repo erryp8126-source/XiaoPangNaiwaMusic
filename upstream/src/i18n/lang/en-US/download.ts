@@ -26,6 +26,23 @@ export default {
   artist: {
     unknown: 'Unknown Artist'
   },
+  batch: {
+    downloaded: {
+      title: 'Delete downloaded files ({count})?',
+      message: 'This permanently deletes the selected music files from this device. You cannot undo this. Your liked songs will be kept.',
+      confirm: 'Delete files'
+    },
+    local: {
+      title: 'Remove tracks from library ({count})?',
+      message: 'Only the library entries will be removed. Music files will stay on this device.',
+      confirm: 'Remove from library'
+    },
+    cached: {
+      title: 'Clear all cached audio?',
+      message: 'This clears temporary audio files and keeps your downloads.',
+      confirm: 'Clear cache'
+    }
+  },
   delete: {
     title: 'Delete Confirmation',
     message: 'Are you sure you want to delete "{filename}"? This action cannot be undone.',
@@ -56,6 +73,9 @@ export default {
     copy: 'Copy Path',
     copied: 'Path copied to clipboard',
     copyFailed: 'Failed to copy path'
+  },
+  actions: {
+    more: 'More actions'
   },
   settingsPanel: {
     title: 'Download Settings',

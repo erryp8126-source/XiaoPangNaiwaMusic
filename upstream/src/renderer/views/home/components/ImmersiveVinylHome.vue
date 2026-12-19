@@ -312,7 +312,8 @@
           </span>
           <span class="time-text">{{ allTime > 0 ? secondToMinute(allTime) : '--:--' }}</span>
         </div>
-        <p v-if="pendingSeek !== null" class="text-center text-xs text-white/85" role="status">跳转中</p>
+        <p v-if="(pendingSeek !== null || failedSeek !== null) && offlineStore.isOffline" class="text-center text-xs text-white/85" role="status">等待网络恢复</p>
+        <p v-else-if="pendingSeek !== null || (failedSeek !== null && playerStore.isBuffering)" class="text-center text-xs text-white/85" role="status">跳转中</p>
         <button v-else-if="failedSeek !== null" type="button" class="mx-auto block text-xs text-amber-200" @click="requestSeek(failedSeek)">
           跳转失败，点击重试
         </button>
@@ -398,6 +399,7 @@ import {
 import { useArtist } from '@/hooks/useArtist';
 import { usePlayMode } from '@/hooks/usePlayMode';
 import { audioService } from '@/services/audioService';
+import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
 import { getImgUrl, isRealAndroid, secondToMinute } from '@/utils';
@@ -418,6 +420,7 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const router = useRouter();
 const playerStore = usePlayerStore();
+const offlineStore = useOfflineAvailabilityStore();
 const settingsStore = useSettingsStore();
 const { navigateToArtist } = useArtist();
 const { playModeIcon, playModeText, togglePlayMode } = usePlayMode();
@@ -880,20 +883,33 @@ const requestSeek = (target: number, resume = false) => {
   if (resume && !playerStore.userPlayIntent) seekSound.play();
 };
 
-const onSeekReady = (position: number, confirmedTarget: number) => {
-  const target = pendingSeek.value;
+const onSeekReady = (position: number, confirmedTarget: number, resumed = false) => {
+  const target = pendingSeek.value ?? failedSeek.value;
+  const track = audioService.getCurrentTrack();
   if (
     target === null ||
     confirmedTarget !== target ||
-    seekSound !== audioService.getCurrentSound() ||
+    (!resumed && pendingSeek.value !== null && seekSound !== audioService.getCurrentSound()) ||
+    track?.id !== playMusic.value?.id || track?.source !== playMusic.value?.source ||
     !Number.isFinite(position) ||
     position < 0
   ) {
     return;
   }
+  failedSeek.value = null;
   clearPendingSeek();
   nowTime.value = position;
   refreshLyricPosition();
+};
+
+// 断网时原生端可能改为重新加载并原位续播，此时只收到 play，没有 seek-ready。
+const onSeekResumed = () => {
+  const target = pendingSeek.value ?? failedSeek.value;
+  if (target === null || isDraggingProgress.value) return;
+  const sound = audioService.getCurrentSound();
+  if (!sound?.playing()) return;
+  const position = Number(sound.seek());
+  if (Math.abs(position - target) <= 3) onSeekReady(position, target, true);
 };
 
 const onSeekFailed = () => {
@@ -972,6 +988,7 @@ const unbindBackHandler = () => {
 onMounted(() => {
   bindBackHandler();
   audioService.on('seek-ready', onSeekReady);
+  audioService.on('play', onSeekResumed);
   audioService.on('loaderror', onSeekFailed);
   audioService.on('playerror', onSeekFailed);
   audioService.on('recovery-failed', onSeekFailed);
@@ -993,6 +1010,7 @@ onBeforeUnmount(() => {
   finishProgressSeek(false);
   if (pendingSeek.value !== null) clearPendingSeek();
   audioService.off('seek-ready', onSeekReady);
+  audioService.off('play', onSeekResumed);
   audioService.off('loaderror', onSeekFailed);
   audioService.off('playerror', onSeekFailed);
   audioService.off('recovery-failed', onSeekFailed);

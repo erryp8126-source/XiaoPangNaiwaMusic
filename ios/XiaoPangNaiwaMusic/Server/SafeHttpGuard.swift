@@ -381,11 +381,20 @@ enum SafeHttpGuard {
         return isAllowedDomain(host, allowedSuffixes: allowedSuffixes)
     }
 
+    static func strictProbeAddresses(_ url: URL) -> [String] {
+        guard validateStrictProbeUrlSyntax(url.absoluteString) != nil else { return [] }
+        var addresses = [String]()
+        let ok = validateResolvedUrl(url, allowedSuffixes: nil, blockedSuffixes: customLxBlockedDomains,
+                                     requireHttps: true, capture: { addresses.append($0) })
+        return ok ? addresses : []
+    }
+
     private static func validateResolvedUrl(
         _ url: URL,
         allowedSuffixes: Set<String>?,
         blockedSuffixes: Set<String>? = nil,
-        requireHttps: Bool = false
+        requireHttps: Bool = false,
+        capture: ((String) -> Void)? = nil
     ) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
               requireHttps ? (scheme == "https") : (scheme == "http" || scheme == "https") else {
@@ -429,6 +438,12 @@ enum SafeHttpGuard {
                     let v6Bytes = withUnsafeBytes(of: &sin6.sin6_addr) { Array($0) }
                     guard isPublicIPv6(v6Bytes) else { return false }
                     count += 1
+                } else { return false }
+                if let capture = capture {
+                    var address = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    guard getnameinfo(sa, current.pointee.ai_addrlen, &address, socklen_t(address.count),
+                                      nil, 0, NI_NUMERICHOST) == 0 else { return false }
+                    capture(String(cString: address))
                 }
             }
             ptr = current.pointee.ai_next

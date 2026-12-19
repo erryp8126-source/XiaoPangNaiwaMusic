@@ -267,7 +267,7 @@ if (isAndroid) {
   );
 
   // 注册 Android 系统侧滑返回键逐层关闭栈：
-  // EQ 抽屉(100) -> 播放设置抽屉(100) -> 播放列表抽屉 -> 歌词页回封面(60) -> 收起全屏播放器 -> 路由返回 -> 退后台
+  // 先关闭当前浮层，再返回上级路由。首页从随心听回到发现，只有发现页才退后台。
   window.__algerHandleBack = (): boolean => {
     if (dispatchAndroidBackHandlers()) {
       return true;
@@ -282,6 +282,11 @@ if (isAndroid) {
     }
     if (router.currentRoute.value.path !== '/') {
       router.back();
+      return true;
+    }
+    // 两个首页视图共用同一路由，只切换本次会话的视图，保留用户的启动偏好。
+    if (settingsStore.isMobile && settingsStore.homeDisplayMode === 'immersive') {
+      settingsStore.setHomeDisplayMode('classic');
       return true;
     }
     return false;

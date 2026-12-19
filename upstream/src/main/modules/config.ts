@@ -4,6 +4,7 @@ import * as path from 'path';
 
 import { createDefaultShortcuts, type ShortcutsConfig } from '../../shared/shortcuts';
 import set from '../set.json';
+import { saveOptionalPreference } from './startupPreferences';
 
 type SetConfig = {
   isProxy: boolean;
@@ -47,26 +48,21 @@ export function initializeConfig() {
   // GPU 配置在 ready 前读取，后续初始化复用同一实例和 IPC 监听器。
   if (store) return store;
 
-  store = new Store<StoreType>({
-    name: 'config',
-    defaults: {
-      set: set as SetConfig,
-      shortcuts: createDefaultShortcuts()
-    }
+  // Avoid an unguarded write of defaults inside the electron-store constructor.
+  store = new Store<StoreType>({ name: 'config' });
+  saveOptionalPreference(() => {
+    const current = store.store;
+    const settings = { ...(current.set ?? (set as SetConfig)) };
+    settings.downloadPath ||= app.getPath('downloads');
+    settings.diskCacheDir ||= path.join(app.getPath('userData'), 'cache');
+    settings.diskCacheMaxSizeMB ??= 4096;
+    settings.diskCacheCleanupPolicy ||= 'lru';
+    settings.enableDiskCache ??= true;
+    const patch: Partial<StoreType> = {};
+    if (JSON.stringify(settings) !== JSON.stringify(current.set)) patch.set = settings;
+    if (!current.shortcuts) patch.shortcuts = createDefaultShortcuts();
+    if (Object.keys(patch).length) store.set(patch);
   });
-
-  store.get('set.downloadPath') || store.set('set.downloadPath', app.getPath('downloads'));
-  store.get('set.diskCacheDir') ||
-    store.set('set.diskCacheDir', path.join(app.getPath('userData'), 'cache'));
-  if (store.get('set.diskCacheMaxSizeMB') === undefined) {
-    store.set('set.diskCacheMaxSizeMB', 4096);
-  }
-  if (!store.get('set.diskCacheCleanupPolicy')) {
-    store.set('set.diskCacheCleanupPolicy', 'lru');
-  }
-  if (store.get('set.enableDiskCache') === undefined) {
-    store.set('set.enableDiskCache', true);
-  }
 
   // 定义ipcRenderer监听事件
   ipcMain.on('set-store-value', (_, key, value) => {

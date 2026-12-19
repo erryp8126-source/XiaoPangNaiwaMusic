@@ -1,14 +1,11 @@
 import { useThrottleFn } from '@vueuse/core';
 import { debounce } from 'lodash';
 import { defineStore, storeToRefs } from 'pinia';
-import { computed, ref, shallowRef, triggerRef } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 
-import { useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
-import { preloadService } from '@/services/preloadService';
 import type { SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
 import { isAndroid } from '@/utils/androidBridge';
 import {
   MAX_SINGLE_TRACK_RETRIES,
@@ -19,7 +16,8 @@ import {
   notifyPlaybackBufferingRetry,
   notifyPlaybackUnavailable
 } from '@/utils/playbackFeedback';
-import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
+import { playbackNoticeRegistry } from '@/utils/playbackNoticeState';
+import { performShuffle } from '@/utils/playerUtils';
 import { syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
 import { safeSetStorageString } from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
@@ -187,88 +185,19 @@ export const usePlaylistStore = defineStore(
 
     // ==================== Actions ====================
 
-    /**
-     * 获取歌曲详情并预加载
-     */
-    const fetchSongs = async (startIndex: number, endIndex: number) => {
-      try {
-        const songs = playList.value.slice(
-          Math.max(0, startIndex),
-          Math.min(endIndex, playList.value.length)
-        );
-        const { getSongDetail } = useSongDetail();
-
-        const detailedSongs = await Promise.all(
-          songs.map(async (song: SongResult) => {
-            try {
-              if (!song.playMusicUrl || (song.source === 'netease' && !song.backgroundColor)) {
-                return await getSongDetail(song);
-              }
-              return song;
-            } catch (error) {
-              console.error('获取歌曲详情失败:', error);
-              return song;
-            }
-          })
-        );
-
-        const nextSong = detailedSongs[0];
-        if (nextSong && !(nextSong.lyric && nextSong.lyric.lrcTimeArray.length > 0)) {
-          try {
-            const { useLyrics } = await import('@/hooks/usePlayerHooks');
-            const { loadLrc } = useLyrics();
-            nextSong.lyric = await loadLrc(nextSong.id);
-          } catch (error) {
-            console.error('加载歌词失败:', error);
-          }
-        }
-
-        detailedSongs.forEach((song, index) => {
-          if (song && startIndex + index < playList.value.length) {
-            playList.value[startIndex + index] = song;
-          }
-        });
-        // 触发 shallowRef 响应式更新（直接修改元素不会自动触发）
-        triggerRef(playList);
-
-        // 预加载下一首歌曲的音频和封面
-        if (nextSong) {
-          if (nextSong.playMusicUrl) {
-            void preloadService.load(nextSong).catch(() => {
-              // 真正播放时会重新解析，不让后台预加载失败打断当前歌曲。
-            });
-          }
-          const nextPic = nextSong.picUrl || nextSong.al?.picUrl || '';
-          if (nextPic) {
-            preloadCoverImage(nextPic, getImgUrl);
-          }
-        }
-      } catch (error) {
-        console.error('获取歌曲列表失败:', error);
-      }
-    };
-
-    /**
-     * 智能预加载下一首歌曲
-     */
+    // Only the immediate successor is eligible. Never write async results back by index.
     const preloadNextSongs = (currentIndex: number) => {
-      if (playList.value.length <= 1) return;
-
-      // 默认所有模式播到末尾均无缝循环，提前预加载下一首
-      const nextIndex = (currentIndex + 1) % playList.value.length;
-
-      const endIndex = Math.min(nextIndex + 2, playList.value.length);
-
-      if (nextIndex < playList.value.length) {
-        fetchSongs(nextIndex, endIndex);
-
-        // 接近列表末尾时预加载列表开头，保证循环衔接零等待
-        if (nextIndex + 1 >= playList.value.length && playList.value.length > 2) {
-          setTimeout(() => {
-            fetchSongs(0, 1);
-          }, 1000);
-        }
-      }
+      const list = playList.value;
+      if (list.length < 2 || !list[currentIndex]) return;
+      const nextIndex = (currentIndex + 1) % list.length;
+      const next = list[nextIndex];
+      const current = list[currentIndex];
+      const core = usePlayerCoreStore();
+      if (!next || current.id !== core.playMusic?.id || current.id === next.id) return;
+      return core.prepareNextSong({ ...next }, () =>
+        playList.value === list && list[currentIndex] === current &&
+        list[(currentIndex + 1) % list.length] === next && current.id === core.playMusic?.id
+      );
     };
 
     /**
@@ -707,6 +636,27 @@ export const usePlaylistStore = defineStore(
       playListIndex.value = aligned.playListIndex;
     };
 
+    const tryPreparedAdjacent = async (song: SongResult, index: number, gen: number, previous: boolean) => {
+      const bridge = window.AlgerAndroid;
+      const core = usePlayerCoreStore();
+      if (!bridge || !(previous ? bridge.audioTryPreparedPrevious : bridge.audioTryPreparedNext) ||
+          !core.isPlaying || core.playMusic.playLoading || song.isPodcast || song.isDownloadedTrack ||
+          song.playMusicUrl?.startsWith('local://')) return false;
+      const from = core.playMusic.id;
+      const { SongSourceConfigManager } = await import('@/services/SongSourceConfigManager');
+      const { useSettingsStore } = await import('./settings');
+      if (gen !== switchGeneration || playList.value[index]?.id !== song.id ||
+          from !== core.playMusic.id || !core.userPlayIntent) return true;
+      const settings = useSettingsStore().setData;
+      if (SongSourceConfigManager.getConfig(song.id) ||
+          settings.enabledMusicSources?.some((key: string) => ['custom', 'lxMusic'].includes(key))) return false;
+      const accepted = previous
+        ? bridge.audioTryPreparedPrevious?.(String(from), String(song.id))
+        : bridge.audioTryPreparedNext?.(String(from), String(song.id));
+      if (accepted) consecutiveFailCount.value = 0;
+      return Boolean(accepted); // native-track-changed updates the UI after a successful handoff.
+    };
+
     /**
      * 下一首
      * @param singleTrackRetryCount 单曲重试次数（同一首歌的重试）
@@ -774,6 +724,10 @@ export const usePlaylistStore = defineStore(
         // 清理上一次残留的过期进度，确保下一首总是从头播放
         localStorage.removeItem('playProgress');
 
+        if (singleTrackRetryCount === 0 && expectedGen === undefined &&
+            await tryPreparedAdjacent(nextSong, nowPlayListIndex, gen, false)) return;
+        if (gen !== switchGeneration) return;
+
         // 同一首歌重试时强制刷新在线 URL，避免卡在失效链接上
         if (singleTrackRetryCount > 0 && !nextSong.playMusicUrl?.startsWith('local://')) {
           nextSong.playMusicUrl = undefined;
@@ -799,7 +753,7 @@ export const usePlaylistStore = defineStore(
           const failureCode = (playerCore.lastFailureCode || 'source-unavailable') as PlaybackFailureCode;
 
           // 单曲重试逻辑（严格限制 <= 2 次，无网络/无可用源/本地文件失效立即终止重试）
-          if (shouldRetrySingleTrack(singleTrackRetryCount, failureCode)) {
+          if (failureCode !== 'timeout' && shouldRetrySingleTrack(singleTrackRetryCount, failureCode)) {
             console.log(
               `[nextPlay] 单曲重试 ${singleTrackRetryCount + 1}/${SINGLE_TRACK_MAX_RETRIES}`
             );
@@ -893,6 +847,9 @@ export const usePlaylistStore = defineStore(
 
         const prevSong = { ...playList.value[nowPlayListIndex] };
         localStorage.removeItem('playProgress');
+        if (singleTrackRetryCount === 0 && expectedGen === undefined &&
+            await tryPreparedAdjacent(prevSong, nowPlayListIndex, gen, true)) return;
+        if (gen !== switchGeneration) return;
         if (singleTrackRetryCount > 0 && !prevSong.playMusicUrl?.startsWith('local://')) {
           prevSong.playMusicUrl = undefined;
           prevSong.expiredAt = undefined;
@@ -915,7 +872,7 @@ export const usePlaylistStore = defineStore(
         }
 
         const failureCode = (playerCore.lastFailureCode || 'source-unavailable') as PlaybackFailureCode;
-        if (shouldRetrySingleTrack(singleTrackRetryCount, failureCode)) {
+        if (failureCode !== 'timeout' && shouldRetrySingleTrack(singleTrackRetryCount, failureCode)) {
           notifyPlaybackBufferingRetry(prevSong.name, { isOffline: isOfflineNow() });
           clearPendingSwitchTimer();
           pendingSwitchTimer = setTimeout(() => {
@@ -1034,10 +991,12 @@ export const usePlaylistStore = defineStore(
               const recovered = await playerCore.handlePlayMusic(recoverSong, true);
               if (!recovered) {
                 playerCore.setIsPlay(false);
-                notifyPlaybackUnavailable(song.name, {
-                  isOffline: isOfflineNow(),
-                  isLocal: isLocalTrack
-                });
+                if (playbackNoticeRegistry.shouldEmitUnavailableFallbackToast(playerCore.lastFailureCode)) {
+                  notifyPlaybackUnavailable(song.name, {
+                    isOffline: isOfflineNow(),
+                    isLocal: isLocalTrack
+                  });
+                }
               }
             }
           }
@@ -1093,15 +1052,6 @@ export const usePlaylistStore = defineStore(
         if (success) {
           consecutiveFailCount.value = 0;
           playerCore.isPlay = true;
-
-          // 预加载下一首歌曲
-          if (playListIndex.value >= 0 && playListIndex.value < playList.value.length) {
-            setTimeout(() => {
-              if (gen === switchGeneration) {
-                preloadNextSongs(playListIndex.value);
-              }
-            }, 3000);
-          }
         }
         return success;
       } catch (error) {
@@ -1163,7 +1113,6 @@ export const usePlaylistStore = defineStore(
       setPlayListDrawerVisible,
       setPlay,
       initializePlaylist,
-      fetchSongs,
       updateSong: (song: SongResult) => {
         const index = playList.value.findIndex(
           (item) => item.id === song.id && item.source === song.source

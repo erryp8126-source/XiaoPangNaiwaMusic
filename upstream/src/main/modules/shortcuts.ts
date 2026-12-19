@@ -15,6 +15,7 @@ import {
   type ShortcutScope
 } from '../../shared/shortcuts';
 import { getStore } from './config';
+import { saveOptionalPreference } from './startupPreferences';
 
 type ShortcutRegistrationFailureReason = 'invalid' | 'occupied';
 
@@ -93,7 +94,11 @@ function getStoredShortcuts(): ShortcutsConfig {
   const serializedNormalized = JSON.stringify(normalizedShortcuts);
 
   if (serializedRaw !== serializedNormalized) {
-    store.set('shortcuts', normalizedShortcuts);
+    saveOptionalPreference(() => {
+      if (JSON.stringify(store.get('shortcuts') ?? null) === serializedRaw) {
+        store.set('shortcuts', normalizedShortcuts);
+      }
+    });
   }
 
   return normalizedShortcuts;

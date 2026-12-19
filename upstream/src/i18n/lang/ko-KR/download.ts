@@ -26,6 +26,23 @@ export default {
   artist: {
     unknown: '알 수 없는 가수'
   },
+  batch: {
+    downloaded: {
+      title: '다운로드한 파일 {count}개를 삭제할까요?',
+      message: '선택한 음악 파일이 기기에서 영구 삭제됩니다. 이 작업은 되돌릴 수 없습니다. 좋아요 목록은 유지됩니다.',
+      confirm: '파일 삭제'
+    },
+    local: {
+      title: '보관함에서 {count}곡을 제외할까요?',
+      message: '보관함에서만 제외되며 기기의 음악 파일은 유지됩니다.',
+      confirm: '보관함에서 제외'
+    },
+    cached: {
+      title: '모든 오디오 캐시를 삭제할까요?',
+      message: '임시 오디오 파일을 모두 삭제합니다. 다운로드한 음악은 유지됩니다.',
+      confirm: '캐시 삭제'
+    }
+  },
   delete: {
     title: '삭제 확인',
     message: '곡 "{filename}"을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.',
@@ -56,6 +73,9 @@ export default {
     copy: '경로 복사',
     copied: '경로가 클립보드에 복사됨',
     copyFailed: '경로 복사 실패'
+  },
+  actions: {
+    more: '더 보기'
   },
   settingsPanel: {
     title: '다운로드 설정',

@@ -26,6 +26,23 @@ export default {
   artist: {
     unknown: '不明なアーティスト'
   },
+  batch: {
+    downloaded: {
+      title: 'ダウンロードしたファイルを{count}件削除しますか？',
+      message: '選択した音楽ファイルを端末から完全に削除します。この操作は取り消せません。お気に入りの登録は残ります。',
+      confirm: 'ファイルを削除'
+    },
+    local: {
+      title: 'ライブラリから{count}曲を削除しますか？',
+      message: 'ライブラリの登録のみを解除します。端末の音楽ファイルは残ります。',
+      confirm: '登録を解除'
+    },
+    cached: {
+      title: '音声キャッシュをすべて消去しますか？',
+      message: '一時的な音声ファイルを消去します。ダウンロードした音楽は残ります。',
+      confirm: 'キャッシュを消去'
+    }
+  },
   delete: {
     title: '削除確認',
     message: '楽曲「{filename}」を削除しますか？この操作は元に戻せません。',
@@ -56,6 +73,9 @@ export default {
     copy: 'パスをコピー',
     copied: 'パスをクリップボードにコピーしました',
     copyFailed: 'パスのコピーに失敗しました'
+  },
+  actions: {
+    more: 'その他の操作'
   },
   settingsPanel: {
     title: 'ダウンロード設定',

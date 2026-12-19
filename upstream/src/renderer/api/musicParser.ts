@@ -344,12 +344,13 @@ export async function probeAudioUrlViaBackend(
     bitrateBps?: number;
     signal?: AbortSignal;
     timeoutMs?: number;
+    verifyPlayingOnTimeout?: () => Promise<boolean>;
   } = {}
 ): Promise<boolean> {
   if (!url || !/^https?:\/\//i.test(url)) return false;
   if (options.signal?.aborted) return false;
   try {
-    const timeoutMs = Math.max(
+    const timeoutMs = window.electron ? 4400 : Math.max(
       800,
       Math.min(2200, (Number(options.timeoutMs) || PLAYBACK_PROBE_TIMEOUT_MS) + 250)
     );
@@ -366,8 +367,15 @@ export async function probeAudioUrlViaBackend(
       signal: options.signal,
       timeout: timeoutMs
     });
-    return Boolean(resp?.data?.ok);
-  } catch {
+    if (resp?.data?.ok === true) return true;
+    if (resp?.data?.reason === 'timeout' && !options.signal?.aborted) {
+      return options.verifyPlayingOnTimeout?.() ?? false;
+    }
+    return false;
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'ECONNABORTED' && !options.signal?.aborted) {
+      return options.verifyPlayingOnTimeout?.() ?? false;
+    }
     return false;
   }
 }
@@ -380,6 +388,7 @@ export async function resolveSingleUnblockSource(
     signal?: AbortSignal;
     skipProbe?: boolean;
     forceRefresh?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<ResolvedCandidateAudio | null> {
   if (options.signal?.aborted) return null;
@@ -393,7 +402,7 @@ export async function resolveSingleUnblockSource(
         ...(options.forceRefresh ? { refresh: '1' } : {})
       },
       signal: options.signal,
-      timeout: options.skipProbe ? 4500 : 6200
+      timeout: options.timeoutMs ?? (options.skipProbe ? 4500 : 6200)
     });
     const resolved = resp?.data?.data;
     if (!resolved?.url || typeof resolved.url !== 'string') {
@@ -408,7 +417,8 @@ export async function resolveSingleUnblockSource(
       size: Number(resolved.size) || 0,
       verified: Boolean(resolved.verified)
     };
-  } catch {
+  } catch (error) {
+    if (options.timeoutMs && !options.signal?.aborted) throw error;
     return null;
   }
 }

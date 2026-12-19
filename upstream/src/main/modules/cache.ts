@@ -9,6 +9,7 @@ import { pipeline } from 'stream/promises';
 
 import { getStore } from './config';
 import { detectAudioExtension, isAudioExtension } from './localAudio';
+import { MusicCacheQueue } from './musicCacheQueue';
 
 type CacheCleanupPolicy = 'lru' | 'fifo';
 type CacheItemType = 'music' | 'lyrics';
@@ -24,6 +25,7 @@ type DiskCacheConfig = {
 
 type MusicCacheEntry = {
   key: string;
+  playbackKey?: string;
   songId: number | string;
   source: string;
   filePath: string;
@@ -54,6 +56,8 @@ type CacheStoreSchema = {
 
 type ResolveMusicUrlPayload = {
   songId: number | string;
+  playbackKey?: string;
+  lookupOnly?: boolean;
   expectedDurationMs?: number;
   source?: string;
   url: string;
@@ -113,7 +117,7 @@ const LYRIC_CACHE_DIR = 'lyrics';
 class DiskCacheManager {
   private metadataStore: Store<CacheStoreSchema>;
 
-  private pendingMusicDownloads = new Map<string, Promise<void>>();
+  private readonly musicCacheQueue = new MusicCacheQueue();
 
   constructor() {
     this.metadataStore = new Store<CacheStoreSchema>({
@@ -406,6 +410,7 @@ class DiskCacheManager {
   }
 
   public async updateCacheConfig(partial: Partial<DiskCacheConfig>): Promise<DiskCacheConfig> {
+    if (partial.enabled === false) this.musicCacheQueue.cancel();
     const current = this.getCacheConfig();
     const updated: DiskCacheConfig = {
       enabled: partial.enabled ?? current.enabled,
@@ -427,6 +432,7 @@ class DiskCacheManager {
   public async switchCacheDirectory(
     payload: SwitchCacheDirectoryPayload
   ): Promise<SwitchCacheDirectoryResult> {
+    this.musicCacheQueue.cancel();
     const currentConfig = this.getCacheConfig();
     const targetDirectory = this.normalizeCacheDirectory(payload.directory);
     const action: CacheSwitchAction =
@@ -717,7 +723,25 @@ class DiskCacheManager {
       return null;
     }
 
-    if (entry.urlHash !== this.buildUrlHash(payload.url)) {
+    if (payload.lookupOnly || payload.playbackKey) {
+      // 远程签名会变化。只有实际通过播放校验、同曲同音质同配置的完整缓存可以离线命中。
+      if (!payload.playbackKey || entry.playbackKey !== payload.playbackKey ||
+          String(entry.songId) !== String(payload.songId) || entry.source !== (payload.source || 'unknown')) {
+        return null;
+      }
+      try {
+        const stat = await fs.promises.stat(entry.filePath);
+        if (!stat.isFile() || !stat.size || stat.size !== entry.size) throw new Error('缓存大小不符');
+        await detectAudioExtension(entry.filePath, payload.expectedDurationMs);
+      } catch {
+        const latest = this.getMusicEntries();
+        if (latest[key]?.filePath === entry.filePath) {
+          delete latest[key];
+          this.setMusicEntries(latest);
+        }
+        return null;
+      }
+    } else if (entry.urlHash !== this.buildUrlHash(payload.url)) {
       return null;
     }
 
@@ -725,7 +749,7 @@ class DiskCacheManager {
     return this.toLocalUrl(entry.filePath);
   }
 
-  private async downloadAndCacheMusic(payload: ResolveMusicUrlPayload): Promise<void> {
+  private async downloadAndCacheMusic(payload: ResolveMusicUrlPayload, signal: AbortSignal): Promise<void> {
     const config = this.getCacheConfig();
     if (!config.enabled || !this.isRemoteAudioUrl(payload.url)) {
       return;
@@ -741,6 +765,7 @@ class DiskCacheManager {
     const existingEntry = this.getMusicEntries()[key];
     if (
       existingEntry &&
+      (!payload.playbackKey || existingEntry.playbackKey === payload.playbackKey) &&
       existingEntry.urlHash === urlHash &&
       fs.existsSync(existingEntry.filePath)
     ) {
@@ -752,6 +777,7 @@ class DiskCacheManager {
       const response = await axios({
         url: payload.url,
         method: 'GET',
+        signal,
         responseType: 'stream',
         headers: { 'Accept-Encoding': 'identity' },
         timeout: 30000,
@@ -762,13 +788,14 @@ class DiskCacheManager {
         response.data.destroy();
         throw new Error('音频源未返回完整文件');
       }
-      await pipeline(response.data, fs.createWriteStream(tempFilePath));
+      await pipeline(response.data, fs.createWriteStream(tempFilePath), { signal });
       const size = (await fs.promises.stat(tempFilePath)).size;
       const declaredLength = response.headers['content-length'];
       if (!size || (declaredLength != null && size !== Number(declaredLength))) {
         throw new Error('缓存音频文件不完整');
       }
       const extension = await detectAudioExtension(tempFilePath, payload.expectedDurationMs);
+      signal.throwIfAborted();
       const filePath = path.join(musicDir, `${key}_${urlHash}${extension}`);
       await fs.promises.rename(tempFilePath, filePath);
 
@@ -785,6 +812,7 @@ class DiskCacheManager {
       const entries = this.getMusicEntries();
       entries[key] = {
         key,
+        playbackKey: payload.playbackKey,
         songId: payload.songId,
         source,
         filePath,
@@ -800,7 +828,7 @@ class DiskCacheManager {
 
       await this.enforceCacheLimit();
     } catch (error) {
-      console.error(`缓存音乐失败: ${payload.songId}`, error);
+      if (!signal.aborted) console.error(`缓存音乐失败: ${payload.songId}`, error);
       if (fs.existsSync(tempFilePath)) {
         try {
           await fs.promises.unlink(tempFilePath);
@@ -811,18 +839,14 @@ class DiskCacheManager {
     }
   }
 
-  private queueMusicCache(payload: ResolveMusicUrlPayload): void {
-    const key = this.buildMusicKey(payload.songId, payload.source);
-    const task = this.pendingMusicDownloads.get(key);
-    if (task) return;
-
-    const pendingTask = this.downloadAndCacheMusic(payload).finally(() => {
-      this.pendingMusicDownloads.delete(key);
-    });
-    this.pendingMusicDownloads.set(key, pendingTask);
-  }
-
   public async resolveMusicUrl(payload: ResolveMusicUrlPayload): Promise<ResolveMusicUrlResult> {
+    if (payload?.lookupOnly) {
+      this.musicCacheQueue.cancel();
+      const url = payload.songId && this.getCacheConfig().enabled
+        ? await this.getCachedMusicUrl(payload)
+        : null;
+      return { url: url || '', cached: Boolean(url), queued: false };
+    }
     if (!payload || !payload.url || !payload.songId) {
       return {
         url: payload?.url || '',
@@ -859,11 +883,14 @@ class DiskCacheManager {
       };
     }
 
-    this.queueMusicCache(payload);
+    const queued = this.musicCacheQueue.schedule(
+      signal => this.downloadAndCacheMusic(payload, signal),
+      Boolean(payload.playbackKey)
+    );
     return {
       url: payload.url,
       cached: false,
-      queued: true
+      queued
     };
   }
 
@@ -947,6 +974,7 @@ class DiskCacheManager {
   }
 
   public async clearCache(scope: CacheScope = 'all'): Promise<boolean> {
+    if (scope !== 'lyrics') this.musicCacheQueue.cancel();
     try {
       if (scope === 'all' || scope === 'music') {
         await this.clearByType('music');

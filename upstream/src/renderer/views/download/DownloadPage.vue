@@ -15,19 +15,19 @@
           </div>
 
           <!-- Hero Content -->
-          <div class="hero-content relative z-10 page-padding-x pt-6 pb-6">
-            <div class="flex flex-col md:flex-row gap-5 items-center md:items-end">
-              <div class="cover-wrapper relative group">
+          <div class="hero-content relative z-10 page-padding-x pt-3 pb-3 md:pt-6 md:pb-6">
+            <div class="flex flex-row md:flex-row gap-3 md:gap-5 items-center md:items-end">
+              <div class="cover-wrapper relative group flex-shrink-0">
                 <div
-                  class="cover-container relative w-28 h-28 md:w-36 md:h-36 rounded-[26px] flex items-center justify-center shadow-naiwa-md ring-4 ring-white/80 dark:ring-white/10"
+                  class="cover-container relative w-12 h-12 md:w-36 md:h-36 rounded-2xl md:rounded-[26px] flex items-center justify-center shadow-naiwa-md ring-2 md:ring-4 ring-white/80 dark:ring-white/10"
                   style="background: linear-gradient(135deg, #d7eff9 0%, #fff3c4 100%)"
                 >
-                  <i class="ri-download-cloud-2-fill text-5xl text-sky-500" />
+                  <i class="ri-download-cloud-2-fill text-2xl md:text-5xl text-sky-500" />
                 </div>
               </div>
 
-              <div class="info-content text-center md:text-left">
-                <div class="badge mb-2">
+              <div class="info-content min-w-0 flex-1 text-left">
+                <div class="badge hidden md:block mb-2">
                   <span
                     class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-sky-400/15 text-sky-600 dark:text-sky-300 text-xs font-bold"
                   >
@@ -35,15 +35,18 @@
                   </span>
                 </div>
                 <h1
-                  class="text-2xl md:text-4xl font-extrabold text-slate-800 dark:text-white tracking-tight"
+                  class="text-lg md:text-4xl font-extrabold text-slate-800 dark:text-white tracking-tight truncate"
                 >
-                  {{
-                    tabName === 'downloading'
-                      ? t('download.tabs.downloading')
-                      : t('download.tabs.downloaded')
-                  }}
+                  <span class="md:hidden">{{ t('download.title') }}</span>
+                  <span class="hidden md:inline">
+                    {{
+                      tabName === 'downloading'
+                        ? t('download.tabs.downloading')
+                        : t('download.tabs.downloaded')
+                    }}
+                  </span>
                 </h1>
-                <p class="mt-2 text-xs md:text-sm text-slate-500 dark:text-slate-400">
+                <p class="mt-0.5 md:mt-2 text-xs md:text-sm text-slate-500 dark:text-slate-400 truncate">
                   {{
                     tabName === 'downloading'
                       ? t('download.progress.total', { progress: totalProgress.toFixed(1) })
@@ -57,7 +60,7 @@
 
         <!-- Action Bar (Sticky) -->
         <section
-          class="action-bar sticky top-0 z-20 page-padding-x py-3 bg-[#f6fafd]/85 dark:bg-[#0f141c]/85 backdrop-blur-xl border-b border-sky-100/70 dark:border-white/5"
+          class="action-bar sticky top-0 z-20 page-padding-x py-2.5 md:py-3 bg-[#f6fafd]/85 dark:bg-[#0f141c]/85 backdrop-blur-xl border-b border-sky-100/70 dark:border-white/5"
         >
           <div class="flex flex-wrap items-center gap-2 md:gap-4">
             <!-- Tabs (Segment Control) -->
@@ -65,18 +68,36 @@
               class="flex flex-auto md:flex-none items-center gap-1 md:gap-2 bg-neutral-100 dark:bg-neutral-900 p-1 rounded-xl"
             >
               <button
-                v-for="tab in ['downloading', 'downloaded']"
+                v-for="tab in downloadTabs"
                 :key="tab"
-                class="flex-1 whitespace-nowrap px-2 md:px-6 py-1.5 rounded-lg text-sm font-medium transition-all"
+                type="button"
+                class="flex-1 whitespace-nowrap px-2.5 md:px-6 py-1.5 rounded-lg text-sm font-medium transition-all flex items-center justify-center gap-1.5"
                 :class="
                   tabName === tab
                     ? 'bg-white dark:bg-neutral-800 text-primary shadow-sm'
                     : 'text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-300'
                 "
-                @click="tabName = tab"
+                @click="selectTab(tab)"
                 :aria-pressed="tabName === tab"
               >
-                {{ t(`download.tabs.${tab}`) }}
+                <span>{{ t(`download.tabs.${tab}`) }}</span>
+                <span
+                  v-if="tab === 'downloading' && downloadList.length > 0"
+                  class="px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-nums"
+                  :class="
+                    hasErrorTasks
+                      ? 'bg-red-500/15 text-red-500'
+                      : 'bg-primary/15 text-primary'
+                  "
+                >
+                  {{ downloadList.length }}
+                </span>
+                <span
+                  v-else-if="tab === 'downloaded' && downloadedList.length > 0"
+                  class="text-[11px] opacity-70 tabular-nums"
+                >
+                  {{ downloadedList.length }}
+                </span>
               </button>
             </div>
 
@@ -112,7 +133,7 @@
         </section>
 
         <!-- List Section -->
-        <section class="list-section page-padding-x mt-6">
+        <section class="list-section page-padding-x mt-4 md:mt-6">
           <!-- Downloading List -->
           <div v-if="tabName === 'downloading'" class="downloading-container">
             <div v-if="downloadList.length === 0" class="empty-state py-20 text-center">
@@ -121,28 +142,31 @@
               />
               <p class="text-neutral-400">{{ t('download.empty.noTasks') }}</p>
             </div>
-            <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-3 md:gap-4">
               <div
                 v-for="item in downloadList"
                 :key="item.requestId || item.filename"
-                class="downloading-item group p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800/50 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
+                class="downloading-item group p-3.5 md:p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800/50 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
               >
-                <div class="flex items-center gap-4">
+                <div class="flex items-center gap-3 md:gap-4">
                   <div class="w-12 h-12 rounded-xl overflow-hidden flex-shrink-0">
                     <playlist-cover :src="item.songInfo?.picUrl" size="100y100" compact />
                   </div>
                   <div class="flex-1 min-w-0">
-                    <div class="flex items-center justify-between mb-2">
-                      <div class="truncate pr-4">
-                        <span class="text-sm font-bold text-neutral-900 dark:text-white">{{
-                          item.filename
-                        }}</span>
-                        <span class="ml-2 text-xs text-neutral-400">{{
-                          item.songInfo?.ar?.map((a) => a.name).join(', ')
-                        }}</span>
+                    <div class="flex items-start justify-between gap-2 mb-2">
+                      <div class="min-w-0 flex-1">
+                        <div class="text-sm font-bold text-neutral-900 dark:text-white truncate">
+                          {{ resolveDownloadItemDisplay(item).title }}
+                        </div>
+                        <div
+                          v-if="resolveDownloadItemDisplay(item).artist"
+                          class="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5"
+                        >
+                          {{ resolveDownloadItemDisplay(item).artist }}
+                        </div>
                       </div>
                       <span
-                        class="text-xs font-medium"
+                        class="text-xs font-medium flex-shrink-0 whitespace-nowrap"
                         :class="item.status === 'error' ? 'text-red-500' : 'text-primary'"
                       >
                         {{ getStatusText(item) }}
@@ -187,7 +211,7 @@
                 <div
                   v-for="(item, index) in downList"
                   :key="item.path"
-                  class="downloaded-item group animate-item p-3 rounded-2xl flex items-center gap-4 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-all"
+                  class="downloaded-item group animate-item p-3 rounded-2xl flex items-center gap-3 md:gap-4 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-all"
                   :style="{ animationDelay: `${index * 0.03}s` }"
                 >
                   <div
@@ -203,32 +227,78 @@
                   </div>
 
                   <div class="flex-1 min-w-0 cursor-pointer" @click="handlePlayMusic(item)">
-                    <div class="flex items-center gap-2">
-                      <span class="text-sm font-bold text-neutral-900 dark:text-white truncate">{{
-                        item.displayName || item.filename
-                      }}</span>
-                      <span class="text-xs text-neutral-400 flex-shrink-0">{{
-                        formatSize(item.size)
-                      }}</span>
+                    <!-- 移动端：主标题与歌手分行且去重，避免歌手重复出现 -->
+                    <div class="md:hidden min-w-0">
+                      <div class="text-sm font-bold text-neutral-900 dark:text-white truncate">
+                        {{ resolveDownloadItemDisplay(item).title }}
+                      </div>
+                      <div class="flex items-center gap-1.5 mt-0.5 text-xs text-neutral-500 dark:text-neutral-400 min-w-0">
+                        <span
+                          v-if="resolveDownloadItemDisplay(item).artist"
+                          class="truncate"
+                        >
+                          {{ resolveDownloadItemDisplay(item).artist }}
+                        </span>
+                        <span
+                          v-if="resolveDownloadItemDisplay(item).artist"
+                          class="opacity-45 flex-shrink-0"
+                        >·</span>
+                        <span class="flex-shrink-0 tabular-nums">{{ formatSize(item.size) }}</span>
+                      </div>
                     </div>
-                    <div class="flex items-center gap-4 mt-1">
-                      <span class="text-xs text-neutral-500 truncate max-w-[150px]">{{
-                        item.ar?.map((a) => a.name).join(', ')
-                      }}</span>
-                      <div
-                        class="hidden md:flex items-center gap-1 text-[10px] text-neutral-400 bg-neutral-100 dark:bg-neutral-800 px-2 py-0.5 rounded-full truncate"
-                      >
-                        <i class="ri-folder-line" />
-                        <span class="truncate">{{ shortenPath(item.path) }}</span>
+
+                    <!-- 桌面端：保留原有展示结构 -->
+                    <div class="hidden md:block min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="text-sm font-bold text-neutral-900 dark:text-white truncate">{{
+                          item.displayName || item.filename
+                        }}</span>
+                        <span class="text-xs text-neutral-400 flex-shrink-0">{{
+                          formatSize(item.size)
+                        }}</span>
+                      </div>
+                      <div class="flex items-center gap-4 mt-1">
+                        <span class="text-xs text-neutral-500 truncate max-w-[150px]">{{
+                          item.ar?.map((a) => a.name).join(', ')
+                        }}</span>
+                        <div
+                          class="flex items-center gap-1 text-[10px] text-neutral-400 bg-neutral-100 dark:bg-neutral-800 px-2 py-0.5 rounded-full truncate"
+                        >
+                          <i class="ri-folder-line" />
+                          <span class="truncate">{{ shortenPath(item.path) }}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-1">
+                  <!-- 移动端：合进单个可访问的更多菜单 -->
+                  <div class="flex md:hidden items-center flex-shrink-0" @click.stop>
+                    <n-dropdown
+                      trigger="click"
+                      placement="bottom-end"
+                      :z-index="12000"
+                      :options="downloadItemMenuOptions"
+                      @select="(key) => handleItemMenuSelect(key, item)"
+                    >
+                      <button
+                        type="button"
+                        class="w-9 h-9 rounded-full flex items-center justify-center text-neutral-500 dark:text-neutral-300 bg-neutral-100/80 dark:bg-neutral-800/80 hover:text-primary active:scale-95 transition-all"
+                        :aria-label="t('download.actions.more')"
+                        :title="t('download.actions.more')"
+                      >
+                        <i class="ri-more-2-fill text-lg" aria-hidden="true" />
+                      </button>
+                    </n-dropdown>
+                  </div>
+
+                  <!-- 桌面端：保留原有三个独立操作按钮 -->
+                  <div class="hidden md:flex items-center gap-1 flex-shrink-0">
                     <n-tooltip trigger="hover">
                       <template #trigger>
                         <button
+                          type="button"
                           class="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary hover:bg-primary/10 transition-all"
+                          :aria-label="t('download.path.copy')"
                           @click="copyPath(item.path)"
                         >
                           <i class="ri-file-copy-line" />
@@ -239,7 +309,9 @@
                     <n-tooltip trigger="hover">
                       <template #trigger>
                         <button
+                          type="button"
                           class="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-primary hover:bg-primary/10 transition-all"
+                          :aria-label="t('download.settingsPanel.open')"
                           @click="openDirectory(item.path)"
                         >
                           <i class="ri-folder-open-line" />
@@ -250,7 +322,9 @@
                     <n-tooltip trigger="hover">
                       <template #trigger>
                         <button
+                          type="button"
                           class="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-red-500 hover:bg-red-500/10 transition-all"
+                          :aria-label="t('common.delete')"
                           @click="handleDelete(item)"
                         >
                           <i class="ri-delete-bin-line" />
@@ -298,7 +372,7 @@
     />
 
     <!-- 下载设置抽屉 -->
-    <n-drawer v-model:show="showSettingsDrawer" :width="400" placement="right" :z-index="12000">
+    <n-drawer v-model:show="showSettingsDrawer" width="min(400px, 92vw)" placement="right" :z-index="12000">
       <n-drawer-content :title="t('download.settingsPanel.title')" closable>
         <div class="download-settings-content space-y-8 py-4">
           <!-- Path Section -->
@@ -457,8 +531,8 @@
 
 <script setup lang="ts">
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
-import { useMessage } from 'naive-ui';
-import { computed, onDeactivated, onMounted, ref, watch } from 'vue';
+import { type DropdownOption, useMessage } from 'naive-ui';
+import { computed, h, onActivated, onDeactivated, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
@@ -469,6 +543,13 @@ import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import PlaylistCover from '@/components/common/PlaylistCover.vue';
 import { getNativeIpc } from '@/utils/androidBridge';
+import {
+  buildDownloadItemMenuDescriptors,
+  createDownloadTabController,
+  resolveDownloadItemDisplay,
+  type DownloadItemMenuAction,
+  type DownloadTab
+} from '@/utils/downloadPageHelpers';
 import { buildPlaybackMeta } from '@/utils/playbackMeta';
 
 const offlineStore = useOfflineAvailabilityStore();
@@ -479,12 +560,52 @@ const route = useRoute();
 const playerStore = usePlayerStore();
 const message = useMessage();
 
-const tabName = ref('downloading');
-
+const downloadTabs: readonly DownloadTab[] = ['downloading', 'downloaded'];
 const { downloadList, lastCompletion } = useDownloadStatus();
+const tabController = createDownloadTabController(downloadList.value);
+const tabName = ref<DownloadTab>(tabController.getTab());
+const selectTab = (tab: DownloadTab) => {
+  tabName.value = tabController.select(tab);
+};
+const syncInitialTabOnEnter = () => {
+  tabName.value = tabController.enter(downloadList.value);
+};
+const hasErrorTasks = computed(() => downloadList.value.some((item) => item.status === 'error'));
 const downloadedList = ref<DownloadedItem[]>([]);
 
 const downList = computed(() => downloadedList.value);
+
+const downloadItemMenuOptions = computed<DropdownOption[]>(() =>
+  buildDownloadItemMenuDescriptors({
+    copyPath: t('download.path.copy'),
+    openFolder: t('download.settingsPanel.open'),
+    deleteLabel: t('common.delete')
+  }).map((entry) => ({
+    key: entry.key,
+    label: entry.label,
+    icon: () =>
+      h('i', {
+        class:
+          entry.key === 'copy-path'
+            ? 'ri-file-copy-line'
+            : entry.key === 'open-folder'
+              ? 'ri-folder-open-line'
+              : 'ri-delete-bin-line text-red-500'
+      }),
+    props: entry.danger ? { style: { color: '#ef4444' } } : undefined
+  }))
+);
+
+const handleItemMenuSelect = (key: string | number, item: DownloadedItem) => {
+  const action = String(key) as DownloadItemMenuAction;
+  if (action === 'copy-path') {
+    copyPath(item.path);
+  } else if (action === 'open-folder') {
+    openDirectory(item.path);
+  } else if (action === 'delete') {
+    handleDelete(item);
+  }
+};
 
 // 计算总进度
 const totalProgress = computed(() => {
@@ -742,6 +863,13 @@ const refreshDownloadedList = async () => {
 };
 
 watch(
+  () => downloadList.value.map((item) => item.status),
+  () => {
+    tabName.value = tabController.syncWithTasks(downloadList.value);
+  }
+);
+
+watch(
   () => tabName.value,
   (newVal) => {
     if (newVal) {
@@ -750,7 +878,14 @@ watch(
   }
 );
 
-onMounted(refreshDownloadedList);
+onMounted(() => {
+  syncInitialTabOnEnter();
+  void refreshDownloadedList();
+});
+onActivated(() => {
+  syncInitialTabOnEnter();
+  void refreshDownloadedList();
+});
 watch(lastCompletion, (data) => {
   if (!data) return;
   if (data.success) void refreshDownloadedList();
@@ -991,7 +1126,13 @@ onMounted(() => {
 }
 
 .hero-section {
-  min-height: 240px;
+  min-height: 76px;
+}
+
+@media (min-width: 768px) {
+  .hero-section {
+    min-height: 220px;
+  }
 }
 
 .animate-item {

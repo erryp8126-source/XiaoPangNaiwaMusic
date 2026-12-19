@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import Store from 'electron-store';
+import { saveOptionalPreference } from './startupPreferences';
 
 const store = new Store();
 
@@ -390,11 +391,10 @@ class WindowSizeManager {
     }
 
     // 保存状态到存储
-    this.store.set(WINDOW_STATE_KEY, state);
-    console.log(`已保存窗口状态: ${JSON.stringify(state)}`);
-
-    // 更新内部状态
     this.savedState = state;
+    saveOptionalPreference(() => {
+      if (this.savedState === state) this.store.set(WINDOW_STATE_KEY, state);
+    });
     console.log('state', state);
 
     return state;

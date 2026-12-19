@@ -68,6 +68,8 @@ export interface SourceProviderDescriptor {
   resolve: (ctx: {
     signal: AbortSignal;
     skipProbe: boolean;
+    forceRefresh?: boolean;
+    timeoutMs?: number;
   }) => Promise<ResolvedCandidateAudio | null>;
 }
 
@@ -80,6 +82,24 @@ export interface ProbeAudioOptions {
 
 export type ProbeAudioFn = (url: string, options?: ProbeAudioOptions) => Promise<boolean>;
 
+// Only a timed-out probe may fall back to the decoder. Require two samples
+// from the same live instance, never a static position restored after seeking.
+export async function confirmLiveAudio(
+  expectedMs: number,
+  sample: () => { sound: object; position: number; duration: number } | null,
+  intervalMs = 320
+): Promise<boolean> {
+  const before = sample();
+  if (!before || !(expectedMs > 0) ||
+      !(Math.abs(before.duration * 1000 - expectedMs) <= Math.max(1000, expectedMs * 0.08))) return false;
+  await new Promise(resolve => setTimeout(resolve, intervalMs));
+  const after = sample();
+  return Boolean(after && after.sound === before.sound && after.duration === before.duration &&
+    after.position > before.position + 0.08 && after.position < before.position + 2);
+}
+
+export type PlaybackPhase = 'switching' | 'resolving' | 'starting' | 'retrying';
+
 export interface CoordinatorUiState {
   status: 'idle' | 'loading' | 'playing' | 'no-source' | 'timeout' | 'cancelled';
   message: string;
@@ -90,11 +110,14 @@ export interface CoordinatorUiState {
 
 export interface PlayWithCoordinatorOptions {
   cacheKey: string;
+  localCandidate?: ResolvedCandidateAudio;
   expectedDurationMs?: number;
   initialPositionSec?: number;
   budgetMs?: number;
   startupWindowMs?: number;
   canRetryColdStart?: () => boolean;
+  canRetryTimeout?: () => boolean;
+  preserveSourceOrder?: boolean;
   forceRefresh?: boolean;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -108,6 +131,7 @@ export interface PlayWithCoordinatorOptions {
   stopPlayer?: () => void;
   getPlayerPositionSec?: () => number;
   onStateChange?: (state: CoordinatorUiState) => void;
+  onPhase?: (phase: PlaybackPhase) => void;
 }
 
 export interface PlayWithCoordinatorResult {
@@ -270,16 +294,198 @@ export async function probeAudioUrlDirect(
 interface VerifiedCacheRecord {
   candidate: ResolvedCandidateAudio;
   expiresAt: number;
+  preparedAt?: number;
+}
+
+// Debounce reconnection so a short network flap cannot start another retry.
+// A new selection or manual pause cancels the pending playback request.
+export function waitForPlaybackNetwork(
+  subscribe: (update: (online: boolean) => void) => () => void,
+  signal: AbortSignal,
+  settleMs = 450
+): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      unsubscribe();
+      signal.removeEventListener('abort', abort);
+      resolve(ok);
+    };
+    const abort = () => finish(false);
+    const unsubscribe = subscribe(online => {
+      clearTimeout(timer);
+      if (online) timer = setTimeout(() => finish(true), settleMs);
+    });
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+// HTML audio can stay in "playing" with an empty buffer after a network transition.
+// Let the browser drain buffered data and resume normally before replacing the URL.
+export function watchRemotePlayback(
+  media: HTMLMediaElement,
+  online: () => boolean,
+  recover: (position: number) => void,
+  stallMs = 7000,
+  graceMs = 1800
+): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let position = 0;
+  const clear = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  const check = () => {
+    timer = undefined;
+    if (!online() || media.paused || media.ended || media.seeking ||
+        Math.abs(media.currentTime - position) > 0.08 || media.readyState >= 3) return;
+    dispose();
+    recover(position);
+  };
+  const arm = (delay: number) => {
+    clear();
+    position = media.currentTime;
+    if (online() && !media.paused && !media.ended) timer = setTimeout(check, delay);
+  };
+  const stalled = () => { if (!timer) arm(stallMs); };
+  const restored = () => arm(graceMs);
+  const progress = () => {
+    if (timer && Math.abs(media.currentTime - position) > 0.08) clear();
+  };
+  const listeners = { waiting: stalled, stalled, timeupdate: progress, playing: clear,
+    pause: clear, ended: clear, seeking: clear };
+  const dispose = () => {
+    clear();
+    for (const [event, listener] of Object.entries(listeners)) media.removeEventListener(event, listener);
+    window.removeEventListener('online', restored);
+    window.removeEventListener('offline', clear);
+  };
+  for (const [event, listener] of Object.entries(listeners)) media.addEventListener(event, listener);
+  window.addEventListener('online', restored);
+  window.addEventListener('offline', clear);
+  return dispose;
 }
 
 export class PlaybackSourceCoordinator {
+  // Keep only coarse timings in memory. Never store URLs, track IDs or provider errors.
+  private readonly timings: Array<{
+    outcome: PlayWithCoordinatorResult['outcome'];
+    firstStartMs: number | null;
+    elapsedMs: number;
+    rotations: number;
+    retry: boolean;
+    fromCache: boolean;
+  }> = [];
+
+  public recentTimings() {
+    return this.timings.map(entry => ({ ...entry }));
+  }
+
   private readonly nowFn: () => number;
   private readonly verifiedCache = new Map<string, VerifiedCacheRecord>();
   private officialUnstableUntilMs = 0;
   private coldStartPending = true;
+  private slowUntil = 0;
+  // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
+  private readonly health = new Map<string, { score: number; at: number }>();
+
+  // Both routes call GD Studio. Learn from real requests rather than periodic probes.
+  private gdFailures = 0;
+  private gdRetryAt = 0;
+
+  private service(key: string) {
+    const source = key.replace(/#verified$/, '');
+    return ['pyncmd', 'gdmusic', 'qq', 'joox'].includes(source) ? 'gdstudio' : source;
+  }
+
+  private cooling(key: string) {
+    return this.service(key) === 'gdstudio' && this.nowFn() < this.gdRetryAt;
+  }
+
+  private recordService(key: string, ok: boolean) {
+    if (this.service(key) !== 'gdstudio') return;
+    if (ok) {
+      this.gdFailures = this.gdRetryAt = 0;
+    } else if (!this.cooling(key) && ++this.gdFailures >= 3) {
+      this.gdRetryAt = this.nowFn() + 60000;
+      this.gdFailures = 0;
+    }
+  }
+
+  private sourceScore(key: string): number {
+    const previous = this.health.get(key);
+    if (!previous) return 0;
+    return previous.score * Math.max(0, 1 - (this.nowFn() - previous.at) / 300000);
+  }
+
+  private observe(key: string, ok: boolean, elapsed: number): void {
+    const sample = ok ? 1 - Math.min(0.8, elapsed / 10000) : -1;
+    this.health.set(key, { score: this.sourceScore(key) * 0.6 + sample * 0.4, at: this.nowFn() });
+  }
+
+  private searchBudget(): number {
+    const network = typeof navigator === 'undefined' ? undefined :
+      (navigator as Navigator & { connection?: { rtt?: number; effectiveType?: string } }).connection;
+    if (this.nowFn() < this.slowUntil || (network?.rtt ?? 0) >= 400 ||
+        ['slow-2g', '2g', '3g'].includes(network?.effectiveType ?? '')) return 12000;
+    return network?.rtt && network.rtt < 150 ? TOTAL_PLAYBACK_BUDGET_MS : 10000;
+  }
 
   constructor(options: { nowFn?: () => number } = {}) {
     this.nowFn = options.nowFn ?? (() => Date.now());
+  }
+
+  // Background work must not compete with the current stream or take over its controller.
+  public canPrepareNext(connection?: { saveData?: boolean; rtt?: number; effectiveType?: string }): boolean {
+    return this.nowFn() >= this.slowUntil && !connection?.saveData &&
+      (connection?.rtt ?? 0) < 400 && !['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '');
+  }
+
+  public async prepareNext(options: {
+    cacheKey: string;
+    expectedDurationMs: number;
+    officialProvider: SourceProviderDescriptor | null;
+    fallbackProviders: SourceProviderDescriptor[];
+    preserveSourceOrder: boolean;
+    signal: AbortSignal;
+    valid: () => boolean;
+    probe: (url: string, opts: ProbeAudioOptions) => Promise<boolean>;
+  }): Promise<ResolvedCandidateAudio | null> {
+    const { signal, cacheKey, expectedDurationMs } = options;
+    const active = () => !signal.aborted && options.valid();
+    if (!active()) return null;
+    const cached = this.getCachedVerifiedUrl(cacheKey);
+    if (cached) return cached;
+    const providers = [...options.fallbackProviders];
+    // Do not execute user plugins or account-bound resolvers speculatively.
+    if (providers.some(p => ['custom', 'lxMusic', 'qq-bound'].includes(p.key))) return null;
+    if (!options.preserveSourceOrder) {
+      providers.sort((a, b) => Number(this.cooling(a.key)) - Number(this.cooling(b.key)) ||
+        this.sourceScore(b.key) - this.sourceScore(a.key));
+    }
+    if (options.officialProvider) providers.unshift(options.officialProvider);
+    // One request at a time, without foreground retries or failure notifications.
+    for (const provider of providers.slice(0, 2)) {
+      if (!active()) break;
+      try {
+        const candidate = await provider.resolve({ signal, skipProbe: true, timeoutMs: 2800 });
+        if (!active()) return null;
+        if (!candidate?.url || isSuspiciousTrialAudioUrl(candidate.url) ||
+            isRestrictedAudioPreview(candidate, expectedDurationMs)) continue;
+        const ok = await options.probe(candidate.url, {
+          expectedDurationMs, signal, bitrateBps: candidate.br, timeoutMs: 1800
+        });
+        if (!active()) return null;
+        if (!ok) continue;
+        this.setCachedVerifiedUrl(cacheKey, candidate, VERIFIED_PLAYBACK_URL_TTL_MS, true);
+        return candidate;
+      } catch {
+        // Foreground playback retains its own source selection and retry budget.
+      }
+    }
+    return null;
   }
 
   public getCachedVerifiedUrl(cacheKey: string): ResolvedCandidateAudio | null {
@@ -293,10 +499,17 @@ export class PlaybackSourceCoordinator {
     return { ...entry.candidate };
   }
 
+  public hasNewerPreparation(cacheKey: string, expiredAt: number): boolean {
+    // expiredAt=1 is the explicit refresh sentinel used for interrupted playback.
+    return expiredAt > 1 && !!this.getCachedVerifiedUrl(cacheKey) &&
+      (this.verifiedCache.get(cacheKey)?.preparedAt ?? 0) > expiredAt;
+  }
+
   public setCachedVerifiedUrl(
     cacheKey: string,
     candidate: ResolvedCandidateAudio,
-    ttlMs = VERIFIED_PLAYBACK_URL_TTL_MS
+    ttlMs = VERIFIED_PLAYBACK_URL_TTL_MS,
+    prepared = false
   ): void {
     if (!cacheKey || !candidate?.url) return;
     if (this.verifiedCache.size >= MAX_VERIFIED_CACHE_ENTRIES && !this.verifiedCache.has(cacheKey)) {
@@ -308,6 +521,7 @@ export class PlaybackSourceCoordinator {
     this.verifiedCache.delete(cacheKey);
     this.verifiedCache.set(cacheKey, {
       candidate: { ...candidate, verified: true },
+      preparedAt: prepared ? this.nowFn() : undefined,
       expiresAt: this.nowFn() + Math.max(1000, ttlMs)
     });
   }
@@ -345,32 +559,45 @@ export class PlaybackSourceCoordinator {
   public async playWithVerificationAndFallback(
     opts: PlayWithCoordinatorOptions
   ): Promise<PlayWithCoordinatorResult> {
-    if (!this.coldStartPending || !opts.canRetryColdStart || opts.externalSignal?.aborted) {
+    const mayRetry = opts.canRetryTimeout ?? (this.coldStartPending ? opts.canRetryColdStart : undefined);
+    if (!mayRetry || opts.externalSignal?.aborted) {
       return this.playAttempt(opts);
     }
-    // 仅原生端首次在线请求超时可重试一次，切歌、暂停或离线时不再启动播放器。
     this.coldStartPending = false;
+    const delivered = new Set<string>();
     const first = await this.playAttempt({
       ...opts,
+      budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? this.searchBudget() : undefined),
       onStateChange: state => {
         if (state.status !== 'timeout') opts.onStateChange?.(state);
       }
-    });
+    }, delivered);
+    if (!first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
+      this.slowUntil = this.nowFn() + 90000;
+    }
     if (first.outcome !== 'timeout') return first;
-    if (opts.externalSignal?.aborted || !opts.canRetryColdStart()) {
+    if (opts.externalSignal?.aborted || !mayRetry()) {
       if (!opts.externalSignal?.aborted) opts.onStateChange?.(first.uiState);
       return first;
     }
+    // 每次点播只额外尝试一轮，不递归，不向 UI 发送中间超时。
     const retry = await this.playAttempt({
       ...opts,
+      budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? 10000 : undefined),
       initialPositionSec: first.preservedPositionSec,
       forceRefresh: true
-    });
+    }, delivered, true);
     return { ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs };
   }
 
-  private async playAttempt(opts: PlayWithCoordinatorOptions): Promise<PlayWithCoordinatorResult> {
+  private async playAttempt(
+    opts: PlayWithCoordinatorOptions,
+    delivered = new Set<string>(),
+    retry = false
+  ): Promise<PlayWithCoordinatorResult> {
     const startedAt = this.nowFn();
+    let firstStartMs: number | null = null;
+    let rotations = 0;
     const budgetMs = Math.max(200, Number(opts.budgetMs) || TOTAL_PLAYBACK_BUDGET_MS);
     const expectedDurationMs = Number(opts.expectedDurationMs) || 0;
     let preservedPosSec =
@@ -411,6 +638,7 @@ export class PlaybackSourceCoordinator {
     }
 
     emitState(uiState);
+    opts.onPhase?.(retry ? 'retrying' : 'resolving');
 
     const captureCurrentPosition = (): number => {
       try {
@@ -437,6 +665,8 @@ export class PlaybackSourceCoordinator {
     const hardDeadline = startedAt + budgetMs + startupWindow;
     let starting: { deadline: number; signal: AbortSignal } | undefined;
     const startCandidate: PlayWithCoordinatorOptions['startPlayer'] = async (candidate, position, signal) => {
+      firstStartMs ??= this.nowFn() - startedAt;
+      opts.onPhase?.('starting');
       const attempt = { deadline: Math.min(this.nowFn() + startupWindow, hardDeadline), signal };
       starting = attempt;
       try {
@@ -448,6 +678,8 @@ export class PlaybackSourceCoordinator {
 
     const expireBudget = () => {
       if (masterAbort.signal.aborted) return;
+      if (starting?.signal === masterAbort.signal) this.invalidateCache(opts.cacheKey);
+      if (starting && !starting.signal.aborted) captureCurrentPosition();
       budgetTimedOut = true;
       masterAbort.abort();
       resolveBudgetTimeout();
@@ -546,8 +778,9 @@ export class PlaybackSourceCoordinator {
 
     const runMainFlow = async (): Promise<PlayWithCoordinatorResult> => {
       // 1. Short-TTL Verified URL Cache Hit (instant < 5ms open)
-      if (!opts.forceRefresh) {
-        const cached = this.getCachedVerifiedUrl(opts.cacheKey);
+      let forceRefresh = Boolean(opts.forceRefresh);
+      if (!retry && (opts.localCandidate || !forceRefresh)) {
+        const cached = opts.localCandidate ?? this.getCachedVerifiedUrl(opts.cacheKey);
         if (cached) {
           try {
             await startCandidate(cached, captureCurrentPosition(), masterAbort.signal);
@@ -572,33 +805,39 @@ export class PlaybackSourceCoordinator {
               };
             }
           } catch {
-            this.invalidateCache(opts.cacheKey);
             if (masterAbort.signal.aborted) {
               return makeTerminalResult();
             }
+            this.invalidateCache(opts.cacheKey);
+            forceRefresh = true;
           }
         }
       }
 
       // 2. Deconflict back-to-back GDStudio sources (pyncmd + gdmusic) so max-2 race hits independent upstreams first
       const fallbackList: SourceProviderDescriptor[] = [...opts.fallbackProviders];
-      for (let i = 0; i + 2 < fallbackList.length; i++) {
-        if (
-          fallbackList[i]?.key === 'pyncmd' &&
-          fallbackList[i + 1]?.key === 'gdmusic' &&
-          fallbackList[i + 2]?.key !== 'gdmusic' &&
-          fallbackList[i + 2]?.key !== 'pyncmd'
-        ) {
-          const nextIndependent = fallbackList[i + 2]!;
-          fallbackList[i + 2] = fallbackList[i + 1]!;
-          fallbackList[i + 1] = nextIndependent;
-          break;
+      if (!opts.preserveSourceOrder) {
+        const pinned = new Set(['custom', 'lxMusic', 'qq-bound']);
+        // 本轮曾经返回正常长度链接的源优先，仍重新解析并执行校验。不要复用失败的链接。
+        const priority = (key: string) => {
+          if (this.cooling(key)) return -2;
+          if (retry && delivered.has(key)) return 2;
+          if (retry && delivered.size === 0 && key === opts.fallbackProviders[0]?.key) return 1;
+          return this.sourceScore(key);
+        };
+        const ranked = fallbackList.filter(p => !pinned.has(p.key))
+          .sort((a, b) => priority(b.key) - priority(a.key));
+        let index = 0;
+        for (let i = 0; i < fallbackList.length; i++) {
+          if (!pinned.has(fallbackList[i].key)) fallbackList[i] = ranked[index++];
         }
       }
-
       let officialAttemptedAndFailed = false;
       if (opts.officialProvider) {
-        fallbackList.unshift(opts.officialProvider);
+        // 首轮官方接口未给出可用地址时，重试先让两个备用源并发，保留官方兜底。
+        const defer = retry && !delivered.has(opts.officialProvider.key) && !opts.preserveSourceOrder;
+        fallbackList.splice(defer ? PLAYBACK_MAX_CONCURRENT_SOURCES : 0, 0, opts.officialProvider);
+        officialAttemptedAndFailed = defer;
       }
 
       if (masterAbort.signal.aborted) {
@@ -612,6 +851,7 @@ export class PlaybackSourceCoordinator {
       return await new Promise<PlayWithCoordinatorResult>((resolveRace) => {
         let settled = false;
         let nextIdx = 0;
+        let patientAssigned = false;
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -619,6 +859,8 @@ export class PlaybackSourceCoordinator {
         let switchedAfterFailure = false;
         let switchingInProgress = false;
         const retriedServerProbeKeys = new Set<string>();
+        const sourceStarts = new Map<ResolvedCandidateAudio, { key: string; at: number }>();
+        let requestTimedOut = false;
 
         const activeWorkerControllers = new Set<AbortController>();
         const standbyVerifiedQueue: ResolvedCandidateAudio[] = [];
@@ -639,6 +881,11 @@ export class PlaybackSourceCoordinator {
         ) => {
           if (settled) return;
           settled = true;
+          const source = sourceStarts.get(winner);
+          if (source) {
+            this.observe(source.key, true, this.nowFn() - source.at);
+            this.recordService(source.key, true);
+          }
           abortOtherWorkers(keepCtrl);
           const finalWinner: ResolvedCandidateAudio = {
             ...winner,
@@ -673,6 +920,7 @@ export class PlaybackSourceCoordinator {
         const finishAllFailed = () => {
           if (settled) return;
           settled = true;
+          if (requestTimedOut && !masterAbort.signal.aborted) budgetTimedOut = true;
           abortOtherWorkers();
           resolveRace(makeTerminalResult());
         };
@@ -720,6 +968,7 @@ export class PlaybackSourceCoordinator {
           }
         };
 
+        const running = new Set<string>();
         const pumpWorkers = () => {
           if (settled || masterAbort.signal.aborted) return;
 
@@ -730,7 +979,16 @@ export class PlaybackSourceCoordinator {
             inFlight < PLAYBACK_MAX_CONCURRENT_SOURCES &&
             nextIdx < fallbackList.length
           ) {
+            // Keep both slots independent whenever there is another eligible service.
+            if (!opts.preserveSourceOrder && running.has('gdstudio') &&
+                this.service(fallbackList[nextIdx]!.key) === 'gdstudio') {
+              const other = fallbackList.findIndex((p, i) => i > nextIdx &&
+                !['gdstudio', 'custom', 'lxMusic', 'qq-bound'].includes(this.service(p.key)));
+              if (other > nextIdx) fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
+            }
             const provider = fallbackList[nextIdx++]!;
+            const service = this.service(provider.key);
+            running.add(service);
             const workerCtrl = new AbortController();
             activeWorkerControllers.add(workerCtrl);
             inFlight++;
@@ -739,7 +997,20 @@ export class PlaybackSourceCoordinator {
             }
 
             void (async () => {
-              let keepAliveForOptimisticPlay = false;
+              const at = this.nowFn();
+              const key = provider.key.replace(/#verified$/, '');
+              // Keep one full-length fallback request while the other slot rotates.
+              // Never shorten a manual choice, a retry, or the only remaining source.
+              const patient = !provider.isOfficial && !patientAssigned;
+              if (patient) patientAssigned = true;
+              const rotate = !patient && !retry && !opts.preserveSourceOrder &&
+                !optimisticClaimed && nextIdx < fallbackList.length &&
+                !['custom', 'lxMusic', 'qq-bound'].includes(key) && !provider.key.endsWith('#verified');
+              const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
+              const timeoutMs = rotate ? Math.min(fullTimeout, budgetMs >= 12000 ? 4000 : 2500) : fullTimeout;
+              let rotated = false;
+              let serviceError = false;
+              let candidate: ResolvedCandidateAudio | undefined;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
               const enqueueServerVerifiedRetry = () => {
                 if (!useSkipProbe || provider.isOfficial || retriedServerProbeKeys.has(provider.key)) {
@@ -749,16 +1020,27 @@ export class PlaybackSourceCoordinator {
                 const retryProvider: SourceProviderDescriptor = {
                   key: `${provider.key}#verified`,
                   isOfficial: false,
-                  resolve: ({ signal }) => provider.resolve({ signal, skipProbe: false })
+                  resolve: ctx => provider.resolve({ ...ctx, skipProbe: false, forceRefresh: true })
                 };
                 (retryProvider as any).__forceServerProbe = true;
                 fallbackList.push(retryProvider);
               };
               try {
-                const rawCand = await provider.resolve({
-                  signal: workerCtrl.signal,
-                  skipProbe: useSkipProbe
-                });
+                // Release the slot only after the cancelled resolver has actually stopped.
+                const timer = timeoutMs < fullTimeout ? setTimeout(() => {
+                  if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
+                  rotated = requestTimedOut = true;
+                  rotations++;
+                  workerCtrl.abort();
+                }, timeoutMs) : undefined;
+                let rawCand;
+                try {
+                  rawCand = await provider.resolve({
+                    signal: workerCtrl.signal, skipProbe: useSkipProbe, forceRefresh, timeoutMs
+                  });
+                } finally {
+                  clearTimeout(timer);
+                }
 
                 if (
                   settled ||
@@ -787,14 +1069,15 @@ export class PlaybackSourceCoordinator {
                   source: rawCand.source || provider.key,
                   fromOfficial: Boolean(provider.isOfficial || rawCand.fromOfficial)
                 };
+                candidate = cand;
+                delivered.add(key);
+                sourceStarts.set(cand, { key, at });
                 const canSkipOfficialProbe = Boolean(cand.fromOfficial && this.isOfficialSourceStable());
 
                 // Official stable fast-path inside max-2 race: skip Range verification completely
                 if (canSkipOfficialProbe && !optimisticClaimed) {
                   optimisticClaimed = true;
-                  keepAliveForOptimisticPlay = true;
                   optimisticVerifiedAndFinishing = true;
-                  abortOtherWorkers(workerCtrl);
                   try {
                     await startCandidate(
                       { ...cand, verified: true },
@@ -802,7 +1085,7 @@ export class PlaybackSourceCoordinator {
                       workerCtrl.signal
                     );
                     if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
-                      finishWithWinner({ ...cand, verified: true }, workerCtrl, false, true);
+                      finishWithWinner(cand, workerCtrl, false, true);
                       return;
                     }
                   } catch {
@@ -819,7 +1102,6 @@ export class PlaybackSourceCoordinator {
                 // First candidate resolved: Play immediately ("先放") + Probe in background ("再验")
                 if (!optimisticClaimed) {
                   optimisticClaimed = true;
-                  keepAliveForOptimisticPlay = true;
 
                   const initialSeekSec = captureCurrentPosition();
                   let playErrorOccurred = false;
@@ -854,9 +1136,8 @@ export class PlaybackSourceCoordinator {
                   }
 
                   if (probePassed && !playErrorOccurred) {
-                    // Verification succeeded -> cancel sibling source immediately while finishing buffer!
+                    // 保留并行中的备用源直到播放器实际就绪，避免首选链接通过探测却解码失败。
                     optimisticVerifiedAndFinishing = true;
-                    abortOtherWorkers(workerCtrl);
                     try {
                       await playPromise;
                       if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
@@ -909,9 +1190,24 @@ export class PlaybackSourceCoordinator {
                 if (optimisticFailed) {
                   await tryConsumeStandbyVerified();
                 }
-              } catch {
-                // Provider threw or aborted; finally block will advance queue
+              } catch (error) {
+                serviceError = !workerCtrl.signal.aborted && /timeout|timed out|ECONN|network|status code (429|5\d\d)/i.test(String(error));
+                if (!workerCtrl.signal.aborted && /timeout|timed out|ECONNABORTED/i.test(String(error))) {
+                  requestTimedOut = true;
+                }
               } finally {
+                if (!settled && !masterAbort.signal.aborted &&
+                    (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
+                    (!workerCtrl.signal.aborted || optimisticFailed || rotated)) {
+                  this.observe(key, false, this.nowFn() - at);
+                }
+                running.delete(service);
+                if (!settled && !masterAbort.signal.aborted && (serviceError || rotated)) {
+                  this.recordService(key, false);
+                  if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
+                    opts.onPhase?.('switching');
+                  }
+                }
                 activeWorkerControllers.delete(workerCtrl);
                 inFlight--;
                 if (!settled && !masterAbort.signal.aborted) {
@@ -923,7 +1219,6 @@ export class PlaybackSourceCoordinator {
                     finishAllFailed();
                   }
                 }
-                void keepAliveForOptimisticPlay;
               }
             })();
           }
@@ -945,10 +1240,11 @@ export class PlaybackSourceCoordinator {
 
     try {
       const outcome = await Promise.race([runMainFlow(), budgetTimeoutPromise]);
-      if (outcome === '__BUDGET_TIMEOUT__') {
-        return makeTerminalResult();
-      }
-      return outcome;
+      const result = outcome === '__BUDGET_TIMEOUT__' ? makeTerminalResult() : outcome;
+      this.timings.push({ outcome: result.outcome, firstStartMs, elapsedMs: result.elapsedMs,
+        rotations, retry, fromCache: result.fromCache });
+      if (this.timings.length > 12) this.timings.shift();
+      return result;
     } finally {
       cleanupMaster();
     }

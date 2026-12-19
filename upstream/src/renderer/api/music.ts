@@ -22,7 +22,10 @@ export const getMusicQualityDetail = (id: number) => {
 };
 
 // 根据音乐Id获取音乐播放URl
-export const getMusicUrl = async (id: number, isDownloaded = false, expectedDurationMs = 0) => {
+export const getMusicUrl = async (
+  id: number, isDownloaded = false, expectedDurationMs = 0,
+  options?: { signal: AbortSignal; timeoutMs?: number }
+) => {
   const userStore = useUserStore();
   const settingStore = useSettingsStore();
   // 判断是否登录
@@ -47,6 +50,7 @@ export const getMusicUrl = async (id: number, isDownloaded = false, expectedDura
   }
 
   return await request.get('/song/url/v1', {
+    ...(options && { signal: options.signal, timeout: options.timeoutMs, noRetry: true }),
     params: {
       id,
       ...(isRealAndroid && Number.isSafeInteger(expectedDurationMs) && expectedDurationMs > 0

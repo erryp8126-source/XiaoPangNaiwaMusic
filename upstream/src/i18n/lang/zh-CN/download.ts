@@ -26,6 +26,23 @@ export default {
   artist: {
     unknown: '未知歌手'
   },
+  batch: {
+    downloaded: {
+      title: '删除 {count} 个下载文件？',
+      message: '将永久删除本机上选中的音乐文件，无法撤销。「我喜欢的歌曲」中的记录会保留。',
+      confirm: '删除文件'
+    },
+    local: {
+      title: '从本地曲库移除 {count} 首歌？',
+      message: '只移除所选曲库条目，设备上的音乐文件会保留。',
+      confirm: '移出曲库'
+    },
+    cached: {
+      title: '清空全部音频缓存？',
+      message: '将清除所有临时音频缓存，保留已下载的音乐文件。',
+      confirm: '清空缓存'
+    }
+  },
   delete: {
     title: '删除确认',
     message: '确定要删除歌曲 "{filename}" 吗？此操作不可恢复。',
@@ -55,6 +72,9 @@ export default {
     copy: '复制路径',
     copied: '路径已复制到剪贴板',
     copyFailed: '复制路径失败'
+  },
+  actions: {
+    more: '更多操作'
   },
   settingsPanel: {
     title: '下载设置',

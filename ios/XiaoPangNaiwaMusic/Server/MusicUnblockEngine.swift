@@ -82,7 +82,26 @@ final class MusicUnblockEngine {
             return trimmed
         }
 
+        static func serviceKey(_ source: String) -> String {
+            let key = normalizeSourceKey(source)
+            return key == "pyncmd" ? "gdmusic" : key
+        }
+
+        static func independentFirst(_ sources: [String]) -> [String] {
+            guard sources.count > 2, sources.prefix(2).allSatisfy({ serviceKey($0) == "gdmusic" }),
+                  let independent = sources.firstIndex(where: { serviceKey($0) != "gdmusic" }) else { return sources }
+            var result = sources
+            let next = result.remove(at: independent)
+            result.insert(next, at: 1)
+            return result
+        }
+
+        func recordGdConnection(_ ok: Bool) {
+            if ok { recordSuccess("gd-transport") } else { recordFailure("gd-transport") }
+        }
+
         func isCoolingDown(_ source: String) -> Bool {
+            if Self.serviceKey(source) == "gdmusic" && isCoolingDown("gd-transport") { return true }
             let key = Self.normalizeSourceKey(source)
             guard !key.isEmpty else { return false }
             let now = clockMs()
@@ -225,26 +244,36 @@ final class MusicUnblockEngine {
         let durationMs: Int64
     }
 
-    private static let tradChineseChars =
-        "倫盤風愛約說楓軌跡雙節髮聽夢淚遠開門雲廣場蘭華寫給過還這裡裏來為時國樂聲響歡傷舊歲藍紅綠黃龍飛鳥魚樹葉園橋樓號點線網電話語詞詩畫書學師親媽爺兒孫邊頭臉氣鐵銀鐘鏡問聞陽陰陣際離難願顫飄飯飲館騎驚驗體麥齊齒龜傑軒駿凱偉輝麗靜櫻煙燈螢戀憶遺獨嘆轉輕錯鎖鑰斷絕溫暖濃淺漸滿漢灣濤潔潤溼無盡當異瘋癡睜見覺觸記許訴試誰談謝變讓讚貝貴買賣賞贏車輪輩辦辭達違遙選鄉鄰鋼錄鎮長閃閉閒間閣閱關隊階隨隱雜雞靈韓韻頁頂順須頑頓領顏題類顧顯養餘馬馳驅驟鮮鳴鳳鴉鶴鷹黨聖誕説擱頤戰東萬寧與實對會樣經動麼認總結終於從後隻個們沒別著現卻該應種視劇發蕭範絲臺檯颱藉儘衝嚮鬱豔甦臟齣妝掛灑淵潛灘爐爭牆猶獅獎環療眾礎禮禱稱穀競籌簽紀純紙級紛細紳紹絨莊蒼蓋蓮蔣蔭陳陸霧麵麪頃項頌預頒顆額顛島簡單蝸捲鳩鬥義綱術喬機塵棧廢課"
-    private static let simpChineseChars =
-        "伦盘风爱约说枫轨迹双节发听梦泪远开门云广场兰华写给过还这里里来为时国乐声响欢伤旧岁蓝红绿黄龙飞鸟鱼树叶园桥楼号点线网电话语词诗画书学师亲妈爷儿孙边头脸气铁银钟镜问闻阳阴阵际离难愿颤飘饭饮馆骑惊验体麦齐齿龟杰轩骏凯伟辉丽静樱烟灯萤恋忆遗独叹转轻错锁钥断绝温暖浓浅渐满汉湾涛洁润湿无尽当异疯痴睁见觉触记许诉试谁谈谢变让赞贝贵买卖赏赢车轮辈办辞达违遥选乡邻钢录镇长闪闭闲间阁阅关队阶随隐杂鸡灵韩韵页顶顺须顽顿领颜题类顾显养余马驰驱骤鲜鸣凤鸦鹤鹰党圣诞说搁颐战东万宁与实对会样经动么认总结终于从后只个们没别着现却该应种视剧发萧范丝台台台借尽冲向郁艳苏脏出妆挂洒渊潜滩炉争墙犹狮奖环疗众础礼祷称谷竞筹签纪纯纸级纷细绅绍绒庄苍盖莲蒋荫陈陆雾面面顷项颂预颁颗额颠岛简单蜗卷鸠斗义纲术乔机尘栈废课"
-    private static let tradToSimpMap: [UnicodeScalar: UnicodeScalar] = {
-        var map = [UnicodeScalar: UnicodeScalar]()
-        for (t, s) in zip(tradChineseChars.unicodeScalars, simpChineseChars.unicodeScalars) {
-            map[t] = s
+    private static let dictionary: [String: String] = {
+        var pairs = [String: String]()
+        for chunk in openCCData {
+            for entry in chunk.split(separator: " ") {
+                let parts = entry.split(separator: "=", maxSplits: 1)
+                pairs[String(parts[0])] = String(parts[1])
+            }
         }
-        return map
+        return pairs
+    }()
+    private static let maxLengths: [Character: Int] = {
+        var lengths = [Character: Int]()
+        for key in dictionary.keys {
+            if let first = key.first { lengths[first] = max(lengths[first] ?? 1, key.count) }
+        }
+        return lengths
     }()
 
     static func foldTraditionalChinese(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "" }
-        var out = String.UnicodeScalarView()
-        out.reserveCapacity(raw.unicodeScalars.count)
-        for s in raw.unicodeScalars {
-            out.append(tradToSimpMap[s] ?? s)
+        let chars = Array(raw)
+        var i = 0
+        var result = ""
+        while i < chars.count {
+            var end = min(chars.count, i + (maxLengths[chars[i]] ?? 1))
+            while end > i + 1 && dictionary[String(chars[i..<end])] == nil { end -= 1 }
+            let key = String(chars[i..<end])
+            result += dictionary[key] ?? key
+            i = end
         }
-        return String(out)
+        return result
     }
 
     static func normalizeTrackText(_ raw: String?) -> String {
@@ -259,7 +288,7 @@ final class MusicUnblockEngine {
             .replacingOccurrences(of: "&nbsp;", with: " ", options: .caseInsensitive)
         var out = String.UnicodeScalarView()
         out.reserveCapacity(decoded.unicodeScalars.count)
-        for s in decoded.unicodeScalars {
+        for s in foldTraditionalChinese(decoded).unicodeScalars {
             if s.value >= 0xFF01 && s.value <= 0xFF5E, let mapped = Unicode.Scalar(s.value - 0xFEE0) {
                 out.append(mapped)
             } else if s.value == 0x3000 {
@@ -271,7 +300,7 @@ final class MusicUnblockEngine {
             } else if s.value == 0x300A || s.value == 0x300B { // 《 》
                 out.append(Unicode.Scalar(0x20))
             } else {
-                out.append(tradToSimpMap[s] ?? s)
+                out.append(s)
             }
         }
         return String(out)
@@ -506,8 +535,6 @@ final class MusicUnblockEngine {
     private let syncSession: URLSession
     private let mediaProbeRedirectDelegate: SafeRedirectSessionDelegate
     private let mediaProbeSession: URLSession
-    private let strictMediaProbeRedirectDelegate: SafeRedirectSessionDelegate
-    private let strictMediaProbeSession: URLSession
 
     convenience init() {
         self.init(
@@ -546,14 +573,6 @@ final class MusicUnblockEngine {
         let probeDel = SafeRedirectSessionDelegate(allowedSuffixes: nil)
         self.mediaProbeRedirectDelegate = probeDel
         self.mediaProbeSession = URLSession(configuration: probeCfg, delegate: probeDel, delegateQueue: nil)
-        let strictProbeDel = SafeRedirectSessionDelegate(
-            allowedSuffixes: nil,
-            blockedSuffixes: SafeHttpGuard.customLxBlockedDomains,
-            requireHttps: true,
-            strictProbeOnly: true
-        )
-        self.strictMediaProbeRedirectDelegate = strictProbeDel
-        self.strictMediaProbeSession = URLSession(configuration: probeCfg, delegate: strictProbeDel, delegateQueue: nil)
         let syncDel = SafeRedirectSessionDelegate(
             allowedSuffixes: nil,
             requireHttps: true
@@ -662,7 +681,7 @@ final class MusicUnblockEngine {
                 partitioned.healthy.filter { !Self.primaryTierSources.contains($0) }
             let budgetMs = max(1, deadlineMs - clockMs())
             if let raced = raceConcurrentSources(
-                sources: orderedHealthy,
+                sources: SourceHealthTracker.independentFirst(orderedHealthy),
                 songId: songId,
                 keyword: keyword,
                 songName: songName,
@@ -1449,34 +1468,24 @@ final class MusicUnblockEngine {
             )
         }
 
+        var capturedHttp: HTTPURLResponse?
         if strictProbeEndpoint {
-            guard SafeHttpGuard.validateStrictProbeUrlAndResolve(u) else { return false }
+            capturedHttp = PinnedAudioProbe.request(u, agent: Self.defaultUA,
+                timeout: Self.probeHttpTimeoutSec, token: Self.currentCancelToken)
         } else {
             guard SafeHttpGuard.validatePublicHttpUrlAndResolve(u) else { return false }
-        }
-        let rangeSem = DispatchSemaphore(value: 0)
-        var capturedHttp: HTTPURLResponse?
-        let task: URLSessionDataTask
-        if strictProbeEndpoint {
-            task = strictMediaProbeSession.dataTask(with: rangeReq)
-            strictMediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
-                capturedHttp = httpResp
-                rangeSem.signal()
-            }
-        } else {
-            task = mediaProbeSession.dataTask(with: rangeReq)
+            let rangeSem = DispatchSemaphore(value: 0)
+            let task = mediaProbeSession.dataTask(with: rangeReq)
             mediaProbeRedirectDelegate.registerHeaderOnlyProbe(taskId: task.taskIdentifier) { httpResp, _ in
                 capturedHttp = httpResp
                 rangeSem.signal()
             }
-        }
-        Self.currentCancelToken?.register {
-            task.cancel()
-        }
-        task.resume()
-        if rangeSem.wait(timeout: .now() + Self.probeHttpTimeoutSec + 0.15) == .timedOut {
-            task.cancel()
-            return false
+            Self.currentCancelToken?.register { task.cancel() }
+            task.resume()
+            if rangeSem.wait(timeout: .now() + Self.probeHttpTimeoutSec + 0.15) == .timedOut {
+                task.cancel()
+                return false
+            }
         }
 
         guard let http = capturedHttp, http.statusCode == 200 || http.statusCode == 206 else {
@@ -1498,6 +1507,12 @@ final class MusicUnblockEngine {
     }
 
     private func httpGetGdText(_ url: String) -> String? {
+        let response = fetchGdResponse(url)
+        if Self.currentCancelToken?.isCancelled != true { healthTracker.recordGdConnection(response != nil) }
+        return response
+    }
+
+    private func fetchGdResponse(_ url: String) -> String? {
         if Self.currentCancelToken?.isCancelled == true { return nil }
         guard let u = URL(string: url), Self.isSafePublicHttpUrl(u) else { return nil }
         let headers = gdHeaders()

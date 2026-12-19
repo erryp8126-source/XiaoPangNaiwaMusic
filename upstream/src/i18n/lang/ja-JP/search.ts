@@ -16,7 +16,9 @@ export default {
   },
   noMore: 'これ以上ありません',
   error: {
-    searchFailed: '検索に失敗しました'
+    searchFailed: '検索に失敗しました',
+    retryHint: '通信状況を確認して再試行してください',
+    loadMoreFailed: '追加の読み込みに失敗しました'
   },
   search: {
     single: '楽曲',

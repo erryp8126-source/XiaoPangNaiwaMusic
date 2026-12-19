@@ -16,7 +16,9 @@ export default {
   },
   noMore: 'No more results',
   error: {
-    searchFailed: 'Search failed'
+    searchFailed: 'Search failed',
+    retryHint: 'Check your connection and try again',
+    loadMoreFailed: 'Failed to load more results'
   },
   search: {
     single: 'Single',

@@ -16,7 +16,9 @@ export default {
   },
   noMore: '더 이상 없음',
   error: {
-    searchFailed: '검색 실패'
+    searchFailed: '검색 실패',
+    retryHint: '네트워크를 확인한 후 다시 시도하세요',
+    loadMoreFailed: '더 불러오기에 실패했습니다'
   },
   search: {
     single: '단일곡',

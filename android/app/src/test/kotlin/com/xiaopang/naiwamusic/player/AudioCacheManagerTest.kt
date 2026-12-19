@@ -14,6 +14,97 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun replayPrefixRequiresExactRecentSignedUrlAndQuality() {
+        var now = 1000L
+        val played = MusicPlaybackService.ResolvedUrlCache(ttlMs = 500L, maxEntries = 2) { now }
+        val url = "https://example.org/a?token=one"
+        played.put("7", "high", url)
+        assertTrue(played.matchesStream("7", "high", url))
+        assertFalse(played.matchesStream("7", "low", url))
+        assertFalse(played.matchesStream("8", "high", url))
+        assertFalse(played.matchesStream("7", "high", url.replace("one", "two")))
+        now += 500
+        assertFalse(played.matchesStream("7", "high", url))
+        played.put("7", "high", url)
+        played.invalidateSong("7")
+        assertFalse(played.matchesStream("7", "high", url))
+    }
+
+    @Test
+    fun virtualInterfaceAloneCannotResumePlayback() {
+        assertFalse(MusicPlaybackService.hasUsableTransport(true) { false })
+        assertTrue(MusicPlaybackService.hasUsableTransport(true) { true })
+        assertTrue(MusicPlaybackService.hasUsableTransport(false) { error("unnecessary query") })
+    }
+
+    @Test
+    fun linkMustRemainUpBeforeResumingAfterSeek() = runBlocking {
+        val delays = mutableListOf<Long>()
+        MusicPlaybackService.awaitStableLink({ delays.size == 1 || delays.size >= 3 }) {
+            delays.add(it)
+        }
+        assertEquals(listOf(500L, 1000L, 500L, 1000L), delays)
+    }
+
+    @Test
+    fun startupAndPrefetchRespectCurrentStreamAndMobileData() {
+        assertTrue(MusicPlaybackService.START_BUFFER_MS < 1000)
+        assertTrue(MusicPlaybackService.STALL_BUFFER_MS >= 5000)
+        assertEquals(3000000L, MusicPlaybackService.preloadDurationUs(true, false, false))
+        assertTrue(MusicPlaybackService.preloadDurationUs(false, false, false) < 0)
+        assertTrue(MusicPlaybackService.preloadDurationUs(true, true, false) < 0)
+        assertTrue(MusicPlaybackService.preloadDurationUs(true, false, true) < 0)
+        assertFalse(MusicPlaybackService.needsNewPreparation(true, true, false))
+        assertTrue(MusicPlaybackService.needsNewPreparation(true, false, false))
+        assertTrue(MusicPlaybackService.needsNewPreparation(true, true, true))
+        assertTrue(MusicPlaybackService.needsNewPreparation(false, true, false))
+    }
+
+    @Test
+    fun offlineSwitchKeepsTheRequestedTrackAndNeverWaitsForLocalFiles() = runBlocking {
+        var connected = false
+        var attempts = 0
+        var waits = 0
+        val url = MusicPlaybackService.resolveQueueTarget({ false }, { connected }, {
+            waits++
+            connected = true
+        }) {
+            if (++attempts == 1) { connected = false; null } else "fresh"
+        }
+        assertEquals("fresh", url)
+        assertEquals(2, waits)
+        assertEquals("local", MusicPlaybackService.resolveQueueTarget(
+            { true }, { false }, { error("must not wait for network") }) { "local" })
+    }
+
+    @Test
+    fun preparedNextRequiresExactCurrentInstanceAndQueue() {
+        assertTrue(MusicPlaybackService.matchesPreparedNext("a", "a", "b", "b", "b", true))
+        assertFalse(MusicPlaybackService.matchesPreparedNext("a", "a", "b", "b", "c", true))
+        assertFalse(MusicPlaybackService.matchesPreparedNext("a", "a", "b", "b", "b", false))
+        assertFalse(MusicPlaybackService.matchesPreparedNext("z", "a", "b", "b", "b", true))
+        assertFalse(MusicPlaybackService.matchesPreparedNext("a", "a", "c", "b", "b", true))
+    }
+
+    @Test
+    fun reconnectWaitsForNetworkAndRetriesOneTransientFailure() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var tries = 0
+        val fresh = MusicPlaybackService.resolveAfterReconnect({ delays.size >= 2 }, { delays.add(it) }) {
+            if (++tries == 1) null else "fresh"
+        }
+        assertEquals("fresh", fresh)
+        assertEquals(listOf(600L, 600L, 800L), delays)
+        assertEquals(2, tries)
+        tries = 0
+        assertNull(MusicPlaybackService.resolveAfterReconnect({ true }, { error("unexpected retry") }) {
+            tries++
+            null
+        })
+        assertEquals(1, tries)
+    }
+
+    @Test
     fun completeCacheRequiresKnownLengthAndContinuousCoverage() {
         assertFalse(AudioCacheManager.hasCompleteCache(-1L, 9_000_000L))
         assertFalse(AudioCacheManager.hasCompleteCache(4_000_000L, 3_000_000L))

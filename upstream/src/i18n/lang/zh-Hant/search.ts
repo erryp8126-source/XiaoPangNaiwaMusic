@@ -16,7 +16,9 @@ export default {
   },
   noMore: '沒有更多了',
   error: {
-    searchFailed: '搜尋失敗'
+    searchFailed: '搜尋失敗',
+    retryHint: '請檢查網路後點擊重試',
+    loadMoreFailed: '載入更多失敗，點擊重試'
   },
   search: {
     single: '單曲',
