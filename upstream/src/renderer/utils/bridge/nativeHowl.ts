@@ -39,6 +39,7 @@ export class NativeHowl {
   private listeners: Map<string, Set<Function>> = new Map();
   private onceListeners: Map<string, Set<Function>> = new Map();
   private loadedEmitted = false;
+  private awaitingFirstLoad = true;
 
   constructor(options: {
     src: string[];
@@ -102,6 +103,7 @@ export class NativeHowl {
     }
 
     if (options.attachOnly) {
+      this.awaitingFirstLoad = false;
       activeNativeHowl = this;
       this._state = 'loaded';
       this.loadedEmitted = true;
@@ -136,6 +138,9 @@ export class NativeHowl {
   }
 
   public activateAndLoad(autoplay: boolean): void {
+    // Only an explicitly deferred first load may take over another player's session.
+    if (!this.awaitingFirstLoad && activeNativeHowl !== this) return;
+    this.awaitingFirstLoad = false;
     activeNativeHowl = this;
     this._state = 'loading';
     this.loadedEmitted = false;
@@ -191,6 +196,7 @@ export class NativeHowl {
   }
 
   public handleNativeEvent(evt: any): void {
+    if (activeNativeHowl !== this) return;
     if (evt.instanceId !== undefined && evt.instanceId !== 0 && evt.instanceId !== this.instanceId) {
       return;
     }
@@ -414,6 +420,8 @@ export class NativeHowl {
   }
 
   public unload(): void {
+    this.awaitingFirstLoad = false;
+    this.pendingSeekSeconds = null;
     this._playing = false;
     this._state = 'unloaded';
     if (activeNativeHowl === this) {
