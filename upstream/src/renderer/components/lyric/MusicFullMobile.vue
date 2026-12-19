@@ -2053,6 +2053,8 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
       .progress-container {
         @apply w-full mb-3;
+        // 与随心听页一致，避免从进度条端点拖动时触发系统返回。
+        padding-inline: clamp(0px, var(--side-gesture-inset, 0px) - 12px, 24px);
 
         .apple-style-progress {
           height: 44px;

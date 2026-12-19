@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private var topInsetDp: Int = 0
     private var bottomInsetDp: Int = 0
+    private var sideGestureDp: Int = 0
     @Volatile
     private var isWebViewReady: Boolean = false
     @Volatile
@@ -285,6 +286,8 @@ class MainActivity : AppCompatActivity() {
             val density = resources.displayMetrics.density
             topInsetDp = (sysBars.top / density).toInt()
             bottomInsetDp = (sysBars.bottom / density).toInt()
+            val gestures = insets.getInsets(WindowInsetsCompat.Type.systemGestures())
+            sideGestureDp = kotlin.math.ceil(maxOf(gestures.left, gestures.right) / density).toInt()
             injectSafeAreaCssVars()
             insets
         }
@@ -295,6 +298,7 @@ class MainActivity : AppCompatActivity() {
             (function() {
               document.documentElement.style.setProperty('--safe-area-inset-top', '${topInsetDp}px');
               document.documentElement.style.setProperty('--safe-area-inset-bottom', '${bottomInsetDp}px');
+              document.documentElement.style.setProperty('--side-gesture-inset', '${sideGestureDp}px');
             })();
         """.trimIndent()
         webView.post { webView.evaluateJavascript(js, null) }

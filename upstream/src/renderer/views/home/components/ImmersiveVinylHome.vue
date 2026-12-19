@@ -284,6 +284,7 @@
           @pointermove="handleProgressPointerMove"
           @pointerup="handleProgressPointerUp"
           @pointercancel="handleProgressPointerCancel"
+          @lostpointercapture="handleProgressPointerCancel"
         >
           <div class="progress-track">
             <div class="progress-fill" :style="{ width: `${displayProgressPercent}%` }"></div>
@@ -938,10 +939,16 @@ const computeSeekTimeFromPointer = (e: PointerEvent): number => {
   return ratio * allTime.value;
 };
 
+let progressPointerId: number | null = null;
 const handleProgressPointerDown = (e: PointerEvent) => {
-  if (!allTime.value || allTime.value <= 0) return;
+  if (progressPointerId !== null || e.button !== 0 || !(allTime.value > 0)) return;
   const el = e.currentTarget as HTMLElement | null;
-  el?.setPointerCapture?.(e.pointerId);
+  try {
+    el?.setPointerCapture?.(e.pointerId);
+  } catch {
+    return;
+  }
+  progressPointerId = e.pointerId;
   isDraggingProgress.value = true;
   setUserSeeking(true);
   dragTime.value = computeSeekTimeFromPointer(e);
@@ -949,22 +956,22 @@ const handleProgressPointerDown = (e: PointerEvent) => {
 };
 
 const handleProgressPointerMove = (e: PointerEvent) => {
-  if (!isDraggingProgress.value) return;
+  if (e.pointerId !== progressPointerId) return;
   dragTime.value = computeSeekTimeFromPointer(e);
 };
 
-const finishProgressSeek = (commit: boolean) => {
-  if (!isDraggingProgress.value) return;
-  const target = dragTime.value;
+const finishProgressSeek = (commit: boolean, e?: PointerEvent) => {
+  if (!isDraggingProgress.value || (e && e.pointerId !== progressPointerId)) return;
+  progressPointerId = null;
   isDraggingProgress.value = false;
   setUserSeeking(pendingSeek.value !== null);
-  if (commit && allTime.value > 0) {
-    requestSeek(target);
+  if (commit && e && allTime.value > 0) {
+    requestSeek(computeSeekTimeFromPointer(e));
   }
 };
 
-const handleProgressPointerUp = () => finishProgressSeek(true);
-const handleProgressPointerCancel = () => finishProgressSeek(false);
+const handleProgressPointerUp = (e: PointerEvent) => finishProgressSeek(true, e);
+const handleProgressPointerCancel = (e: PointerEvent) => finishProgressSeek(false, e);
 
 // ==================== 生命周期与 Android 返回键栈 ====================
 let unregisterBack: (() => void) | null = null;
@@ -1624,6 +1631,8 @@ onBeforeUnmount(() => {
 /* 带音质/音源文字的进度条 */
 .progress-block {
   margin-bottom: 10px;
+  // 外层已有 24px 边距，再给系统返回手势内侧的滑块留出 12px。
+  padding-inline: clamp(0px, var(--side-gesture-inset, 0px) - 12px, 24px);
 }
 
 .immersive-progress-hit {

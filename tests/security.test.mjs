@@ -1055,6 +1055,43 @@ test("phase 1 runtime: coverColorExtractor dark-mode contrast >= 4.5:1 & 24x24 p
   assert.deepEqual(fallback, extractor.DEFAULT_DYNAMIC_PALETTE);
 });
 
+test("immersive seek commits the releasing finger's final position and ignores cancelled drags", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const source = fs.readFileSync(path.join(repoRoot,
+    "upstream/src/renderer/views/home/components/ImmersiveVinylHome.vue"), "utf8");
+  const handlers = source.slice(source.indexOf("const computeSeekTimeFromPointer"), source.indexOf("let unregisterBack"));
+  const js = stripTypeScriptTypes(`
+    const allTime = { value: 200 }, isDraggingProgress = { value: false }, dragTime = { value: 0 };
+    const pendingSeek = { value: null }, triggerHaptic = () => {};
+    export const seeks = [], seeking = [];
+    const requestSeek = time => seeks.push(time), setUserSeeking = value => seeking.push(value);
+    ${handlers}
+    export { handleProgressPointerDown as down, handleProgressPointerMove as move,
+      handleProgressPointerUp as up, handleProgressPointerCancel as cancel };
+  `);
+  const player = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  const currentTarget = { getBoundingClientRect: () => ({ left: 36, width: 300 }) };
+  const event = (pointerId, clientX) => ({ pointerId, clientX, currentTarget, button: 0 });
+  player.down(event(1, 36));
+  player.move(event(1, 100));
+  player.down(event(2, 250));
+  player.cancel(event(2, 250));
+  player.up(event(2, 250));
+  assert.deepEqual(player.seeks, []);
+  player.up(event(1, 186));
+  player.cancel(event(1, 186));
+  player.down(event(3, 186));
+  player.cancel(event(3, 310));
+  player.up(event(3, 310));
+  assert.deepEqual(player.seeks, [100]);
+  assert.deepEqual(player.seeking, [true, false, true, false]);
+  player.down(event(4, 186));
+  player.up(event(4, 10));
+  player.down(event(5, 186));
+  player.up(event(5, 350));
+  assert.deepEqual(player.seeks, [100, 0, 200]);
+});
+
 test("native player reconstruction isolates stale seeks, errors and playback callbacks", async () => {
   const { stripTypeScriptTypes } = await import("node:module");
   const source = fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/utils/bridge/nativeHowl.ts"), "utf8");
