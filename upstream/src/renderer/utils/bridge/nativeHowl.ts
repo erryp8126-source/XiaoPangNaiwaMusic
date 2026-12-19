@@ -54,8 +54,15 @@ export class NativeHowl {
     onload?: () => void;
     onloaderror?: (_id: any, err: any) => void;
   }) {
-    this.instanceId =
-      typeof options.fixedInstanceId === 'number' ? options.fixedInstanceId : ++nativeHowlSeq;
+    // A rebuilt WebView starts at zero while the native session can still be playing.
+    // Positive IDs are allocated here; the native queue assigns negative IDs.
+    const fixed = options.fixedInstanceId;
+    if (typeof fixed === 'number' && Number.isSafeInteger(fixed) && fixed !== 0) {
+      this.instanceId = fixed;
+      nativeHowlSeq = Math.max(nativeHowlSeq, fixed);
+    } else {
+      this.instanceId = ++nativeHowlSeq;
+    }
     this.url = options.src?.[0] || '';
     this._volume = options.volume ?? 1;
     this._rate = options.rate ?? 1;
@@ -193,12 +200,12 @@ export class NativeHowl {
       this._seekGuardUntil = 0;
     }
 
-    if (typeof evt.position === 'number' && !Number.isNaN(evt.position)) {
+    if (typeof evt.position === 'number' && Number.isFinite(evt.position)) {
       if (evt.type !== 'timeupdate' || now >= this._seekGuardUntil) {
         this._position = Math.max(0, evt.position);
       }
     }
-    if (typeof evt.duration === 'number' && evt.duration > 0 && !Number.isNaN(evt.duration)) {
+    if (typeof evt.duration === 'number' && evt.duration > 0 && Number.isFinite(evt.duration)) {
       this._duration = evt.duration;
     }
     const prevPlaying = this._playing;
@@ -252,8 +259,15 @@ export class NativeHowl {
         break;
       case 'sync-state':
         this._emit('seek', this.instanceId);
+        if (evt.buffering === false || this._playing) this.clearBuffering();
+        if (evt.buffering === true && !this._playing) {
+          if (!this._buffering) {
+            this._buffering = true;
+            this._emit('buffering', this.instanceId, true);
+          }
+          break;
+        }
         if (this._playing && !prevPlaying) {
-          this.clearBuffering();
           this._emit('play', this.instanceId);
         } else if (!this._playing && prevPlaying) {
           this.clearBuffering();
@@ -287,7 +301,7 @@ export class NativeHowl {
         this._emit('playerror', this.instanceId, evt.error || 'Native player play error');
         break;
       case 'timeupdate':
-        this.clearBuffering();
+        if (this._playing) this.clearBuffering();
         break;
     }
   }
@@ -365,6 +379,7 @@ export class NativeHowl {
   public pause(): this {
     if (activeNativeHowl === this) {
       this._playing = false;
+      this.clearBuffering();
       window.AlgerAndroid?.audioPause();
     }
     return this;
@@ -374,6 +389,7 @@ export class NativeHowl {
     if (activeNativeHowl === this) {
       this._playing = false;
       this._position = 0;
+      this.clearBuffering();
       window.AlgerAndroid?.audioStop();
     }
     return this;
@@ -391,15 +407,18 @@ export class NativeHowl {
   }
 
   public seek(pos?: number): number | this {
-    if (typeof pos === 'number' && !Number.isNaN(pos)) {
+    if (typeof pos === 'number') {
+      if (!Number.isFinite(pos) || this._state === 'unloaded') return this;
       const clamped =
         this._duration > 0 ? Math.max(0, Math.min(pos, this._duration)) : Math.max(0, pos);
+      // A stale progress callback must not take ownership of the shared native player.
+      if (activeNativeHowl !== this) {
+        if (this._state === 'loading') this._initialSeekTime = clamped;
+        return this;
+      }
       this._position = clamped;
       this._seekGuardUntil = Date.now() + 750;
-      if (this._state !== 'unloaded') {
-        activeNativeHowl = this;
-        window.AlgerAndroid?.audioSeek(this._position);
-      }
+      window.AlgerAndroid?.audioSeek(this._position);
       return this;
     }
     return this._position;

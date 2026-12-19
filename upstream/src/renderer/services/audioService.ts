@@ -1237,12 +1237,12 @@ class AudioService {
     });
 
     nativeSound.on('loaderror', (_id: any, error: any) => {
-      this.emit('buffering', false);
       if (generation !== undefined && generation !== this.playGeneration) {
         onErrorReject?.(createPlaybackCancelledError());
         return;
       }
       if ((this.currentSound as any) === nativeSound) {
+        this.emit('buffering', false);
         this.emit('loaderror', { track, error });
         this.emit('url_expired', track);
       }
@@ -1250,12 +1250,12 @@ class AudioService {
     });
 
     nativeSound.on('playerror', (_id: any, error: any) => {
-      this.emit('buffering', false);
       if (generation !== undefined && generation !== this.playGeneration) {
         onErrorReject?.(createPlaybackCancelledError());
         return;
       }
       if ((this.currentSound as any) === nativeSound) {
+        this.emit('buffering', false);
         this.emit('playerror', { track, error });
         this.emit('url_expired', track);
       }

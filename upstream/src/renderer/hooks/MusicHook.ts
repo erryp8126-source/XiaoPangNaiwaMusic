@@ -16,7 +16,7 @@ import {
 } from '@/utils/androidBridge';
 import { getTextColors } from '@/utils/linearColor';
 import { readPlayingTrack } from '@/utils/bridge/playingTrack';
-import { inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
+import { inferPlaybackMetaFromUrl, withAndroidStreamQuality } from '@/utils/playbackMeta';
 import { preloadNextTrackCover } from '@/utils/playerUtils';
 import {
   notifyPlaybackBufferingRetry,
@@ -186,15 +186,16 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
       !isLocalUrl &&
       isAndroidAudioCached(matchedSong.id, savedQuality);
 
+    const inferredMeta = inferPlaybackMetaFromUrl(resolvedUrl, {
+      isDownloaded: Boolean(matchedSong.isDownloadedTrack),
+      fromDiskCache: hitDiskCache,
+      fallbackQuality: savedQuality,
+      existing: matchedSong.playbackMeta
+    });
     const updatedSong: SongResult = {
       ...matchedSong,
       playMusicUrl: resolvedUrl,
-      playbackMeta: inferPlaybackMetaFromUrl(resolvedUrl, {
-        isDownloaded: Boolean(matchedSong.isDownloadedTrack),
-        fromDiskCache: hitDiskCache,
-        fallbackQuality: savedQuality,
-        existing: matchedSong.playbackMeta
-      }),
+      playbackMeta: withAndroidStreamQuality(inferredMeta, payload.streamQuality, payload.instanceId, matchedSong.id),
       playLoading: false,
       isFirstPlay: false
     };
@@ -373,6 +374,15 @@ const setupAndroidBackgroundSync = () => {
   };
   watch(() => getPlayerStore().playbackStatusBanner.status, reconcileTimeout);
   onAndroidEvent('native-play-started', reconcileTimeout);
+
+  onAndroidEvent('audio-quality-changed', (_, payload: { songId: string; instanceId: number }) => {
+    const track = getPlayerStore().playMusic;
+    if (!track || String(track.id) !== payload?.songId) return;
+    const active = readPlayingTrack(window.AlgerAndroid, track.id);
+    if (!active || active.instanceId !== payload.instanceId) return;
+    const meta = withAndroidStreamQuality(track.playbackMeta, active.streamQuality, active.instanceId, track.id);
+    if (meta) track.playbackMeta = meta;
+  });
 
   onAndroidEvent('audio-recovery-request', (_, payload: { requestId: number; songId: string }) => {
     void (async () => {

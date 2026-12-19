@@ -35,6 +35,24 @@ export interface QualityInput {
 
 const LOSSLESS_FORMATS = new Set(['flac', 'wav', 'ape', 'alac', 'aiff']);
 
+/** Prefer measured compressed audio over the requested quality, including after a WebView restart. */
+export function withAndroidStreamQuality(
+  previous: PlaybackAudioMeta | undefined,
+  measurement: { instanceId: number; songId: string; bitrate: number; source?: string } | undefined,
+  instanceId: number,
+  songId: string | number
+) {
+  if (!measurement || measurement.instanceId !== instanceId || measurement.songId !== String(songId) ||
+      !Number.isInteger(measurement.bitrate) || measurement.bitrate < 8000 || measurement.bitrate > 512000 ||
+      previous?.sourceCategory === 'local' || previous?.sourceCategory === 'downloaded') return previous;
+  const { bitrate, source } = measurement;
+  if (source === 'migu' || source === 'official') {
+    return buildPlaybackMeta({ br: bitrate, rawSource: source });
+  }
+  if (!previous) return previous;
+  return { ...previous, bitrate, qualityLabel: formatQualityLabel({ br: bitrate }) };
+}
+
 function extractUrlExtension(url?: string | null): string {
   if (!url || typeof url !== 'string') return '';
   const clean = url.split('?')[0].split('#')[0];
