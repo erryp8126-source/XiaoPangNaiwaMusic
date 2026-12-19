@@ -804,6 +804,54 @@ test('切换队列、暂停或校验失败后，旧预加载不能覆盖新结�
   }
 });
 
+test('切歌和换源立即卸载仍在等待网络的音频，迟到的取消不会影响新地址', async () => {
+  const source = await readFile(new URL('../src/renderer/services/preloadService.ts', import.meta.url), 'utf8');
+  const script = stripTypeScriptTypes(source.slice(source.indexOf('class PreloadService'), source.indexOf('export const preloadService')));
+  const sounds = [];
+  class Audio {
+    constructor(options) { this.options = options; this.unloaded = 0; sounds.push(this); }
+    unload() { this.unloaded++; }
+    duration() { return 180; }
+  }
+  const service = new Function('Howl', 'isAndroid', 'window', 'prepareDesktopAudio',
+    script + '\nreturn new PreloadService();')(Audio, () => false, {}, () => {});
+  const track = { id: 78, name: 'test', dt: 180000, playMusicUrl: 'https://example.org/old' };
+  const pending = service.load(track);
+  const rejected = assert.rejects(pending, { name: 'AbortError' });
+  const next = service.load({ ...track, playMusicUrl: 'https://example.org/new' });
+  await rejected;
+  assert.equal(sounds[0].unloaded, 1);
+  service.cancel(track.id, track.playMusicUrl);
+  sounds[0].options.onload();
+  sounds[1].options.onload();
+  assert.equal(await next, sounds[1]);
+  assert.equal(sounds[1].unloaded, 0);
+  const last = service.load({ ...track, id: 79 });
+  const cleared = assert.rejects(last, { name: 'AbortError' });
+  service.clearAll();
+  await cleared;
+  assert.deepEqual(sounds.map(s => s.unloaded), [1, 1, 1]);
+});
+
+test('只有复用远程地址才缩短等待，卡住后重新解析并从原进度播放', async () => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const pc = new PlaybackSourceCoordinator();
+  const cacheKey = 'song';
+  pc.setCachedVerifiedUrl(cacheKey, { url: 'https://example.org/old', source: 'migu' });
+  const calls = [];
+  const result = await pc.playWithVerificationAndFallback({
+    cacheKey, initialPositionSec: 56, probeUrl: async () => true,
+    startPlayer: async (candidate, position, signal, reused) => {
+      calls.push([candidate.url, position, !!reused]);
+      if (reused) throw new DOMException('stalled', 'AbortError');
+    },
+    fallbackProviders: [{ key: 'migu', resolve: async ({ forceRefresh }) =>
+      forceRefresh ? { url: 'https://example.org/fresh', source: 'migu' } : null }]
+  });
+  assert.equal(result.outcome, 'playing');
+  assert.deepEqual(calls, [['https://example.org/old', 56, true], ['https://example.org/fresh', 56, false]]);
+});
+
 test('自动选源保留一路慢请求，另一路轮换后马上起播，诊断不记录链接和歌曲', async t => {
   const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });

@@ -5,7 +5,9 @@ import { isAndroid } from '@/utils/androidBridge';
 import { prepareDesktopAudio } from './desktopAudio';
 
 class PreloadService {
-  private loadingPromises = new Map<string | number, { url: string; promise: Promise<Howl> }>();
+  private loadingPromises = new Map<string | number, {
+    url: string; promise: Promise<Howl>; controller: AbortController
+  }>();
   private preloadedSounds = new Map<string | number, { url: string; sound: Howl }>();
 
   /**
@@ -29,9 +31,10 @@ class PreloadService {
     if (pending?.url === url) return pending.promise;
     const cached = this.preloadedSounds.get(id);
     if (cached?.url === url && cached.sound.state() === 'loaded') return cached.sound;
-    if (cached) this.cancel(id);
-    const promise = this._performLoad(song);
-    this.loadingPromises.set(id, { url, promise });
+    if (cached || pending) this.cancel(id);
+    const controller = new AbortController();
+    const promise = this._performLoad(song, controller.signal);
+    this.loadingPromises.set(id, { url, promise, controller });
 
     try {
       const sound = await promise;
@@ -49,7 +52,7 @@ class PreloadService {
   /**
    * 执行实际的加载和验证逻辑
    */
-  private async _performLoad(song: SongResult): Promise<Howl> {
+  private async _performLoad(song: SongResult, signal: AbortSignal): Promise<Howl> {
     console.log(`[PreloadService] 开始加载歌曲: ${song.name}`);
 
     if (!song.playMusicUrl) {
@@ -57,7 +60,7 @@ class PreloadService {
     }
 
     // 创建初始音频实例
-    const sound = await this._createSound(song.playMusicUrl);
+    const sound = await this._createSound(song.playMusicUrl, signal);
 
     // 检查时长
     const duration = sound.duration();
@@ -91,8 +94,15 @@ class PreloadService {
     return sound;
   }
 
-  private _createSound(url: string): Promise<Howl> {
+  private _createSound(url: string, signal: AbortSignal): Promise<Howl> {
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
+        reject(new DOMException('预加载已取消', 'AbortError'));
+        sound.unload();
+      };
       const sound = new Howl({
         src: [url],
         // 聚合流和本地协议不一定有文件后缀。HTML5 模式最终由 Chromium 按媒体内容解码。
@@ -100,24 +110,39 @@ class PreloadService {
         html5: true,
         preload: true,
         autoplay: false,
-        onload: () => resolve(sound),
+        onload: () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', cancel);
+          resolve(sound);
+        },
         onloaderror: (_, err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', cancel);
           sound.unload();
           reject(err);
         }
       });
+      signal.addEventListener('abort', cancel, { once: true });
       if (window.electron) prepareDesktopAudio(sound);
     });
   }
 
   /**
-   * 取消特定歌曲的预加载（如果可能）
-   * 注意：Promise 无法真正取消，但我们可以清理结果
+   * 停止旧请求占用网络。换源后迟到的取消事件不能卸载新链接。
    */
-  public cancel(songId: string | number) {
-    this.loadingPromises.delete(songId);
-    this.preloadedSounds.get(songId)?.sound.unload();
-    this.preloadedSounds.delete(songId);
+  public cancel(songId: string | number, url?: string) {
+    const pending = this.loadingPromises.get(songId);
+    if (pending && (!url || pending.url === url)) {
+      this.loadingPromises.delete(songId);
+      pending.controller.abort();
+    }
+    const loaded = this.preloadedSounds.get(songId);
+    if (loaded && (!url || loaded.url === url)) {
+      this.preloadedSounds.delete(songId);
+      loaded.sound.unload();
+    }
   }
 
   /**
@@ -147,6 +172,7 @@ class PreloadService {
   public clearAll() {
     this.preloadedSounds.forEach(({ sound }) => sound.unload());
     this.preloadedSounds.clear();
+    this.loadingPromises.forEach(({ controller }) => controller.abort());
     this.loadingPromises.clear();
   }
 }

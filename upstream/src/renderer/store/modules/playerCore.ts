@@ -1089,7 +1089,7 @@ export const usePlayerCoreStore = defineStore(
                 // ignore
               }
             },
-            startPlayer: async (cand: ResolvedCandidateAudio, seekSec: number, signal: AbortSignal) => {
+            startPlayer: async (cand: ResolvedCandidateAudio, seekSec: number, signal: AbortSignal, reusedRemoteUrl) => {
               if (!playbackRequestManager.isRequestValid(requestId) || signal.aborted) {
                 throw new Error('Request cancelled');
               }
@@ -1139,7 +1139,7 @@ export const usePlayerCoreStore = defineStore(
 
               playMusic.value = nextTrackState;
               playMusicUrl.value = finalPlayUrl;
-              const soundInstance = await playAudio(requestId, seekSec, true, signal);
+              const soundInstance = await playAudio(requestId, seekSec, true, signal, reusedRemoteUrl);
               if (signal.aborted) throw new Error('Request cancelled');
               if (lastPlaybackOutcome.value === 'autoplay-blocked') {
                 autoplayBlockedDuringCoord = true;
@@ -1501,7 +1501,8 @@ export const usePlayerCoreStore = defineStore(
       requestId?: string,
       sameTrackPosition = 0,
       skipPlaybackWatchdog = false,
-      sourceSignal?: AbortSignal
+      sourceSignal?: AbortSignal,
+      reusedRemoteUrl = false
     ) => {
       if (!playMusicUrl.value || !playMusic.value) return null;
 
@@ -1554,11 +1555,14 @@ export const usePlayerCoreStore = defineStore(
             } else {
               // 没有预加载或预加载状态不正常，需要加载
               console.log(`[playAudio] 没有预加载，开始加载: ${playMusic.value.name}`);
-              const cancel = () => preloadService.cancel(target.id);
+              const cancel = () => preloadService.cancel(target.id, targetUrl);
               sourceSignal?.addEventListener('abort', cancel, { once: true });
+              // A verified URL can outlive its CDN route. Leave time for fresh sources.
+              const staleTimer = isElectron && reusedRemoteUrl ? setTimeout(cancel, 4500) : undefined;
               try {
                 sound = await preloadService.load(target);
               } finally {
+                clearTimeout(staleTimer);
                 sourceSignal?.removeEventListener('abort', cancel);
               }
               // 播放器接管该实例。之后换源或清理预加载时不能卸载正在播放的音频。

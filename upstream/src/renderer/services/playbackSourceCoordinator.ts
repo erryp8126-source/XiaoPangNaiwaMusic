@@ -126,7 +126,8 @@ export interface PlayWithCoordinatorOptions {
   startPlayer: (
     candidate: ResolvedCandidateAudio,
     seekTimeSec: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    reusedRemoteUrl?: boolean
   ) => Promise<void>;
   stopPlayer?: () => void;
   getPlayerPositionSec?: () => number;
@@ -664,13 +665,13 @@ export class PlaybackSourceCoordinator {
     const startupWindow = Math.min(NATIVE_STARTUP_WINDOW_MS, Math.max(0, Number(opts.startupWindowMs) || 0));
     const hardDeadline = startedAt + budgetMs + startupWindow;
     let starting: { deadline: number; signal: AbortSignal } | undefined;
-    const startCandidate: PlayWithCoordinatorOptions['startPlayer'] = async (candidate, position, signal) => {
+    const startCandidate: PlayWithCoordinatorOptions['startPlayer'] = async (candidate, position, signal, reusedRemoteUrl) => {
       firstStartMs ??= this.nowFn() - startedAt;
       opts.onPhase?.('starting');
       const attempt = { deadline: Math.min(this.nowFn() + startupWindow, hardDeadline), signal };
       starting = attempt;
       try {
-        await opts.startPlayer(candidate, position, signal);
+        await opts.startPlayer(candidate, position, signal, reusedRemoteUrl);
       } finally {
         if (starting === attempt) starting = undefined;
       }
@@ -783,7 +784,8 @@ export class PlaybackSourceCoordinator {
         const cached = opts.localCandidate ?? this.getCachedVerifiedUrl(opts.cacheKey);
         if (cached) {
           try {
-            await startCandidate(cached, captureCurrentPosition(), masterAbort.signal);
+            await startCandidate(cached, captureCurrentPosition(), masterAbort.signal,
+              !opts.localCandidate && /^https?:/i.test(cached.url));
             if (!masterAbort.signal.aborted) {
               const playingState: CoordinatorUiState = {
                 status: 'playing',
@@ -809,6 +811,7 @@ export class PlaybackSourceCoordinator {
               return makeTerminalResult();
             }
             this.invalidateCache(opts.cacheKey);
+            opts.onPhase?.('switching');
             forceRefresh = true;
           }
         }
