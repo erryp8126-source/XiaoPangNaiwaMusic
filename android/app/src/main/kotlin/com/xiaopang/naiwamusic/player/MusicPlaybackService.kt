@@ -198,6 +198,18 @@ class MusicPlaybackService : MediaSessionService() {
             inProgress: Boolean, sameTarget: Boolean, force: Boolean
         ): Boolean = force || !inProgress || !sameTarget
 
+        internal fun reconcileNextTrack(
+            sourceChanged: Boolean, settingsChanged: Boolean, preparedId: String, nextId: String?,
+            paused: Boolean, clearLinks: () -> Unit, discardNext: () -> Unit, schedule: (Boolean) -> Unit
+        ) {
+            // FM has no fixed next ID. An empty non-FM queue does invalidate a prepared item.
+            val stale = sourceChanged || settingsChanged ||
+                (nextId != null && preparedId.isNotBlank() && nextId != preparedId)
+            if (stale) discardNext()
+            if (sourceChanged) clearLinks()
+            if (!paused) schedule(stale)
+        }
+
         internal suspend fun resolveQueueTarget(
             localOrComplete: () -> Boolean, online: () -> Boolean, wait: suspend () -> Unit,
             resolve: () -> String?
@@ -1046,6 +1058,9 @@ class MusicPlaybackService : MediaSessionService() {
                 } else if (!userPaused && exoPlayer.playbackState == Player.STATE_BUFFERING && bufferingTimeout == null) {
                     emitAudioEvent("buffering")
                     armBufferingTimeout()
+                } else if (!userPaused && exoPlayer.playbackState == Player.STATE_READY) {
+                    // MediaSession resume may not trigger a new STATE_READY callback.
+                    scheduleGaplessNextTrack()
                 }
                 val nowMs = SystemClock.elapsedRealtime()
                 if (playWhenReady) {
@@ -2828,9 +2843,17 @@ class MusicPlaybackService : MediaSessionService() {
         eventEmitter?.invoke("audio-event", syncPayload)
     }
 
+    private fun discardPreparedNext() {
+        prebufferJob?.cancel()
+        prebufferJob = null
+        pendingPreparation = null
+        clearPrequeuedMediaItems()
+    }
+
     fun clearNativeUserCookie() {
         uiHandler.post {
             nativeUserCookie = ""
+            discardPreparedNext()
             resolvedUrlCache.clear()
             playedStreams.clear()
         }
@@ -2905,23 +2928,26 @@ class MusicPlaybackService : MediaSessionService() {
                     }
                 }
 
-                // 若播放模式、定时关闭或队列中的「下一首」发生变化，立即刷新 ExoPlayer 预装曲目
-                if (::exoPlayer.isInitialized && exoPlayer.currentMediaItem != null && !userPaused) {
-                    val expectedNextId = if (nativeQueue.size > 1) {
-                        nativeQueue[(nativeQueueIndex.coerceIn(0, nativeQueue.size - 1) + 1) % nativeQueue.size].id
-                    } else ""
-                    val sourceChanged = previousAccount != nativeUserCookie || previousSources != nativeUnblockSources
-                    if (sourceChanged) {
+                // 暂停期间也要移除已经失效的下一首，但等用户恢复播放再预取。
+                val nextId = when {
+                    nativeIsFm -> null
+                    nativeQueue.size <= 1 -> ""
+                    else -> nativeQueue[(nativeQueueIndex.coerceIn(0, nativeQueue.size - 1) + 1) % nativeQueue.size].id
+                }
+                reconcileNextTrack(
+                    sourceChanged = previousAccount != nativeUserCookie || previousSources != nativeUnblockSources,
+                    settingsChanged = previousFm != nativeIsFm || prevQuality != nativeMusicQuality ||
+                        prevMode != nativePlayMode || prevStopAfter != stopAfterCurrent,
+                    preparedId = prevNextId,
+                    nextId = nextId,
+                    paused = userPaused,
+                    clearLinks = {
                         resolvedUrlCache.clear()
                         playedStreams.clear()
-                    }
-                    val needRefresh = sourceChanged || previousFm != nativeIsFm ||
-                        prevQuality != nativeMusicQuality || prevMode != nativePlayMode ||
-                        prevStopAfter != stopAfterCurrent ||
-                        (!nativeIsFm && prevNextId.isNotBlank() && expectedNextId != prevNextId)
-                    if (needRefresh) clearPrequeuedMediaItems()
-                    scheduleGaplessNextTrack(forceRefresh = needRefresh)
-                }
+                    },
+                    discardNext = ::discardPreparedNext,
+                    schedule = ::scheduleGaplessNextTrack
+                )
             }.onFailure {
                 Log.w(TAG, "syncQueue parse error: ${it.message}")
             }

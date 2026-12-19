@@ -14,6 +14,27 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun pausedQueueEditsDropStalePreloadsWithoutStartingNetworkWork() {
+        fun update(next: String?, sourceChanged: Boolean = false, settingsChanged: Boolean = false,
+                   paused: Boolean = true): List<String> {
+            val events = mutableListOf<String>()
+            MusicPlaybackService.reconcileNextTrack(
+                sourceChanged, settingsChanged, "b", next, paused,
+                { events.add("clear") }, { events.add("discard") }, { events.add("schedule:$it") }
+            )
+            return events
+        }
+        assertTrue(update("b").isEmpty())
+        assertTrue(update(null).isEmpty())
+        assertEquals(listOf("discard"), update("c"))
+        assertEquals(listOf("discard"), update(""))
+        assertEquals(listOf("discard"), update("b", settingsChanged = true))
+        assertEquals(listOf("discard", "clear"), update("b", sourceChanged = true))
+        assertEquals(listOf("discard", "schedule:true"), update("c", paused = false))
+        assertEquals(listOf("schedule:false"), update("b", paused = false))
+    }
+
+    @Test
     fun replayPrefixRequiresExactRecentSignedUrlAndQuality() {
         var now = 1000L
         val played = MusicPlaybackService.ResolvedUrlCache(ttlMs = 500L, maxEntries = 2) { now }
