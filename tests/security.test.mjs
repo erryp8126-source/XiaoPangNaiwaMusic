@@ -1055,6 +1055,81 @@ test("phase 1 runtime: coverColorExtractor dark-mode contrast >= 4.5:1 & 24x24 p
   assert.deepEqual(fallback, extractor.DEFAULT_DYNAMIC_PALETTE);
 });
 
+test("native player reconstruction isolates stale seeks, errors and playback callbacks", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const source = fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/utils/bridge/nativeHowl.ts"), "utf8");
+  const js = stripTypeScriptTypes(source.replace("import { isAndroid } from './core';", "const isAndroid = true;"));
+  const { NativeHowl, getActiveNativeHowl } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  const before = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const seeks = [], loads = [], buffering = [];
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { AlgerAndroid: {
+    audioSeek: pos => seeks.push(pos), audioLoad: json => loads.push(JSON.parse(json)),
+    audioPause() {}, audioStop() {}
+  } } });
+  try {
+    const old = new NativeHowl({ src: ["old"], attachOnly: true, fixedInstanceId: 1 });
+    const current = new NativeHowl({ src: ["current"], track: { dt: 210000 } });
+    current.on("buffering", (_, active) => buffering.push(active));
+    const emit = (type, fields = {}) => current.handleNativeEvent({ type, instanceId: current.instanceId, ...fields });
+    emit("loaded");
+    assert.notEqual(current.instanceId, old.instanceId);
+    for (const type of ["timeupdate", "play", "loaderror"]) {
+      emit(type, { instanceId: old.instanceId, position: 125, playing: true });
+    }
+    assert.equal(current.seek(), 0);
+    assert.equal(current.playing(), false);
+    assert.equal(current.state(), "loaded");
+    old.seek(42);
+    old.pause();
+    old.unload();
+    assert.equal(getActiveNativeHowl(), current);
+    current.seek(Infinity);
+    current.seek(250);
+    assert.deepEqual(seeks, [210]);
+    emit("buffering", { playing: false });
+    current.pause();
+    assert.deepEqual(buffering, [true, false]);
+    emit("sync-state", { buffering: true, playing: false });
+    emit("sync-state", { buffering: true, playing: false });
+    emit("timeupdate", { playing: false });
+    assert.deepEqual(buffering, [true, false, true]);
+    emit("sync-state", { buffering: false, playing: false });
+    assert.deepEqual(buffering, [true, false, true, false]);
+    const deferred = new NativeHowl({ src: ["later"], deferLoad: true });
+    deferred.seek(37);
+    assert.equal(getActiveNativeHowl(), current);
+    assert.deepEqual(seeks, [210]);
+    deferred.activateAndLoad(false);
+    assert.equal(loads.at(-1).seekTime, 37);
+    const background = new NativeHowl({ src: ["native"], attachOnly: true, fixedInstanceId: -2 });
+    assert.equal(background.instanceId, -2);
+    assert.ok(new NativeHowl({ src: ["after"] }).instanceId > deferred.instanceId);
+    getActiveNativeHowl().unload();
+  } finally {
+    if (before) Object.defineProperty(globalThis, "window", before);
+    else delete globalThis.window;
+  }
+});
+
+test("Android playback badge follows measured bitrate without inheriting another stream's quality", async () => {
+  const { buildPlaybackMeta, withAndroidStreamQuality } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/playbackMeta.ts")).href
+  );
+  const original = buildPlaybackMeta({ level: "hires", rawSource: "unblock" });
+  const active = { instanceId: -5, songId: "233882", bitrate: 320000 };
+  const measured = withAndroidStreamQuality(original, active, -5, 233882);
+  assert.equal(measured.qualityLabel, "320k");
+  assert.equal(measured.sourceLabel, "备用源");
+  const economy = withAndroidStreamQuality(measured, { ...active, source: "migu", bitrate: 128000 }, -5, "233882");
+  assert.equal(economy.qualityLabel, "128k");
+  assert.equal(original.qualityLabel, "Hi-Res");
+  assert.equal(withAndroidStreamQuality(original, active, -4, 233882), original);
+  assert.equal(withAndroidStreamQuality(original, active, -5, 123), original);
+  assert.equal(withAndroidStreamQuality(original, { ...active, bitrate: -1 }, -5, 233882), original);
+  const saved = buildPlaybackMeta({ isDownloaded: true, type: "flac" });
+  assert.equal(withAndroidStreamQuality(saved, active, -5, 233882), saved);
+});
+
 test("phase 1 runtime: playbackMeta quality/source labels and cross-platform haptics/UX invariants", async () => {
   const metaMod = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/playbackMeta.ts")).href
@@ -11282,7 +11357,15 @@ test("review fixes: release APK selection & CDN Cache-Control, notice+update que
   const uiPostIdx = recoverFnMatch[0].indexOf("uiHandler.post {");
   const evictIdx = recoverFnMatch[0].indexOf("AudioCacheManager.evictCacheKey(");
   assert.ok(uiPostIdx > 0 && evictIdx > 0 && evictIdx < uiPostIdx, "recoverRemoteAudio must evict cache before uiHandler.post");
-  assert.match(playbackServiceSrc, /private data class PausedRecoveryState/);
+  // The Kotlin behavior tests cover seek bounds and instance changes. Ensure both
+  // the media session and the app route resume through that pending state.
+  for (const entry of ["override fun play()", "override fun setPlayWhenReady(playWhenReady: Boolean)", "    fun play() {"]) {
+    const start = playbackServiceSrc.indexOf(entry);
+    assert.ok(start >= 0, `missing playback entry: ${entry}`);
+    const body = playbackServiceSrc.slice(start).split(/\n\s*(?:override |private )?fun /, 1)[0];
+    assert.ok(body.includes("resumePendingRecovery()"), `lost recovery path in ${entry}`);
+  }
+  assert.ok(recoverFnMatch[0].includes("setMediaItem(mediaItem, latestPosition)"));
   assert.match(playbackServiceSrc, /hasExhaustedShortAudioRetries\(shortAudioRetryCount\)/);
 
   // 6. AppMenu wraps setPointerCapture in try/catch

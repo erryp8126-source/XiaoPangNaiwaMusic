@@ -262,7 +262,7 @@ class MusicPlaybackService : MediaSessionService() {
 
         internal fun interruptedAudioResumePosition(
             positionMs: Long, hasCacheKey: Boolean, playingRequested: Boolean
-        ): Long? = positionMs.takeIf { it > 0L && hasCacheKey && playingRequested }
+        ): Long? = positionMs.takeIf { it >= 0L && hasCacheKey && playingRequested }
 
         internal fun resolveBeforeCacheEviction(
             cacheKey: String, evict: (String) -> Boolean, resolveFreshUrl: () -> String?
@@ -494,19 +494,17 @@ class MusicPlaybackService : MediaSessionService() {
     private var currentPlayUrl: String = ""
     @Volatile
     private var currentExpectedDurationMs: Long = 0L
-    private data class PausedRecoveryState(
-        val instanceId: Int,
-        val expectedDurationMs: Long,
-        val resumePosMs: Long,
-        val forceAlternate: Boolean
-    )
 
     private var shortAudioRetryTrackKey: String = ""
     private var shortAudioRetryCount: Int = 0
     private var shortAudioRetryJob: Job? = null
     private var bufferingTimeout: Runnable? = null
+    private var economyCheck: Runnable? = null
+    private var economyJob: Job? = null
+    @Volatile
+    private var streamQuality: Map<String, Any>? = null
     private var interruptedRetryInstanceId: Int? = null
-    private var pausedRecoveryState: PausedRecoveryState? = null
+    private var pausedRecoveryState: BufferingRecovery.Pending? = null
     private var reusedStreamInstance: Int? = null
     private var recoveryPlayStartedAt: Long? = null
     private var recoveryPlayStartedPosition = 0L
@@ -557,7 +555,8 @@ class MusicPlaybackService : MediaSessionService() {
     private var prequeuedNextSongId: String = ""
     private var pendingTrackSyncJson: String? = null
     private var seekConfirmRunnable: Runnable? = null
-    private var pendingSeek: Pair<Int, Double>? = null
+    private val seeks = BufferingRecovery.Seeks()
+    private val preparing = BufferingRecovery.Preparation()
 
     private val bluetoothResumeGuard = BluetoothAutoResumeGuard()
     private var audioDeviceCallback: AudioDeviceCallback? = null
@@ -708,11 +707,14 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     fun getCurrentPositionMs(): Long {
+        preparing.position(currentInstanceId)?.let { return it }
+        pausedRecoveryState?.forInstance(currentInstanceId)?.let { return it.resumePosMs }
         return if (::exoPlayer.isInitialized) exoPlayer.currentPosition.coerceAtLeast(0L)
         else (cachedPositionSec * 1000.0).toLong().coerceAtLeast(0L)
     }
 
     fun getCurrentDurationMs(): Long {
+        if (preparing.position(currentInstanceId) != null) return currentExpectedDurationMs.coerceAtLeast(0L)
         if (::exoPlayer.isInitialized) {
             val dur = exoPlayer.duration
             if (dur > 0 && dur != C.TIME_UNSET) return dur
@@ -834,11 +836,39 @@ class MusicPlaybackService : MediaSessionService() {
 
     private fun snapshotPlayerState() {
         if (!::exoPlayer.isInitialized) return
-        val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val durMs = exoPlayer.duration
+        preparing.position(currentInstanceId)?.let {
+            cachedPositionSec = it / 1000.0
+            cachedDurationSec = currentExpectedDurationMs.coerceAtLeast(0L) / 1000.0
+            cachedIsPlaying = false
+            return
+        }
+        val pending = pausedRecoveryState?.forInstance(currentInstanceId)
+        val posMs = pending?.resumePosMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+        val durMs = pending?.expectedDurationMs?.takeIf { it > 0 } ?: exoPlayer.duration
         cachedPositionSec = posMs / 1000.0
         cachedDurationSec = if (durMs > 0 && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0
         cachedIsPlaying = exoPlayer.isPlaying
+    }
+
+    private fun captureStreamQuality(): Map<String, Any>? {
+        val config = exoPlayer.currentMediaItem?.localConfiguration ?: return null
+        if (!isRemoteCacheableHttpUrl(currentPlayUrl)) return null
+        val economy = config.customCacheKey?.endsWith(BufferingRecovery.CACHE_SUFFIX) == true
+        val format = exoPlayer.audioFormat
+        val bitrate = BufferingRecovery.compressedBitrate(
+            format?.sampleMimeType, format?.averageBitrate ?: 0, economy
+        ) ?: return null
+        return buildMap {
+            put("songId", currentSongId)
+            put("instanceId", currentInstanceId)
+            put("bitrate", bitrate)
+            if (economy) put("source", if (config.uri.host == "app.pd.nf.migu.cn") "migu" else "official")
+        }
+    }
+
+    private fun syncStreamQuality() {
+        streamQuality?.takeIf { it["instanceId"] == currentInstanceId && it["songId"] == currentSongId }
+            ?.let { eventEmitter?.invoke("audio-quality-changed", gson.toJson(it)) }
     }
 
     private fun initPlayerAndSession() {
@@ -873,7 +903,7 @@ class MusicPlaybackService : MediaSessionService() {
                 cancelBufferingTimeout()
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
-                        if (!userPaused) {
+                        if (!userPaused && exoPlayer.playWhenReady) {
                             emitAudioEvent("buffering")
                             armBufferingTimeout()
                         }
@@ -940,6 +970,10 @@ class MusicPlaybackService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK &&
+                    exoPlayer.playbackState == Player.STATE_BUFFERING && !userPaused && exoPlayer.playWhenReady) {
+                    armBufferingTimeout()
+                }
                 if (reason == Player.DISCONTINUITY_REASON_SEEK && !suppressDiscontinuitySeekEvent) {
                     snapshotPlayerState()
                     emitAudioEvent("seek")
@@ -968,7 +1002,9 @@ class MusicPlaybackService : MediaSessionService() {
                     recoveryPlayStartedPosition = exoPlayer.currentPosition
                     uiHandler.removeCallbacks(progressTicker)
                     uiHandler.post(progressTicker)
+                    streamQuality = captureStreamQuality()
                     emitAudioEvent("play")
+                    syncStreamQuality()
                 } else {
                     recoveryPlayStartedAt = null
                     uiHandler.removeCallbacks(progressTicker)
@@ -990,6 +1026,18 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) {
+                    cancelBufferingTimeout()
+                    // While waiting for data, isPlaying was already false. ExoPlayer
+                    // will not produce another isPlaying change on a lock-screen pause.
+                    if (userPaused && (exoPlayer.playbackState == Player.STATE_BUFFERING ||
+                            pausedRecoveryState?.instanceId == currentInstanceId)) {
+                        emitAudioEvent("pause")
+                    }
+                } else if (!userPaused && exoPlayer.playbackState == Player.STATE_BUFFERING && bufferingTimeout == null) {
+                    emitAudioEvent("buffering")
+                    armBufferingTimeout()
+                }
                 val nowMs = SystemClock.elapsedRealtime()
                 if (playWhenReady) {
                     bluetoothResumeGuard.onPlaybackStarted(nowMs)
@@ -1009,14 +1057,15 @@ class MusicPlaybackService : MediaSessionService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 playedStreams.invalidateSong(currentSongId)
-                pendingSeek = null
                 cancelBufferingTimeout()
                 Log.e(TAG, "ExoPlayer error: ${error.errorCodeName} - ${error.message}")
-                if (shouldInvalidateResolvedUrlOnError(error)) {
+                val rejected = shouldInvalidateResolvedUrlOnError(error)
+                if (rejected) {
                     resolvedUrlCache.invalidateSong(currentSongId)
                 }
-                val resumePositionMs = exoPlayer.currentPosition.takeIf { it > 0L }
-                    ?: (cachedPositionSec * 1000).toLong()
+                val resumePositionMs = seeks.position(
+                    currentInstanceId, exoPlayer.currentPosition, (cachedPositionSec * 1000).toLong()
+                )
                 snapshotPlayerState()
                 uiHandler.removeCallbacks(progressTicker)
                 val lostTransport = !hasOnlineNetwork()
@@ -1026,23 +1075,22 @@ class MusicPlaybackService : MediaSessionService() {
                     (lostTransport || (connectionFailure && interruptedRetryInstanceId != currentInstanceId))) {
                     // Retain both the selected song and the seek target while the transport reconnects.
                     recoverRemoteAudio(currentExpectedDurationMs, resumePositionMs.coerceAtLeast(0L),
-                        forceAlternate = false, reconnect = true)
+                        forceAlternate = false, reconnect = true, rejectPrevious = rejected)
                     return
                 }
+                if (userPaused) return
                 if (interruptedRetryInstanceId == currentInstanceId) {
                     if (!hasOnlineNetwork()) {
                         recoverRemoteAudio(currentExpectedDurationMs, resumePositionMs, forceAlternate = false)
                     } else {
-                        if (reusedStreamInstance == currentInstanceId && error.errorCode in 2000..2999) {
-                            reusedStreamInstance = null
-                            recoverRemoteAudio(currentExpectedDurationMs, resumePositionMs, false, reconnect = false)
-                        } else {
+                        if (!refreshTemporaryStream(resumePositionMs, error.errorCode in 2000..2999, rejected)) {
                             failAudioRecovery("音频恢复失败", allowAdvance = false)
                         }
                     }
                     return
                 }
-                if (error.errorCode in 2000..2999 && recoverInterruptedAudio(resumePositionMs)) return
+                if (error.errorCode in 2000..2999 && recoverInterruptedAudio(resumePositionMs, rejected)) return
+                clearPendingSeek()
                 emitAudioEvent(if (hasNotifiedLoaded) "playerror" else "loaderror", error.message)
                 updateNotification()
 
@@ -1089,6 +1137,7 @@ class MusicPlaybackService : MediaSessionService() {
 
             override fun play() {
                 userPaused = false
+                if (resumePendingRecovery()) return
                 if (currentPlayUrl.isBlank() && !isTransitioningTrack && nativeQueue.isNotEmpty()) {
                     advanceNativeQueue(delta = 0, fromEnded = false)
                     return
@@ -1109,7 +1158,7 @@ class MusicPlaybackService : MediaSessionService() {
             override fun pause() {
                 userPaused = true
                 isTransitioningTrack = false
-                cancelNativeAutoAdvance()
+                cancelNativeAutoAdvance(keepPreparation = true)
                 releaseTransitionWakeLock()
                 super.pause()
             }
@@ -1117,6 +1166,7 @@ class MusicPlaybackService : MediaSessionService() {
             override fun setPlayWhenReady(playWhenReady: Boolean) {
                 if (playWhenReady) {
                     userPaused = false
+                    if (resumePendingRecovery()) return
                     if (currentPlayUrl.isBlank() && !isTransitioningTrack && nativeQueue.isNotEmpty()) {
                         advanceNativeQueue(delta = 0, fromEnded = false)
                         return
@@ -1124,10 +1174,24 @@ class MusicPlaybackService : MediaSessionService() {
                 } else {
                     userPaused = true
                     isTransitioningTrack = false
-                    cancelNativeAutoAdvance()
+                    cancelNativeAutoAdvance(keepPreparation = true)
                     releaseTransitionWakeLock()
                 }
                 super.setPlayWhenReady(playWhenReady)
+            }
+
+            override fun seekTo(positionMs: Long) {
+                if (seekDuringRecovery(positionMs)) return
+                beginSeek(positionMs)
+                super.seekTo(positionMs)
+            }
+
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+                if (mediaItemIndex == exoPlayer.currentMediaItemIndex) {
+                    if (seekDuringRecovery(positionMs)) return
+                    beginSeek(positionMs)
+                }
+                super.seekTo(mediaItemIndex, positionMs)
             }
 
             override fun seekToNext() {
@@ -1379,7 +1443,8 @@ class MusicPlaybackService : MediaSessionService() {
 
     // ==================== 后台原生无缝预装 & 自动切歌引擎 ====================
 
-    private fun cancelNativeAutoAdvance() {
+    private fun cancelNativeAutoAdvance(keepPreparation: Boolean = false) {
+        if (!keepPreparation) preparing.cancel()
         pendingAutoNextRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingAutoNextRunnable = null
         nativeAdvanceSeq++
@@ -1453,42 +1518,119 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     private fun cancelBufferingTimeout() {
+        economyCheck?.let { uiHandler.removeCallbacks(it) }
+        economyCheck = null
+        economyJob?.cancel()
+        economyJob = null
         bufferingTimeout?.let { uiHandler.removeCallbacks(it) }
         bufferingTimeout = null
     }
 
     private fun armBufferingTimeout() {
+        cancelBufferingTimeout()
         val instanceId = currentInstanceId
         val timeout = Runnable {
-            if (currentInstanceId != instanceId || userPaused ||
+            if (currentInstanceId != instanceId || userPaused || !exoPlayer.playWhenReady ||
                 exoPlayer.playbackState != Player.STATE_BUFFERING) return@Runnable
+            val resumeMs = seeks.position(instanceId, exoPlayer.currentPosition)
             if (!hasOnlineNetwork() && isRemoteCacheableHttpUrl(currentPlayUrl)) {
-                recoverRemoteAudio(currentExpectedDurationMs, exoPlayer.currentPosition.coerceAtLeast(0L), forceAlternate = false)
+                recoverRemoteAudio(currentExpectedDurationMs, resumeMs, forceAlternate = false)
                 return@Runnable
             }
             if (interruptedRetryInstanceId == instanceId) {
                 if (!hasOnlineNetwork()) {
-                    recoverRemoteAudio(currentExpectedDurationMs, exoPlayer.currentPosition, forceAlternate = false)
-                } else {
+                    recoverRemoteAudio(currentExpectedDurationMs, resumeMs, forceAlternate = false)
+                } else if (!refreshTemporaryStream(resumeMs, networkError = true)) {
                     failAudioRecovery("音频恢复超时", allowAdvance = false)
                 }
+            } else if (BufferingRecovery.needsNativeStartupRetry(
+                    isNativeManagedTrack, hasNotifiedLoaded, isRemoteCacheableHttpUrl(currentPlayUrl),
+                    !userPaused && exoPlayer.playWhenReady, interruptedRetryInstanceId == instanceId
+                )) {
+                // Only the foreground renderer has its own bounded cold-start retry.
+                recoverRemoteAudio(currentExpectedDurationMs, resumeMs, forceAlternate = false)
             } else {
-                recoverInterruptedAudio()
+                recoverInterruptedAudio(resumeMs)
             }
         }
         bufferingTimeout = timeout
         uiHandler.postDelayed(timeout, AUDIO_BUFFER_TIMEOUT_MS)
+        if (hasNotifiedLoaded && interruptedRetryInstanceId != instanceId) {
+            val check = Runnable { tryEconomyStream(timeout) }
+            economyCheck = check
+            uiHandler.postDelayed(check, BufferingRecovery.PROBE_AFTER_MS)
+        }
     }
 
-    private fun recoverInterruptedAudio(positionMs: Long = exoPlayer.currentPosition): Boolean {
+    // Keep the original request alive. Only switch if this exact stall persists after probing.
+    private fun tryEconomyStream(timeout: Runnable) {
+        val instanceId = currentInstanceId
+        val songId = currentSongId
+        val original = currentPlayUrl
+        fun stillStalled(): Boolean {
+            if (bufferingTimeout !== timeout || currentInstanceId != instanceId ||
+                currentSongId != songId || currentPlayUrl != original) return false
+            val item = exoPlayer.currentMediaItem ?: return false
+            return BufferingRecovery.canSwitch(
+                playingRequested = !userPaused && exoPlayer.playWhenReady,
+                buffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                loaded = hasNotifiedLoaded, online = hasOnlineNetwork(),
+                alreadyRetried = interruptedRetryInstanceId == instanceId,
+                positionMs = exoPlayer.currentPosition, bufferedMs = exoPlayer.totalBufferedDuration,
+                cacheKey = item.localConfiguration?.customCacheKey,
+                podcast = item.mediaMetadata.extras?.getBoolean("isPodcast") == true,
+                currentBitrate = exoPlayer.audioFormat?.averageBitrate ?: 0
+            )
+        }
+        if (!stillStalled()) return
+        val stalledPosition = seeks.position(instanceId, exoPlayer.currentPosition)
+        val durationMs = currentExpectedDurationMs.takeIf { it > 0 } ?: exoPlayer.duration
+        val cookie = nativeUserCookie
+        val miguEnabled = "migu" in nativeUnblockSources
+        economyJob = serviceScope.launch {
+            val candidate = runCatching {
+                BufferingRecovery.resolve(original, songId, durationMs, miguEnabled, standard = {
+                    val params = mutableMapOf("id" to songId, "level" to "standard",
+                        "expectedDurationMs" to durationMs.toString())
+                    if (cookie.isNotBlank()) params["cookie"] = cookie
+                    val response = NaiwaApp.instance.ncmClient.dispatch("/song/url/v1", params)
+                    BufferingRecovery.standardTrack(response, songId, durationMs)
+                }, verify = {
+                    isActive && NaiwaApp.instance.unblockEngine.checkAudioUrlReachable(
+                        it.url, durationMs, it.bitrate, strictProbeEndpoint = true, economyPositionMs = stalledPosition
+                    )
+                })
+            }.getOrNull() ?: return@launch
+            if (!isActive) return@launch
+            uiHandler.post {
+                if (!stillStalled() || cookie != nativeUserCookie ||
+                    (candidate.source == "migu" && "migu" !in nativeUnblockSources)) return@post
+                playedStreams.invalidateSong(songId)
+                resolvedUrlCache.invalidateSong(songId)
+                recoverRemoteAudio(durationMs, stalledPosition, false, reconnect = false, prepared = candidate)
+            }
+        }
+    }
+
+    private fun refreshTemporaryStream(positionMs: Long, networkError: Boolean, rejected: Boolean = false): Boolean {
+        val key = exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey
+        if (!BufferingRecovery.shouldRefresh(reusedStreamInstance == currentInstanceId, key, networkError)) {
+            return false
+        }
+        reusedStreamInstance = null
+        recoverRemoteAudio(currentExpectedDurationMs, positionMs.coerceAtLeast(0L), false, reconnect = false, rejectPrevious = rejected)
+        return true
+    }
+
+    private fun recoverInterruptedAudio(positionMs: Long = exoPlayer.currentPosition, rejected: Boolean = false): Boolean {
         val config = exoPlayer.currentMediaItem?.localConfiguration
         val position = interruptedAudioResumePosition(
             positionMs,
-            !config?.customCacheKey.isNullOrBlank() && hasNotifiedLoaded,
+            !config?.customCacheKey.isNullOrBlank() && (hasNotifiedLoaded || (rejected && isNativeManagedTrack)),
             !userPaused
         ) ?: return false
         interruptedRetryInstanceId = currentInstanceId
-        recoverRemoteAudio(currentExpectedDurationMs, position, forceAlternate = false)
+        recoverRemoteAudio(currentExpectedDurationMs, position, forceAlternate = false, rejectPrevious = rejected)
         return true
     }
 
@@ -1498,7 +1640,7 @@ class MusicPlaybackService : MediaSessionService() {
         shortAudioRetryJob = null
         pausedRecoveryState = null
         interruptedRetryInstanceId = null
-        pendingSeek = null
+        clearPendingSeek()
         cancelBufferingTimeout()
         if (allowAdvance && !userPaused && hasOnlineNetwork() &&
             nativeQueue.any { it.id != currentSongId } && nativeConsecutiveFails < MAX_NATIVE_SKIP_FAILS
@@ -1570,7 +1712,9 @@ class MusicPlaybackService : MediaSessionService() {
 
     private fun recoverRemoteAudio(
         expectedDurationMs: Long, resumePosMs: Long, forceAlternate: Boolean,
-        reconnect: Boolean = !forceAlternate && !hasOnlineNetwork()
+        reconnect: Boolean = !forceAlternate && !hasOnlineNetwork(),
+        prepared: BufferingRecovery.Candidate? = null,
+        rejectPrevious: Boolean = forceAlternate
     ) {
         val previousUrl = currentPlayUrl
         val snapshotInstanceId = currentInstanceId
@@ -1582,6 +1726,7 @@ class MusicPlaybackService : MediaSessionService() {
         val snapshotExpectedDt = expectedDurationMs
         val snapshotPlayWhenReady = !userPaused
         val snapshotIsNative = isNativeManagedTrack
+        val coldQueueRejection = snapshotIsNative && rejectPrevious && !hasNotifiedLoaded && resumePosMs == 0L
         val snapshotQueueIndex = nativeQueueIndex
         val snapshotIsFm = nativeIsFm
         val snapshotSources = nativeUnblockSources.toList()
@@ -1592,9 +1737,12 @@ class MusicPlaybackService : MediaSessionService() {
             queueItem?.source ?: exoPlayer.currentMediaItem?.mediaMetadata?.extras?.getString("source")
                 ?: "netease", snapshotExpectedDt, isPodcast
         )
-        val cacheKey = exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey
+        val originalCacheKey = exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey
             ?.takeIf { it.isNotBlank() }
             ?: if (snapshotSongId.isNotBlank()) "song_${snapshotSongId}_${nativeMusicQuality}" else ""
+        val rejectedUrl = previousUrl.takeIf { rejectPrevious && it.isNotBlank() }
+        val reuseStream = reconnect && rejectedUrl == null && isRemoteCacheableHttpUrl(previousUrl)
+        val cacheKey = BufferingRecovery.recoveryKey(originalCacheKey, prepared != null, reuseStream)
 
         Log.w(
             TAG,
@@ -1602,7 +1750,7 @@ class MusicPlaybackService : MediaSessionService() {
         )
 
         interruptedRetryInstanceId = snapshotInstanceId
-        pausedRecoveryState = PausedRecoveryState(snapshotInstanceId, expectedDurationMs, resumePosMs, forceAlternate)
+        pausedRecoveryState = BufferingRecovery.Pending(snapshotInstanceId, expectedDurationMs, resumePosMs, forceAlternate, rejectPrevious)
         prebufferJob?.cancel()
         prebufferJob = null
         // 释放播放器占用的分片，保留缓存直到新地址解析成功。
@@ -1622,14 +1770,16 @@ class MusicPlaybackService : MediaSessionService() {
                 .ifEmpty { listOf("pyncmd", "gdmusic", "migu", "kugou") }
             if (reconnect) awaitStableLink(::hasOnlineNetwork) { delay(it) }
             // Transport loss alone does not invalidate a signed URL or the cached prefix.
-            val reuseStream = reconnect && isRemoteCacheableHttpUrl(previousUrl)
-            val freshUrl = if (reuseStream) previousUrl else resolveAfterReconnect(::hasOnlineNetwork, { delay(it) }) {
+            val freshUrl = prepared?.url ?: if (reuseStream) previousUrl else resolveAfterReconnect(::hasOnlineNetwork, { delay(it) }) {
                 if (requiresFrontendAudioResolution(retryItem.source)) {
-                    requestFreshFrontendUrl(recoveryGeneration, snapshotSongId)
+                    requestFreshFrontendUrl(recoveryGeneration, snapshotSongId)?.takeUnless { it == rejectedUrl }
                 } else runCatching {
-                    if (!forceAlternate) resolveItemUrlNatively(retryItem, ignoreCaches = true)
+                    val stale = { recoveryGeneration != audioRecoveryGeneration || !isActive }
+                    if (!forceAlternate) resolveItemUrlNatively(retryItem, ignoreCaches = true,
+                        cancelled = stale, rejectedUrl = rejectedUrl)
                     else NaiwaApp.instance.unblockEngine.unblock(
-                        snapshotSongId, snapshotTitle, snapshotArtist, retrySources, snapshotExpectedDt
+                        snapshotSongId, snapshotTitle, snapshotArtist, retrySources, snapshotExpectedDt,
+                        isCancelled = stale, forceRefresh = true, rejectedUrl = rejectedUrl
                     )?.url
                 }.getOrNull()
             }
@@ -1653,21 +1803,23 @@ class MusicPlaybackService : MediaSessionService() {
                 ) {
                     return@post
                 }
+                val latestPosition = pausedRecoveryState?.forInstance(snapshotInstanceId)?.resumePosMs ?: return@post
                 if (!hasOnlineNetwork()) {
-                    recoverRemoteAudio(expectedDurationMs, resumePosMs, forceAlternate)
+                    recoverRemoteAudio(expectedDurationMs, latestPosition, forceAlternate, rejectPrevious = rejectPrevious)
                     return@post
                 }
                 if (retryUrl != null) {
                     pausedRecoveryState = null
                     reusedStreamInstance = if (reuseStream) currentInstanceId else null
                     currentPlayUrl = retryUrl
+                    streamQuality = null
                     hasNotifiedLoaded = false
                     isTransitioningTrack = snapshotPlayWhenReady
                     val mediaItem = buildMediaItemWithMeta(
                         retryItem, retryUrl, snapshotQueueIndex, snapshotIsFm,
                         customCacheKey = cacheKey.takeIf { it.isNotBlank() }
                     )
-                    exoPlayer.setMediaItem(mediaItem, resumePosMs)
+                    exoPlayer.setMediaItem(mediaItem, latestPosition)
                     syncExoPlayerRepeatMode()
                     exoPlayer.playWhenReady = snapshotPlayWhenReady
                     exoPlayer.prepare()
@@ -1687,7 +1839,7 @@ class MusicPlaybackService : MediaSessionService() {
                                 "album" to snapshotAlbum,
                                 "cover" to snapshotCover,
                                 "duration" to (snapshotExpectedDt / 1000.0),
-                                "position" to (resumePosMs / 1000.0),
+                                "position" to (latestPosition / 1000.0),
                                 "playing" to false,
                                 "isFm" to snapshotIsFm
                             )
@@ -1695,9 +1847,9 @@ class MusicPlaybackService : MediaSessionService() {
                         pendingTrackSyncJson = syncPayload
                         eventEmitter?.invoke("audio-event", syncPayload)
                     }
-                    Log.i(TAG, "Prepared recovery for $snapshotSongId at ${resumePosMs}ms")
+                    Log.i(TAG, "Prepared recovery for $snapshotSongId at ${latestPosition}ms")
                 } else {
-                    failAudioRecovery("没有可用的完整音源", allowAdvance = forceAlternate)
+                    failAudioRecovery("没有可用的完整音源", allowAdvance = forceAlternate || coldQueueRejection)
                 }
             }
         }
@@ -1961,8 +2113,7 @@ class MusicPlaybackService : MediaSessionService() {
         isTransitioningTrack = false
         releaseTransitionWakeLock()
         userPaused = false
-        hasNotifiedLoaded = true
-        nativeConsecutiveFails = 0
+        hasNotifiedLoaded = exoPlayer.playbackState == Player.STATE_READY
         prequeuedForInstanceId = 0
         prequeuedNextSongId = ""
         resetShortAudioRetryIfTrackChanged(songId, title, artist, dt)
@@ -1978,8 +2129,11 @@ class MusicPlaybackService : MediaSessionService() {
         if (curItemIdx > 0) {
             exoPlayer.removeMediaItems(0, curItemIdx)
         }
-        if (maybeRecoverShortPlaceholderAudio()) {
+        if (hasNotifiedLoaded && maybeRecoverShortPlaceholderAudio()) {
             return
+        }
+        if (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING) {
+            armBufferingTimeout()
         }
 
         syncFavoriteStateForTrack()
@@ -2461,14 +2615,16 @@ class MusicPlaybackService : MediaSessionService() {
     private fun resolveItemUrlNatively(
         item: NativeQueueItem,
         ignoreCaches: Boolean = false,
-        expectedAdvanceSeq: Int? = null
+        expectedAdvanceSeq: Int? = null,
+        cancelled: (() -> Boolean)? = null,
+        rejectedUrl: String? = null
     ): String? {
         // 1. 本地音乐直接使用
         if (item.url.startsWith("local:///")) {
             return item.url
         }
 
-        val cancelCheck: (() -> Boolean)? = if (expectedAdvanceSeq != null) {
+        val cancelCheck: (() -> Boolean)? = cancelled ?: if (expectedAdvanceSeq != null) {
             { expectedAdvanceSeq != nativeAdvanceSeq || userPaused }
         } else null
         if (cancelCheck?.invoke() == true) return null
@@ -2510,7 +2666,7 @@ class MusicPlaybackService : MediaSessionService() {
                 }.getOrNull()
 
                 if (cancelCheck?.invoke() == true) return null
-                if (!ncmUrl.isNullOrBlank()) {
+                if (!ncmUrl.isNullOrBlank() && ncmUrl != rejectedUrl) {
                     resolvedUrlCache.put(item.id, nativeMusicQuality, ncmUrl)
                     return ncmUrl
                 }
@@ -2525,7 +2681,8 @@ class MusicPlaybackService : MediaSessionService() {
                     item.artist,
                     nativeUnblockSources,
                     item.dt,
-                    cancelCheck
+                    cancelCheck,
+                    forceRefresh = ignoreCaches, rejectedUrl = rejectedUrl
                 )
             }.getOrNull()
             if (cancelCheck?.invoke() == true) return null
@@ -2574,17 +2731,14 @@ class MusicPlaybackService : MediaSessionService() {
         interruptedRetryInstanceId = null
         resetShortAudioRetryIfTrackChanged(item.id, currentTitle, currentArtist, item.dt)
 
+        val ticket = preparing.begin(currentInstanceId)
         exoPlayer.stop()
-        val prepInstanceId = currentInstanceId
-        val prepGen = ++audioRecoveryGeneration
+        exoPlayer.clearMediaItems()
+        audioRecoveryGeneration++
         serviceScope.launch {
             val resolvedCacheKey = prepareCacheKeyOffMainThread(item.id, url, discardPartialCache = true, allowRecentStream = true)
             uiHandler.post {
-                if (currentInstanceId != prepInstanceId || audioRecoveryGeneration != prepGen ||
-                    userPaused || !::exoPlayer.isInitialized
-                ) {
-                    return@post
-                }
+                val start = preparing.finish(ticket, currentInstanceId, userPaused) ?: return@post
                 val mediaItem = buildMediaItemWithMeta(
                     item,
                     url,
@@ -2593,9 +2747,9 @@ class MusicPlaybackService : MediaSessionService() {
                     customCacheKey = resolvedCacheKey,
                     artworkBytes = preservedArtworkBytes ?: currentArtworkBytes
                 )
-                exoPlayer.setMediaItem(mediaItem)
+                exoPlayer.setMediaItem(mediaItem, start.positionMs)
                 syncExoPlayerRepeatMode()
-                exoPlayer.playWhenReady = true
+                exoPlayer.playWhenReady = start.autoplay
                 exoPlayer.prepare()
                 snapshotPlayerState()
                 updateNotification()
@@ -2763,6 +2917,7 @@ class MusicPlaybackService : MediaSessionService() {
             }
         }
         emitAudioEvent("sync-state")
+        syncStreamQuality()
         flushPendingFavoriteActionsToWebView()
     }
 
@@ -2771,6 +2926,7 @@ class MusicPlaybackService : MediaSessionService() {
     fun loadAndPrepare(payload: JsonObject) {
         uiHandler.post {
             runCatching {
+                clearPendingSeek()
                 cancelNativeAutoAdvance()
                 pausedRecoveryState = null
                 interruptedRetryInstanceId = null
@@ -2909,12 +3065,9 @@ class MusicPlaybackService : MediaSessionService() {
                     isPodcast = isPodcastFlag
                 )
                 exoPlayer.stop()
-                val applyPreparedMediaItem = { mediaItem: MediaItem ->
-                    if (initialSeekSec > 0.0) {
-                        exoPlayer.setMediaItem(mediaItem, (initialSeekSec * 1000.0).toLong())
-                    } else {
-                        exoPlayer.setMediaItem(mediaItem)
-                    }
+                val initialMs = (initialSeekSec * 1000.0).toLong().coerceAtLeast(0L)
+                val applyPreparedMediaItem = { mediaItem: MediaItem, positionMs: Long ->
+                    exoPlayer.setMediaItem(mediaItem, positionMs)
                     syncExoPlayerRepeatMode()
                     val shouldPlay = !userPaused
                     if (shouldPlay && crossfadeDurationMs > 0L) {
@@ -2931,25 +3084,22 @@ class MusicPlaybackService : MediaSessionService() {
                     updateNotification()
                 }
                 if (!discardPartial) {
-                    applyPreparedMediaItem(buildMediaItemWithMeta(currentItem, url, nativeQueueIndex, nativeIsFm))
+                    applyPreparedMediaItem(buildMediaItemWithMeta(currentItem, url, nativeQueueIndex, nativeIsFm), initialMs)
                 } else {
-                    val prepInstanceId = currentInstanceId
-                    val prepGen = ++audioRecoveryGeneration
+                    val ticket = preparing.begin(currentInstanceId, initialMs)
+                    exoPlayer.clearMediaItems()
+                    audioRecoveryGeneration++
                     serviceScope.launch {
                         val resolvedCacheKey = prepareCacheKeyOffMainThread(
                             currentItem.id, url, discardPartialCache = true
                         )
                         uiHandler.post {
-                            if (currentInstanceId != prepInstanceId || audioRecoveryGeneration != prepGen ||
-                                !::exoPlayer.isInitialized
-                            ) {
-                                return@post
-                            }
+                            val start = preparing.finish(ticket, currentInstanceId, userPaused) ?: return@post
                             applyPreparedMediaItem(
                                 buildMediaItemWithMeta(
                                     currentItem, url, nativeQueueIndex, nativeIsFm,
                                     customCacheKey = resolvedCacheKey
-                                )
+                                ), start.positionMs
                             )
                         }
                     }
@@ -2968,22 +3118,44 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun resumePendingRecovery(): Boolean {
+        if (preparing.position(currentInstanceId) != null) {
+            isTransitioningTrack = true
+            emitAudioEvent("buffering")
+            return true
+        }
+        val pending = pausedRecoveryState?.forInstance(currentInstanceId) ?: return false
+        if (shortAudioRetryJob?.isActive == true) return true
+        ensureForegroundNotification()
+        updateNotification()
+        recoverRemoteAudio(pending.expectedDurationMs, pending.resumePosMs, pending.forceAlternate,
+            rejectPrevious = pending.rejectPrevious)
+        return true
+    }
+
+    private fun seekDuringRecovery(positionMs: Long): Boolean {
+        if (preparing.seek(currentInstanceId, positionMs)) {
+            clearPendingSeek()
+            seeks.begin(currentInstanceId, positionMs)
+            emitAudioEvent("seek")
+            pushWidgetState()
+            return true
+        }
+        val pending = pausedRecoveryState?.forInstance(currentInstanceId) ?: return false
+        val updated = pending.seek(positionMs)
+        pausedRecoveryState = updated
+        clearPendingSeek()
+        seeks.begin(currentInstanceId, updated.resumePosMs)
+        emitAudioEvent("seek")
+        pushWidgetState()
+        return true
+    }
+
     fun play() {
         uiHandler.post {
             userPaused = false
             cancelVolumeFade()
-            val pendingRecovery = pausedRecoveryState?.takeIf { it.instanceId == currentInstanceId }
-            if (pendingRecovery != null) {
-                pausedRecoveryState = null
-                ensureForegroundNotification()
-                updateNotification()
-                recoverRemoteAudio(
-                    pendingRecovery.expectedDurationMs,
-                    pendingRecovery.resumePosMs,
-                    pendingRecovery.forceAlternate
-                )
-                return@post
-            }
+            if (resumePendingRecovery()) return@post
             if (::exoPlayer.isInitialized) {
                 if (currentPlayUrl.isBlank() && nativeQueue.isNotEmpty()) {
                     advanceNativeQueue(delta = 0, fromEnded = false)
@@ -3024,7 +3196,7 @@ class MusicPlaybackService : MediaSessionService() {
             if (pausedRecoveryState?.instanceId == currentInstanceId) {
                 interruptedRetryInstanceId = null
             }
-            cancelNativeAutoAdvance()
+            cancelNativeAutoAdvance(keepPreparation = true)
             cancelVolumeFade()
             releaseTransitionWakeLock()
             if (::exoPlayer.isInitialized) {
@@ -3053,6 +3225,7 @@ class MusicPlaybackService : MediaSessionService() {
             pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
             pendingBluetoothResumeRunnable = null
             bluetoothResumeGuard.onPlaybackStopped()
+            clearPendingSeek()
             pausedRecoveryState = null
             interruptedRetryInstanceId = null
             userPaused = true
@@ -3071,19 +3244,33 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    private fun confirmSeekIfReady() {
-        val (instanceId, requestedSeconds) = pendingSeek ?: return
-        if (instanceId != currentInstanceId) {
-            pendingSeek = null
-        } else if (exoPlayer.playbackState == Player.STATE_READY) {
-            pendingSeek = null
-            emitAudioEvent("seek-ready", seekTarget = requestedSeconds)
-        }
+    private fun clearPendingSeek() {
+        seekConfirmRunnable?.let { uiHandler.removeCallbacks(it) }
+        seekConfirmRunnable = null
+        seeks.clear()
+    }
+
+    private fun beginSeek(targetMs: Long) {
+        clearPendingSeek()
+        val request = seeks.begin(currentInstanceId, targetMs)
+        // A fully buffered seek can stay READY without any playback state callback.
+        val confirm = Runnable { confirmSeekIfReady(request) }
+        seekConfirmRunnable = confirm
+        uiHandler.postDelayed(confirm, 180L)
+    }
+
+    private fun confirmSeekIfReady(expected: BufferingRecovery.Seeks.Request? = null) {
+        val targetMs = seeks.confirm(currentInstanceId,
+            exoPlayer.playbackState == Player.STATE_READY, expected) ?: return
+        clearPendingSeek()
+        emitAudioEvent("seek-ready", seekTarget = targetMs / 1000.0)
     }
 
     fun seekTo(seconds: Double) {
+        if (!seconds.isFinite()) return
+        val requestedInstance = currentInstanceId
         uiHandler.post {
-            if (!::exoPlayer.isInitialized) return@post
+            if (!::exoPlayer.isInitialized || requestedInstance != currentInstanceId) return@post
             val durMs = exoPlayer.duration
             val rawTargetMs = (seconds * 1000.0).toLong().coerceAtLeast(0L)
             val targetMs = if (durMs > 0 && durMs != C.TIME_UNSET) {
@@ -3092,12 +3279,13 @@ class MusicPlaybackService : MediaSessionService() {
                 rawTargetMs
             }
 
+            if (seekDuringRecovery(rawTargetMs)) return@post
             if (exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.currentMediaItem != null) {
                 exoPlayer.prepare()
             }
 
             val wasEnded = exoPlayer.playbackState == Player.STATE_ENDED
-            pendingSeek = currentInstanceId to seconds
+            beginSeek(targetMs)
             exoPlayer.seekTo(targetMs)
             if (wasEnded) {
                 exoPlayer.playWhenReady = true
@@ -3106,17 +3294,6 @@ class MusicPlaybackService : MediaSessionService() {
             snapshotPlayerState()
             emitAudioEvent("seek")
 
-            // 180ms 后再回传一次 ExoPlayer 真实位置，确保歌词和进度条与实际解码位置严丝合缝
-            seekConfirmRunnable?.let { uiHandler.removeCallbacks(it) }
-            val confirm = Runnable {
-                if (::exoPlayer.isInitialized) {
-                    snapshotPlayerState()
-                    emitAudioEvent("seek")
-                    confirmSeekIfReady()
-                }
-            }
-            seekConfirmRunnable = confirm
-            uiHandler.postDelayed(confirm, 180L)
         }
     }
 
@@ -3226,6 +3403,9 @@ class MusicPlaybackService : MediaSessionService() {
         return gson.toJson(
             mapOf(
                 "hasActiveTrack" to true,
+                "streamQuality" to streamQuality?.takeIf {
+                    it["instanceId"] == currentInstanceId && it["songId"] == currentSongId
+                },
                 "instanceId" to currentInstanceId,
                 "index" to nativeQueueIndex,
                 "songId" to currentSongId,
@@ -3565,6 +3745,11 @@ class MusicPlaybackService : MediaSessionService() {
         map["position"] = cachedPositionSec
         map["duration"] = cachedDurationSec
         map["playing"] = cachedIsPlaying
+        if (type == "sync-state") {
+            map["buffering"] = !userPaused && !cachedIsPlaying &&
+                (pausedRecoveryState?.instanceId == currentInstanceId || preparing.position(currentInstanceId) != null ||
+                    (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING))
+        }
         if (errorMsg != null) map["error"] = errorMsg
         if (seekTarget != null) map["seekTarget"] = seekTarget
 

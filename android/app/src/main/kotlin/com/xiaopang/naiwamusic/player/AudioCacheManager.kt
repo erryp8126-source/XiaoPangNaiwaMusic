@@ -264,23 +264,23 @@ object AudioCacheManager {
         }
     }
 
-    /**
-     * 聚合 SimpleCache 中所有实际已有有效缓存数据块的歌曲 ID（解析 song_<songId>_<quality> 键）
-     */
+    // Temporary recovery streams cannot be opened by the regular offline player.
+    internal fun offlineSongId(key: String): String? {
+        if (!key.startsWith("song_") || key.endsWith(BufferingRecovery.CACHE_SUFFIX)) return null
+        val rest = key.removePrefix("song_")
+        val separator = rest.lastIndexOf('_')
+        if (separator <= 0 || separator == rest.lastIndex) return null
+        return rest.substring(0, separator).takeIf { it.isNotBlank() }
+    }
+
     fun getCachedSongIds(context: Context): Set<String> {
         val cache = getCache(context) ?: return emptySet()
         return runCatching {
             val ids = LinkedHashSet<String>()
             val keys = cache.keys.toList()
             for (key in keys) {
-                if (!key.startsWith("song_")) continue
-                if (!hasCompleteCache(cache, key)) continue
-                val rest = key.removePrefix("song_")
-                val lastUnderscore = rest.lastIndexOf('_')
-                val songId = if (lastUnderscore > 0) rest.substring(0, lastUnderscore) else rest
-                if (songId.isNotBlank()) {
-                    ids.add(songId)
-                }
+                val songId = offlineSongId(key) ?: continue
+                if (hasCompleteCache(cache, key)) ids.add(songId)
             }
             ids
         }.getOrDefault(emptySet())
