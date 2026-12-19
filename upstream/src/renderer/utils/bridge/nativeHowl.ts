@@ -35,6 +35,7 @@ export class NativeHowl {
   private _rate = 1;
   private _initialSeekTime = 0;
   private _seekGuardUntil = 0;
+  private pendingSeekSeconds: number | null = null;
   private listeners: Map<string, Set<Function>> = new Map();
   private onceListeners: Map<string, Set<Function>> = new Map();
   private loadedEmitted = false;
@@ -195,6 +196,20 @@ export class NativeHowl {
     }
 
     const now = Date.now();
+    let confirmedTarget = evt.seekTarget;
+    if (evt.type === 'seek-ready' && this.pendingSeekSeconds !== null) {
+      // Android truncates seconds to milliseconds and keeps 250 ms before EOF.
+      // Correlate with the requested time, not the potentially drifting decoded position.
+      const requested = this.pendingSeekSeconds;
+      const requestedMs = Math.trunc(requested * 1000);
+      const safeEndMs = this._duration > 0 ? Math.max(0, Math.round(this._duration * 1000) - 250) : Infinity;
+      const confirmedMs = Math.round(confirmedTarget * 1000);
+      if (!Number.isFinite(confirmedTarget) ||
+          (confirmedMs !== requestedMs && confirmedMs !== Math.min(requestedMs, safeEndMs))) return;
+      confirmedTarget = requested;
+      this.pendingSeekSeconds = null;
+      this._seekGuardUntil = 0;
+    }
     const isSeekEvent = evt.type === 'seek' || evt.type === 'replayed' || evt.type === 'sync-state';
     if (isSeekEvent) {
       this._seekGuardUntil = 0;
@@ -246,11 +261,13 @@ export class NativeHowl {
         this._emit('pause', this.instanceId);
         break;
       case 'end':
+        this.pendingSeekSeconds = null;
         this._playing = false;
         this.clearBuffering();
         this._emit('end', this.instanceId);
         break;
       case 'replayed':
+        this.pendingSeekSeconds = null;
         this._position = 0;
         this._playing = true;
         this.clearBuffering();
@@ -279,7 +296,7 @@ export class NativeHowl {
         break;
       case 'seek-ready':
         this.clearBuffering();
-        this._emit('seek-ready', this.instanceId, this._position, evt.seekTarget);
+        this._emit('seek-ready', this.instanceId, this._position, confirmedTarget);
         break;
       case 'recovery-failed': {
         const wasLoaded = this._state === 'loaded';
@@ -389,6 +406,7 @@ export class NativeHowl {
     if (activeNativeHowl === this) {
       this._playing = false;
       this._position = 0;
+      this.pendingSeekSeconds = null;
       this.clearBuffering();
       window.AlgerAndroid?.audioStop();
     }
@@ -417,6 +435,7 @@ export class NativeHowl {
         return this;
       }
       this._position = clamped;
+      this.pendingSeekSeconds = clamped;
       this._seekGuardUntil = Date.now() + 750;
       window.AlgerAndroid?.audioSeek(this._position);
       return this;
