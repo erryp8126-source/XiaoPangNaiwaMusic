@@ -273,6 +273,15 @@ class MusicPlaybackService : MediaSessionService() {
             return url
         }
 
+        internal fun pausedSelectionIndex(
+            previousInstanceId: Int, currentInstanceId: Int, paused: Boolean,
+            currentId: String, selectedId: String, queueIds: List<String>
+        ): Int {
+            if (!paused || previousInstanceId != currentInstanceId || selectedId.isBlank() ||
+                currentId == selectedId) return -1
+            return queueIds.indexOf(selectedId)
+        }
+
         internal fun isStableAfterRecovery(elapsedPlayingMs: Long, advancedMs: Long): Boolean =
             elapsedPlayingMs >= 3_000L && advancedMs >= 1_000L
 
@@ -2378,6 +2387,68 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    // 切歌找源期间被暂停时，只展示已选的队列项。系统播放键会从该项重新解析。
+    fun selectPausedTrack(previousInstanceId: Int, songId: String) {
+        uiHandler.post {
+            if (!::exoPlayer.isInitialized || nativeIsFm) return@post
+            val index = pausedSelectionIndex(previousInstanceId, currentInstanceId, userPaused,
+                currentSongId, songId, nativeQueue.map { it.id })
+            if (index < 0) return@post
+            cancelNativeAutoAdvance()
+            cancelVolumeFade()
+            clearPendingSeek()
+            pendingTrackSyncJson = null
+            exoPlayer.pause()
+            exoPlayer.volume = effectiveTargetVolume()
+            showQueueSelection(nativeQueue[index], index, autoplay = false)
+        }
+    }
+
+    private fun showQueueSelection(candidate: NativeQueueItem, index: Int, autoplay: Boolean) {
+        nativeInstanceSeq -= 1
+        currentInstanceId = nativeInstanceSeq
+        nativeQueueIndex = index
+        currentSongId = candidate.id
+        isNativeManagedTrack = true
+        isTransitioningTrack = autoplay
+        userPaused = !autoplay
+        hasNotifiedLoaded = false
+        prequeuedForInstanceId = 0
+        prequeuedNextSongId = ""
+        currentTitle = candidate.name.ifBlank { "未知歌曲" }
+        currentArtist = candidate.artist
+        currentAlbum = candidate.album
+        currentCoverUrl = candidate.cover
+        currentArtworkBitmap = null
+        currentArtworkBytes = null
+        currentPlayUrl = ""
+        cachedPositionSec = 0.0
+        cachedDurationSec = 0.0
+        cachedIsPlaying = autoplay
+        shortAudioRetryJob?.cancel()
+        shortAudioRetryJob = null
+        pausedRecoveryState = null
+        interruptedRetryInstanceId = null
+        resetShortAudioRetryIfTrackChanged(candidate.id, currentTitle, currentArtist, candidate.dt)
+
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.stop()
+            exoPlayer.setMediaItem(
+                buildMediaItemWithMeta(candidate, "", index, nativeIsFm, customCacheKey = null),
+                0L
+            )
+            syncExoPlayerRepeatMode()
+            exoPlayer.playWhenReady = autoplay
+        }
+
+        syncFavoriteStateForTrack()
+        FloatingLyricManager.activeInstance?.onNativeTrackChanged(currentSongId, currentTitle, currentArtist)
+        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(autoplay)
+        if (autoplay) ensureForegroundNotification()
+        updateNotification()
+        fetchCoverArtworkAsync(currentCoverUrl, currentInstanceId)
+    }
+
     private fun advanceNativeQueue(delta: Int, fromEnded: Boolean, recoveryFailure: String? = null) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             uiHandler.post { advanceNativeQueue(delta, fromEnded, recoveryFailure) }
@@ -2433,48 +2504,7 @@ class MusicPlaybackService : MediaSessionService() {
             optimisticItem = candidate
             optimisticApplied = true
 
-            nativeInstanceSeq -= 1
-            currentInstanceId = nativeInstanceSeq
-            nativeQueueIndex = optimisticIdx
-            currentSongId = candidate.id
-            isNativeManagedTrack = true
-            isTransitioningTrack = true
-            userPaused = false
-            hasNotifiedLoaded = false
-            prequeuedForInstanceId = 0
-            prequeuedNextSongId = ""
-            currentTitle = candidate.name.ifBlank { "未知歌曲" }
-            currentArtist = candidate.artist
-            currentAlbum = candidate.album
-            currentCoverUrl = candidate.cover
-            currentArtworkBitmap = null
-            currentArtworkBytes = null
-            currentPlayUrl = ""
-            cachedPositionSec = 0.0
-            cachedDurationSec = 0.0
-            cachedIsPlaying = true
-            shortAudioRetryJob?.cancel()
-            shortAudioRetryJob = null
-            pausedRecoveryState = null
-            interruptedRetryInstanceId = null
-            resetShortAudioRetryIfTrackChanged(candidate.id, currentTitle, currentArtist, candidate.dt)
-
-            if (::exoPlayer.isInitialized) {
-                exoPlayer.stop()
-                exoPlayer.setMediaItem(
-                    buildMediaItemWithMeta(candidate, "", optimisticIdx, nativeIsFm, customCacheKey = null),
-                    0L
-                )
-                syncExoPlayerRepeatMode()
-                exoPlayer.playWhenReady = true
-            }
-
-            syncFavoriteStateForTrack()
-            FloatingLyricManager.activeInstance?.onNativeTrackChanged(currentSongId, currentTitle, currentArtist)
-            FloatingLyricManager.activeInstance?.onNativePlayStateChanged(true)
-            ensureForegroundNotification()
-            updateNotification()
-            fetchCoverArtworkAsync(currentCoverUrl, currentInstanceId)
+            showQueueSelection(candidate, optimisticIdx, autoplay = true)
         }
 
         val requestToken = currentInstanceId

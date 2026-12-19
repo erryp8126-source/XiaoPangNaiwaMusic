@@ -479,6 +479,11 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun audioSelectPaused(previousInstanceId: Int, songId: String) {
+        MusicPlaybackService.instance?.selectPausedTrack(previousInstanceId, songId)
+    }
+
+    @JavascriptInterface
     fun audioStop() {
         MusicPlaybackService.instance?.stopPlayback()
     }

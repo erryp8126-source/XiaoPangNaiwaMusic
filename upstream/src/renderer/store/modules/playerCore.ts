@@ -28,6 +28,7 @@ import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { preferDownloadedTrack } from '@/services/downloadClient';
 import {
+  getActiveNativeHowl,
   isAndroid,
   isAndroidAudioCached,
   isExternalAudioOutputConnected
@@ -1678,10 +1679,15 @@ export const usePlayerCoreStore = defineStore(
       // load、playerror 事件可能已经取消加载动画，但找源与探测仍在进行。
       playbackRequestManager.cancelAllRequests();
       try {
+        const selected = playMusic.value;
+        const previous = selected?.playLoading && isAndroid() ? getActiveNativeHowl() : null;
         if (playMusic.value?.playLoading) {
           playMusic.value.playLoading = false;
         }
         audioService.pause();
+        if (previous && selected.id != null && String(selected.id) !== String(audioService.getCurrentTrack()?.id)) {
+          window.AlgerAndroid?.audioSelectPaused?.(previous.instanceId, String(selected.id));
+        }
       } catch (error) {
         console.error('暂停播放失败:', error);
       }

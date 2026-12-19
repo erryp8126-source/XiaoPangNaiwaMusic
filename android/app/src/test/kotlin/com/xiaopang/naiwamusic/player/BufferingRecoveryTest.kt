@@ -9,6 +9,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BufferingRecoveryTest {
+    @Test fun pauseWhileResolvingSelectsOnlyTheNewSongInTheSameSession() {
+        val queue = listOf("old", "new", "third")
+        fun select(song: String, instance: Int = 7, paused: Boolean = true) =
+            MusicPlaybackService.pausedSelectionIndex(7, instance, paused, "old", song, queue)
+        assertEquals(1, select("new"))
+        assertEquals(-1, select("new", instance = 8))
+        assertEquals(-1, select("new", paused = false))
+        assertEquals(-1, select("old"))
+        assertEquals(-1, select("removed"))
+        assertEquals(-1, select(""))
+    }
+
     private val migu = "https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do" +
         "?copyrightId=abc&contentId=456&toneFlag=HQ&resourceType=2"
     private val original = "https://m7.music.126.net/original.mp3"
