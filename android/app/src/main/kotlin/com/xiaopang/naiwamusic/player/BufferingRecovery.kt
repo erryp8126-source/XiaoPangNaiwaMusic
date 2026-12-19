@@ -10,6 +10,18 @@ internal object BufferingRecovery {
 
     data class Candidate(val url: String, val bitrate: Int, val source: String)
 
+    /** Recheck after waiting for the cache lock. A brief outage must not be reported as a bad source. */
+    class ReplacementCheck(private val online: () -> Boolean, private val current: () -> Boolean) {
+        var lostNetwork = false
+            private set
+
+        fun canEvict(): Boolean {
+            if (!current()) return false
+            lostNetwork = !online()
+            return !lostNetwork && current()
+        }
+    }
+
     /** Main-thread handoff while the IO dispatcher checks the cache for the selected song. */
     class Preparation {
         class Ticket(val instanceId: Int, var positionMs: Long)

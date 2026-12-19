@@ -144,6 +144,46 @@ class AudioCacheManagerTest {
     }
 
     @Test
+    fun connectionLossAfterResolutionKeepsThePrefixAndLatestSeekUntilReconnect() = runBlocking {
+        val key = "song_1_higher"
+        val cached = mutableSetOf(key)
+        var online = true
+        val pending = BufferingRecovery.Pending(7, 252_000, 196_000, false, rejectPrevious = true)
+        val fresh = "https://example.invalid/fresh"
+        val check = BufferingRecovery.ReplacementCheck({ online }, { true })
+        val first = MusicPlaybackService.resolveBeforeCacheEviction(key, {
+            online = false // connection lost while waiting for the cache lock
+            check.canEvict() && cached.remove(it)
+        }) { fresh }
+        assertNull(first)
+        assertTrue(check.lostNetwork)
+        assertTrue(key in cached)
+
+        var latest = pending
+        val retry = MusicPlaybackService.resolveAfterReconnect({ online }, {
+            latest = latest.seek(226_000)
+            online = true
+        }) { fresh }
+        val resumed = BufferingRecovery.ReplacementCheck({ online }, { true })
+        assertEquals(fresh, MusicPlaybackService.resolveBeforeCacheEviction(key, {
+            resumed.canEvict() && cached.remove(it)
+        }) { retry })
+        assertFalse(key in cached)
+        assertEquals(226_000L, latest.forInstance(7)?.resumePosMs)
+        assertTrue(latest.rejectPrevious)
+    }
+
+    @Test
+    fun pauseOrTrackChangeDuringNetworkCheckDoesNotRemoveCachedAudio() {
+        var generation = 7
+        val check = BufferingRecovery.ReplacementCheck({ generation++; true }, { generation == 7 })
+        assertFalse(check.canEvict())
+        assertFalse(check.lostNetwork)
+        assertFalse(check.canEvict())
+        assertEquals(8, generation)
+    }
+
+    @Test
     fun recoveryWaitsForConnectivityAndRearmsOnlyAfterPlaybackAdvances() = runBlocking {
         var waits = 0
         MusicPlaybackService.awaitOnline({ waits == 2 }) { waits++ }

@@ -250,11 +250,12 @@ object AudioCacheManager {
         }.getOrDefault(false)
     }
 
-    fun evictCacheKey(context: Context, cacheKey: String): Boolean {
+    fun evictCacheKey(context: Context, cacheKey: String, canEvict: () -> Boolean = { true }): Boolean {
         if (cacheKey.isBlank()) return false
         val cache = getCache(context) ?: return false
         return synchronized(lock) {
             runCatching {
+                if (!canEvict()) return@synchronized false
                 cache.removeResource(cacheKey)
                 runCatching { Log.i(TAG, "Evicted dirty/short audio cache key: $cacheKey") }
                 true

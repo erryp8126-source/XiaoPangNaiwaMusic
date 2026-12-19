@@ -1793,15 +1793,16 @@ class MusicPlaybackService : MediaSessionService() {
                 }.getOrNull()
             }
 
-            if (recoveryGeneration != audioRecoveryGeneration || currentInstanceId != snapshotInstanceId ||
-                currentSongId != snapshotSongId
-            ) {
-                return@launch
+            val current = {
+                isActive && recoveryGeneration == audioRecoveryGeneration &&
+                    currentInstanceId == snapshotInstanceId && currentSongId == snapshotSongId
             }
+            if (!current()) return@launch
+            val replacement = BufferingRecovery.ReplacementCheck(::hasOnlineNetwork, current)
             // 在 IO 协程中完成残缺缓存驱逐，避免主线程竞争 SimpleCache 锁。
             val retryUrl = if (reuseStream) freshUrl else resolveBeforeCacheEviction(
                 cacheKey,
-                { AudioCacheManager.evictCacheKey(this@MusicPlaybackService, it) },
+                { AudioCacheManager.evictCacheKey(this@MusicPlaybackService, it, replacement::canEvict) },
                 { freshUrl }
             )
 
@@ -1813,7 +1814,7 @@ class MusicPlaybackService : MediaSessionService() {
                     return@post
                 }
                 val latestPosition = pausedRecoveryState?.forInstance(snapshotInstanceId)?.resumePosMs ?: return@post
-                if (!hasOnlineNetwork()) {
+                if (replacement.lostNetwork || !hasOnlineNetwork()) {
                     recoverRemoteAudio(expectedDurationMs, latestPosition, forceAlternate, rejectPrevious = rejectPrevious)
                     return@post
                 }
@@ -1890,7 +1891,7 @@ class MusicPlaybackService : MediaSessionService() {
             return cacheKey
         }
         playedStreams.invalidate(songId, nativeMusicQuality)
-        return if (!replacePartial || (hasOnlineNetwork() && AudioCacheManager.evictCacheKey(this, cacheKey))) {
+        return if (!replacePartial || AudioCacheManager.evictCacheKey(this, cacheKey, ::hasOnlineNetwork)) {
             cacheKey
         } else {
             null
