@@ -65,6 +65,25 @@ test("the probe socket uses the checked addresses for each redirect and keeps th
   assert.deepEqual(connected, [["one.example", "1.1.1.1"], ["two.example", "8.8.8.8"]]);
 });
 
+test("unblock timeout is distinct from empty results and cancels the resolver", async () => {
+  const params = { id: "11223344", name: "test", dt: 240000, sources: "migu", refresh: "1" };
+  const deadline = new AbortController();
+  let cancelled = false;
+  const response = await musicApiMod.handleMusicUnblock(params, {}, {
+    deadlineSignal: deadline.signal,
+    customSourceRunner: (_, signal) => new Promise(resolve => {
+      signal.addEventListener("abort", () => { cancelled = true; resolve(null); }, { once: true });
+      queueMicrotask(() => deadline.abort());
+    })
+  });
+  const body = await response.json();
+  assert.equal(cancelled, true);
+  assert.equal(body.reason, "timeout");
+  assert.equal(body.code, 504);
+  const empty = await musicApiMod.handleMusicUnblock(params, {}, { customSourceRunner: async () => null });
+  assert.equal((await empty.json()).code, 404);
+});
+
 test("GD routes share a cooldown, keep independent slots, and can recover", async () => {
   const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
   let now = 1000;
@@ -11753,6 +11772,34 @@ test("external favorite metadata survives merging and fresh-device restoration",
   }, remote, 400);
   assert.deepEqual(deleted.favoriteList, []);
   assert.equal(deleted.favoriteTrackSnapshots, undefined);
+});
+
+test("two isolated clients exchange different favorites, reconnect and respect a removal", async () => {
+  const { compactExternalFavorite, toExternalSongResult, encodeExternalTrackId } =
+    await import("../upstream/src/renderer/utils/externalTrack.ts");
+  const { smartMergeCloudSnapshots } = await import("../upstream/src/renderer/utils/cloudSyncMerge.ts");
+  const wire = snapshot => JSON.parse(JSON.stringify(snapshot));
+  const external = encodeExternalTrackId("joox", "test-song");
+  let phone = { schema: "xiaopang-music-sync-v1", deviceName: "phone", revision: 1,
+    updatedAt: 100, clientUpdatedAt: 100, favoriteList: [external],
+    favoriteTrackSnapshots: { [external]: compactExternalFavorite({
+      id: external, name: "園遊會", artists: [{ name: "周杰倫" }], dt: 240000,
+      externalTrack: { trackId: "test-song", cookie: "never-sync" }
+    }) } };
+  let desktop = { schema: phone.schema, deviceName: "desktop", revision: 1, updatedAt: 120,
+    clientUpdatedAt: 120, favoriteList: [186016] };
+  desktop = smartMergeCloudSnapshots(desktop, wire(phone), 200);
+  phone = smartMergeCloudSnapshots(phone, wire(desktop), 220);
+  assert.deepEqual(new Set(phone.favoriteList.map(String)), new Set(["186016", external]));
+  assert.notEqual(phone.favoriteTrackSnapshots[external], desktop.favoriteTrackSnapshots[external]);
+  assert.equal(toExternalSongResult(desktop.favoriteTrackSnapshots[external]).externalTrack.trackId, "test-song");
+  assert.doesNotMatch(JSON.stringify(desktop), /never-sync/);
+  desktop.favoriteList = [186016];
+  delete desktop.favoriteTrackSnapshots[external];
+  desktop.tombstones = { favorites: { [external]: 300 } };
+  phone = smartMergeCloudSnapshots(phone, wire(desktop), 400);
+  assert.deepEqual(phone.favoriteList.map(String), ["186016"]);
+  assert.equal(phone.favoriteTrackSnapshots?.[external], undefined);
 });
 
 test("search batch guard rejects stale result, paging and loading changes", async () => {

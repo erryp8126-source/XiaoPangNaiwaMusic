@@ -404,6 +404,9 @@ export async function resolveSingleUnblockSource(
       signal: options.signal,
       timeout: options.timeoutMs ?? (options.skipProbe ? 4500 : 6200)
     });
+    if (resp?.data?.reason === 'timeout' && !options.signal?.aborted) {
+      throw new Error('Playback source timeout');
+    }
     const resolved = resp?.data?.data;
     if (!resolved?.url || typeof resolved.url !== 'string') {
       return null;

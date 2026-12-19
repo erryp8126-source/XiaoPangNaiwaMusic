@@ -1823,6 +1823,7 @@ export async function handleMusicUnblock(
     fetchImpl?: typeof fetch;
     dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
     customSourceRunner?: (source: string, signal: AbortSignal) => Promise<ResolvedUnblockTrack | null>;
+    deadlineSignal?: AbortSignal;
   } = {}
 ): Promise<Response> {
   const clockMs = runtimeOpts.clockMs ?? (() => Date.now());
@@ -2254,7 +2255,7 @@ export async function handleMusicUnblock(
     const other = orderedRaceSources.findIndex(key => ['migu', 'kugou', 'kuwo'].includes(key));
     if (other > 1) orderedRaceSources.splice(1, 0, ...orderedRaceSources.splice(other, 1));
   }
-  const totalSignal = AbortSignal.timeout(6500);
+  const totalSignal = runtimeOpts.deadlineSignal ?? AbortSignal.timeout(6500);
   const winner = await raceSourcesWithMaxConcurrency(
     orderedRaceSources,
     (src, sig) => resolveSingleSource(src, sig),
@@ -2272,7 +2273,9 @@ export async function handleMusicUnblock(
   }
 
   return Response.json(
-    { code: 404, message: "未能解析到可用音源", data: null },
+    totalSignal.aborted
+      ? { code: 504, reason: "timeout", message: "音源请求超时", data: null }
+      : { code: 404, message: "未能解析到可用音源", data: null },
     { status: 200, headers: corsHeaders }
   );
 }
