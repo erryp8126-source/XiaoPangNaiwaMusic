@@ -20,6 +20,7 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 手机内置回环 HTTP 服务器 (127.0.0.1:30488)
@@ -327,6 +328,7 @@ class EmbeddedHttpServer(
         val skipProbe = params["skipProbe"].let { it == "1" || it.equals("true", ignoreCase = true) }
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
 
+        val timeoutSeen = AtomicBoolean()
         val result = unblockEngine.unblock(
             songId = songId,
             songName = songName,
@@ -334,7 +336,8 @@ class EmbeddedHttpServer(
             enabledSources = sources,
             expectedDurationMs = durationMs,
             skipProbe = skipProbe,
-            forceRefresh = forceRefresh
+            forceRefresh = forceRefresh,
+            timeoutSeen = timeoutSeen
         )
         return if (result != null) {
             val json = gson.toJson(
@@ -355,7 +358,11 @@ class EmbeddedHttpServer(
             )
             newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
         } else {
-            val json = gson.toJson(mapOf("code" to 404, "message" to "未能解析到可用音源"))
+            val json = if (timeoutSeen.get()) {
+                gson.toJson(mapOf("code" to 504, "reason" to "timeout", "message" to "音源响应超时"))
+            } else {
+                gson.toJson(mapOf("code" to 404, "message" to "未能解析到可用音源"))
+            }
             newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
         }
     }
@@ -369,8 +376,14 @@ class EmbeddedHttpServer(
         }
         val durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
         val bitrateBps = params["br"]?.toIntOrNull() ?: 0
-        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps, strictProbeEndpoint = true)
-        val json = gson.toJson(mapOf("code" to 200, "ok" to ok))
+        val timeoutSeen = AtomicBoolean()
+        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps,
+            strictProbeEndpoint = true, timeoutSeen = timeoutSeen)
+        val json = gson.toJson(buildMap<String, Any> {
+            put("code", 200)
+            put("ok", ok)
+            if (!ok && timeoutSeen.get()) put("reason", "timeout")
+        })
         return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
     }
 

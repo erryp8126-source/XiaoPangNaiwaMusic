@@ -8,6 +8,57 @@ import org.junit.Test
 
 class NeteaseApiClientTest {
     @Test
+    fun completeTracksUseProbeCompatibleUrlsWithoutChangingSignedParameters() {
+        val path = "/a%2Fb/track.mp3?token=ab%2Bcd%3D&part=1&part=2"
+        val incoming = NeteaseApiClient.ApiResponse(
+            status = 200,
+            body = """{"data":[
+                {"id":1386259535,"url":"http://m801.music.126.net$path","time":219350,"freeTrialInfo":null},
+                {"id":1493083969,"url":"http://m701.music.126.net$path","time":236307},
+                {"id":1372060183,"url":"http://m801.music.126.net$path","time":310470}
+            ]}"""
+        )
+        val fixed = NeteaseApiClient.rejectRestrictedSongUrls(incoming, null, 0L)
+        val entries = JsonParser.parseString(fixed.body).asJsonObject.getAsJsonArray("data")
+        for ((index, host) in listOf("m801", "m701", "m801").withIndex()) {
+            val url = entries[index].asJsonObject["url"].asString
+            assertEquals("https://$host.music.126.net$path", url)
+            assertTrue(SafeHttpGuard.validateStrictProbeUrlSyntax(url) != null)
+        }
+        assertEquals(fixed, NeteaseApiClient.rejectRestrictedSongUrls(fixed, null, 0L))
+    }
+
+    @Test
+    fun urlUpgradeNeverRestoresTrialClipsOrMissingUrls() {
+        val incoming = NeteaseApiClient.ApiResponse(
+            status = 200,
+            body = """{"data":[
+                {"id":1,"url":"http://m801.music.126.net/a","time":52000},
+                {"id":2,"url":"http://m701.music.126.net/b","freeTrialInfo":{}},
+                {"id":3,"url":null}
+            ]}"""
+        )
+        val filtered = NeteaseApiClient.rejectRestrictedSongUrls(incoming, 1L, 266_000L)
+        val entries = JsonParser.parseString(filtered.body).asJsonObject.getAsJsonArray("data")
+        assertTrue(entries.all { it.asJsonObject["url"].isJsonNull })
+    }
+
+    @Test
+    fun doesNotUpgradeUnrelatedHostsCredentialsOrNonStandardPorts() {
+        for (url in listOf(
+            "http://m801.music.126.net.example.org/test",
+            "http://notmusic.126.net/test",
+            "http://m801.music.126.net@other.example/test",
+            "http://guest@m801.music.126.net/test",
+            "http://m801.music.126.net:8080/test",
+            "http://127.0.0.1/test"
+        )) {
+            assertEquals(url, NeteaseApiClient.normalizePlaybackUrl(url))
+            assertTrue(SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null)
+        }
+    }
+
+    @Test
     fun proxyDropsShortUrlWithoutTrialFlagOrDtOnlyForRequestedSong() {
         val incoming = NeteaseApiClient.ApiResponse(
             status = 200,

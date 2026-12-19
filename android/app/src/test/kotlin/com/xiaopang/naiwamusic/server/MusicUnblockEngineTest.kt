@@ -20,6 +20,119 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     @Test
+    fun simultaneousMissesDoNotCancelLastProvider() {
+        repeat(12) {
+            val bothStarted = CountDownLatch(2)
+            val calls = AtomicInteger()
+            val arrived = AtomicInteger()
+            val engine = MusicUnblockEngine(customSourceRunner = { provider ->
+                if (calls.incrementAndGet() <= 2) {
+                    bothStarted.countDown()
+                    if (bothStarted.await(2, TimeUnit.SECONDS)) arrived.incrementAndGet()
+                    null
+                } else {
+                    Thread.sleep(10)
+                    MusicUnblockEngine.UnblockResult("https://example.org/last.mp3", platform = provider)
+                }
+            })
+            val result = engine.unblock("123", "测试曲", "歌手", listOf("pyncmd", "migu", "kugou"))
+            assertEquals(2, arrived.get())
+            assertEquals(3, calls.get())
+            assertEquals("https://example.org/last.mp3", result?.url)
+        }
+    }
+
+    @Test
+    fun knownBadLinkCannotBeatFreshSignedLinkOrPoisonAnotherSong() {
+        val old = "https://example.org/song.mp3?signature=expired"
+        val fresh = "https://example.org/song.mp3?signature=renewed"
+        val fast = CountDownLatch(1)
+        val resolver = MusicUnblockEngine(customSourceRunner = { src ->
+            if (src == "migu") {
+                fast.countDown()
+                MusicUnblockEngine.UnblockResult(old, platform = src)
+            } else {
+                fast.await(2, TimeUnit.SECONDS)
+                Thread.sleep(20)
+                MusicUnblockEngine.UnblockResult(fresh, platform = src)
+            }
+        })
+        val pair = listOf("migu", "kugou")
+        assertEquals(fresh, resolver.unblock("123", "测试曲", "歌手", pair, rejectedUrl = old)?.url)
+        assertTrue(resolver.unblock("123", "测试曲", "歌手", pair)?.fromCache == true)
+        val single = listOf("migu")
+        assertEquals(old, resolver.unblock("123", "测试曲", "歌手", single)?.url)
+        repeat(3) {
+            assertNull(resolver.unblock("123", "测试曲", "歌手", single, rejectedUrl = old))
+        }
+        assertFalse(resolver.healthTracker.isCoolingDown("migu"))
+        assertEquals(old, resolver.unblock("321", "另一首歌", "歌手", single)?.url)
+    }
+
+    @Test
+    fun providerAliasesShareOneVerifiedEntryWithoutWideningSelection() {
+        val calls = CopyOnWriteArrayList<String>()
+        val resolver = MusicUnblockEngine(customSourceRunner = { src ->
+            calls.add(src)
+            MusicUnblockEngine.UnblockResult("https://example.org/ok.mp3", platform = src)
+        })
+        assertNotNull(resolver.unblock("123", "测试曲", "歌手", listOf("qq", "joox", "GDmusic")))
+        assertTrue(resolver.unblock("123", "测试曲", "歌手", listOf("gdmusic"))?.fromCache == true)
+        assertEquals(listOf("gdmusic"), calls.toList())
+    }
+
+    @Test
+    fun explicitSourceDoesNotRunOtherProvidersEvenForJooxIds() {
+        val calls = CopyOnWriteArrayList<String>()
+        val resolver = MusicUnblockEngine(customSourceRunner = { key -> calls.add(key); null })
+        for (id in listOf("123", "ext_joox_YWJj")) {
+            val timeout = AtomicBoolean()
+            assertNull(resolver.unblock(id, "测试歌曲", "歌手", listOf("migu"), timeoutSeen = timeout))
+            assertFalse(timeout.get())
+        }
+        assertEquals(listOf("migu", "migu"), calls.toList())
+        assertTrue(MusicUnblockEngine.isSourceApplicable("joox", "ext_joox_YWJj", ""))
+    }
+
+    @Test
+    fun completedRaceWithoutMatchesIsNotATimeout() {
+        val timeout = AtomicBoolean()
+        val resolver = MusicUnblockEngine(customSourceRunner = { null })
+        assertNull(resolver.unblock("123", "Song", "Artist", timeoutSeen = timeout))
+        assertFalse(timeout.get())
+    }
+
+    @Test
+    fun onlyProbeTimeoutAllowsDecoderConfirmation() {
+        val slow = MusicUnblockEngine { throw java.net.SocketTimeoutException("read timed out") }
+        val timedOut = AtomicBoolean()
+        assertFalse(slow.checkAudioUrlReachable("https://cdn.example.org/test.mp3",
+            strictProbeEndpoint = true, timeoutSeen = timedOut))
+        assertTrue(timedOut.get())
+        val rejected = AtomicBoolean()
+        assertFalse(slow.checkAudioUrlReachable("http://cdn.example.org/test.mp3",
+            strictProbeEndpoint = true, timeoutSeen = rejected))
+        assertFalse(engine.checkAudioUrlReachable("$baseUrl/kuwo-80kb.mp3", timeoutSeen = rejected))
+        assertFalse(engine.checkAudioUrlReachable("$baseUrl/not-found.mp3", timeoutSeen = rejected))
+        assertFalse(rejected.get())
+    }
+
+    @Test
+    fun sourceDeadlineCancelsWorkerAndReportsTimeout() {
+        val timeout = AtomicBoolean()
+        val cancelled = AtomicBoolean()
+        lateinit var resolver: MusicUnblockEngine
+        resolver = MusicUnblockEngine(customSourceRunner = {
+            resolver.registerWorkerCancelCallback { cancelled.set(true) }
+            Thread.sleep(15000)
+            null
+        })
+        assertNull(resolver.unblock("123", "Song", "Artist", listOf("migu"), timeoutSeen = timeout))
+        assertTrue(timeout.get())
+        assertTrue(cancelled.get())
+    }
+
+    @Test
     fun sharedServiceUsesOneCooldownAndIndependentFirstPair() {
         assertEquals("园游会 乾隆 干杯", MusicUnblockEngine.normalizeTrackText("園遊會 乾隆 乾杯"))
         assertEquals(listOf("pyncmd", "migu", "gdmusic"),

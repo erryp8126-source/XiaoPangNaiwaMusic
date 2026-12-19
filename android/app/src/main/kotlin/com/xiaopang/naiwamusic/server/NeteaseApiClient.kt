@@ -32,6 +32,16 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
             return isTruncatedAudioDuration(duration, original)
         }
 
+        // The official player API can return HTTP even for full tracks. Use the same
+        // HTTPS URL for playback and probing, preserving the signed path and query.
+        internal fun normalizePlaybackUrl(url: String): String {
+            if (!url.startsWith("http://", ignoreCase = true)) return url
+            val secure = "https" + url.substring(4)
+            val parsed = SafeHttpGuard.validateStrictProbeUrlSyntax(secure) ?: return url
+            val host = parsed.host.lowercase()
+            return if (host == "music.126.net" || host.endsWith(".music.126.net")) secure else url
+        }
+
         internal fun rejectRestrictedSongUrls(
             response: ApiResponse,
             requestedSongId: Long?,
@@ -47,9 +57,18 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                 val songId = runCatching { audio.get("id").asLong }.getOrNull()
                 val matchesRequest = requestedSongId != null &&
                     (songId == requestedSongId || (songId == null && entries.size() == 1))
-                if (!isRestrictedAudioPreview(audio, if (matchesRequest) expectedMs else 0L)) continue
-                audio.add("url", com.google.gson.JsonNull.INSTANCE)
-                changed = true
+                if (isRestrictedAudioPreview(audio, if (matchesRequest) expectedMs else 0L)) {
+                    audio.add("url", com.google.gson.JsonNull.INSTANCE)
+                    changed = true
+                    continue
+                }
+                val url = audio.get("url")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString ?: continue
+                val normalized = normalizePlaybackUrl(url)
+                if (normalized != url) {
+                    audio.addProperty("url", normalized)
+                    changed = true
+                }
             }
             return if (changed) response.copy(body = root.toString()) else response
         }
