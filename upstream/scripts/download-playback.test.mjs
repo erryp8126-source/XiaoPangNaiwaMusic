@@ -53,6 +53,11 @@ import {
   resolveSearchSinglePlay,
   resolveSearchViewFlags
 } from '../src/renderer/utils/searchResultHelpers.ts';
+import {
+  canReuseQueuedNext,
+  isNativeActiveTrackDifferent,
+  resolvePreparedAdjacentHandoff
+} from '../src/renderer/utils/playlistIndexSync.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1531,4 +1536,99 @@ test('PlaybackSourceCoordinator 按来源与音质隔离缓存，禁止缓存 qq
     assert.ok(c.getCacheEpoch() > epochBeforePlay);
     assert.equal(c.getCachedVerifiedUrl(key), null);
   }
+});
+
+test('R26 相邻预取交接同步淘汰过时准备实例，命中保留收益且不误伤同曲/新请求/A->B->A', () => {
+  // 1. 预取未命中时必须在同一同步 tick 立即调用 audioCancelPreparedStart
+  {
+    const trace = [];
+    const accepted = resolvePreparedAdjacentHandoff({
+      targetSongId: '34880061',
+      tryPrepared: () => {
+        trace.push('try:miss');
+        return false;
+      },
+      cancelPreparedStart: (target) => {
+        trace.push(`cancel:${target}`);
+      },
+      isStillCurrent: () => true
+    });
+    assert.equal(accepted, false);
+    assert.deepEqual(trace, ['try:miss', 'cancel:34880061']);
+  }
+
+  // 2. 预取命中时绝不调用 audioCancelPreparedStart，完整保留无缝切换收益
+  {
+    const trace = [];
+    const accepted = resolvePreparedAdjacentHandoff({
+      targetSongId: '2729390570',
+      tryPrepared: () => {
+        trace.push('try:hit');
+        return true;
+      },
+      cancelPreparedStart: (target) => {
+        trace.push(`cancel:${target}`);
+      },
+      isStillCurrent: () => true
+    });
+    assert.equal(accepted, true);
+    assert.deepEqual(trace, ['try:hit']);
+  }
+
+  // 3. 已过期/被取消请求在未命中时不得误伤较新请求
+  {
+    const trace = [];
+    const accepted = resolvePreparedAdjacentHandoff({
+      targetSongId: 'old',
+      tryPrepared: () => {
+        trace.push('try:stale');
+        return false;
+      },
+      cancelPreparedStart: (target) => {
+        trace.push(`cancel:${target}`);
+      },
+      isStillCurrent: () => false
+    });
+    assert.equal(accepted, false);
+    assert.deepEqual(trace, ['try:stale']);
+  }
+
+  // 4. 快速 A->B->A：原生已切到 B 但 JS 尚未收到 native-track-changed 时，不能误判为同曲暂停
+  assert.equal(
+    isNativeActiveTrackDifferent(JSON.stringify({ hasActiveTrack: true, songId: 'B' }), 'A'),
+    true
+  );
+  // 正常同曲暂停/继续、原生无活动曲目或非法 JSON 时均保持原同曲判定
+  assert.equal(
+    isNativeActiveTrackDifferent(JSON.stringify({ hasActiveTrack: true, songId: 'A' }), 'A'),
+    false
+  );
+  assert.equal(
+    isNativeActiveTrackDifferent(JSON.stringify({ hasActiveTrack: false, songId: 'B' }), 'A'),
+    false
+  );
+  assert.equal(isNativeActiveTrackDifferent('{invalid', 'A'), false);
+  assert.equal(isNativeActiveTrackDifferent(undefined, 'A'), false);
+
+  // 5. canReuseQueuedNext 仅对匹配的相邻普通曲目放行
+  assert.equal(
+    canReuseQueuedNext(
+      [{ id: 'A' }, { id: 'B' }, { id: 'C' }],
+      0,
+      { id: 'A' },
+      1,
+      { id: 'B' }
+    ),
+    true
+  );
+  assert.equal(
+    canReuseQueuedNext(
+      [{ id: 'A' }, { id: 'B' }, { id: 'C' }],
+      0,
+      { id: 'A' },
+      2,
+      { id: 'C' }
+    ),
+    false
+  );
 });

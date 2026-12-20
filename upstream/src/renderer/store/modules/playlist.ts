@@ -5,6 +5,7 @@ import { computed, ref, shallowRef } from 'vue';
 
 import { audioService } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { SongResult } from '@/types/music';
 import { isAndroid } from '@/utils/androidBridge';
 import {
@@ -18,13 +19,19 @@ import {
 } from '@/utils/playbackFeedback';
 import { playbackNoticeRegistry } from '@/utils/playbackNoticeState';
 import { performShuffle } from '@/utils/playerUtils';
-import { canReuseQueuedNext, syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
+import {
+  canReuseQueuedNext,
+  isNativeActiveTrackDifferent,
+  resolvePreparedAdjacentHandoff,
+  syncPlaylistIndexWithCurrentTrack
+} from '@/utils/playlistIndexSync';
 import { safeSetStorageString } from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 import { useIntelligenceModeStore } from './intelligenceMode';
 import { useOfflineAvailabilityStore } from './offlineAvailability';
 import { usePlayerCoreStore } from './playerCore';
+import { useSettingsStore } from './settings';
 import { useSleepTimerStore } from './sleepTimer';
 
 const isOfflineNow = (): boolean => {
@@ -651,17 +658,15 @@ export const usePlaylistStore = defineStore(
       playListIndex.value = aligned.playListIndex;
     };
 
-    const tryPreparedAdjacent = async (song: SongResult, index: number, gen: number, previous: boolean) => {
+    const tryPreparedAdjacent = (song: SongResult, index: number, gen: number, previous: boolean): boolean => {
       const bridge = window.AlgerAndroid;
       const core = usePlayerCoreStore();
       if (!bridge || !(previous ? bridge.audioTryPreparedPrevious : bridge.audioTryPreparedNext) ||
           !core.isPlaying || core.playMusic.playLoading || song.isPodcast || song.isDownloadedTrack ||
           song.playMusicUrl?.startsWith('local://')) return false;
       const from = core.playMusic.id;
-      const { SongSourceConfigManager } = await import('@/services/SongSourceConfigManager');
-      const { useSettingsStore } = await import('./settings');
       if (gen !== switchGeneration || playList.value[index]?.id !== song.id ||
-          from !== core.playMusic.id || !core.userPlayIntent) return 'cancelled';
+          from !== core.playMusic.id || !core.userPlayIntent) return false;
       const settings = useSettingsStore().setData;
       if (SongSourceConfigManager.getConfig(song.id) ||
           settings.enabledMusicSources?.some((key: string) => ['custom', 'lxMusic'].includes(key))) return false;
@@ -739,8 +744,15 @@ export const usePlaylistStore = defineStore(
         // 清理上一次残留的过期进度，确保下一首总是从头播放
         localStorage.removeItem('playProgress');
 
-        if (singleTrackRetryCount === 0 && expectedGen === undefined &&
-            await tryPreparedAdjacent(nextSong, nowPlayListIndex, gen, false)) return;
+        if (singleTrackRetryCount === 0 && expectedGen === undefined) {
+          const handoff = resolvePreparedAdjacentHandoff({
+            targetSongId: nextSong.id,
+            tryPrepared: () => tryPreparedAdjacent(nextSong, nowPlayListIndex, gen, false),
+            cancelPreparedStart: (target) => window.AlgerAndroid?.audioCancelPreparedStart?.(target),
+            isStillCurrent: () => gen === switchGeneration
+          });
+          if (handoff) return;
+        }
         if (gen !== switchGeneration) return;
 
         // 同一首歌重试时强制刷新在线 URL，避免卡在失效链接上
@@ -862,8 +874,15 @@ export const usePlaylistStore = defineStore(
 
         const prevSong = { ...playList.value[nowPlayListIndex] };
         localStorage.removeItem('playProgress');
-        if (singleTrackRetryCount === 0 && expectedGen === undefined &&
-            await tryPreparedAdjacent(prevSong, nowPlayListIndex, gen, true)) return;
+        if (singleTrackRetryCount === 0 && expectedGen === undefined) {
+          const handoff = resolvePreparedAdjacentHandoff({
+            targetSongId: prevSong.id,
+            tryPrepared: () => tryPreparedAdjacent(prevSong, nowPlayListIndex, gen, true),
+            cancelPreparedStart: (target) => window.AlgerAndroid?.audioCancelPreparedStart?.(target),
+            isStillCurrent: () => gen === switchGeneration
+          });
+          if (handoff) return;
+        }
         if (gen !== switchGeneration) return;
         if (singleTrackRetryCount > 0 && !prevSong.playMusicUrl?.startsWith('local://')) {
           prevSong.playMusicUrl = undefined;
@@ -962,7 +981,12 @@ export const usePlaylistStore = defineStore(
         }
 
         // 如果是当前正在播放/暂停的同一首音乐，且非首次冷启动未加载状态，则尝试切换播放/暂停
+        // 若原生层已切到另一首（如快速 A->B->A 且 native-track-changed 尚未送达 JS），不能误暂停 B
+        const nativeSwitchedAway =
+          isAndroid() &&
+          isNativeActiveTrackDifferent(window.AlgerAndroid?.audioGetActiveTrack?.(), song.id);
         if (
+          !nativeSwitchedAway &&
           String(playerCore.playMusic.id) === String(song.id) &&
           !song.isFirstPlay &&
           !playerCore.playMusic.isFirstPlay
@@ -1035,19 +1059,21 @@ export const usePlaylistStore = defineStore(
 
         let songIndex = findSongIndex(playList.value, song);
 
-        if (window.AlgerAndroid?.audioTryPreparedNext &&
-            canReuseQueuedNext(playList.value, playListIndex.value, playerCore.playMusic, songIndex, song)) {
-          const handoff = await tryPreparedAdjacent(song, songIndex, gen, false);
-          if (gen !== switchGeneration || handoff === 'cancelled') return false;
-          if (handoff) {
-            localStorage.removeItem('playProgress');
-            return true;
-          }
+        // Try prepared handoff synchronously; on miss, cancel any superseded prepared start
+        // on the same JS tick (no dynamic import await window before cancellation).
+        const canTryAdjacent =
+          Boolean(window.AlgerAndroid?.audioTryPreparedNext) &&
+          canReuseQueuedNext(playList.value, playListIndex.value, playerCore.playMusic, songIndex, song);
+        const handoff = resolvePreparedAdjacentHandoff({
+          targetSongId: song.id,
+          tryPrepared: () => (canTryAdjacent ? tryPreparedAdjacent(song, songIndex, gen, false) : false),
+          cancelPreparedStart: (target) => window.AlgerAndroid?.audioCancelPreparedStart?.(target),
+          isStillCurrent: () => gen === switchGeneration
+        });
+        if (handoff) {
+          localStorage.removeItem('playProgress');
+          return true;
         }
-
-        // A second tap can arrive while a prepared track is still starting.
-        // Native checks the previous handoff's instance before stopping it.
-        window.AlgerAndroid?.audioCancelPreparedStart?.(String(song.id));
 
         // 若目标歌曲不在当前播放列表中，自动将其纳入播放队列，避免播放完无队列可续播
         if (songIndex === -1) {

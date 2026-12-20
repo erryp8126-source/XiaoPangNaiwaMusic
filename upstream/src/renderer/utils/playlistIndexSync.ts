@@ -34,6 +34,52 @@ export function canReuseQueuedNext(
 }
 
 /**
+ * Only return true when native reports a valid active track whose songId
+ * differs from the tapped song (prevents rapid A->B->A from mis-pausing B
+ * before native-track-changed(B) reaches JS, without breaking same-track toggle).
+ */
+export function isNativeActiveTrackDifferent(
+  rawActiveTrackJson: string | undefined | null,
+  songId: string | number | undefined | null
+): boolean {
+  if (!rawActiveTrackJson || songId === undefined || songId === null) return false;
+  try {
+    const active = JSON.parse(rawActiveTrackJson);
+    return Boolean(
+      active?.hasActiveTrack &&
+        active.songId !== undefined &&
+        active.songId !== null &&
+        String(active.songId) !== String(songId)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface PreparedAdjacentHandoffParams {
+  targetSongId: string | number;
+  tryPrepared: () => boolean;
+  cancelPreparedStart?: (target: string) => void;
+  isStillCurrent: () => boolean;
+}
+
+/**
+ * Synchronously attempt a prepared adjacent handoff.
+ * On miss, immediately cancel any stale prepared start on the same JS tick
+ * if (and only if) this request is still the latest active request.
+ */
+export function resolvePreparedAdjacentHandoff(params: PreparedAdjacentHandoffParams): boolean {
+  const { targetSongId, tryPrepared, cancelPreparedStart, isStillCurrent } = params;
+  if (tryPrepared()) {
+    return true;
+  }
+  if (isStillCurrent()) {
+    cancelPreparedStart?.(String(targetSongId));
+  }
+  return false;
+}
+
+/**
  * 在切换下一首 / 上一首之前，根据当前正在播放的曲目校准队列与 playListIndex：
  * 1. 若当前曲目在队列中存在，同步 playListIndex 到真实下标；
  * 2. 若当前曲目不在队列中，则将其插入到当前合法索引位并指向该位，保证「下一首 → 上一首」严格回到原曲。
