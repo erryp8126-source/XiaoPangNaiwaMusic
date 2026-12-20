@@ -792,8 +792,25 @@ class MusicUnblockEngine internal constructor(
 
     private val verifiedUrlCache = ConcurrentHashMap<String, CachedUnblockEntry>()
 
+    // Only bridge the two checks of the same fast-path candidate. This is not
+    // the multi-minute resolved URL cache. Other requests must verify normally.
+    private data class ProbeKey(val url: String, val durationMs: Long, val bitrate: Int)
+    private val recentStrictProbes = LinkedHashMap<ProbeKey, Long>()
+
+    internal fun checkPlaybackProbe(
+        url: String, expectedDurationMs: Long, bitrateBps: Int, timeoutSeen: AtomicBoolean
+    ): Boolean {
+        if (SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null) return false
+        val key = ProbeKey(url, expectedDurationMs, bitrateBps)
+        val checkedAt = synchronized(recentStrictProbes) { recentStrictProbes.remove(key) }
+        if (checkedAt != null && clockMs() - checkedAt in 0L until 3_000L) return true
+        return checkAudioUrlReachable(url, expectedDurationMs, bitrateBps,
+            strictProbeEndpoint = true, timeoutSeen = timeoutSeen)
+    }
+
     internal fun clearVerifiedCache() {
         verifiedUrlCache.clear()
+        synchronized(recentStrictProbes) { recentStrictProbes.clear() }
     }
 
     private fun getCachedVerifiedResult(cacheKey: String): UnblockResult? {
@@ -1773,6 +1790,18 @@ class MusicUnblockEngine internal constructor(
             val needsProbe = host == "app.pd.nf.migu.cn" || host == "kuwo.cn" ||
                 host.endsWith(".kuwo.cn") || host.contains("kwcdn")
             if (!needsProbe) return true
+            if (SafeHttpGuard.validateStrictProbeUrlSyntax(url) != null) {
+                val key = ProbeKey(url, expectedDurationMs, bitrateBps)
+                synchronized(recentStrictProbes) { recentStrictProbes.remove(key) }
+                val ok = checkAudioUrlReachable(url, expectedDurationMs, bitrateBps, strictProbeEndpoint = true)
+                if (ok && !isCurrentWorkerCancelled()) synchronized(recentStrictProbes) {
+                    val now = clockMs()
+                    recentStrictProbes.entries.removeAll { now - it.value !in 0L until 3_000L }
+                    if (recentStrictProbes.size >= 8) recentStrictProbes.remove(recentStrictProbes.keys.first())
+                    recentStrictProbes[key] = now
+                }
+                return ok
+            }
         }
         return checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
     }

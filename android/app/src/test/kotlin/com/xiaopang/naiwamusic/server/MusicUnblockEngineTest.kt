@@ -20,6 +20,45 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     @Test
+    fun onlyOneIdenticalPromptPlaybackProbeCanReuseStrictSuccess() {
+        var now = 10_000L
+        val calls = AtomicInteger()
+        var allow = true
+        val engine = MusicUnblockEngine(clockMs = { now }, customProbeExecutor = { req ->
+            calls.incrementAndGet()
+            val path = if (allow) "/normal-3mb.mp3" else "/html-error.mp3"
+            localClient.newCall(req.newBuilder().url(baseUrl + path).build()).execute()
+        })
+        val url = "https://app.pd.nf.migu.cn/listenSong.do?a=1"
+        fun prepare() = engine.validateCandidateAudioUrl(url, 180_000, 320_000, skipProbe = true)
+        fun probe(link: String = url, duration: Long = 180_000, bitrate: Int = 320_000) =
+            engine.checkPlaybackProbe(link, duration, bitrate, AtomicBoolean())
+
+        assertTrue(prepare())
+        assertTrue(probe())
+        assertEquals(1, calls.get())
+        allow = false
+        assertFalse(probe())
+        assertFalse(prepare())
+        assertFalse(probe())
+        assertEquals(4, calls.get())
+        allow = true
+        assertTrue(prepare())
+        allow = false
+        assertFalse(probe(link = url + "0"))
+        assertFalse(probe(duration = 181_000))
+        assertFalse(probe(bitrate = 128_000))
+        assertFalse(probe(link = url.replace("https:", "http:")))
+        now += 3000
+        assertFalse(probe())
+        allow = true
+        assertTrue(prepare())
+        engine.clearVerifiedCache()
+        allow = false
+        assertFalse(probe())
+    }
+
+    @Test
     fun compressedFlacRequiresMatchingStreamInfoBeforeOverridingPcmBitrateEstimate() {
         val expected = 248_438L
         val header = ByteArray(42)

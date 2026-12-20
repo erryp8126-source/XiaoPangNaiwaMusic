@@ -377,8 +377,7 @@ class EmbeddedHttpServer(
         val durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
         val bitrateBps = params["br"]?.toIntOrNull() ?: 0
         val timeoutSeen = AtomicBoolean()
-        val ok = unblockEngine.checkAudioUrlReachable(rawUrl, durationMs, bitrateBps,
-            strictProbeEndpoint = true, timeoutSeen = timeoutSeen)
+        val ok = unblockEngine.checkPlaybackProbe(rawUrl, durationMs, bitrateBps, timeoutSeen)
         val json = gson.toJson(buildMap<String, Any> {
             put("code", 200)
             put("ok", ok)
