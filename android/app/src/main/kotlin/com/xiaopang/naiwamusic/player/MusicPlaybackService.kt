@@ -576,6 +576,13 @@ class MusicPlaybackService : MediaSessionService() {
     private data class Preparation(val instance: Int, val quality: String, val index: Int,
                                    val target: String?, val fm: Boolean)
     private var pendingPreparation: Preparation? = null
+    internal data class PreparedStart(val instance: Int, val song: String, val startedAt: Long) {
+        fun supersededBy(target: String, activeInstance: Int, activeSong: String, now: Long): Boolean =
+            target.isNotBlank() && target != song && activeInstance == instance && activeSong == song &&
+                now - startedAt in 0L..600L
+    }
+
+    @Volatile private var preparedStart: PreparedStart? = null
     private var prequeuedForInstanceId: Int = 0
     private var prequeuedNextSongId: String = ""
     private var pendingTrackSyncJson: String? = null
@@ -2392,6 +2399,9 @@ class MusicPlaybackService : MediaSessionService() {
             val extras = exoPlayer.getMediaItemAt(idx).mediaMetadata.extras ?: return false
             if (extras.getString("songId") != target || extras.getInt("queueIndex", -1) != next) return false
             advanceNativeQueue(1, false)
+            if (currentSongId == target) {
+                preparedStart = PreparedStart(currentInstanceId, target, SystemClock.elapsedRealtime())
+            }
             return true
         }
         if (Looper.myLooper() == Looper.getMainLooper()) return attempt()
@@ -3290,8 +3300,18 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    fun stopPlayback() {
+    fun stopPlayback(supersededBy: String? = null) {
+        val pending = preparedStart
+        if (supersededBy != null && pending == null) return
         uiHandler.post {
+            if (supersededBy != null) {
+                // Never stop a later load or an already paused track.
+                if (pending !== preparedStart || userPaused || pending?.supersededBy(
+                        supersededBy, currentInstanceId, currentSongId, SystemClock.elapsedRealtime()
+                    ) != true) return@post
+                pendingTrackSyncJson = null
+            }
+            preparedStart = null
             pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
             pendingBluetoothResumeRunnable = null
             bluetoothResumeGuard.onPlaybackStopped()

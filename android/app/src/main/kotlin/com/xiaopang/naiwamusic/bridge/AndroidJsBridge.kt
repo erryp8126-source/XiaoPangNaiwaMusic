@@ -521,6 +521,11 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
+    fun audioCancelPreparedStart(target: String) {
+        MusicPlaybackService.instance?.stopPlayback(supersededBy = target)
+    }
+
+    @JavascriptInterface
     fun audioTryPreparedNext(from: String, target: String): Boolean =
         MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = false) == true
 

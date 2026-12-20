@@ -14,6 +14,17 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun onlyRapidReplacementOfTheSamePreparedInstanceCanStopIt() {
+        val start = MusicPlaybackService.PreparedStart(-12, "B", 1000L)
+        assertTrue(start.supersededBy("C", -12, "B", 1188L))
+        assertFalse(start.supersededBy("B", -12, "B", 1188L))
+        assertFalse(start.supersededBy("C", -13, "B", 1188L))
+        assertFalse(start.supersededBy("C", -12, "D", 1188L))
+        assertFalse(start.supersededBy("C", -12, "B", 1601L))
+        assertFalse(start.supersededBy("", -12, "B", 1188L))
+    }
+
+    @Test
     fun onlyChangingRemoteSourceWithinOneTrackRequiresPrefixCheck() {
         val a = "https://a.example/song.mp3"
         val b = "https://b.example/song.mp3"

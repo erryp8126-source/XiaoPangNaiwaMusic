@@ -55,6 +55,7 @@ export interface AndroidBridgeInterface {
   audioGetActiveTrack?(): string;
   audioTryPreparedPrevious?(from: string, target: string): boolean;
   audioTryPreparedNext?(from: string, target: string): boolean;
+  audioCancelPreparedStart?(target: string): void;
   audioSyncQueue(queueJson: string): void;
   audioSetAudioEnhancement?(configJson: string): void;
   setMediaFavoriteState?(songId: string, isFavorite: boolean): void;

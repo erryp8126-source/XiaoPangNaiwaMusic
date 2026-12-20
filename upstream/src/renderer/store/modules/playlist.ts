@@ -1030,6 +1030,10 @@ export const usePlaylistStore = defineStore(
           }
         }
 
+        // A second tap can arrive while a prepared track is still starting.
+        // Native checks the previous handoff's instance before stopping it.
+        window.AlgerAndroid?.audioCancelPreparedStart?.(String(song.id));
+
         // 若目标歌曲不在当前播放列表中，自动将其纳入播放队列，避免播放完无队列可续播
         if (songIndex === -1) {
           const updatedList = [...playList.value];
