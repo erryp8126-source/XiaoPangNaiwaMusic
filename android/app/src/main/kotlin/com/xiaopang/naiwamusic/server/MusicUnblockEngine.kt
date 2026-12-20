@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -208,14 +209,34 @@ class MusicUnblockEngine internal constructor(
         val cancelled: AtomicBoolean = AtomicBoolean(false),
         val skipProbe: Boolean = false,
         val startedAtMs: Long = 0L,
+        val deadlineMs: Long = Long.MAX_VALUE,
         val workerTimeoutSeen: AtomicBoolean = AtomicBoolean(false),
         val outcomeRef: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
         val lastHttpOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
-        val lastProbeOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null)
+        val lastProbeOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
+        val secondarySearchAttempted: AtomicBoolean = AtomicBoolean(false),
+        val rawCandidateCount: AtomicInteger = AtomicInteger(0),
+        val rejectionReasons: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
     )
 
     private fun setWorkerOutcome(category: SourceOutcomeCategory) {
         activeWorkerContext.get()?.outcomeRef?.set(category)
+    }
+
+    private fun canRunSecondarySearch(): Boolean {
+        val ctx = activeWorkerContext.get() ?: return false
+        if (isCurrentWorkerCancelled()) return false
+        return (ctx.deadlineMs - clockMs()) >= MIN_SECONDARY_SEARCH_BUDGET_MS
+    }
+
+    private fun mergeWorkerRejections(reasons: Map<CandidateRejectionReason, Int>, rawDelta: Int) {
+        val ctx = activeWorkerContext.get() ?: return
+        if (rawDelta > 0) ctx.rawCandidateCount.addAndGet(rawDelta)
+        for ((reason, count) in reasons) {
+            if (count > 0) {
+                ctx.rejectionReasons.merge(reason.code, count) { a, b -> a + b }
+            }
+        }
     }
 
     private fun recordAttemptIfAbsent(
@@ -223,7 +244,8 @@ class MusicUnblockEngine internal constructor(
         source: String,
         category: SourceOutcomeCategory,
         penalizedHealth: Boolean,
-        elapsedMs: Long
+        elapsedMs: Long,
+        ctx: WorkerCancelContext? = null
     ) {
         sink?.putIfAbsent(
             source,
@@ -231,7 +253,10 @@ class MusicUnblockEngine internal constructor(
                 source = source,
                 category = category,
                 penalizedHealth = penalizedHealth,
-                elapsedMs = elapsedMs.coerceAtLeast(0L)
+                elapsedMs = elapsedMs.coerceAtLeast(0L),
+                secondarySearchAttempted = ctx?.secondarySearchAttempted?.get() == true,
+                rawCandidateCount = ctx?.rawCandidateCount?.get() ?: 0,
+                rejectionReasons = ctx?.rejectionReasons?.takeIf { it.isNotEmpty() }?.toMap() ?: emptyMap()
             )
         )
     }
@@ -317,7 +342,10 @@ class MusicUnblockEngine internal constructor(
             val source: String,
             val category: SourceOutcomeCategory,
             val penalizedHealth: Boolean,
-            val elapsedMs: Long
+            val elapsedMs: Long,
+            val secondarySearchAttempted: Boolean = false,
+            val rawCandidateCount: Int = 0,
+            val rejectionReasons: Map<String, Int> = emptyMap()
         )
 
         data class RequestDiagnostics(
@@ -646,10 +674,12 @@ class MusicUnblockEngine internal constructor(
             }.getOrNull()
         }
         private const val MAX_SEARCH_CANDIDATES = 8
+        internal const val MAX_SECONDARY_SEARCH_CANDIDATES = 20
+        internal const val MIN_SECONDARY_SEARCH_BUDGET_MS = 2_200L
         private const val MAX_PROBING_CANDIDATES = 3
         private val CONTENT_RANGE_INFO_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
         private val AUDIO_URL_EXT_REGEX = Regex("""\.(?:mp3|flac|m4a|aac|ogg|oga|wav|opus)(?:$|[?#])""", RegexOption.IGNORE_CASE)
-        private val DURATION_CLOCK_REGEX = Regex("""^(\d+):(\d{1,2})(?::(\d{1,2}))?$""")
+        private val DURATION_CLOCK_REGEX = Regex("""^(\d+):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?$""")
         private val ARTIST_SPLIT_REGEX = Regex("""[\s/,&、+·;；|×]+""")
         private val TRAILING_VERSION_DASH_REGEX = Regex(
             """\s+[\-–—]\s+(?:live|现场|dj|remix|伴奏|翻唱|cover|片段|铃声|纯音乐|instrumental|karaoke|ktv|试听|串烧|高潮版|slowed|sped\s+up|speed\s+up|ver\.?|version|edit|mix|acoustic|single|album(?:\s+version)?|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+(?:remaster(?:ed)?|ver\.?|version|mix|live)|radio(?:\s+edit)?|studio|original|原版|专辑|电影|电视剧|影视|主题曲|插曲|片尾曲|片头曲|ost).*$""",
@@ -844,6 +874,52 @@ class MusicUnblockEngine internal constructor(
                 .distinct()
         }
 
+        internal fun extractTitleAliasesForSearch(rawTitle: String?): List<String> {
+            val normalized = normalizeTrackText(rawTitle)
+            if (normalized.isBlank()) return emptyList()
+            return extractBracketGroupsContent(normalized)
+                .filterNot { containsNoiseVersionMarker(it) }
+                .map { it.trim() }
+                .filter { compactTrackText(it).length >= 2 }
+                .distinct()
+        }
+
+        internal fun extractArtistBracketAliases(rawArtists: String?): List<String> {
+            val normalized = normalizeTrackText(rawArtists)
+            if (normalized.isBlank()) return emptyList()
+            return extractBracketGroupsContent(normalized)
+                .filterNot { g ->
+                    hasLiveMarker(g) ||
+                        SEVERE_ASCII_VERSION_MARKERS.any { containsAsciiWord(g, it) } ||
+                        SEVERE_CN_VERSION_MARKERS.any { g.contains(it) }
+                }
+                .map { it.trim() }
+                .filter { compactTrackText(it).length >= 2 }
+                .distinct()
+        }
+
+        internal fun parseMiguTrackCandidate(obj: JsonObject): TrackCandidate {
+            val title = obj.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: obj.get("songName")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                ?: ""
+            val singersArr = obj.get("singers")?.takeIf { it.isJsonArray }?.asJsonArray
+            val artistsArr = obj.get("artists")?.takeIf { it.isJsonArray }?.asJsonArray
+            val artistStr = singersArr?.mapNotNull { s ->
+                s.takeIf { it.isJsonObject }?.asJsonObject?.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }?.joinToString(" / ")?.takeIf { it.isNotBlank() }
+                ?: artistsArr?.mapNotNull { s ->
+                    s.takeIf { it.isJsonObject }?.asJsonObject?.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }?.joinToString(" / ")?.takeIf { it.isNotBlank() }
+                ?: obj.get("singer")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotBlank() }
+                ?: obj.get("singerName")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                ?: ""
+            val durMs = parseDurationFromJson(obj, "duration", "length", "songTime", "timeLength", "playTime")
+            return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
+        }
+
         private fun stripBracketGroups(text: String): String {
             if (text.isBlank()) return ""
             val sb = StringBuilder(text.length)
@@ -1022,14 +1098,43 @@ class MusicUnblockEngine internal constructor(
             }
         }
 
-        internal fun scoreCandidateMatch(
+        internal fun parseDurationFromJson(obj: JsonObject, vararg keys: String): Long {
+            for (k in keys) {
+                val el = obj.get(k)?.takeIf { !it.isJsonNull } ?: continue
+                if (el.isJsonPrimitive) {
+                    val prim = el.asJsonPrimitive
+                    val ms = when {
+                        prim.isNumber -> parseDurationNumberToMs(prim.asDouble)
+                        prim.isString -> parseDurationToMs(prim.asString)
+                        else -> 0L
+                    }
+                    if (ms > 0L) return ms
+                }
+            }
+            return 0L
+        }
+
+        internal data class CandidateEvaluation(
+            val score: Int,
+            val rejectionReason: CandidateRejectionReason?,
+            val hasVersionPenalty: Boolean,
+            val durationWithinTolerance: Boolean
+        )
+
+        internal data class RankedCandidatesResult<T>(
+            val ranked: List<ScoredCandidate<T>>,
+            val rejectionCounts: Map<CandidateRejectionReason, Int>
+        )
+
+        internal fun evaluateCandidateMatch(
             targetTitle: String,
             targetArtists: String,
             expectedDurationMs: Long,
             candidateTitle: String,
             candidateArtists: String,
-            candidateDurationMs: Long = 0L
-        ): Int {
+            candidateDurationMs: Long = 0L,
+            allowVersionFallback: Boolean = true
+        ): CandidateEvaluation {
             val targetRawNorm = normalizeTrackText(targetTitle)
             val candRawNorm = normalizeTrackText(candidateTitle)
             val targetCoreStr = stripBracketSuffixes(targetRawNorm)
@@ -1044,7 +1149,13 @@ class MusicUnblockEngine internal constructor(
 
             // 1. 歌名匹配（硬性防串歌闸门）
             if (targetCore.isNotEmpty()) {
-                if (candCore.isEmpty()) return REJECT_CANDIDATE_SCORE
+                if (candCore.isEmpty()) {
+                    return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.BLANK_TITLE, false, false)
+                }
+                // 1a. 古典乐章防串门（优先归因乐章不符，避免被宽泛 title_mismatch 掩盖）
+                if (TrackSearchStrategy.hasMovementMismatch(candRawNorm, targetRawNorm)) {
+                    return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.MOVEMENT_MISMATCH, false, false)
+                }
                 val targetAliases = extractTitleAliases(targetRawNorm)
                 val candAliases = extractTitleAliases(candRawNorm)
                 val aliasMatched = (targetCore.length >= 2 && candAliases.any { it == targetCore }) ||
@@ -1062,10 +1173,12 @@ class MusicUnblockEngine internal constructor(
                         if (targetTokens.size >= 2 && targetTokens.all { candCore.contains(it) }) {
                             30
                         } else {
-                            return REJECT_CANDIDATE_SCORE
+                            return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
                         }
                     }
                 }
+            } else if (candCore.isEmpty()) {
+                return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.BLANK_TITLE, false, false)
             }
 
             // 2. 歌手匹配
@@ -1077,7 +1190,7 @@ class MusicUnblockEngine internal constructor(
                 val primaryMatched = targetSet.primary.count { tokenMatches(it, candAll) }
                 val aliasMatched = targetSet.aliases.count { tokenMatches(it, candAll) }
                 if (primaryMatched == 0 && aliasMatched == 0) {
-                    return REJECT_CANDIDATE_SCORE
+                    return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
                 }
                 score += when {
                     targetSet.primary.isNotEmpty() && primaryMatched == targetSet.primary.size -> 40
@@ -1087,33 +1200,133 @@ class MusicUnblockEngine internal constructor(
             }
 
             // 3. 版本黑名单降权/过滤（原曲本身未带对应标识时惩罚；用户明确搜索 Live/伴奏等版本时降权缺失该标识的候选）
+            var versionPenalty = false
             if (hasLiveMarker(candRawNorm) && !hasLiveMarker(targetRawNorm)) {
                 score -= 45
+                versionPenalty = true
             }
             if (hasLiveMarker(targetRawNorm) && !hasLiveMarker(candRawNorm)) {
                 score -= 30
+                versionPenalty = true
             }
             if (hasSevereVersionMismatch(candRawNorm, targetRawNorm)) {
                 score -= 105
+                versionPenalty = true
             }
             if (hasMissingRequestedSevereVersion(candRawNorm, targetRawNorm)) {
                 score -= 30
+                versionPenalty = true
+            }
+            if (!allowVersionFallback && versionPenalty) {
+                return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.VERSION_MISMATCH, true, false)
             }
 
             // 4. 时长一致性校验（分档优选：<=3s > 3~10s > >10s且<=20% > 未知时长 > 20%~35% > >35%）
+            var durationPenalty = false
+            var durationWithinTolerance = false
             if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && candidateDurationMs > 0L) {
                 val diffMs = abs(candidateDurationMs - expectedDurationMs)
                 val ratio = diffMs.toDouble() / expectedDurationMs.toDouble()
                 score += when {
-                    diffMs <= 3_000L -> 25
-                    diffMs <= 10_000L && ratio <= 0.20 -> 18
+                    diffMs <= 3_000L -> {
+                        durationWithinTolerance = true
+                        25
+                    }
+                    diffMs <= 10_000L && ratio <= 0.20 -> {
+                        durationWithinTolerance = true
+                        18
+                    }
                     ratio <= 0.20 -> 8
-                    ratio <= 0.35 -> -15
-                    else -> -85
+                    ratio <= 0.35 -> {
+                        durationPenalty = true
+                        -15
+                    }
+                    else -> {
+                        durationPenalty = true
+                        -85
+                    }
                 }
             }
 
-            return score
+            val rejection = if (score < MIN_CANDIDATE_PASS_SCORE) {
+                when {
+                    versionPenalty -> CandidateRejectionReason.VERSION_MISMATCH
+                    durationPenalty -> CandidateRejectionReason.DURATION_MISMATCH
+                    else -> CandidateRejectionReason.LOW_SCORE
+                }
+            } else {
+                null
+            }
+            return CandidateEvaluation(score, rejection, versionPenalty, durationWithinTolerance)
+        }
+
+        internal fun scoreCandidateMatch(
+            targetTitle: String,
+            targetArtists: String,
+            expectedDurationMs: Long,
+            candidateTitle: String,
+            candidateArtists: String,
+            candidateDurationMs: Long = 0L
+        ): Int = evaluateCandidateMatch(
+            targetTitle = targetTitle,
+            targetArtists = targetArtists,
+            expectedDurationMs = expectedDurationMs,
+            candidateTitle = candidateTitle,
+            candidateArtists = candidateArtists,
+            candidateDurationMs = candidateDurationMs
+        ).score
+
+        internal fun <T> rankCandidatesWithDiagnostics(
+            items: List<T>,
+            targetTitle: String,
+            targetArtists: String,
+            expectedDurationMs: Long,
+            allowVersionFallback: Boolean = true,
+            extractor: (T) -> TrackCandidate
+        ): RankedCandidatesResult<T> {
+            data class RankedEntry<E>(
+                val candidate: ScoredCandidate<E>,
+                val durationDiffMs: Long,
+                val hasVersionPenalty: Boolean,
+                val durationWithinTolerance: Boolean
+            )
+            val rejectionCounts = LinkedHashMap<CandidateRejectionReason, Int>()
+            val ranked = items.mapIndexedNotNull { idx, item ->
+                val info = extractor(item)
+                val eval = evaluateCandidateMatch(
+                    targetTitle = targetTitle,
+                    targetArtists = targetArtists,
+                    expectedDurationMs = expectedDurationMs,
+                    candidateTitle = info.title,
+                    candidateArtists = info.artists,
+                    candidateDurationMs = info.durationMs,
+                    allowVersionFallback = allowVersionFallback
+                )
+                if (eval.score >= MIN_CANDIDATE_PASS_SCORE) {
+                    val durationDiffMs = if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && info.durationMs > 0L) {
+                        abs(info.durationMs - expectedDurationMs)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    RankedEntry(
+                        ScoredCandidate(item, eval.score, idx),
+                        durationDiffMs,
+                        eval.hasVersionPenalty,
+                        eval.durationWithinTolerance
+                    )
+                } else {
+                    val reason = eval.rejectionReason ?: CandidateRejectionReason.LOW_SCORE
+                    rejectionCounts[reason] = (rejectionCounts[reason] ?: 0) + 1
+                    null
+                }
+            }.sortedWith(
+                compareBy<RankedEntry<T>> { it.hasVersionPenalty }
+                    .thenByDescending { it.durationWithinTolerance }
+                    .thenByDescending { it.candidate.score }
+                    .thenBy { it.durationDiffMs }
+                    .thenBy { it.candidate.index }
+            ).map { it.candidate }
+            return RankedCandidatesResult(ranked, rejectionCounts)
         }
 
         internal fun <T> rankCandidates(
@@ -1122,34 +1335,9 @@ class MusicUnblockEngine internal constructor(
             targetArtists: String,
             expectedDurationMs: Long,
             extractor: (T) -> TrackCandidate
-        ): List<ScoredCandidate<T>> {
-            data class RankedEntry<E>(val candidate: ScoredCandidate<E>, val durationDiffMs: Long)
-            return items.mapIndexedNotNull { idx, item ->
-                val info = extractor(item)
-                val score = scoreCandidateMatch(
-                    targetTitle = targetTitle,
-                    targetArtists = targetArtists,
-                    expectedDurationMs = expectedDurationMs,
-                    candidateTitle = info.title,
-                    candidateArtists = info.artists,
-                    candidateDurationMs = info.durationMs
-                )
-                if (score >= MIN_CANDIDATE_PASS_SCORE) {
-                    val durationDiffMs = if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && info.durationMs > 0L) {
-                        abs(info.durationMs - expectedDurationMs)
-                    } else {
-                        Long.MAX_VALUE
-                    }
-                    RankedEntry(ScoredCandidate(item, score, idx), durationDiffMs)
-                } else {
-                    null
-                }
-            }.sortedWith(
-                compareByDescending<RankedEntry<T>> { it.candidate.score }
-                    .thenBy { it.durationDiffMs }
-                    .thenBy { it.candidate.index }
-            ).map { it.candidate }
-        }
+        ): List<ScoredCandidate<T>> = rankCandidatesWithDiagnostics(
+            items, targetTitle, targetArtists, expectedDurationMs, allowVersionFallback = true, extractor = extractor
+        ).ranked
     }
 
     internal data class TrackCandidate(
@@ -1472,7 +1660,12 @@ class MusicUnblockEngine internal constructor(
                     inFlight++
                     pendingSources.add(src)
                     val startedAt = clockMs()
-                    val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe, startedAtMs = startedAt)
+                    val ctx = WorkerCancelContext(
+                        timeoutSeen = timeoutSeen,
+                        skipProbe = skipProbe,
+                        startedAtMs = startedAt,
+                        deadlineMs = startedAt + timeoutMs
+                    )
                     pendingContexts[src] = ctx
                     val job = raceWorkerScope.launch(start = CoroutineStart.LAZY) {
                         try {
@@ -1486,7 +1679,7 @@ class MusicUnblockEngine internal constructor(
                             }
                             val elapsed = clockMs() - startedAt
                             if (res != null && res.url == rejectedUrl) {
-                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed)
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed, ctx)
                                 return@launch
                             }
                             if (res != null && res.url.startsWith("http")) {
@@ -1494,7 +1687,7 @@ class MusicUnblockEngine internal constructor(
                                     winnerClaimed.compareAndSet(false, true)
                                 ) {
                                     healthTracker.recordSuccess(src)
-                                    recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.OK, false, elapsed)
+                                    recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.OK, false, elapsed, ctx)
                                     val finalRes = res.copy(verified = !skipProbe)
                                     handles.forEach { h ->
                                         if (h.ctx !== ctx) h.cancelAll()
@@ -1507,21 +1700,21 @@ class MusicUnblockEngine internal constructor(
                                 if (shouldPenalize) {
                                     healthTracker.recordFailure(src)
                                 }
-                                recordAttemptIfAbsent(requestOutcomes, src, cat, shouldPenalize, elapsed)
+                                recordAttemptIfAbsent(requestOutcomes, src, cat, shouldPenalize, elapsed, ctx)
                             } else {
-                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed)
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
                             }
                         } catch (_: CancellationException) {
-                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt)
+                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt, ctx)
                         } catch (_: InterruptedException) {
-                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt)
+                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt, ctx)
                         } catch (_: Throwable) {
                             val elapsed = clockMs() - startedAt
                             if (!winnerClaimed.get() && !ctx.cancelled.get() && !externalCancelled.get() && !timedOut.get()) {
                                 healthTracker.recordFailure(src)
-                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.UNKNOWN_FAILURE, true, elapsed)
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.UNKNOWN_FAILURE, true, elapsed, ctx)
                             } else {
-                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed)
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
                             }
                         } finally {
                             pendingSources.remove(src)
@@ -1584,7 +1777,7 @@ class MusicUnblockEngine internal constructor(
                 if (penalize) {
                     healthTracker.recordFailure(timedOutSrc)
                 }
-                recordAttemptIfAbsent(requestOutcomes, timedOutSrc, SourceOutcomeCategory.TIMEOUT, penalize, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, timedOutSrc, SourceOutcomeCategory.TIMEOUT, penalize, elapsed, ctx)
             }
             unstartedQueued.forEach { queuedSrc ->
                 recordAttemptIfAbsent(requestOutcomes, queuedSrc, SourceOutcomeCategory.CANCELLED, false, 0L)
@@ -1619,7 +1812,12 @@ class MusicUnblockEngine internal constructor(
             val thrownUnexpected = AtomicBoolean(false)
             val deferred = CompletableDeferred<UnblockResult?>()
             val startedAt = clockMs()
-            val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe, startedAtMs = startedAt)
+            val ctx = WorkerCancelContext(
+                timeoutSeen = timeoutSeen,
+                skipProbe = skipProbe,
+                startedAtMs = startedAt,
+                deadlineMs = startedAt + timeoutMs
+            )
             val workerJob = raceWorkerScope.launch {
                 try {
                     val out = runInterruptible {
@@ -1673,14 +1871,14 @@ class MusicUnblockEngine internal constructor(
 
             val elapsed = clockMs() - startedAt
             if (externalCancelled.get()) {
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
                 null
             } else if (res != null && res.url == rejectedUrl) {
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed, ctx)
                 null
             } else if (res != null && res.url.startsWith("http")) {
                 healthTracker.recordSuccess(sourceKey)
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed, ctx)
                 res.copy(verified = !skipProbe)
             } else if (completedNormal.get()) {
                 val cat = if (thrownUnexpected.get()) {
@@ -1692,7 +1890,7 @@ class MusicUnblockEngine internal constructor(
                 if (penalize) {
                     healthTracker.recordFailure(sourceKey)
                 }
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, cat, penalize, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, cat, penalize, elapsed, ctx)
                 null
             } else {
                 // 仅当源实际遇到超时或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
@@ -1700,7 +1898,7 @@ class MusicUnblockEngine internal constructor(
                 if (penalize) {
                     healthTracker.recordFailure(sourceKey)
                 }
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.TIMEOUT, penalize, elapsed)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.TIMEOUT, penalize, elapsed, ctx)
                 null
             }
         }
@@ -1743,22 +1941,6 @@ class MusicUnblockEngine internal constructor(
         }
         setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
-    }
-
-    private fun parseDurationFromJson(obj: JsonObject, vararg keys: String): Long {
-        for (k in keys) {
-            val el = obj.get(k)?.takeIf { !it.isJsonNull } ?: continue
-            if (el.isJsonPrimitive) {
-                val prim = el.asJsonPrimitive
-                val ms = when {
-                    prim.isNumber -> parseDurationNumberToMs(prim.asDouble)
-                    prim.isString -> parseDurationToMs(prim.asString)
-                    else -> 0L
-                }
-                if (ms > 0L) return ms
-            }
-        }
-        return 0L
     }
 
     private fun extractGdArtistNames(item: JsonObject): String {
@@ -1885,48 +2067,93 @@ class MusicUnblockEngine internal constructor(
             }
         }
 
-        val q = enc(keyword)
-        val searchUrl =
-            "http://search.kuwo.cn/r.s?all=$q&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=$MAX_SEARCH_CANDIDATES"
-        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: run {
-            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
-            return null
-        }
-        val root = parseKuwoSearchJson(body) ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
-            return null
-        }
-        val list = root.getAsJsonArray("abslist") ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        if (list.size() == 0) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
+        fun fetchKuwoItems(queryText: String, pageSize: Int): Pair<SourceOutcomeCategory?, List<JsonObject>> {
+            val q = enc(queryText)
+            val searchUrl =
+                "http://search.kuwo.cn/r.s?all=$q&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=$pageSize"
+            val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA))
+                ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
+            val root = parseKuwoSearchJson(body) ?: return SourceOutcomeCategory.PARSE_ERROR to emptyList()
+            val list = root.getAsJsonArray("abslist") ?: return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            if (list.size() == 0) return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            val items = (0 until minOf(pageSize, list.size())).mapNotNull { idx ->
+                runCatching { list[idx].asJsonObject }.getOrNull()
+            }
+            return (if (items.isEmpty()) SourceOutcomeCategory.SEARCH_EMPTY else null) to items
         }
 
-        val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, list.size())).mapNotNull { idx ->
-            runCatching { list[idx].asJsonObject }.getOrNull()
-        }
-        if (rawItems.isEmpty()) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
+        fun kuwoItemKey(obj: JsonObject): String =
+            KuwoTrackId.parse(obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString)?.rid.orEmpty()
+
+        fun extractKuwoCandidate(obj: JsonObject): TrackCandidate {
             val title = obj.get("SONGNAME")?.takeIf { !it.isJsonNull }?.asString
                 ?: obj.get("NAME")?.takeIf { !it.isJsonNull }?.asString
                 ?: ""
             val artistStr = obj.get("ARTIST")?.takeIf { !it.isJsonNull }?.asString ?: ""
             val durMs = parseDurationFromJson(obj, "DURATION", "duration")
-            TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
+            return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
-        if (ranked.isEmpty()) {
+
+        val (round1Err, round1Items) = fetchKuwoItems(keyword, MAX_SEARCH_CANDIDATES)
+        if (round1Err != null && round1Err != SourceOutcomeCategory.SEARCH_EMPTY) {
+            setWorkerOutcome(round1Err)
+            return null
+        }
+
+        val seenKeys = LinkedHashSet<String>()
+        round1Items.mapNotNullTo(seenKeys) { kuwoItemKey(it).takeIf { k -> k.isNotEmpty() } }
+        val round1Ranked = if (round1Items.isNotEmpty()) {
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::extractKuwoCandidate)
+            mergeWorkerRejections(res.rejectionCounts, round1Items.size)
+            res.ranked
+        } else {
+            emptyList()
+        }
+
+        val round1HasUsableId = round1Ranked.take(MAX_PROBING_CANDIDATES).any { kuwoItemKey(it.item).isNotEmpty() }
+        val candidatesToProbe = if (round1HasUsableId) {
+            round1Ranked
+        } else {
+            val round1Outcome = when {
+                round1Items.isEmpty() -> SourceOutcomeCategory.SEARCH_EMPTY
+                round1Ranked.isEmpty() -> SourceOutcomeCategory.CANDIDATES_FILTERED
+                else -> SourceOutcomeCategory.URL_EMPTY_OR_INVALID
+            }
+            val secondaryQuery = if (canRunSecondarySearch()) {
+                TrackSearchStrategy.buildSecondarySearchQuery(keyword, songName, artists)
+            } else null
+            if (secondaryQuery != null && activeWorkerContext.get()?.secondarySearchAttempted?.compareAndSet(false, true) == true) {
+                val (secErr, secItems) = fetchKuwoItems(secondaryQuery, MAX_SECONDARY_SEARCH_CANDIDATES)
+                if (secErr != null && secErr != SourceOutcomeCategory.SEARCH_EMPTY) {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+                val deduped = secItems.filter { obj ->
+                    val k = kuwoItemKey(obj)
+                    k.isEmpty() || seenKeys.add(k)
+                }
+                if (deduped.isNotEmpty()) {
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::extractKuwoCandidate)
+                    mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
+                    secRes.ranked
+                } else {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+            } else {
+                setWorkerOutcome(round1Outcome)
+                return null
+            }
+        }
+        if (candidatesToProbe.isEmpty()) {
             setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
             return null
         }
 
         val observed = ArrayList<SourceOutcomeCategory>()
-        for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
+        var probed = 0
+        for (candidate in candidatesToProbe) {
+            if (probed >= MAX_PROBING_CANDIDATES) break
             val obj = candidate.item
             val trackId = KuwoTrackId.parse(
                 obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString
@@ -1934,6 +2161,7 @@ class MusicUnblockEngine internal constructor(
                 observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                 continue
             }
+            probed++
             val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = observed) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             if (identity != null) {
@@ -1952,55 +2180,104 @@ class MusicUnblockEngine internal constructor(
         artists: String,
         expectedDurationMs: Long = 0L
     ): UnblockResult? {
-        val q = enc(keyword)
-        val searchUrl =
-            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$q&page=1&pagesize=$MAX_SEARCH_CANDIDATES&showtype=1"
-        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: run {
-            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
-            return null
+        fun fetchKugouItems(queryText: String, pageSize: Int): Pair<SourceOutcomeCategory?, List<JsonObject>> {
+            val q = enc(queryText)
+            val searchUrl =
+                "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$q&page=1&pagesize=$pageSize&showtype=1"
+            val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA))
+                ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
+            val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+                ?: return SourceOutcomeCategory.PARSE_ERROR to emptyList()
+            val info = root.getAsJsonObject("data")?.getAsJsonArray("info")
+                ?: return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            if (info.size() == 0) return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            val items = (0 until minOf(pageSize, info.size())).mapNotNull { idx ->
+                runCatching { info[idx].asJsonObject }.getOrNull()
+            }
+            return (if (items.isEmpty()) SourceOutcomeCategory.SEARCH_EMPTY else null) to items
         }
-        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
-            return null
-        }
-        val info = root.getAsJsonObject("data")?.getAsJsonArray("info") ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        if (info.size() == 0) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, info.size())).mapNotNull { idx ->
-            runCatching { info[idx].asJsonObject }.getOrNull()
-        }
-        if (rawItems.isEmpty()) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
+
+        fun kugouItemHash(obj: JsonObject): String =
+            obj.get("320hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+                ?: obj.get("hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+                ?: ""
+
+        fun extractKugouCandidate(obj: JsonObject): TrackCandidate {
             val title = obj.get("songname_original")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
                 ?: obj.get("songname")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
                 ?: obj.get("filename")?.takeIf { !it.isJsonNull }?.asString
                 ?: ""
             val artistStr = obj.get("singername")?.takeIf { !it.isJsonNull }?.asString ?: ""
             val durMs = parseDurationFromJson(obj, "duration", "timelength")
-            TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
+            return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
-        if (ranked.isEmpty()) {
+
+        val (round1Err, round1Items) = fetchKugouItems(keyword, MAX_SEARCH_CANDIDATES)
+        if (round1Err != null && round1Err != SourceOutcomeCategory.SEARCH_EMPTY) {
+            setWorkerOutcome(round1Err)
+            return null
+        }
+
+        val seenHashes = LinkedHashSet<String>()
+        round1Items.mapNotNullTo(seenHashes) { kugouItemHash(it).takeIf { h -> h.isNotEmpty() } }
+        val round1Ranked = if (round1Items.isNotEmpty()) {
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::extractKugouCandidate)
+            mergeWorkerRejections(res.rejectionCounts, round1Items.size)
+            res.ranked
+        } else {
+            emptyList()
+        }
+
+        val round1HasUsableId = round1Ranked.take(MAX_PROBING_CANDIDATES).any { kugouItemHash(it.item).isNotEmpty() }
+        val candidatesToProbe = if (round1HasUsableId) {
+            round1Ranked
+        } else {
+            val round1Outcome = when {
+                round1Items.isEmpty() -> SourceOutcomeCategory.SEARCH_EMPTY
+                round1Ranked.isEmpty() -> SourceOutcomeCategory.CANDIDATES_FILTERED
+                else -> SourceOutcomeCategory.URL_EMPTY_OR_INVALID
+            }
+            val secondaryQuery = if (canRunSecondarySearch()) {
+                TrackSearchStrategy.buildSecondarySearchQuery(keyword, songName, artists)
+            } else null
+            if (secondaryQuery != null && activeWorkerContext.get()?.secondarySearchAttempted?.compareAndSet(false, true) == true) {
+                val (secErr, secItems) = fetchKugouItems(secondaryQuery, MAX_SECONDARY_SEARCH_CANDIDATES)
+                if (secErr != null && secErr != SourceOutcomeCategory.SEARCH_EMPTY) {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+                val deduped = secItems.filter { obj ->
+                    val h = kugouItemHash(obj)
+                    h.isEmpty() || seenHashes.add(h)
+                }
+                if (deduped.isNotEmpty()) {
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::extractKugouCandidate)
+                    mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
+                    secRes.ranked
+                } else {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+            } else {
+                setWorkerOutcome(round1Outcome)
+                return null
+            }
+        }
+        if (candidatesToProbe.isEmpty()) {
             setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
             return null
         }
 
         val observed = ArrayList<SourceOutcomeCategory>()
-        for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
+        var probed = 0
+        for (candidate in candidatesToProbe) {
+            if (probed >= MAX_PROBING_CANDIDATES) break
             val obj = candidate.item
-            val hash = obj.get("320hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-                ?: obj.get("hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-                ?: run {
-                    observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                    continue
-                }
+            val hash = kugouItemHash(obj).takeIf { it.isNotEmpty() } ?: run {
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                continue
+            }
+            probed++
             val albumId = obj.get("album_id")?.takeIf { !it.isJsonNull }?.asString ?: ""
             val playApi =
                 "https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=$hash&album_id=$albumId&mid=1"
@@ -2041,7 +2318,8 @@ class MusicUnblockEngine internal constructor(
         fastIdBudget: Boolean = false,
         lookupDeadlineMs: Long = Long.MAX_VALUE,
         timeoutOverride: AtomicBoolean? = null,
-        observedOutcomes: MutableList<SourceOutcomeCategory>? = null
+        observedOutcomes: MutableList<SourceOutcomeCategory>? = null,
+        resolvedDurationOut: AtomicLong? = null
     ): UnblockResult? {
         val valid = MiguTrackId.parse(trackId.copyrightId, trackId.contentId) ?: run {
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
@@ -2066,7 +2344,12 @@ class MusicUnblockEngine internal constructor(
                 observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
             } else {
                 val resArr = uRoot.getAsJsonArray("resource")
-                val formats = resArr?.takeIf { it.size() > 0 }?.get(0)?.asJsonObject
+                val resObj = resArr?.takeIf { it.size() > 0 }?.get(0)?.takeIf { it.isJsonObject }?.asJsonObject
+                if (resObj != null) {
+                    val resDur = parseDurationFromJson(resObj, "duration", "length", "songTime", "timeLength", "playTime")
+                    if (resDur > 0L) resolvedDurationOut?.set(resDur)
+                }
+                val formats = resObj
                     ?.let { it.getAsJsonArray("newRateFormats") ?: it.getAsJsonArray("rateFormats") }
                 var sawFormatCandidate = false
                 if (formats != null && formats.size() > 0) {
@@ -2149,74 +2432,138 @@ class MusicUnblockEngine internal constructor(
             }
         }
 
-        val q = enc(keyword)
-        val searchUrl =
-            "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=$q&pageNo=1&pageSize=$MAX_SEARCH_CANDIDATES&searchSwitch=%7B%22song%22%3A1%7D"
-        val body = httpGetText(
-            searchUrl,
-            mapOf(
-                "User-Agent" to DEFAULT_UA,
-                "Referer" to "https://m.music.migu.cn/",
-                "channel" to "0140210"
-            )
-        ) ?: run {
-            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+        fun fetchMiguItems(queryText: String, pageSize: Int): Pair<SourceOutcomeCategory?, List<JsonObject>> {
+            val q = enc(queryText)
+            val searchUrl =
+                "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=$q&pageNo=1&pageSize=$pageSize&searchSwitch=%7B%22song%22%3A1%7D"
+            val body = httpGetText(
+                searchUrl,
+                mapOf(
+                    "User-Agent" to DEFAULT_UA,
+                    "Referer" to "https://m.music.migu.cn/",
+                    "channel" to "0140210"
+                )
+            ) ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
+            val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+                ?: return SourceOutcomeCategory.PARSE_ERROR to emptyList()
+            val resultList = root.getAsJsonObject("songResultData")?.getAsJsonArray("result")
+                ?: return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            if (resultList.size() == 0) return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
+            val items = (0 until minOf(pageSize, resultList.size())).mapNotNull { idx ->
+                runCatching { resultList[idx].asJsonObject }.getOrNull()
+            }
+            return (if (items.isEmpty()) SourceOutcomeCategory.SEARCH_EMPTY else null) to items
+        }
+
+        fun parseMiguId(obj: JsonObject): MiguTrackId? = MiguTrackId.parse(
+            copyrightId = obj.get("copyrightId")?.takeIf { !it.isJsonNull }?.asString,
+            contentId = obj.get("contentId")?.takeIf { !it.isJsonNull }?.asString
+        )
+
+        fun miguItemKey(obj: JsonObject): String =
+            parseMiguId(obj)?.let { "${it.copyrightId}|${it.contentId}" }.orEmpty()
+
+        val (round1Err, round1Items) = fetchMiguItems(keyword, MAX_SEARCH_CANDIDATES)
+        if (round1Err != null && round1Err != SourceOutcomeCategory.SEARCH_EMPTY) {
+            setWorkerOutcome(round1Err)
             return null
         }
-        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
-            return null
+
+        val seenKeys = LinkedHashSet<String>()
+        round1Items.mapNotNullTo(seenKeys) { miguItemKey(it).takeIf { k -> k.isNotEmpty() } }
+        val round1Ranked = if (round1Items.isNotEmpty()) {
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::parseMiguTrackCandidate)
+            mergeWorkerRejections(res.rejectionCounts, round1Items.size)
+            res.ranked
+        } else {
+            emptyList()
         }
-        val resultList = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: run {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
+
+        val round1HasUsableId = round1Ranked.take(MAX_PROBING_CANDIDATES).any { parseMiguId(it.item) != null }
+        val candidatesToProbe = if (round1HasUsableId) {
+            round1Ranked
+        } else {
+            val round1Outcome = when {
+                round1Items.isEmpty() -> SourceOutcomeCategory.SEARCH_EMPTY
+                round1Ranked.isEmpty() -> SourceOutcomeCategory.CANDIDATES_FILTERED
+                else -> SourceOutcomeCategory.URL_EMPTY_OR_INVALID
+            }
+            val secondaryQuery = if (canRunSecondarySearch()) {
+                TrackSearchStrategy.buildSecondarySearchQuery(keyword, songName, artists)
+            } else null
+            if (secondaryQuery != null && activeWorkerContext.get()?.secondarySearchAttempted?.compareAndSet(false, true) == true) {
+                val (secErr, secItems) = fetchMiguItems(secondaryQuery, MAX_SECONDARY_SEARCH_CANDIDATES)
+                if (secErr != null && secErr != SourceOutcomeCategory.SEARCH_EMPTY) {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+                val deduped = secItems.filter { obj ->
+                    val k = miguItemKey(obj)
+                    k.isEmpty() || seenKeys.add(k)
+                }
+                if (deduped.isNotEmpty()) {
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::parseMiguTrackCandidate)
+                    mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
+                    secRes.ranked
+                } else {
+                    setWorkerOutcome(round1Outcome)
+                    return null
+                }
+            } else {
+                setWorkerOutcome(round1Outcome)
+                return null
+            }
         }
-        if (resultList.size() == 0) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, resultList.size())).mapNotNull { idx ->
-            runCatching { resultList[idx].asJsonObject }.getOrNull()
-        }
-        if (rawItems.isEmpty()) {
-            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
-            return null
-        }
-        val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
-            val title = obj.get("name")?.takeIf { !it.isJsonNull }?.asString
-                ?: obj.get("songName")?.takeIf { !it.isJsonNull }?.asString
-                ?: ""
-            val singersArr = obj.getAsJsonArray("singers")
-            val artistStr = singersArr?.mapNotNull { s ->
-                s.takeIf { it.isJsonObject }?.asJsonObject?.get("name")?.takeIf { !it.isJsonNull }?.asString
-            }?.joinToString(" ")?.takeIf { it.isNotBlank() }
-                ?: obj.get("singer")?.takeIf { !it.isJsonNull }?.asString
-                ?: ""
-            val durMs = parseDurationFromJson(obj, "duration", "length", "songTime")
-            TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
-        }
-        if (ranked.isEmpty()) {
+        if (candidatesToProbe.isEmpty()) {
             setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
             return null
         }
 
+        data class DeferredMiguWinner(val result: UnblockResult, val trackId: MiguTrackId)
         val observed = ArrayList<SourceOutcomeCategory>()
-        for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
+        var deferredMismatch: DeferredMiguWinner? = null
+        var probed = 0
+        for ((idx, candidate) in candidatesToProbe.withIndex()) {
+            if (probed >= MAX_PROBING_CANDIDATES) break
             val obj = candidate.item
-            val trackId = MiguTrackId.parse(
-                copyrightId = obj.get("copyrightId")?.takeIf { !it.isJsonNull }?.asString,
-                contentId = obj.get("contentId")?.takeIf { !it.isJsonNull }?.asString
-            ) ?: run {
+            val trackId = parseMiguId(obj) ?: run {
                 observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                 continue
             }
-            val res = resolveMiguById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = observed) ?: continue
+            probed++
+            val resolvedDur = AtomicLong(0L)
+            val res = resolveMiguById(
+                trackId = trackId,
+                expectedDurationMs = expectedDurationMs,
+                rejectedUrl = rejectedUrl,
+                observedOutcomes = observed,
+                resolvedDurationOut = resolvedDur
+            ) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
+            val knownDurMs = resolvedDur.get().takeIf { it > 0L } ?: parseMiguTrackCandidate(obj).durationMs
+            val isOver10sMismatch = expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS &&
+                knownDurMs > 0L && abs(knownDurMs - expectedDurationMs) > 10_000L
+            val hasMoreProbeBudget = probed < MAX_PROBING_CANDIDATES && idx + 1 < candidatesToProbe.size
+            if (isOver10sMismatch && hasMoreProbeBudget) {
+                if (deferredMismatch == null) {
+                    deferredMismatch = DeferredMiguWinner(res, trackId)
+                }
+                continue
+            }
             if (identity != null) {
                 crossPlatformIdStore?.recordPendingCandidate(res.url, identity, trackId, expectedDurationMs, clearGen)
             }
             recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.KEYWORD_SEARCH)
             return res
+        }
+        if (deferredMismatch != null) {
+            if (identity != null) {
+                crossPlatformIdStore?.recordPendingCandidate(
+                    deferredMismatch.result.url, identity, deferredMismatch.trackId, expectedDurationMs, clearGen
+                )
+            }
+            recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.KEYWORD_SEARCH)
+            return deferredMismatch.result
         }
         setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
@@ -2404,7 +2751,7 @@ class MusicUnblockEngine internal constructor(
                     "name" to name,
                     "artists" to artists,
                     "album" to albumName,
-                    "dt" to parseDurationFromJson(s, "duration", "length", "songTime")
+                    "dt" to parseDurationFromJson(s, "duration", "length", "songTime", "timeLength", "playTime")
                 )
             )
         }
