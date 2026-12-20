@@ -1127,4 +1127,139 @@ class MusicUnblockEngineTest {
         )
         assertEquals(listOf("GET" to "bytes=0-1", "GET" to "bytes=0-1"), probeCalls.toList())
     }
+
+    @Test
+    fun `mp3 xing and info header cross-check accepts complete 128kbps mp3 and rejects forged truncated or placeholder files`() {
+        fun buildSyntheticMp3(
+            id3BodySize: Int,
+            tag: String?,
+            frames: Long,
+            tagBytes: Long,
+            brIdx: Int = 9, // 128 kbps MPEG-1 L3
+            includeSecondSync: Boolean = true,
+            flags: Int = 0x03,
+            invalidId3Byte: Boolean = false
+        ): ByteArray {
+            val totalId3 = if (id3BodySize >= 0) 10 + id3BodySize else 0
+            val brTable = intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+            val frameSize = (144 * brTable[brIdx] * 1000) / 44100
+            val out = ByteArray(maxOf(totalId3 + frameSize + 64, totalId3 + 2048))
+            if (id3BodySize >= 0) {
+                out[0] = 'I'.code.toByte(); out[1] = 'D'.code.toByte(); out[2] = '3'.code.toByte()
+                out[3] = 3; out[4] = 0; out[5] = 0
+                if (invalidId3Byte) {
+                    out[6] = 0x80.toByte()
+                } else {
+                    out[6] = ((id3BodySize shr 21) and 0x7F).toByte()
+                    out[7] = ((id3BodySize shr 14) and 0x7F).toByte()
+                    out[8] = ((id3BodySize shr 7) and 0x7F).toByte()
+                    out[9] = (id3BodySize and 0x7F).toByte()
+                }
+            }
+            val f = totalId3
+            // MPEG-1 Layer III, 44.1kHz, stereo (sideInfo = 32)
+            out[f] = 0xFF.toByte()
+            out[f + 1] = 0xFB.toByte()
+            out[f + 2] = ((brIdx shl 4) and 0xF0).toByte()
+            out[f + 3] = 0x00
+            if (tag != null) {
+                val x = f + 4 + 32
+                tag.toByteArray(Charsets.US_ASCII).copyInto(out, x)
+                fun writeU32(off: Int, v: Long) {
+                    out[off] = ((v shr 24) and 0xFF).toByte()
+                    out[off + 1] = ((v shr 16) and 0xFF).toByte()
+                    out[off + 2] = ((v shr 8) and 0xFF).toByte()
+                    out[off + 3] = (v and 0xFF).toByte()
+                }
+                writeU32(x + 4, flags.toLong())
+                writeU32(x + 8, frames)
+                writeU32(x + 12, tagBytes)
+            }
+            if (includeSecondSync) {
+                val n = f + frameSize
+                out[n] = 0xFF.toByte()
+                out[n + 1] = 0xFB.toByte()
+                out[n + 2] = ((brIdx shl 4) and 0xF0).toByte()
+                out[n + 3] = 0x00
+            }
+            return out
+        }
+
+        fun makeMockEngine(
+            fileBytes: ByteArray,
+            totalBytes: Long,
+            sliceCode: Int = 206,
+            sliceTotalOverride: Long? = null,
+            rangesSeen: MutableList<String?> = mutableListOf()
+        ): MusicUnblockEngine = MusicUnblockEngine(
+            customProbeExecutor = { req ->
+                val range = req.header("Range")
+                rangesSeen.add(range)
+                val match = Regex("""bytes=(\d+)-(\d+)""").matchEntire(range.orEmpty())!!
+                val start = match.groupValues[1].toInt()
+                val end = minOf(match.groupValues[2].toInt(), fileBytes.size - 1).coerceAtLeast(start)
+                val slice = if (start < fileBytes.size) fileBytes.copyOfRange(start, end + 1) else ByteArray(2)
+                val isFirstTinyProbe = range == "bytes=0-1"
+                val respCode = if (isFirstTinyProbe) 206 else sliceCode
+                val respTotal = if (isFirstTinyProbe) totalBytes else (sliceTotalOverride ?: totalBytes)
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(respCode)
+                    .message("Partial")
+                    .header("Content-Type", "audio/mpeg")
+                    .header("Content-Range", "bytes $start-$end/$respTotal")
+                    .body(okhttp3.ResponseBody.create(null, slice))
+                    .build()
+            }
+        )
+
+        // Positive 1: Matches real Kuwo 128kbps MP3 evidence for 学不会 (ID3 93B + Info 8004 frames / 3345762B + 128B ID3v1 = 3345983B)
+        val kuwoBytes = buildSyntheticMp3(id3BodySize = 83, tag = "Info", frames = 8004L, tagBytes = 3_345_762L)
+        val posRanges = mutableListOf<String?>()
+        val posEngine = makeMockEngine(kuwoBytes, totalBytes = 3_345_983L, rangesSeen = posRanges)
+        assertTrue(posEngine.checkAudioUrlReachable("https://kw-er.kuwo.cn/track.mp3", 229_500L, 320_000, strictProbeEndpoint = true))
+        assertTrue(posEngine.checkPlaybackProbe("https://kw-er.kuwo.cn/track.mp3", 229_500L, 320_000, java.util.concurrent.atomic.AtomicBoolean()))
+        assertEquals(listOf("bytes=0-1", "bytes=0-2047", "bytes=0-1", "bytes=0-2047"), posRanges)
+
+        // Positive 2: VBR Xing header after a 4096B ID3v2 tag uses a bounded 2nd Range GET
+        val vbrBytes = buildSyntheticMp3(id3BodySize = 4086, tag = "Xing", frames = 8004L, tagBytes = 3_345_762L)
+        val vbrRanges = mutableListOf<String?>()
+        val vbrEngine = makeMockEngine(vbrBytes, totalBytes = 3_349_986L, rangesSeen = vbrRanges)
+        assertTrue(vbrEngine.checkAudioUrlReachable("https://kw-er.kuwo.cn/vbr.mp3", 229_500L, 320_000))
+        assertEquals(listOf("bytes=0-1", "bytes=0-2047", "bytes=4096-6143"), vbrRanges)
+
+        // Negative 1: Missing Xing/Info tag
+        val noTag = buildSyntheticMp3(id3BodySize = 83, tag = null, frames = 8004L, tagBytes = 3_345_762L)
+        assertFalse(makeMockEngine(noTag, 3_345_983L).checkAudioUrlReachable("https://kw-er.kuwo.cn/a.mp3", 229_500L, 320_000))
+
+        // Negative 2: Truncated file (tagBytes exceeds actual audio bytes)
+        val trunc = buildSyntheticMp3(id3BodySize = 83, tag = "Info", frames = 8004L, tagBytes = 3_500_000L)
+        assertFalse(makeMockEngine(trunc, 3_345_983L).checkAudioUrlReachable("https://kw-er.kuwo.cn/b.mp3", 229_500L, 320_000))
+
+        // Negative 3: Short preview (~60s Info header) even when >= 800KB
+        val shortPrev = buildSyntheticMp3(id3BodySize = 83, tag = "Info", frames = 2297L, tagBytes = 960_000L)
+        assertFalse(makeMockEngine(shortPrev, 960_221L).checkAudioUrlReachable("https://kw-er.kuwo.cn/c.mp3", 229_500L, 320_000))
+
+        // Negative 4: Forged Info/Xing claiming 209s on an 850KB file (avgBps < 48kbps & CBR mismatch)
+        val forged = buildSyntheticMp3(id3BodySize = 83, tag = "Info", frames = 8004L, tagBytes = 870_000L)
+        assertFalse(makeMockEngine(forged, 870_221L).checkAudioUrlReachable("https://kw-er.kuwo.cn/d.mp3", 229_500L, 320_000))
+        val forgedXing = buildSyntheticMp3(id3BodySize = 83, tag = "Xing", frames = 8004L, tagBytes = 870_000L)
+        assertFalse(makeMockEngine(forgedXing, 870_221L).checkAudioUrlReachable("https://kw-er.kuwo.cn/d2.mp3", 229_500L, 320_000))
+
+        // Negative 5: Missing 2nd MPEG frame sync
+        val noSync2 = buildSyntheticMp3(id3BodySize = 83, tag = "Info", frames = 8004L, tagBytes = 3_345_762L, includeSecondSync = false)
+        assertFalse(makeMockEngine(noSync2, 3_345_983L).checkAudioUrlReachable("https://kw-er.kuwo.cn/e.mp3", 229_500L, 320_000))
+
+        // Negative 6: 181,521B Kuwo placeholder rejected immediately in 1 HTTP request (no MP3 header read)
+        val phRanges = mutableListOf<String?>()
+        assertFalse(makeMockEngine(kuwoBytes, 181_521L, rangesSeen = phRanges).checkAudioUrlReachable("https://kw-bj.kuwo.cn/ph.mp3", 229_500L, 320_000))
+        assertEquals(listOf("bytes=0-1"), phRanges)
+
+        // Negative 7: Oversized ID3v2 (> 256KB), non-206 slice, and mismatched Content-Range totalBytes
+        val hugeId3 = buildSyntheticMp3(id3BodySize = 300_000, tag = "Info", frames = 8004L, tagBytes = 3_045_762L)
+        assertFalse(makeMockEngine(hugeId3, 3_345_983L).checkAudioUrlReachable("https://kw-er.kuwo.cn/f.mp3", 229_500L, 320_000))
+        assertFalse(makeMockEngine(kuwoBytes, 3_345_983L, sliceCode = 200).checkAudioUrlReachable("https://kw-er.kuwo.cn/g.mp3", 229_500L, 320_000))
+        assertFalse(makeMockEngine(kuwoBytes, 3_345_983L, sliceTotalOverride = 9_999_999L).checkAudioUrlReachable("https://kw-er.kuwo.cn/h.mp3", 229_500L, 320_000))
+    }
 }

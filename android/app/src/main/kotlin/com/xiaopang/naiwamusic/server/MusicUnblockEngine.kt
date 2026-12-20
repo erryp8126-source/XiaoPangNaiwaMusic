@@ -125,6 +125,8 @@ class MusicUnblockEngine internal constructor(
         internal const val SOURCE_COOLDOWN_MS = 5L * 60L * 1000L
         internal const val MIN_VALID_AUDIO_BYTES = 800L * 1024L // 800 KB：拦截 11s 320k 酷我提示音（~450 KB）等占位小文件
         internal const val MIN_SHORT_TRACK_AUDIO_BYTES = 80L * 1024L // 80 KB：原曲 < 30 秒时适度放宽
+        private const val MAX_MP3_ID3_SKIP_BYTES = 262_144L
+        private const val MP3_HEADER_SLICE_BYTES = 2048L
         internal const val SHORT_TRACK_DURATION_THRESHOLD_MS = 30_000L
         internal const val MIN_CANDIDATE_PASS_SCORE = 35
         internal const val REJECT_CANDIDATE_SCORE = Int.MIN_VALUE
@@ -1776,6 +1778,170 @@ class MusicUnblockEngine internal constructor(
         return kotlin.math.abs(samples * 1000L / rate - expectedMs) <= 1500L
     }
 
+    internal fun isMp3Candidate(contentType: String?, rawUrl: String): Boolean {
+        val normalized = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (normalized == "audio/mpeg" || normalized == "audio/mp3") return true
+        if (normalized.isEmpty() || normalized == "application/octet-stream" || normalized == "binary/octet-stream") {
+            val cleanPath = rawUrl.substringBefore('#').substringBefore('?').lowercase(Locale.ROOT)
+            return cleanPath.endsWith(".mp3")
+        }
+        return false
+    }
+
+    internal fun parseId3v2TagSize(buf: ByteArray): Long? {
+        if (buf.size < 10) return null
+        if (buf[0] != 'I'.code.toByte() || buf[1] != 'D'.code.toByte() || buf[2] != '3'.code.toByte()) {
+            return 0L
+        }
+        val major = buf[3].toInt() and 0xFF
+        val flags = buf[5].toInt() and 0xFF
+        if (major !in 2..4) return null
+        var synchsafe = 0L
+        for (idx in 6..9) {
+            val b = buf[idx].toInt() and 0xFF
+            if ((b and 0x80) != 0) return null
+            synchsafe = (synchsafe shl 7) or b.toLong()
+        }
+        val size = 10L + synchsafe + (if ((flags and 0x10) != 0) 10L else 0L)
+        return if (size in 10L..MAX_MP3_ID3_SKIP_BYTES) size else null
+    }
+
+    internal fun mp3XingHeaderMatchesDuration(
+        buf: ByteArray,
+        baseOffset: Long,
+        totalBytes: Long,
+        expectedMs: Long,
+        scanStart: Int = 0
+    ): Boolean {
+        if (expectedMs < 90_000L || totalBytes < MIN_VALID_AUDIO_BYTES) return false
+        if (scanStart < 0 || scanStart >= buf.size - 4) return false
+        val brV1L3 = intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+        val brV2L3 = intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+        val srV1 = intArrayOf(44100, 48000, 32000, 0)
+        val srV2 = intArrayOf(22050, 24000, 16000, 0)
+        val srV25 = intArrayOf(11025, 12000, 8000, 0)
+        fun readU32(idx: Int): Long =
+            ((buf[idx].toLong() and 0xFF) shl 24) or
+                ((buf[idx + 1].toLong() and 0xFF) shl 16) or
+                ((buf[idx + 2].toLong() and 0xFF) shl 8) or
+                (buf[idx + 3].toLong() and 0xFF)
+
+        val scanEnd = minOf(scanStart + 64, buf.size - 5)
+        for (i in scanStart..scanEnd) {
+            val b0 = buf[i].toInt() and 0xFF
+            val b1 = buf[i + 1].toInt() and 0xFF
+            if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) continue
+            val vBits = (b1 shr 3) and 0x03
+            val layerBits = (b1 shr 1) and 0x03
+            if (vBits == 1 || layerBits != 1) continue
+            val b2 = buf[i + 2].toInt() and 0xFF
+            val b3 = buf[i + 3].toInt() and 0xFF
+            val brIdx = (b2 shr 4) and 0x0F
+            val srIdx = (b2 shr 2) and 0x03
+            val pad = (b2 shr 1) and 0x01
+            if (brIdx !in 1..14 || srIdx !in 0..2) continue
+            val mpeg1 = vBits == 3
+            val brKbps = if (mpeg1) brV1L3[brIdx] else brV2L3[brIdx]
+            val sr = when (vBits) {
+                3 -> srV1[srIdx]
+                2 -> srV2[srIdx]
+                else -> srV25[srIdx]
+            }
+            if (brKbps <= 0 || sr <= 0) continue
+            val samplesPerFrame = if (mpeg1) 1152L else 576L
+            val frameSize = ((samplesPerFrame.toInt() / 8) * brKbps * 1000) / sr + pad
+            if (frameSize < 24) continue
+            val nextIdx = i + frameSize
+            if (nextIdx + 3 >= buf.size) return false
+            val nb0 = buf[nextIdx].toInt() and 0xFF
+            val nb1 = buf[nextIdx + 1].toInt() and 0xFF
+            val nb2 = buf[nextIdx + 2].toInt() and 0xFF
+            val nVer = (nb1 shr 3) and 0x03
+            val nLayer = (nb1 shr 1) and 0x03
+            val nBrIdx = (nb2 shr 4) and 0x0F
+            val nSrIdx = (nb2 shr 2) and 0x03
+            if (nb0 != 0xFF || (nb1 and 0xE0) != 0xE0 ||
+                nVer != vBits || nLayer != 1 || nBrIdx !in 1..14 || nSrIdx != srIdx
+            ) {
+                continue
+            }
+            val mono = ((b3 shr 6) and 0x03) == 3
+            val sideInfo = if (mpeg1) (if (mono) 17 else 32) else (if (mono) 9 else 17)
+            val xOff = i + 4 + sideInfo
+            if (xOff + 16 > buf.size) return false
+            val sig = String(buf, xOff, 4, Charsets.US_ASCII)
+            if (sig != "Xing" && sig != "Info") return false
+            val flags = readU32(xOff + 4).toInt()
+            if ((flags and 0x01) == 0 || (flags and 0x02) == 0) return false
+            val frames = readU32(xOff + 8)
+            val tagBytes = readU32(xOff + 12)
+            if (frames <= 0L || tagBytes <= 0L) return false
+            val audioOff = baseOffset + i.toLong()
+            val actualAudioBytes = totalBytes - audioOff
+            if (actualAudioBytes <= 0L) return false
+            val diffBytes = actualAudioBytes - tagBytes
+            if (diffBytes !in -2048L..16_384L || abs(diffBytes) * 100L > actualAudioBytes * 5L) return false
+            val durationMs = (frames * samplesPerFrame * 1000L) / sr.toLong()
+            if (durationMs <= 0L || durationMs * 100L < expectedMs * 55L || durationMs * 100L > expectedMs * 135L) {
+                return false
+            }
+            val avgBps = (tagBytes * 8000L) / durationMs
+            if (avgBps !in 48_000L..340_000L) return false
+            if (sig == "Info" && avgBps !in (brKbps.toLong() * 850L)..(brKbps.toLong() * 1150L)) {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun verifyMp3XingHeader(
+        url: String,
+        totalBytes: Long,
+        expectedDurationMs: Long,
+        runProbe: (Request) -> Response
+    ): Boolean {
+        fun fetchSlice(start: Long, maxLen: Long): ByteArray? {
+            val end = minOf(start + maxLen - 1L, totalBytes - 1L)
+            if (start < 0L || end < start) return null
+            val sliceReq = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", DEFAULT_UA)
+                .header("Range", "bytes=$start-$end")
+                .build()
+            return runProbe(sliceReq).use { resp ->
+                if (resp.code != 206) return@use null
+                val cr = resp.header("Content-Range")?.trim().orEmpty()
+                val match = CONTENT_RANGE_INFO_REGEX.matchEntire(cr) ?: return@use null
+                val rStart = match.groupValues[1].toLongOrNull() ?: return@use null
+                val rEnd = match.groupValues[2].toLongOrNull() ?: return@use null
+                val rTotal = match.groupValues[3].toLongOrNull() ?: return@use null
+                if (rStart != start || rEnd < rStart || rTotal != totalBytes) return@use null
+                val src = resp.body?.source() ?: return@use null
+                val need = minOf(maxLen, rEnd - rStart + 1L).toInt()
+                val out = ByteArrayOutputStream(need)
+                val tmp = ByteArray(1024)
+                var left = need
+                while (left > 0) {
+                    val read = src.read(tmp, 0, minOf(tmp.size, left))
+                    if (read <= 0) break
+                    out.write(tmp, 0, read)
+                    left -= read
+                }
+                out.toByteArray()
+            }
+        }
+        val buf0 = fetchSlice(0L, MP3_HEADER_SLICE_BYTES) ?: return false
+        val id3Size = parseId3v2TagSize(buf0) ?: return false
+        if (id3Size >= totalBytes - 128L) return false
+        if (id3Size + 640L <= buf0.size.toLong()) {
+            return mp3XingHeaderMatchesDuration(buf0, 0L, totalBytes, expectedDurationMs, id3Size.toInt())
+        }
+        val buf1 = fetchSlice(id3Size, MP3_HEADER_SLICE_BYTES) ?: return false
+        return mp3XingHeaderMatchesDuration(buf1, id3Size, totalBytes, expectedDurationMs, 0)
+    }
+
     internal fun validateCandidateAudioUrl(
         url: String,
         expectedDurationMs: Long = 0L,
@@ -1894,6 +2060,25 @@ class MusicUnblockEngine internal constructor(
                         ) == true && isReasonableAudioByteSize(rangeInfo.totalBytes, expectedDurationMs, 900_000)) {
                         val header = resp.body?.source()?.readByteArray(42L)
                         if (header != null && flacMatchesDuration(header, expectedDurationMs)) return true
+                    }
+                    // Some MP3 endpoints (e.g. Kuwo convert_url3 format=mp3) serve complete
+                    // 128 kbps MP3 while the caller assumed 320 kbps. Accept only when a bounded
+                    // Xing/Info header + 2nd frame sync cross-checks total bytes and duration.
+                    val normalizedBps = when {
+                        bitrateBps in 1 until 2000 -> bitrateBps.toLong() * 1000L
+                        bitrateBps >= 2000 -> bitrateBps.toLong()
+                        else -> 0L
+                    }
+                    val totalBytes = rangeInfo.totalBytes
+                    if (economyPositionMs == null && resp.code == 206 && totalBytes != null &&
+                        expectedDurationMs >= 90_000L &&
+                        totalBytes >= resolveMinValidAudioBytes(expectedDurationMs) &&
+                        totalBytes >= (expectedDurationMs / 1000L) * 4400L &&
+                        normalizedBps in 128_001L..320_000L &&
+                        isMp3Candidate(resp.header("Content-Type"), url) &&
+                        verifyMp3XingHeader(url, totalBytes, expectedDurationMs, runProbe)
+                    ) {
+                        return true
                     }
                     safeLogW("Rejected undersized/trial audio (${rangeInfo.totalBytes}B) via Range GET: ${url.take(100)}")
                     return false
