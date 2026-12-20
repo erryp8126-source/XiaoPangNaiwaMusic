@@ -410,4 +410,130 @@ class SecondarySearchAndRankingTest {
         assertEquals("Solo", c3.artists)
         assertEquals(245_000L, c3.durationMs)
     }
+
+    @Test
+    fun strictSecondaryRejectsBlankOrUnknownArtistOver10sDurationAndWeakMissingDurationTitle() {
+        val exp = 204_093L
+        // 1. Blank / placeholder artists must be rejected in strict secondary mode when target has artist
+        for (badArtist in listOf("", "   ", "未知歌手", "Unknown", "Unknown Artist", "群星", "Various Artists")) {
+            val ev = MusicUnblockEngine.evaluateCandidateMatch(
+                targetTitle = "Santa Tell Me",
+                targetArtists = "Ariana Grande",
+                expectedDurationMs = exp,
+                candidateTitle = "Santa Tell Me",
+                candidateArtists = badArtist,
+                candidateDurationMs = exp,
+                allowVersionFallback = false,
+                strictSecondaryMatch = true
+            )
+            assertEquals("artist='$badArtist' must reject", MusicUnblockEngine.REJECT_CANDIDATE_SCORE, ev.score)
+            assertEquals("artist='$badArtist' reason", CandidateRejectionReason.ARTIST_MISMATCH, ev.rejectionReason)
+        }
+
+        // 2. Credible duration mismatch >10s (even within 20%) must be rejected in strict secondary mode
+        val mismatchEv = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "Santa Tell Me",
+            targetArtists = "Ariana Grande",
+            expectedDurationMs = exp,
+            candidateTitle = "Santa Tell Me",
+            candidateArtists = "Ariana Grande",
+            candidateDurationMs = 193_828L, // -10265ms (R33 #56)
+            allowVersionFallback = false,
+            strictSecondaryMatch = true
+        )
+        assertEquals(MusicUnblockEngine.REJECT_CANDIDATE_SCORE, mismatchEv.score)
+        assertEquals(CandidateRejectionReason.DURATION_MISMATCH, mismatchEv.rejectionReason)
+
+        // 3. Missing duration in strict secondary mode rejects loose substring title match (titleScore < 52)
+        val looseNoDur = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "月光奏鸣曲 第一乐章",
+            targetArtists = "Noble Music Project",
+            expectedDurationMs = 316_160L,
+            candidateTitle = "月光奏鸣曲 第一乐章 合集精选",
+            candidateArtists = "Noble Music Project",
+            candidateDurationMs = 0L,
+            allowVersionFallback = false,
+            strictSecondaryMatch = true
+        )
+        assertEquals(MusicUnblockEngine.REJECT_CANDIDATE_SCORE, looseNoDur.score)
+        assertEquals(CandidateRejectionReason.TITLE_MISMATCH, looseNoDur.rejectionReason)
+
+        // 4. Positive cross-language / alias / Trad-Simp matches still pass strict secondary mode (even with missing duration)
+        val aliasOk = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "告白气球 (Love Confession)",
+            targetArtists = "周杰伦",
+            expectedDurationMs = 215_000L,
+            candidateTitle = "Love Confession",
+            candidateArtists = "周杰伦",
+            candidateDurationMs = 0L,
+            allowVersionFallback = false,
+            strictSecondaryMatch = true
+        )
+        assertTrue("Expected alias exact match >= 52+40", aliasOk.score >= 90)
+        val artistAliasOk = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "给我一个理由忘记",
+            targetArtists = "黄丽玲(A-Lin)",
+            expectedDurationMs = 285_000L,
+            candidateTitle = "给我一个理由忘记",
+            candidateArtists = "A-Lin",
+            candidateDurationMs = 285_000L,
+            allowVersionFallback = false,
+            strictSecondaryMatch = true
+        )
+        assertTrue("Expected artist alias match >= 120", artistAliasOk.score >= 120)
+        val tradSimpOk = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "學不會",
+            targetArtists = "林俊傑",
+            expectedDurationMs = 229_500L,
+            candidateTitle = "学不会",
+            candidateArtists = "林俊杰",
+            candidateDurationMs = 229_500L,
+            allowVersionFallback = false,
+            strictSecondaryMatch = true
+        )
+        assertEquals(135, tradSimpOk.score)
+
+        // 5. In searchMigu secondary search, resourceinfo.do revealing -10.265s must NOT fall back via deferredMismatch
+        val miguEngine = makeEngine(
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("pd.musicapp.migu.cn") -> {
+                        if (queryParam(req, "pageSize") == "8") {
+                            jsonResp(req, 200, """{"songResultData":{"result":[]}}""")
+                        } else {
+                            jsonResp(
+                                req, 200,
+                                """{"songResultData":{"result":[
+                                  {"name":"Santa Tell Me","singers":[{"name":"Ariana Grande"}],"copyrightId":"60056009001","contentId":"60056009002"}
+                                ]}}"""
+                            )
+                        }
+                    }
+                    url.contains("60056009001") -> jsonResp(
+                        req, 200,
+                        """{"resource":[{"duration":"03:13","newRateFormats":[{"androidUrl":"https://freetyst.nf.migu.cn/short193.mp3"}]}]}"""
+                    )
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(miguEngine.unblock("29753938", "Santa Tell Me (Single)", "Ariana Grande", listOf("migu"), exp))
+        val miguDiag = miguEngine.getLastRequestDiagnostics()!!.outcomes["migu"]!!
+        assertTrue(miguDiag.secondarySearchAttempted)
+        assertEquals(SourceOutcomeCategory.AUDIO_REJECTED_DURATION, miguDiag.category)
+
+        // 6. Round 1 missing-duration / >10s single-candidate fallback remains untouched
+        val round1Ok = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "学不会",
+            targetArtists = "林俊杰",
+            expectedDurationMs = 229_500L,
+            candidateTitle = "学不会",
+            candidateArtists = "",
+            candidateDurationMs = 0L,
+            allowVersionFallback = true,
+            strictSecondaryMatch = false
+        )
+        assertTrue("Round 1 fallback contract preserved", round1Ok.score >= MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE)
+    }
 }

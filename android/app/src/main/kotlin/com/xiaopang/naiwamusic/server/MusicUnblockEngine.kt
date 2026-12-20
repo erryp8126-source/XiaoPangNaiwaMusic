@@ -1126,6 +1126,10 @@ class MusicUnblockEngine internal constructor(
             val rejectionCounts: Map<CandidateRejectionReason, Int>
         )
 
+        private val UNKNOWN_ARTIST_PLACEHOLDERS = setOf(
+            "未知歌手", "未知", "unknown", "unknownartist", "variousartists", "群星", "va", "none", "null"
+        )
+
         internal fun evaluateCandidateMatch(
             targetTitle: String,
             targetArtists: String,
@@ -1133,7 +1137,8 @@ class MusicUnblockEngine internal constructor(
             candidateTitle: String,
             candidateArtists: String,
             candidateDurationMs: Long = 0L,
-            allowVersionFallback: Boolean = true
+            allowVersionFallback: Boolean = true,
+            strictSecondaryMatch: Boolean = false
         ): CandidateEvaluation {
             val targetRawNorm = normalizeTrackText(targetTitle)
             val candRawNorm = normalizeTrackText(candidateTitle)
@@ -1146,6 +1151,7 @@ class MusicUnblockEngine internal constructor(
             val candCore = compactTrackText(candCoreStr).ifEmpty { candRawCompact }
 
             var score = 0
+            var titleScore = 0
 
             // 1. 歌名匹配（硬性防串歌闸门）
             if (targetCore.isNotEmpty()) {
@@ -1160,7 +1166,7 @@ class MusicUnblockEngine internal constructor(
                 val candAliases = extractTitleAliases(candRawNorm)
                 val aliasMatched = (targetCore.length >= 2 && candAliases.any { it == targetCore }) ||
                     (candCore.length >= 2 && targetAliases.any { it == candCore })
-                score += when {
+                titleScore = when {
                     candCore == targetCore || (candRawCompact.isNotEmpty() && candRawCompact == targetRawCompact) -> {
                         if (candRawCompact == targetRawCompact) 70 else 60
                     }
@@ -1177,18 +1183,30 @@ class MusicUnblockEngine internal constructor(
                         }
                     }
                 }
+                score += titleScore
             } else if (candCore.isEmpty()) {
                 return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.BLANK_TITLE, false, false)
             }
 
-            // 2. 歌手匹配
+            // 2. 歌手匹配（二搜模式下禁止缺歌手或未知歌手占位符蒙混过关）
             val targetSet = extractArtistTokenSets(targetArtists)
             val candSet = extractArtistTokenSets(candidateArtists)
             val candAll = (candSet.primary + candSet.aliases).distinct()
+            val hasTargetArtist = targetSet.primary.isNotEmpty() || targetSet.aliases.isNotEmpty()
+            val candArtistPool = if (strictSecondaryMatch) {
+                val candCompactWhole = compactTrackText(normalizeTrackText(candidateArtists))
+                if (candCompactWhole in UNKNOWN_ARTIST_PLACEHOLDERS) emptyList()
+                else candAll.filterNot { it in UNKNOWN_ARTIST_PLACEHOLDERS }
+            } else {
+                candAll
+            }
+            if (strictSecondaryMatch && hasTargetArtist && candArtistPool.isEmpty()) {
+                return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
+            }
             fun tokenMatches(t: String, pool: List<String>): Boolean = pool.any { c -> artistTokensMatch(t, c) }
-            if ((targetSet.primary.isNotEmpty() || targetSet.aliases.isNotEmpty()) && candAll.isNotEmpty()) {
-                val primaryMatched = targetSet.primary.count { tokenMatches(it, candAll) }
-                val aliasMatched = targetSet.aliases.count { tokenMatches(it, candAll) }
+            if (hasTargetArtist && candArtistPool.isNotEmpty()) {
+                val primaryMatched = targetSet.primary.count { tokenMatches(it, candArtistPool) }
+                val aliasMatched = targetSet.aliases.count { tokenMatches(it, candArtistPool) }
                 if (primaryMatched == 0 && aliasMatched == 0) {
                     return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
                 }
@@ -1217,34 +1235,41 @@ class MusicUnblockEngine internal constructor(
                 score -= 30
                 versionPenalty = true
             }
-            if (!allowVersionFallback && versionPenalty) {
+            if ((!allowVersionFallback || strictSecondaryMatch) && versionPenalty) {
                 return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.VERSION_MISMATCH, true, false)
             }
 
-            // 4. 时长一致性校验（分档优选：<=3s > 3~10s > >10s且<=20% > 未知时长 > 20%~35% > >35%）
+            // 4. 时长一致性校验（二搜模式下正常曲目偏差 >10s 直接拒绝；缺省时长要求更严格的标题核心/别名匹配）
             var durationPenalty = false
             var durationWithinTolerance = false
-            if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && candidateDurationMs > 0L) {
-                val diffMs = abs(candidateDurationMs - expectedDurationMs)
-                val ratio = diffMs.toDouble() / expectedDurationMs.toDouble()
-                score += when {
-                    diffMs <= 3_000L -> {
-                        durationWithinTolerance = true
-                        25
+            if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS) {
+                if (candidateDurationMs > 0L) {
+                    val diffMs = abs(candidateDurationMs - expectedDurationMs)
+                    if (strictSecondaryMatch && diffMs > 10_000L) {
+                        return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.DURATION_MISMATCH, false, false)
                     }
-                    diffMs <= 10_000L && ratio <= 0.20 -> {
-                        durationWithinTolerance = true
-                        18
+                    val ratio = diffMs.toDouble() / expectedDurationMs.toDouble()
+                    score += when {
+                        diffMs <= 3_000L -> {
+                            durationWithinTolerance = true
+                            25
+                        }
+                        diffMs <= 10_000L && ratio <= 0.20 -> {
+                            durationWithinTolerance = true
+                            18
+                        }
+                        ratio <= 0.20 -> 8
+                        ratio <= 0.35 -> {
+                            durationPenalty = true
+                            -15
+                        }
+                        else -> {
+                            durationPenalty = true
+                            -85
+                        }
                     }
-                    ratio <= 0.20 -> 8
-                    ratio <= 0.35 -> {
-                        durationPenalty = true
-                        -15
-                    }
-                    else -> {
-                        durationPenalty = true
-                        -85
-                    }
+                } else if (strictSecondaryMatch && targetCore.isNotEmpty() && titleScore < 52) {
+                    return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
                 }
             }
 
@@ -1282,6 +1307,7 @@ class MusicUnblockEngine internal constructor(
             targetArtists: String,
             expectedDurationMs: Long,
             allowVersionFallback: Boolean = true,
+            strictSecondaryMatch: Boolean = false,
             extractor: (T) -> TrackCandidate
         ): RankedCandidatesResult<T> {
             data class RankedEntry<E>(
@@ -1300,7 +1326,8 @@ class MusicUnblockEngine internal constructor(
                     candidateTitle = info.title,
                     candidateArtists = info.artists,
                     candidateDurationMs = info.durationMs,
-                    allowVersionFallback = allowVersionFallback
+                    allowVersionFallback = allowVersionFallback,
+                    strictSecondaryMatch = strictSecondaryMatch
                 )
                 if (eval.score >= MIN_CANDIDATE_PASS_SCORE) {
                     val durationDiffMs = if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && info.durationMs > 0L) {
@@ -2133,7 +2160,7 @@ class MusicUnblockEngine internal constructor(
                     k.isEmpty() || seenKeys.add(k)
                 }
                 if (deduped.isNotEmpty()) {
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::extractKuwoCandidate)
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::extractKuwoCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {
@@ -2251,7 +2278,7 @@ class MusicUnblockEngine internal constructor(
                     h.isEmpty() || seenHashes.add(h)
                 }
                 if (deduped.isNotEmpty()) {
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::extractKugouCandidate)
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::extractKugouCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {
@@ -2480,6 +2507,7 @@ class MusicUnblockEngine internal constructor(
         }
 
         val round1HasUsableId = round1Ranked.take(MAX_PROBING_CANDIDATES).any { parseMiguId(it.item) != null }
+        var fromSecondarySearch = false
         val candidatesToProbe = if (round1HasUsableId) {
             round1Ranked
         } else {
@@ -2502,7 +2530,8 @@ class MusicUnblockEngine internal constructor(
                     k.isEmpty() || seenKeys.add(k)
                 }
                 if (deduped.isNotEmpty()) {
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, extractor = ::parseMiguTrackCandidate)
+                    fromSecondarySearch = true
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::parseMiguTrackCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {
@@ -2543,6 +2572,11 @@ class MusicUnblockEngine internal constructor(
             val knownDurMs = resolvedDur.get().takeIf { it > 0L } ?: parseMiguTrackCandidate(obj).durationMs
             val isOver10sMismatch = expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS &&
                 knownDurMs > 0L && abs(knownDurMs - expectedDurationMs) > 10_000L
+            if (fromSecondarySearch && isOver10sMismatch) {
+                // 二搜结果经资源详情确认时长偏差 >10s：直接拒绝，禁止进入 deferredMismatch
+                observed.add(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
+                continue
+            }
             val hasMoreProbeBudget = probed < MAX_PROBING_CANDIDATES && idx + 1 < candidatesToProbe.size
             if (isOver10sMismatch && hasMoreProbeBudget) {
                 if (deferredMismatch == null) {
