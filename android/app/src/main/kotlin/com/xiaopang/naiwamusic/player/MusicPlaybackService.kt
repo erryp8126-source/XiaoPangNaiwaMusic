@@ -227,6 +227,57 @@ class MusicPlaybackService : MediaSessionService() {
         val isPodcast: Boolean = false
     )
 
+    internal enum class PrefetchGateDecision { SKIP, DEFER, RUN }
+
+    internal class NextTrackPrefetchGate {
+        var hasDeferredRequest: Boolean = false
+            private set
+        var hasDeferredForceRefresh: Boolean = false
+            private set
+
+        fun reset() {
+            hasDeferredRequest = false
+            hasDeferredForceRefresh = false
+        }
+
+        fun request(
+            forceRefresh: Boolean,
+            hasCurrentMediaItem: Boolean,
+            userPaused: Boolean,
+            alreadyPrequeued: Boolean,
+            playbackState: Int,
+            playWhenReady: Boolean,
+            isTransitioning: Boolean,
+            localFastPath: Boolean
+        ): Pair<PrefetchGateDecision, Boolean> {
+            if (!hasCurrentMediaItem) {
+                return PrefetchGateDecision.SKIP to false
+            }
+            val effectiveForce = forceRefresh || hasDeferredForceRefresh
+            if (userPaused) {
+                if (effectiveForce) {
+                    hasDeferredRequest = true
+                    hasDeferredForceRefresh = true
+                }
+                return PrefetchGateDecision.SKIP to false
+            }
+            if (!effectiveForce && alreadyPrequeued) {
+                hasDeferredRequest = false
+                hasDeferredForceRefresh = false
+                return PrefetchGateDecision.SKIP to false
+            }
+            val currentReady = !isTransitioning && playWhenReady && playbackState == Player.STATE_READY
+            if (!currentReady && !localFastPath) {
+                hasDeferredRequest = true
+                hasDeferredForceRefresh = effectiveForce
+                return PrefetchGateDecision.DEFER to effectiveForce
+            }
+            hasDeferredRequest = false
+            hasDeferredForceRefresh = false
+            return PrefetchGateDecision.RUN to effectiveForce
+        }
+    }
+
     companion object {
         private const val TAG = "MusicPlaybackService"
         const val CHANNEL_ID = "alger_music_playback"
@@ -735,6 +786,7 @@ class MusicPlaybackService : MediaSessionService() {
         val fm: Boolean
     )
     private var pendingPreparation: Preparation? = null
+    private val prefetchGate = NextTrackPrefetchGate()
     // An audioLoad can still be waiting for the service or main thread when
     // another song is selected. Use identity even for A → B → A.
     internal class PendingLoads {
@@ -1212,6 +1264,9 @@ class MusicPlaybackService : MediaSessionService() {
                     streamQuality = captureStreamQuality()
                     emitAudioEvent("play")
                     syncStreamQuality()
+                    if (!userPaused) {
+                        scheduleGaplessNextTrack(forceRefresh = false)
+                    }
                 } else {
                     recoveryPlayStartedAt = null
                     uiHandler.removeCallbacks(progressTicker)
@@ -2184,21 +2239,43 @@ class MusicPlaybackService : MediaSessionService() {
 
         syncExoPlayerRepeatMode()
         if (stopAfterCurrent || nativePlayMode == 1) {
+            prefetchGate.reset()
             prebufferJob?.cancel()
             prebufferJob = null
+            pendingPreparation = null
             clearPrequeuedMediaItems()
             return
         }
 
-        configureNextAudioBuffer()
         val curIdx = exoPlayer.currentMediaItemIndex
-        if (!forceRefresh &&
-            prequeuedForInstanceId == currentInstanceId &&
+        val alreadyPrequeued = prequeuedForInstanceId == currentInstanceId &&
             curIdx >= 0 &&
             exoPlayer.mediaItemCount > curIdx + 1
-        ) {
+        val localFastPath = !nativeIsFm &&
+            nativeQueue.size > 1 &&
+            nativeQueueIndex in nativeQueue.indices &&
+            nativeQueue[(nativeQueueIndex + 1) % nativeQueue.size].url.startsWith("local:///")
+        val (decision, effectiveForce) = prefetchGate.request(
+            forceRefresh = forceRefresh,
+            hasCurrentMediaItem = true,
+            userPaused = userPaused,
+            alreadyPrequeued = alreadyPrequeued,
+            playbackState = exoPlayer.playbackState,
+            playWhenReady = exoPlayer.playWhenReady,
+            isTransitioning = isTransitioningTrack,
+            localFastPath = localFastPath
+        )
+        if (decision == PrefetchGateDecision.SKIP) {
             return
         }
+        if (decision == PrefetchGateDecision.DEFER) {
+            prebufferJob?.cancel()
+            prebufferJob = null
+            pendingPreparation = null
+            return
+        }
+
+        configureNextAudioBuffer()
 
         val tokenInstanceId = currentInstanceId
         val snapshotIsFm = nativeIsFm
@@ -2222,7 +2299,7 @@ class MusicPlaybackService : MediaSessionService() {
             tokenInstanceId, snapshotQuality, snapshotAccount, snapshotRevision,
             snapshotIndex, nextId, secondId, snapshotIsFm
         )
-        if (!needsNewPreparation(prebufferJob?.isActive == true, pendingPreparation == target, forceRefresh)) return
+        if (!needsNewPreparation(prebufferJob?.isActive == true, pendingPreparation == target, effectiveForce)) return
         pendingPreparation = target
         prebufferJob?.cancel()
         prebufferJob = serviceScope.launch {
@@ -2746,6 +2823,10 @@ class MusicPlaybackService : MediaSessionService() {
         isTransitioningTrack = autoplay
         userPaused = !autoplay
         hasNotifiedLoaded = false
+        prebufferJob?.cancel()
+        prebufferJob = null
+        pendingPreparation = null
+        prefetchGate.reset()
         prequeuedForInstanceId = 0
         prequeuedNextSongId = ""
         currentTitle = candidate.name.ifBlank { "未知歌曲" }
@@ -3124,6 +3205,10 @@ class MusicPlaybackService : MediaSessionService() {
         isTransitioningTrack = true
         userPaused = false
         hasNotifiedLoaded = false
+        prebufferJob?.cancel()
+        prebufferJob = null
+        pendingPreparation = null
+        prefetchGate.reset()
         prequeuedForInstanceId = 0
         prequeuedNextSongId = ""
         currentTitle = item.name.ifBlank { "未知歌曲" }
@@ -3433,6 +3518,10 @@ class MusicPlaybackService : MediaSessionService() {
                     currentCoverUrl,
                     false
                 )
+                prebufferJob?.cancel()
+                prebufferJob = null
+                pendingPreparation = null
+                prefetchGate.reset()
                 prequeuedForInstanceId = 0
                 prequeuedNextSongId = ""
                 val autoplay = payload.get("autoplay")

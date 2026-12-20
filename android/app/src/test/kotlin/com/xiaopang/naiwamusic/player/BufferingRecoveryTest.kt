@@ -384,4 +384,73 @@ class BufferingRecoveryTest {
         assertFalse(firstFailed)
         assertEquals(listOf("queue-B-fail"), events)
     }
+
+    @Test fun nextTrackPrefetchGateDefersWhileStartingAndPreservesForceRefreshWithoutDuplicates() {
+        val gate = MusicPlaybackService.NextTrackPrefetchGate()
+        val READY = androidx.media3.common.Player.STATE_READY
+        val BUFFERING = androidx.media3.common.Player.STATE_BUFFERING
+        val IDLE = androidx.media3.common.Player.STATE_IDLE
+
+        // 1) Defers while BUFFERING / IDLE / transitioning / !playWhenReady
+        val d1 = gate.request(false, true, false, false, BUFFERING, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.DEFER to false, d1)
+        assertTrue(gate.hasDeferredRequest)
+        assertFalse(gate.hasDeferredForceRefresh)
+
+        val d2 = gate.request(false, true, false, false, IDLE, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.DEFER to false, d2)
+
+        // 2) Stale forceRefresh=true arrives during transition & survives pause until READY
+        val d3 = gate.request(true, true, false, true, READY, true, true, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.DEFER to true, d3)
+        assertTrue(gate.hasDeferredForceRefresh)
+
+        val dPaused = gate.request(false, true, true, true, READY, false, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.SKIP to false, dPaused)
+        assertTrue(gate.hasDeferredForceRefresh)
+
+        val dWaitPlay = gate.request(false, true, false, true, READY, false, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.DEFER to true, dWaitPlay)
+
+        // 3) First READY + playWhenReady + !transitioning consumes deferred forceRefresh once
+        val run1 = gate.request(false, true, false, true, READY, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.RUN to true, run1)
+        assertFalse(gate.hasDeferredRequest)
+        assertFalse(gate.hasDeferredForceRefresh)
+
+        // Consecutive onIsPlayingChanged(true) / STATE_READY cannot duplicate request
+        val run2 = gate.request(false, true, false, true, READY, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.SKIP to false, run2)
+        assertFalse(MusicPlaybackService.needsNewPreparation(inProgress = true, sameTarget = true, force = run2.second))
+
+        // 4) Preserves already pre-queued non-stale next track even during temporary buffering
+        val keepPrequeued = gate.request(false, true, false, true, BUFFERING, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.SKIP to false, keepPrequeued)
+
+        // 5) Local fast path (local:///) runs immediately without waiting for network readiness
+        val localRun = gate.request(false, true, false, false, BUFFERING, true, true, true)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.RUN to false, localRun)
+
+        // 6) reset() clears deferred flags on track switch or repeat-one/stopAfterCurrent
+        gate.request(true, true, false, false, BUFFERING, true, true, false)
+        assertTrue(gate.hasDeferredForceRefresh)
+        gate.reset()
+        assertFalse(gate.hasDeferredRequest)
+        assertFalse(gate.hasDeferredForceRefresh)
+
+        // 7) Integration with reconcileNextTrack: stale edit during buffering discards old item, defers force=true, runs once on READY
+        val events = mutableListOf<String>()
+        MusicPlaybackService.reconcileNextTrack(
+            sourceChanged = true, settingsChanged = false, preparedId = "b", nextId = "c", paused = false,
+            clearLinks = { events.add("clear") },
+            discardNext = { events.add("discard") },
+            schedule = { force ->
+                val (dec, effForce) = gate.request(force, true, false, false, BUFFERING, true, true, false)
+                events.add("schedule:$dec:$effForce")
+            }
+        )
+        assertEquals(listOf("discard", "clear", "schedule:DEFER:true"), events)
+        val afterReady = gate.request(false, true, false, false, READY, true, false, false)
+        assertEquals(MusicPlaybackService.PrefetchGateDecision.RUN to true, afterReady)
+    }
 }
