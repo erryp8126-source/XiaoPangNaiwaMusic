@@ -20,6 +20,42 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     @Test
+    fun compressedFlacRequiresMatchingStreamInfoBeforeOverridingPcmBitrateEstimate() {
+        val expected = 248_438L
+        val header = ByteArray(42)
+        "fLaC".toByteArray().copyInto(header)
+        header[7] = 34
+        fun duration(ms: Long) {
+            val packed = (44_100L shl 44) or (1L shl 41) or (15L shl 36) or (44_100L * ms / 1000)
+            java.nio.ByteBuffer.wrap(header).putLong(18, packed)
+        }
+        var size = 14_131_752
+        server.createContext("/compressed") { ex ->
+            probeRequests.add(ex.requestMethod to ex.requestHeaders.getFirst("Range"))
+            ex.responseHeaders.add("Content-Type", "audio/mpeg")
+            ex.responseHeaders.add("Content-Range", "bytes 0-41/$size")
+            ex.sendResponseHeaders(206, header.size.toLong())
+            ex.responseBody.use { it.write(header) }
+        }
+        fun probe() = engine.checkAudioUrlReachable("$baseUrl/compressed", expected, 1_411_000)
+        duration(expected)
+        assertFalse(engine.isReasonableAudioByteSize(size.toLong(), expected, 1_411_000))
+        assertTrue(probe())
+        assertEquals("bytes=0-41", probeRequests.single().second)
+        assertFalse(engine.flacMatchesDuration(header.copyOf(25), expected))
+        duration(52_000)
+        assertFalse(probe())
+        duration(0)
+        assertFalse(probe())
+        duration(expected)
+        size = 500_000
+        assertFalse(probe())
+        size = 14_131_752
+        header[0] = 0
+        assertFalse(probe())
+    }
+
+    @Test
     fun fastRaceSkipsMiguJsonErrorAndCanStillSelectPlayableResponse() {
         val requests = mutableListOf<String?>()
         val fast = MusicUnblockEngine(customProbeExecutor = { req ->

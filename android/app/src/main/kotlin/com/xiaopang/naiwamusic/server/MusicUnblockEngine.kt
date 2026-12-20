@@ -1744,6 +1744,21 @@ class MusicUnblockEngine internal constructor(
         return true
     }
 
+    // Some providers report the PCM rate (e.g. 1411 kbps) instead of the
+    // compressed FLAC rate. Read sample count and rate from STREAMINFO.
+    internal fun flacMatchesDuration(header: ByteArray, expectedMs: Long): Boolean {
+        if (header.size < 42 || expectedMs < 90_000L ||
+            String(header, 0, 4, Charsets.US_ASCII) != "fLaC" ||
+            (header[4].toInt() and 0x7f) != 0 || header[5].toInt() != 0 ||
+            header[6].toInt() != 0 || header[7].toInt() != 34) return false
+        var packed = 0L
+        for (index in 18..25) packed = (packed shl 8) or (header[index].toLong() and 0xffL)
+        val rate = packed ushr 44
+        val samples = packed and 0xfffffffffL
+        if (rate !in 8_000L..384_000L || samples == 0L) return false
+        return kotlin.math.abs(samples * 1000L / rate - expectedMs) <= 1500L
+    }
+
     internal fun validateCandidateAudioUrl(
         url: String,
         expectedDurationMs: Long = 0L,
@@ -1802,7 +1817,13 @@ class MusicUnblockEngine internal constructor(
                     economyPositionMs !in 1L until expectedDurationMs) return false
                 (minOf(economyPositionMs, expectedDurationMs - 2_000L) * (bitrateBps / 8000.0)).toLong()
             } else 0L
-            val rangeEnd = if (economyPositionMs != null) rangeStart + 8191L else 1L
+            val inspectLossless = economyPositionMs == null && expectedDurationMs >= 90_000L &&
+                bitrateBps >= 900_000
+            val rangeEnd = when {
+                economyPositionMs != null -> rangeStart + 8191L
+                inspectLossless -> 41L
+                else -> 1L
+            }
             val rangeReq = Request.Builder()
                 .url(url)
                 .get()
@@ -1836,6 +1857,15 @@ class MusicUnblockEngine internal constructor(
                     if (resp.body?.source()?.request(rangeEnd - rangeStart + 1L) != true) return false
                 }
                 if (!isReasonableAudioByteSize(rangeInfo.totalBytes, expectedDurationMs, bitrateBps)) {
+                    // Keep the size floor and require a valid bounded response.
+                    // Only a matching lossless header can disprove the bitrate estimate.
+                    if (inspectLossless && resp.code == 206 && rangeInfo.totalBytes != null &&
+                        resp.header("Content-Range")?.trim()?.equals(
+                            "bytes 0-41/${rangeInfo.totalBytes}", ignoreCase = true
+                        ) == true && isReasonableAudioByteSize(rangeInfo.totalBytes, expectedDurationMs, 900_000)) {
+                        val header = resp.body?.source()?.readByteArray(42L)
+                        if (header != null && flacMatchesDuration(header, expectedDurationMs)) return true
+                    }
                     safeLogW("Rejected undersized/trial audio (${rangeInfo.totalBytes}B) via Range GET: ${url.take(100)}")
                     return false
                 }
