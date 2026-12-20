@@ -115,5 +115,25 @@ class PlatformAuthProxyTest {
         assertEquals(320_000, PlatformAuthProxy.inferQqBitrateFromPurl("M800001abc.mp3?guid=1"))
         assertEquals(999_000, PlatformAuthProxy.inferQqBitrateFromPurl("F000001abc.flac?guid=1"))
         assertEquals(320_000, PlatformAuthProxy.inferQqBitrateFromPurl("unknown.bin?guid=1"))
+
+        // R20 anti-mixup regression: shared bracket-only alias, stranger singer, and generic artist stopword
+        val mixupJson = """
+            [
+              {"mid":"albumMix","name":"远方（蓝色日记）","singer":[{"name":"某歌手"}],"interval":229},
+              {"mid":"genericWord","name":"星辰（蓝色日记）","singer":[{"name":"The Beatles"}],"interval":229},
+              {"mid":"aliasOk","name":"蓝色日记","singer":[{"name":"某歌手"}],"interval":229}
+            ]
+        """.trimIndent()
+        val mixupRanked = PlatformAuthProxy.selectQqBoundCandidates(
+            com.google.gson.JsonParser.parseString(mixupJson).asJsonArray,
+            "星辰（蓝色日记）", "The Weeknd", 229_000L
+        )
+        assertTrue(mixupRanked.isEmpty())
+
+        val validAliasRanked = PlatformAuthProxy.selectQqBoundCandidates(
+            com.google.gson.JsonParser.parseString(mixupJson).asJsonArray,
+            "星辰（蓝色日记）", "某歌手", 229_000L
+        )
+        assertEquals(listOf("aliasOk"), validAliasRanked.map { it.get("mid").asString })
     }
 }

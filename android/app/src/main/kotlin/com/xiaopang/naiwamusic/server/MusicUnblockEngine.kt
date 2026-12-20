@@ -417,6 +417,24 @@ class MusicUnblockEngine internal constructor(
             "片尾曲", "片头曲", "原版", "完整版", "官方", "版"
         )
         private val ARTIST_CONNECTOR_TOKENS = setOf("feat", "ft", "featuring")
+        private val GENERIC_ARTIST_STOPWORDS = setOf(
+            "the", "a", "an", "and", "of", "in", "on", "to", "for", "with", "by", "from",
+            "dj", "mc", "mr", "ms", "mrs", "dr", "band", "music", "official", "studio",
+            "orchestra", "chorus", "feat", "ft", "featuring", "vs"
+        )
+
+        private fun isCjkChar(ch: Char): Boolean = ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
+
+        private fun artistTokensMatch(a: String, b: String): Boolean {
+            if (a == b) return true
+            val (shorter, longer) = if (a.length <= b.length) a to b else b to a
+            if (shorter.length < 2) return false
+            val cjkPart = longer.filter(::isCjkChar)
+            val asciiPart = longer.filter { it in 'a'..'z' || it in '0'..'9' }
+            if (cjkPart.isEmpty() || asciiPart.isEmpty()) return false
+            return (cjkPart.length >= 2 && shorter == cjkPart) ||
+                (asciiPart.length >= 2 && shorter == asciiPart)
+        }
         private val SEVERE_ASCII_VERSION_MARKERS = listOf(
             "dj",
             "remix",
@@ -696,10 +714,12 @@ class MusicUnblockEngine internal constructor(
 
         private fun tokenizeArtistPart(part: String): List<String> {
             if (part.isBlank()) return emptyList()
-            return part.split(ARTIST_SPLIT_REGEX)
+            val tokens = part.split(ARTIST_SPLIT_REGEX)
                 .map { compactTrackText(it) }
                 .filter { it.isNotEmpty() && it !in ARTIST_CONNECTOR_TOKENS }
                 .distinct()
+            val meaningful = tokens.filter { it !in GENERIC_ARTIST_STOPWORDS }
+            return meaningful.ifEmpty { tokens }
         }
 
         private fun extractArtistTokenSets(artists: String?): ArtistTokenSets {
@@ -776,8 +796,7 @@ class MusicUnblockEngine internal constructor(
                 val targetAliases = extractTitleAliases(targetRawNorm)
                 val candAliases = extractTitleAliases(candRawNorm)
                 val aliasMatched = (targetCore.length >= 2 && candAliases.any { it == targetCore }) ||
-                    (candCore.length >= 2 && targetAliases.any { it == candCore }) ||
-                    (targetAliases.isNotEmpty() && candAliases.any { it in targetAliases })
+                    (candCore.length >= 2 && targetAliases.any { it == candCore })
                 score += when {
                     candCore == targetCore || (candRawCompact.isNotEmpty() && candRawCompact == targetRawCompact) -> {
                         if (candRawCompact == targetRawCompact) 70 else 60
@@ -801,17 +820,17 @@ class MusicUnblockEngine internal constructor(
             val targetSet = extractArtistTokenSets(targetArtists)
             val candSet = extractArtistTokenSets(candidateArtists)
             val candAll = (candSet.primary + candSet.aliases).distinct()
-            fun tokenMatches(t: String, pool: List<String>): Boolean = pool.any { c ->
-                c == t || (minOf(c.length, t.length) >= 2 && (c.contains(t) || t.contains(c)))
-            }
+            fun tokenMatches(t: String, pool: List<String>): Boolean = pool.any { c -> artistTokensMatch(t, c) }
             if ((targetSet.primary.isNotEmpty() || targetSet.aliases.isNotEmpty()) && candAll.isNotEmpty()) {
                 val primaryMatched = targetSet.primary.count { tokenMatches(it, candAll) }
                 val aliasMatched = targetSet.aliases.count { tokenMatches(it, candAll) }
+                if (primaryMatched == 0 && aliasMatched == 0) {
+                    return REJECT_CANDIDATE_SCORE
+                }
                 score += when {
                     targetSet.primary.isNotEmpty() && primaryMatched == targetSet.primary.size -> 40
                     targetSet.aliases.isNotEmpty() && aliasMatched == targetSet.aliases.size -> 40
-                    primaryMatched > 0 || aliasMatched > 0 -> 30
-                    else -> -65
+                    else -> 30
                 }
             }
 

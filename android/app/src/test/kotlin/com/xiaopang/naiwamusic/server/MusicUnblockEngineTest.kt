@@ -1515,9 +1515,68 @@ class MusicUnblockEngineTest {
             MusicUnblockEngine.scoreCandidateMatch("七里香", "周杰伦(Jay Chou)", 299_000L, "七里香", "Jay Chou", 299_000L)
         )
         // Artist alias alone should still fail when unrelated artist is given
+        assertEquals(
+            MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+            MusicUnblockEngine.scoreCandidateMatch("七里香", "周杰伦", 299_000L, "七里香", "Jay Chou", 299_000L)
+        )
+    }
+
+    @Test
+    fun `rejects shared bracket-only aliases stranger singers and generic word artist collisions`() {
+        val exp = 229_500L
+
+        // Shared album/series bracket must NOT match unrelated main titles even with same artist & duration
+        assertEquals(
+            MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+            MusicUnblockEngine.scoreCandidateMatch(
+                "星辰（蓝色日记）", "某歌手", exp,
+                "远方（蓝色日记）", "某歌手", exp
+            )
+        )
         assertTrue(
-            MusicUnblockEngine.scoreCandidateMatch("七里香", "周杰伦", 299_000L, "七里香", "Jay Chou", 299_000L) <
-                MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE
+            MusicUnblockEngine.rankCandidates(
+                listOf(MusicUnblockEngine.TrackCandidate("远方（蓝色日记）", "某歌手", exp)),
+                "星辰（蓝色日记）", "某歌手", exp
+            ) { it }.isEmpty()
+        )
+
+        // Stranger singer with exact title + exact duration must hard-reject (never score 30 near threshold)
+        assertEquals(
+            MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+            MusicUnblockEngine.scoreCandidateMatch("学不会", "林俊杰", exp, "学不会", "陌生歌手", exp)
+        )
+        // Stranger singer with valid title alias + 0ms duration must also hard-reject
+        assertEquals(
+            MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+            MusicUnblockEngine.scoreCandidateMatch("告白气球 (Love Confession)", "周杰伦", 215_000L, "Love Confession", "翻唱乙", 215_000L)
+        )
+
+        // Generic words and accidental ASCII/CJK substrings must NOT match artists
+        val artistCollisions = listOf(
+            Triple("Starboy", "The Weeknd", "The Beatles"),
+            Triple("Turn Down", "DJ Snake", "DJ Khaled"),
+            Triple("Song", "JJ Lin", "Celine Dion"),
+            Triple("Song", "Art", "Martin Garrix"),
+            Triple("晴天", "周杰伦", "周杰")
+        )
+        for ((title, targetArtist, candArtist) in artistCollisions) {
+            assertEquals(
+                "Expected artist collision $targetArtist vs $candArtist to reject",
+                MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+                MusicUnblockEngine.scoreCandidateMatch(title, targetArtist, exp, title, candArtist, exp)
+            )
+        }
+
+        // Valid glued CJK+ASCII artist, exact generic-stopword band, and alias still pass
+        assertTrue(
+            MusicUnblockEngine.scoreCandidateMatch("泡沫", "G.E.M.邓紫棋", 258_000L, "泡沫", "邓紫棋", 258_000L) >= 120
+        )
+        assertTrue(
+            MusicUnblockEngine.scoreCandidateMatch("泡沫", "G.E.M.邓紫棋", 258_000L, "泡沫", "G.E.M. 邓紫棋", 258_000L) >= 120
+        )
+        assertEquals(
+            135,
+            MusicUnblockEngine.scoreCandidateMatch("Starboy", "The Weeknd", 230_000L, "Starboy", "The Weeknd", 230_000L)
         )
     }
 }
