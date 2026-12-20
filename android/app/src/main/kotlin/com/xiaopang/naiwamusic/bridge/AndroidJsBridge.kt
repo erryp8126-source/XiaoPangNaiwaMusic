@@ -280,7 +280,15 @@ class AndroidJsBridge(
             el.takeIf { !it.isJsonNull }?.asString?.let { sources.add(it) }
         }
 
-        val res = app.unblockEngine.unblock(songId, songName, artists, sources, expectedDurationMs)
+        val originalSource = songData?.get("source")?.takeIf { !it.isJsonNull }?.asString
+        val res = app.unblockEngine.unblock(
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            enabledSources = sources,
+            expectedDurationMs = expectedDurationMs,
+            originalSource = originalSource
+        )
         if (res != null) {
             val wrapped = mapOf(
                 "data" to mapOf(
@@ -859,7 +867,11 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun clearAudioCache(): Boolean {
-        return AudioCacheManager.clearCache(activity)
+        val cleared = AudioCacheManager.clearCache(activity)
+        app.unblockEngine.clearVerifiedCache()
+        app.unblockEngine.clearCrossPlatformTrackMappings()
+        MusicPlaybackService.instance?.onPlaybackCacheCleared()
+        return cleared
     }
 
     @JavascriptInterface

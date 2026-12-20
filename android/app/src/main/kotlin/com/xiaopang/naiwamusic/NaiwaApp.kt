@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import com.xiaopang.naiwamusic.config.AppPrefs
 import com.xiaopang.naiwamusic.config.CrashLogManager
+import com.xiaopang.naiwamusic.server.CrossPlatformTrackIdStore
 import com.xiaopang.naiwamusic.server.EmbeddedHttpServer
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine
 import com.xiaopang.naiwamusic.server.NeteaseApiClient
@@ -11,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 import java.security.SecureRandom
 
 class NaiwaApp : Application() {
@@ -52,8 +54,10 @@ class NaiwaApp : Application() {
         CrashLogManager.install(this)
         prefs = AppPrefs(this)
         ncmClient = NeteaseApiClient(prefs)
+        val trackIdStore = CrossPlatformTrackIdStore(File(filesDir, "cross_platform_track_ids.json"))
         unblockEngine = MusicUnblockEngine().apply {
             setSyncHostsProvider { prefs.getSavedSyncHosts() }
+            setCrossPlatformTrackIdStore(trackIdStore)
         }
 
         startEmbeddedServer()

@@ -329,6 +329,8 @@ class EmbeddedHttpServer(
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
 
         val timeoutSeen = AtomicBoolean()
+        val originalSource = params["source"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: externalSource.takeIf { it.isNotEmpty() }
         val result = unblockEngine.unblock(
             songId = songId,
             songName = songName,
@@ -337,7 +339,8 @@ class EmbeddedHttpServer(
             expectedDurationMs = durationMs,
             skipProbe = skipProbe,
             forceRefresh = forceRefresh,
-            timeoutSeen = timeoutSeen
+            timeoutSeen = timeoutSeen,
+            originalSource = originalSource
         )
         return if (result != null) {
             val json = gson.toJson(

@@ -56,8 +56,9 @@ import com.xiaopang.naiwamusic.NaiwaApp
 import com.xiaopang.naiwamusic.MainActivity
 import com.xiaopang.naiwamusic.R
 import com.xiaopang.naiwamusic.lyric.FloatingLyricManager
-import com.xiaopang.naiwamusic.server.SafeHttpGuard
 import com.xiaopang.naiwamusic.server.NeteaseApiClient
+import com.xiaopang.naiwamusic.server.PlaybackConfirmationTracker
+import com.xiaopang.naiwamusic.server.SafeHttpGuard
 import com.xiaopang.naiwamusic.widget.MusicAppWidgetProvider
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -825,6 +826,7 @@ class MusicPlaybackService : MediaSessionService() {
     private val preparing = BufferingRecovery.Preparation()
 
     private val bluetoothResumeGuard = BluetoothAutoResumeGuard()
+    private val playbackConfirmationTracker = PlaybackConfirmationTracker()
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var pendingBluetoothResumeRunnable: Runnable? = null
 
@@ -883,6 +885,52 @@ class MusicPlaybackService : MediaSessionService() {
                     nativeConsecutiveFails = 0
                 }
                 snapshotPlayerState()
+                val mediaItem = exoPlayer.currentMediaItem
+                if (mediaItem != null &&
+                    mediaItem.mediaId == currentSongId &&
+                    mediaItem.localConfiguration?.uri?.toString() == currentPlayUrl
+                ) {
+                    val expectedDt = currentExpectedDurationMs.takeIf { it > 0L }
+                        ?: nativeQueue.firstOrNull { it.id == currentSongId }?.dt
+                        ?: 0L
+                    val isPodcast = mediaItem.mediaMetadata.extras?.getBoolean("isPodcast") == true
+                    val posMs = exoPlayer.currentPosition
+                    val actualDurMs = exoPlayer.duration
+                    val snapshotInstance = currentInstanceId
+                    val snapshotSongId = currentSongId
+                    val snapshotSource = currentSource
+                    val snapshotTitle = currentTitle
+                    val snapshotArtist = currentArtist
+                    val snapshotUrl = currentPlayUrl
+                    if (playbackConfirmationTracker.onProgress(
+                            instanceId = snapshotInstance,
+                            songId = snapshotSongId,
+                            playUrl = snapshotUrl,
+                            isPlaying = true,
+                            positionMs = posMs,
+                            actualDurationMs = actualDurMs,
+                            expectedDurationMs = expectedDt,
+                            isPodcast = isPodcast
+                        )
+                    ) {
+                        val engine = NaiwaApp.instance.unblockEngine
+                        val snapshotGen = engine.crossPlatformClearGeneration()
+                        serviceScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                engine.confirmPlaybackForUrl(
+                                    originalSource = snapshotSource,
+                                    songId = snapshotSongId,
+                                    songName = snapshotTitle,
+                                    artists = snapshotArtist,
+                                    expectedDurationMs = expectedDt,
+                                    actualDurationMs = actualDurMs,
+                                    playUrl = snapshotUrl,
+                                    expectedGeneration = snapshotGen
+                                )
+                            }
+                        }
+                    }
+                }
                 ListeningStatsTracker.flushPeriodic(this@MusicPlaybackService)
                 emitAudioEvent("timeupdate")
                 widgetTickCounter++
@@ -2054,7 +2102,8 @@ class MusicPlaybackService : MediaSessionService() {
                         cancelled = stale, rejectedUrl = rejectedUrl)
                     else NaiwaApp.instance.unblockEngine.unblock(
                         snapshotSongId, snapshotTitle, snapshotArtist, retrySources, snapshotExpectedDt,
-                        isCancelled = stale, forceRefresh = true, rejectedUrl = rejectedUrl
+                        isCancelled = stale, forceRefresh = true, rejectedUrl = rejectedUrl,
+                        originalSource = retryItem.source
                     )?.url
                 }.getOrNull()
             }
@@ -2087,6 +2136,7 @@ class MusicPlaybackService : MediaSessionService() {
                 if (retryUrl != null) {
                     pausedRecoveryState = null
                     reusedStreamInstance = if (reuseStream) currentInstanceId else null
+                    playbackConfirmationTracker.reset()
                     currentPlayUrl = retryUrl
                     streamQuality = null
                     hasNotifiedLoaded = false
@@ -2532,6 +2582,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentCoverUrl = cover
         currentArtworkBitmap = null
         currentArtworkBytes = null
+        playbackConfirmationTracker.reset()
         currentPlayUrl = url
         nativeQueueIndex = queueIndex
         isNativeManagedTrack = true
@@ -3183,7 +3234,8 @@ class MusicPlaybackService : MediaSessionService() {
                     nativeUnblockSources,
                     item.dt,
                     { !stillSameContext() },
-                    forceRefresh = ignoreCaches, rejectedUrl = rejectedUrl
+                    forceRefresh = ignoreCaches, rejectedUrl = rejectedUrl,
+                    originalSource = itemSource
                 )
             }.getOrNull()
             if (!stillSameContext()) return null
@@ -3220,6 +3272,7 @@ class MusicPlaybackService : MediaSessionService() {
         nativeQueueIndex = index
         currentSongId = item.id
         currentSource = item.source.ifBlank { "netease" }
+        playbackConfirmationTracker.reset()
         isNativeManagedTrack = true
         isTransitioningTrack = true
         userPaused = false
@@ -3516,6 +3569,7 @@ class MusicPlaybackService : MediaSessionService() {
                     ?: "netease"
                 queueRevision += 1L
                 currentSource = payloadSource
+                playbackConfirmationTracker.reset()
                 currentPlayUrl = url
                 if (currentSongId.isNotBlank()) {
                     resolvedUrlCache.put(
@@ -3801,6 +3855,7 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
+        playbackConfirmationTracker.reset()
         clearPendingSeek()
         pausedRecoveryState = null
         interruptedRetryInstanceId = null
@@ -3826,6 +3881,13 @@ class MusicPlaybackService : MediaSessionService() {
         uiHandler.post {
             if (supersededBy != null && pending !== preparedStart) return@post
             stopPlaybackOnMainThread(supersededBy)
+        }
+    }
+
+    fun onPlaybackCacheCleared() {
+        resolvedUrlCache.clear()
+        uiHandler.post {
+            playbackConfirmationTracker.reset()
         }
     }
 
