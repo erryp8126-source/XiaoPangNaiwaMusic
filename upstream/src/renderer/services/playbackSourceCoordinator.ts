@@ -15,6 +15,29 @@ function isRestrictedAudioPreview(
   );
 }
 
+function isResolveTimeoutError(error: unknown, aborted: boolean): boolean {
+  if (aborted || error == null) return false;
+  const err = error as { code?: unknown; name?: unknown; message?: unknown };
+  const name = typeof err.name === 'string' ? err.name : '';
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (
+    name === 'AbortError' ||
+    name === 'CanceledError' ||
+    code === 'ERR_CANCELED' ||
+    code === 'ABORT_ERR'
+  ) {
+    return false;
+  }
+  if (
+    name === 'TimeoutError' ||
+    /^(?:ETIMEDOUT|ECONNABORTED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i.test(code)
+  ) {
+    return true;
+  }
+  const msg = typeof err.message === 'string' ? err.message : String(error);
+  return /timeout|timed out|ETIMEDOUT|ECONNABORTED/i.test(msg);
+}
+
 export const PLAYBACK_PROBE_TIMEOUT_MS = 1800;
 export const PLAYBACK_MAX_CONCURRENT_SOURCES = 2;
 export const VERIFIED_PLAYBACK_URL_TTL_MS = 4 * 60 * 1000;
@@ -1078,6 +1101,7 @@ export class PlaybackSourceCoordinator {
               const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
               const timeoutMs = rotate ? Math.min(fullTimeout, budgetMs >= 12000 ? 4000 : 2500) : fullTimeout;
               let rotated = false;
+              let resolveTimedOut = false;
               let serviceError = false;
               let candidate: ResolvedCandidateAudio | undefined;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
@@ -1111,16 +1135,17 @@ export class PlaybackSourceCoordinator {
                     signal: workerCtrl.signal, skipProbe: useSkipProbe, forceRefresh, timeoutMs
                   });
                 } catch (error) {
-                  const errText = `${String(error)} ${String((error as any)?.code ?? '')} ${String((error as any)?.name ?? '')}`;
                   if (
-                    !retry &&
-                    provider.isOfficial &&
-                    !settled &&
-                    !masterAbort.signal.aborted &&
-                    !workerCtrl.signal.aborted &&
-                    /timeout|timed out|ECONNABORTED/i.test(errText)
+                    isResolveTimeoutError(
+                      error,
+                      settled || masterAbort.signal.aborted || workerCtrl.signal.aborted
+                    )
                   ) {
-                    attemptState.officialResolveTimedOut = true;
+                    resolveTimedOut = true;
+                    requestTimedOut = true;
+                    if (!retry && provider.isOfficial) {
+                      attemptState.officialResolveTimedOut = true;
+                    }
                   }
                   throw error;
                 } finally {
@@ -1277,10 +1302,10 @@ export class PlaybackSourceCoordinator {
                   await tryConsumeStandbyVerified();
                 }
               } catch (error) {
-                serviceError = !workerCtrl.signal.aborted && /timeout|timed out|ECONN|network|status code (429|5\d\d)/i.test(String(error));
-                if (!workerCtrl.signal.aborted && /timeout|timed out|ECONNABORTED/i.test(String(error))) {
-                  requestTimedOut = true;
-                }
+                serviceError =
+                  resolveTimedOut ||
+                  (!workerCtrl.signal.aborted &&
+                    /timeout|timed out|ECONN|network|status code (429|5\d\d)/i.test(String(error)));
               } finally {
                 if (!settled && !masterAbort.signal.aborted &&
                     (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
