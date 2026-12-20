@@ -1214,3 +1214,213 @@ test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超�
     'Official down'
   );
 });
+
+test('顺序播放下第二首仅串行预取官方URL且命中缓存，跳过备用源、插件、qq-bound、试听和取消场景', async () => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  // 1) PlaybackSourceCoordinator.prepareNext({ officialOnly: true }) happy path + cache reuse
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const controller = new AbortController();
+    const calls = [];
+    const options = {
+      cacheKey: '1003|higher|migu|multi|u00000001',
+      expectedDurationMs: 210000,
+      signal: controller.signal,
+      valid: () => true,
+      preserveSourceOrder: false,
+      officialOnly: true,
+      officialProvider: {
+        key: 'official',
+        resolve: async () => {
+          calls.push('official-C');
+          return { url: 'https://m8.music.126.net/full-c.mp3', source: 'official', time: 210000 };
+        }
+      },
+      fallbackProviders: [
+        {
+          key: 'migu',
+          resolve: async () => {
+            calls.push('FALLBACK_MUST_NOT_RUN');
+            return { url: 'https://cdn.example.net/migu.mp3', source: 'migu' };
+          }
+        }
+      ],
+      probe: async (url) => {
+        calls.push(`probe:${url}`);
+        return url.endsWith('full-c.mp3');
+      }
+    };
+    const res = await pc.prepareNext(options);
+    assert.equal(res?.url, 'https://m8.music.126.net/full-c.mp3');
+    assert.deepEqual(calls, ['official-C', 'probe:https://m8.music.126.net/full-c.mp3']);
+
+    // Playing C afterwards reuses verifiedCache with zero resolve/probe calls
+    const played = await pc.playWithVerificationAndFallback({
+      ...options,
+      officialOnly: undefined,
+      externalSignal: controller.signal,
+      startPlayer: async (c) => calls.push(`play:${c.url}`),
+      stopPlayer() {}
+    });
+    assert.equal(played.outcome, 'playing');
+    assert.equal(played.fromCache, true);
+    assert.deepEqual(calls, [
+      'official-C',
+      'probe:https://m8.music.126.net/full-c.mp3',
+      'play:https://m8.music.126.net/full-c.mp3'
+    ]);
+    // Account tag isolation
+    assert.equal(pc.getCachedVerifiedUrl('1003|higher|migu|multi|u00000002'), null);
+  }
+
+  // 2) Trial preview / probe failure in officialOnly never touches fallback and never caches
+  for (const scenario of ['trial', 'probe-fail']) {
+    const pc = new PlaybackSourceCoordinator();
+    const calls = [];
+    const res = await pc.prepareNext({
+      cacheKey: `c|${scenario}`,
+      expectedDurationMs: 210000,
+      signal: new AbortController().signal,
+      valid: () => true,
+      preserveSourceOrder: false,
+      officialOnly: true,
+      officialProvider: {
+        key: 'official',
+        resolve: async () => {
+          calls.push('official');
+          return scenario === 'trial'
+            ? { url: 'https://m8.music.126.net/trial.mp3', source: 'official', time: 30000 }
+            : { url: 'https://m8.music.126.net/bad.mp3', source: 'official', time: 210000 };
+        }
+      },
+      fallbackProviders: [
+        { key: 'migu', resolve: async () => { calls.push('fallback'); return { url: 'https://cdn.example.net/x.mp3', source: 'migu' }; } }
+      ],
+      probe: async () => {
+        calls.push('probe');
+        return false;
+      }
+    });
+    assert.equal(res, null);
+    assert.equal(pc.getCachedVerifiedUrl(`c|${scenario}`), null);
+    assert.deepEqual(calls, scenario === 'trial' ? ['official'] : ['official', 'probe']);
+  }
+
+  // 3) Plugins and qq-bound skip speculative officialOnly prefetch completely
+  for (const forbiddenKey of ['custom', 'lxMusic', 'qq-bound']) {
+    const pc = new PlaybackSourceCoordinator();
+    let touched = 0;
+    const res = await pc.prepareNext({
+      cacheKey: `skip|${forbiddenKey}`,
+      expectedDurationMs: 210000,
+      signal: new AbortController().signal,
+      valid: () => true,
+      preserveSourceOrder: false,
+      officialOnly: true,
+      officialProvider: { key: 'official', resolve: async () => { touched++; return null; } },
+      fallbackProviders: [{ key: forbiddenKey, resolve: async () => { touched++; return null; } }],
+      probe: async () => { touched++; return true; }
+    });
+    assert.equal(res, null);
+    assert.equal(touched, 0);
+  }
+
+  // 4) Abort / saveData / slow-network / queue invalidation skip second-track cache write
+  {
+    const pc = new PlaybackSourceCoordinator();
+    assert.equal(pc.canPrepareNext({ saveData: true }), false);
+    assert.equal(pc.canPrepareNext({ effectiveType: '3g' }), false);
+    const controller = new AbortController();
+    let validNow = true;
+    const r1 = await pc.prepareNext({
+      cacheKey: 'c|abort',
+      expectedDurationMs: 210000,
+      signal: controller.signal,
+      valid: () => validNow,
+      preserveSourceOrder: false,
+      officialOnly: true,
+      officialProvider: {
+        key: 'official',
+        resolve: async () => ({ url: 'https://m8.music.126.net/full-c.mp3', source: 'official', time: 210000 })
+      },
+      fallbackProviders: [],
+      probe: async () => {
+        controller.abort();
+        validNow = false;
+        return true;
+      }
+    });
+    assert.equal(r1, null);
+    assert.equal(pc.getCachedVerifiedUrl('c|abort'), null);
+  }
+
+  // 5) Real playlist.ts preloadNextSongs enforces A -> B -> C serial order & all skip guards
+  const playlistSrc = await readFile(new URL('../src/renderer/store/modules/playlist.ts', import.meta.url), 'utf8');
+  const startIdx = playlistSrc.indexOf('const preloadNextSongs =');
+  const endIdx = playlistSrc.indexOf('/**\n     * 应用随机播放', startIdx) >= 0
+    ? playlistSrc.indexOf('/**\n     * 应用随机播放', startIdx)
+    : playlistSrc.indexOf('const shufflePlayList =', startIdx);
+  const fnCode = stripTypeScriptTypes(playlistSrc.slice(startIdx, endIdx));
+
+  const runPlaylistCase = async (items, opts = {}) => {
+    const playList = { value: items };
+    const playMode = { value: opts.mode ?? 0 };
+    const calls = [];
+    const core = {
+      playMusic: { id: items[0]?.id },
+      prepareNextSong: async (song, stillValid, extra) => {
+        calls.push({ id: song.id, urlOnly: Boolean(extra?.urlOnly) });
+        if (opts.mutateOnFirst && calls.length === 1) {
+          assert.equal(stillValid(), true);
+          playList.value = [...items];
+          assert.equal(stillValid(), false);
+        } else {
+          assert.equal(stillValid(), true);
+        }
+        return opts.firstOk ?? true;
+      }
+    };
+    const preloadNextSongs = new Function(
+      'playList', 'playMode', 'usePlayerCoreStore',
+      `${fnCode}\nreturn preloadNextSongs;`
+    )(playList, playMode, () => core);
+    await preloadNextSongs(0);
+    return calls;
+  };
+
+  const trackA = { id: 1001, source: 'netease' };
+  const trackB = { id: 1002, source: 'netease' };
+  const trackC = { id: 1003, source: 'netease' };
+
+  assert.deepEqual(await runPlaylistCase([trackA, trackB, trackC]), [
+    { id: 1002, urlOnly: false },
+    { id: 1003, urlOnly: true }
+  ]);
+  assert.deepEqual(await runPlaylistCase([trackA, trackB, trackC], { firstOk: false }), [
+    { id: 1002, urlOnly: false }
+  ]);
+  assert.deepEqual(await runPlaylistCase([trackA, trackB, trackC], { mode: 1 }), [
+    { id: 1002, urlOnly: false }
+  ]);
+  assert.deepEqual(await runPlaylistCase([trackA, trackB, trackC], { mode: 2 }), [
+    { id: 1002, urlOnly: false }
+  ]);
+  assert.deepEqual(await runPlaylistCase([trackA, trackB, trackC], { mutateOnFirst: true }), [
+    { id: 1002, urlOnly: false }
+  ]);
+  for (const skipC of [
+    trackA,
+    trackB,
+    { id: 1003, source: 'netease', isPodcast: true },
+    { id: 1003, source: 'netease', playMusicUrl: 'https://cdn.example.net/pre.mp3' },
+    { id: 1003, source: 'external' },
+    { id: 'ext_migu_1003', source: 'external' },
+    { id: 'local_1', source: 'local' },
+    { id: 'BV1xx411c7mD', source: 'bilibili' }
+  ]) {
+    assert.deepEqual(await runPlaylistCase([trackA, trackB, skipC]), [
+      { id: 1002, urlOnly: false }
+    ]);
+  }
+});

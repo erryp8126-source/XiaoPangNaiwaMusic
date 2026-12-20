@@ -185,8 +185,8 @@ export const usePlaylistStore = defineStore(
 
     // ==================== Actions ====================
 
-    // Only the immediate successor is eligible. Never write async results back by index.
-    const preloadNextSongs = (currentIndex: number) => {
+    // Prepare immediate successor first; in sequential list mode, optionally URL-prefetch the 2nd successor.
+    const preloadNextSongs = async (currentIndex: number): Promise<void> => {
       const list = playList.value;
       if (list.length < 2 || !list[currentIndex]) return;
       const nextIndex = (currentIndex + 1) % list.length;
@@ -194,9 +194,23 @@ export const usePlaylistStore = defineStore(
       const current = list[currentIndex];
       const core = usePlayerCoreStore();
       if (!next || current.id !== core.playMusic?.id || current.id === next.id) return;
-      return core.prepareNextSong({ ...next }, () =>
+      const stillFirst = () =>
         playList.value === list && list[currentIndex] === current &&
-        list[(currentIndex + 1) % list.length] === next && current.id === core.playMusic?.id
+        list[nextIndex] === next && current.id === core.playMusic?.id;
+      const firstOk = await core.prepareNextSong({ ...next }, stillFirst);
+      if (!firstOk || playMode.value !== 0 || list.length < 3 || !stillFirst()) return;
+      const secondIndex = (currentIndex + 2) % list.length;
+      const second = list[secondIndex];
+      if (!second || second.id === current.id || second.id === next.id) return;
+      if (second.isPodcast || second.playMusicUrl ||
+          second.source === 'external' || second.source === 'local' ||
+          second.source === 'bilibili' || (second as any).bvid ||
+          /^(local_|dl_|ext_|BV)/.test(String(second.id)) ||
+          !/^\d+$/.test(String(second.id))) return;
+      await core.prepareNextSong(
+        { ...second },
+        () => playMode.value === 0 && stillFirst() && list[secondIndex] === second,
+        { urlOnly: true }
       );
     };
 

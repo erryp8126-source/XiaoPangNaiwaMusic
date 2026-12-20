@@ -680,7 +680,21 @@ export const usePlayerCoreStore = defineStore(
         }
       }
 
-      const cacheKey = `${String(originalMusic.id)}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}`;
+      const getAccountCacheTag = (): string => {
+        try {
+          const token = (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null)?.trim();
+          if (!token) return 'guest';
+          let hash = 0x811c9dc5;
+          for (let i = 0; i < token.length; i += 1) {
+            hash ^= token.charCodeAt(i);
+            hash = Math.imul(hash, 0x01000193) >>> 0;
+          }
+          return `u${hash.toString(16).padStart(8, '0')}`;
+        } catch {
+          return 'guest';
+        }
+      };
+      const cacheKey = `${String(originalMusic.id)}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}|${getAccountCacheTag()}`;
       return {
         expectedDurationMs,
         useCustomApi,
@@ -707,20 +721,41 @@ export const usePlayerCoreStore = defineStore(
         connection?: { saveData?: boolean; effectiveType?: string; rtt?: number }
       }).connection);
 
-    const prepareNextSong = async (song: SongResult, stillNext: () => boolean) => {
+    const prepareNextSong = async (
+      song: SongResult,
+      stillNext: () => boolean,
+      options?: { urlOnly?: boolean }
+    ): Promise<boolean> => {
+      const urlOnly = Boolean(options?.urlOnly);
       if (!stillNext() || !canPrepare() || !song.id || song.isPodcast || song.source === 'bilibili' ||
-          (song as any).bvid || /^BV/.test(String(song.id))) return;
+          (song as any).bvid || /^BV/.test(String(song.id))) return false;
       const controller = preparation;
-      if (!controller || controller.signal.aborted) return;
+      if (!controller || controller.signal.aborted) return false;
       const { signal } = controller;
       const valid = () => !signal.aborted && stillNext() && canPrepare();
       let url = song.playMusicUrl;
-      if (!url || (song.expiredAt && song.expiredAt <= Date.now() && !url.startsWith('local://'))) {
-        if (song.source === 'local' || /^(local_|dl_)/.test(String(song.id))) return;
+      if (urlOnly) {
+        // Second-track prefetch only resolves & caches an official URL for uncached NetEase numeric tracks.
+        const songSource = String(song.source || 'netease').toLowerCase();
+        if (url || songSource === 'external' || songSource === 'local' ||
+            songSource === 'bilibili' || /^(local_|dl_|ext_)/.test(String(song.id)) ||
+            !/^\d+$/.test(String(song.id))) return false;
         const settings = (await import('./settings')).useSettingsStore();
         const quality = settings.setData.musicQuality || 'higher';
         if (!valid() || (isAndroid() && (isAndroidAudioCached(song.id, quality) ||
-            window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return;
+            window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return false;
+        const providers = await buildSources(song, settings, quality);
+        const candidate = await playbackSourceCoordinator.prepareNext({
+          ...providers, officialOnly: true, signal, valid, probe: probeAudioUrlViaBackend
+        });
+        return Boolean(candidate?.url && valid());
+      }
+      if (!url || (song.expiredAt && song.expiredAt <= Date.now() && !url.startsWith('local://'))) {
+        if (song.source === 'local' || /^(local_|dl_)/.test(String(song.id))) return false;
+        const settings = (await import('./settings')).useSettingsStore();
+        const quality = settings.setData.musicQuality || 'higher';
+        if (!valid() || (isAndroid() && (isAndroidAudioCached(song.id, quality) ||
+            window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return false;
         if (isElectron && window.electron?.ipcRenderer) {
           await preferDownloadedTrack(song, window.electron.ipcRenderer);
         }
@@ -733,7 +768,7 @@ export const usePlayerCoreStore = defineStore(
           url = candidate?.url;
         }
       }
-      if (!url || !valid()) return;
+      if (!url || !valid()) return false;
       if (!isAndroid()) {
         preparedId = song.id;
         void preloadService.load({ ...song, playMusicUrl: url }).catch(() => {});
@@ -742,9 +777,10 @@ export const usePlayerCoreStore = defineStore(
       const { usePlaylistStore } = await import('./playlist');
       const list = usePlaylistStore().playList;
       const entry = list.find(item => item.id === song.id && item.source === song.source);
-      if (!entry || !valid() || entry.lyric?.lrcTimeArray?.length) return;
+      if (!entry || !valid() || entry.lyric?.lrcTimeArray?.length) return true;
       const lyric = await useLyrics().loadLrc(song.id, song);
       if (valid() && lyric && list.includes(entry)) entry.lyric = lyric;
+      return true;
     };
 
     const scheduleNext = (requestId: string, resumedFromStall: boolean) => {

@@ -486,6 +486,7 @@ export class PlaybackSourceCoordinator {
     officialProvider: SourceProviderDescriptor | null;
     fallbackProviders: SourceProviderDescriptor[];
     preserveSourceOrder: boolean;
+    officialOnly?: boolean;
     signal: AbortSignal;
     valid: () => boolean;
     probe: (url: string, opts: ProbeAudioOptions) => Promise<boolean>;
@@ -495,16 +496,18 @@ export class PlaybackSourceCoordinator {
     if (!active()) return null;
     const cached = this.getCachedVerifiedUrl(cacheKey);
     if (cached) return cached;
-    const providers = [...options.fallbackProviders];
     // Do not execute user plugins or account-bound resolvers speculatively.
-    if (providers.some(p => ['custom', 'lxMusic', 'qq-bound'].includes(p.key))) return null;
+    if (options.fallbackProviders.some(p => ['custom', 'lxMusic', 'qq-bound'].includes(p.key))) return null;
+    if (options.officialOnly && !options.officialProvider) return null;
+    const providers = options.officialOnly ? [] : [...options.fallbackProviders];
     if (!options.preserveSourceOrder) {
       providers.sort((a, b) => Number(this.cooling(a.key)) - Number(this.cooling(b.key)) ||
         this.sourceScore(b.key) - this.sourceScore(a.key));
     }
     if (options.officialProvider) providers.unshift(options.officialProvider);
     // One request at a time, without foreground retries or failure notifications.
-    for (const provider of providers.slice(0, 2)) {
+    const maxProviders = options.officialOnly ? 1 : 2;
+    for (const provider of providers.slice(0, maxProviders)) {
       if (!active()) break;
       try {
         const candidate = await provider.resolve({ signal, skipProbe: true, timeoutMs: 2800 });
