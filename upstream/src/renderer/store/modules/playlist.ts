@@ -18,7 +18,7 @@ import {
 } from '@/utils/playbackFeedback';
 import { playbackNoticeRegistry } from '@/utils/playbackNoticeState';
 import { performShuffle } from '@/utils/playerUtils';
-import { syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
+import { canReuseQueuedNext, syncPlaylistIndexWithCurrentTrack } from '@/utils/playlistIndexSync';
 import { safeSetStorageString } from '@/utils/storageQuota';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
@@ -646,7 +646,7 @@ export const usePlaylistStore = defineStore(
       const { SongSourceConfigManager } = await import('@/services/SongSourceConfigManager');
       const { useSettingsStore } = await import('./settings');
       if (gen !== switchGeneration || playList.value[index]?.id !== song.id ||
-          from !== core.playMusic.id || !core.userPlayIntent) return true;
+          from !== core.playMusic.id || !core.userPlayIntent) return 'cancelled';
       const settings = useSettingsStore().setData;
       if (SongSourceConfigManager.getConfig(song.id) ||
           settings.enabledMusicSources?.some((key: string) => ['custom', 'lxMusic'].includes(key))) return false;
@@ -1019,6 +1019,16 @@ export const usePlaylistStore = defineStore(
           );
 
         let songIndex = findSongIndex(playList.value, song);
+
+        if (window.AlgerAndroid?.audioTryPreparedNext &&
+            canReuseQueuedNext(playList.value, playListIndex.value, playerCore.playMusic, songIndex, song)) {
+          const handoff = await tryPreparedAdjacent(song, songIndex, gen, false);
+          if (gen !== switchGeneration || handoff === 'cancelled') return false;
+          if (handoff) {
+            localStorage.removeItem('playProgress');
+            return true;
+          }
+        }
 
         // 若目标歌曲不在当前播放列表中，自动将其纳入播放队列，避免播放完无队列可续播
         if (songIndex === -1) {

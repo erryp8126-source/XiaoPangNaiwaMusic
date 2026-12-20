@@ -14,6 +14,25 @@ export interface SyncQueueIndexResult<T extends QueueTrackLike> {
   mutated: boolean;
 }
 
+// Only let a normal queue tap reuse the player's prepared next item.
+export function canReuseQueuedNext(
+  list: QueueTrackLike[],
+  currentIndex: number,
+  current: QueueTrackLike,
+  index: number,
+  target: QueueTrackLike
+): boolean {
+  if (list.length < 2 || !list[currentIndex] || index !== (currentIndex + 1) % list.length ||
+      current?.id == null || target.id == null || String(current.id) === String(target.id) ||
+      target.playMusicUrl || target.isPodcast || target.isDownloadedTrack) return false;
+  const matches = (item: QueueTrackLike, track: QueueTrackLike) =>
+    String(item.id) === String(track.id) && (!item.source || !track.source || item.source === track.source);
+  const next = list[index];
+  return Boolean(next && !next.isDownloadedTrack && !next.isPodcast &&
+    !next.playMusicUrl?.startsWith('local://') &&
+    matches(list[currentIndex], current) && matches(next, target));
+}
+
 /**
  * 在切换下一首 / 上一首之前，根据当前正在播放的曲目校准队列与 playListIndex：
  * 1. 若当前曲目在队列中存在，同步 playListIndex 到真实下标；

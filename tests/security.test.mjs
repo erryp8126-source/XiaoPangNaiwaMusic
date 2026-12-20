@@ -2071,6 +2071,22 @@ test("immersive launch invariants: vinyl view, anti-conflict bottom bar, native 
   assert.match(audioService, /autoplay_blocked/);
 });
 
+test("queue tap reuses only a matching prepared next track, never a different source or explicit URL", async () => {
+  const { canReuseQueuedNext } = await import("../upstream/src/renderer/utils/playlistIndexSync.ts");
+  const [a, b, c] = [1, 2, 3].map(id => ({ id, source: "netease" }));
+  const queue = [a, b, c];
+  assert.equal(canReuseQueuedNext(queue, 0, a, 1, { id: "2" }), true);
+  assert.equal(canReuseQueuedNext(queue, 2, c, 0, a), true);
+  assert.equal(canReuseQueuedNext(queue, 0, c, 1, b), false);
+  assert.equal(canReuseQueuedNext(queue, 0, a, 2, c), false);
+  assert.equal(canReuseQueuedNext(queue, 0, a, -1, c), false);
+  for (const override of [{ source: "qq" }, { playMusicUrl: "https://cdn.example/song.mp3" },
+    { isPodcast: true }, { isDownloadedTrack: true }]) {
+    assert.equal(canReuseQueuedNext(queue, 0, a, 1, { ...b, ...override }), false);
+  }
+  assert.equal(canReuseQueuedNext([a, { ...b, playMusicUrl: "local:///music.mp3" }], 0, a, 1, b), false);
+});
+
 test("playlist index sync runtime & invariants: next -> prev always returns to initial track across empty, shuffled, and drifted queues", async () => {
   const syncModUrl = pathToFileURL(
     path.join(repoRoot, "upstream/src/renderer/utils/playlistIndexSync.ts")
