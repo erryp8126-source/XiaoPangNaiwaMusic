@@ -39,6 +39,8 @@ export default {
   playbackFailure: {
     officialTrial: 'Official source only provides a preview, and fallback sources are unavailable',
     accountRestricted: 'This account cannot play the full track, and fallback sources are unavailable',
+    loginExpired: 'Official account session may have expired; please check your account status. Fallback sources are unavailable',
+    officialUnavailable: 'Official source is temporarily unavailable, and fallback sources are unavailable',
     noSource: 'No playable source is available for this track',
     timeout: 'Playback timed out. Please retry.'
   },

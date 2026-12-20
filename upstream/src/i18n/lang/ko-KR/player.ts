@@ -39,6 +39,8 @@ export default {
   playbackFailure: {
     officialTrial: '공식 음원은 미리듣기만 제공되며 대체 음원도 사용할 수 없습니다',
     accountRestricted: '현재 계정에 전체 재생 권한이 없으며 대체 음원도 사용할 수 없습니다',
+    loginExpired: '공식 계정 로그인이 만료되었을 수 있습니다. 계정 상태를 확인해 주세요. 대체 음원도 사용할 수 없습니다',
+    officialUnavailable: '공식 음원을 현재 사용할 수 없으며 대체 음원도 사용할 수 없습니다',
     noSource: '이 곡은 현재 재생 가능한 음원이 없습니다',
     timeout: '재생 불러오기 시간이 초과되었습니다. 다시 시도해 주세요'
   },

@@ -31,7 +31,9 @@ import {
   ACCOUNT_PERMISSION_RESTRICTED_MESSAGE,
   classifyOfficialResolveError,
   classifyOfficialUrlResponse,
+  LOGIN_EXPIRED_MESSAGE,
   OFFICIAL_TRIAL_ONLY_MESSAGE,
+  OFFICIAL_UNAVAILABLE_MESSAGE,
   resolveTerminalPlaybackFailure
 } from '../src/renderer/utils/playbackFailureReason.ts';
 import {
@@ -1117,18 +1119,50 @@ test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超�
     'account-restricted'
   );
   assert.equal(
-    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, fee: 1, payed: 0 }] }, 229328),
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, code: -110 }] }, 229328),
     'account-restricted'
+  );
+  // cannotListenReason: 0 / negative / string and bare fee=1+payed=0 must NOT claim account-restricted
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, freeTrialPrivilege: { cannotListenReason: 0 } }] }, 229328),
+    null
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, freeTrialPrivilege: { cannotListenReason: -1 } }] }, 229328),
+    null
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, fee: 1, payed: 0 }] }, 229328),
+    null
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, fee: 4, payed: 0 }] }, 229328),
+    null
+  );
+  // 301/401 -> login-expired; 403 -> official-unavailable
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 301, data: [{ url: null }] }, 229328),
+    'login-expired'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 401, data: [{ url: null }] }, 229328),
+    'login-expired'
   );
   assert.equal(
     classifyOfficialUrlResponse({ code: 403, data: [{ url: null }] }, 229328),
-    'account-restricted'
+    'official-unavailable'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ code: 403, url: null }] }, 229328),
+    'official-unavailable'
   );
   // Empty URL without explicit trial/permission evidence must stay generic null
   assert.equal(classifyOfficialUrlResponse({ code: 200, data: [{ url: null }] }, 229328), null);
   assert.equal(classifyOfficialUrlResponse({ code: 404, data: [] }, 229328), null);
-  assert.equal(classifyOfficialResolveError({ response: { status: 403 } }), 'account-restricted');
-  assert.equal(classifyOfficialResolveError({ response: { data: { code: 301 } } }), 'account-restricted');
+  assert.equal(classifyOfficialResolveError({ response: { status: 403 } }), 'official-unavailable');
+  assert.equal(classifyOfficialResolveError({ response: { data: { code: 403 } } }), 'official-unavailable');
+  assert.equal(classifyOfficialResolveError({ response: { status: 401 } }), 'login-expired');
+  assert.equal(classifyOfficialResolveError({ response: { data: { code: 301 } } }), 'login-expired');
   assert.equal(classifyOfficialResolveError({ response: { status: 500 } }), null);
 
   assert.equal(
@@ -1138,6 +1172,14 @@ test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超�
   assert.equal(
     resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: 'account-restricted' }).message,
     ACCOUNT_PERMISSION_RESTRICTED_MESSAGE
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: 'login-expired' }).message,
+    LOGIN_EXPIRED_MESSAGE
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: 'official-unavailable' }).message,
+    OFFICIAL_UNAVAILABLE_MESSAGE
   );
   assert.equal(
     resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: null }).message,
@@ -1154,5 +1196,21 @@ test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超�
       translate: (k) => (k === 'player.playbackFailure.officialTrial' ? 'Preview only' : k)
     }).message,
     'Preview only'
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({
+      outcome: 'no-source',
+      officialEvidence: 'login-expired',
+      translate: (k) => (k === 'player.playbackFailure.loginExpired' ? 'Session expired' : k)
+    }).message,
+    'Session expired'
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({
+      outcome: 'no-source',
+      officialEvidence: 'official-unavailable',
+      translate: (k) => (k === 'player.playbackFailure.officialUnavailable' ? 'Official down' : k)
+    }).message,
+    'Official down'
   );
 });

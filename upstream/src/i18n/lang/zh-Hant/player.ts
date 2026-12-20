@@ -38,6 +38,8 @@ export default {
   playbackFailure: {
     officialTrial: '官方來源僅提供試聽，備用音源暫不可用',
     accountRestricted: '目前帳號暫無該曲完整播放權限，備用音源暫不可用',
+    loginExpired: '官方帳號登入可能已失效，請檢查帳號狀態；備用音源暫不可用',
+    officialUnavailable: '官方來源暫不可用，備用音源暫不可用',
     noSource: '這首歌暫無可用音源',
     timeout: '播放載入逾時，請點擊重試'
   },

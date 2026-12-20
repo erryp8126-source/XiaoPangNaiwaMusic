@@ -39,6 +39,8 @@ export default {
   playbackFailure: {
     officialTrial: '公式ソースは試聴のみで、代替音源も利用できません',
     accountRestricted: 'このアカウントではフル再生の権限がなく、代替音源も利用できません',
+    loginExpired: '公式アカウントのログイン期限が切れた可能性があります。アカウント状態を確認してください。代替音源も利用できません',
+    officialUnavailable: '公式ソースは現在利用できず、代替音源も利用できません',
     noSource: 'この曲に利用可能な音源がありません',
     timeout: '再生の読み込みがタイムアウトしました。再試行してください'
   },

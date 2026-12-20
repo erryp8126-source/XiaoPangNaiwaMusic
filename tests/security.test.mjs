@@ -13705,7 +13705,7 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.OFFICIAL_TRIAL_ONLY_MESSAGE);
       assert.equal(globalThis.__pcSpecEnv.toasts.length, toastsBefore, "Mounted notice must suppress duplicate no-source toast");
 
-      // 2) Official explicit account restriction + all fallbacks fail -> ACCOUNT_PERMISSION_RESTRICTED_MESSAGE
+      // 2) Official explicit account restriction (cannotListenReason > 0 & detail.code === -110)
       globalThis.__pcSpecEnv.getMusicUrl = async () => ({
         data: { data: [{ url: null, freeTrialPrivilege: { cannotListenReason: 1 } }] },
       });
@@ -13713,7 +13713,53 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       assert.equal(restrictedFail, "failed");
       assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.ACCOUNT_PERMISSION_RESTRICTED_MESSAGE);
 
-      // 3) Official trial + fallback succeeds -> playing cleanly with idle banner (no failure disturbance)
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { code: 200, data: [{ url: null, code: -110 }] },
+      });
+      const restrictedCodeFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887770 }, true);
+      assert.equal(restrictedCodeFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.ACCOUNT_PERMISSION_RESTRICTED_MESSAGE);
+
+      // 3) Ambiguous signals (cannotListenReason: 0, bare fee=1+payed=0) stay generic no-source
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { code: 200, data: [{ url: null, freeTrialPrivilege: { cannotListenReason: 0 } }] },
+      });
+      const zeroReasonFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887771 }, true);
+      assert.equal(zeroReasonFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, "这首歌暂无可用音源");
+
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { code: 200, data: [{ url: null, fee: 1, payed: 0 }] },
+      });
+      const bareFeeFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887772 }, true);
+      assert.equal(bareFeeFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, "这首歌暂无可用音源");
+
+      // 4) 301/401 -> login-expired; HTTP/body 403 -> official-unavailable
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { code: 301, data: [{ url: null }] },
+      });
+      const loginExpiredFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887773 }, true);
+      assert.equal(loginExpiredFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.LOGIN_EXPIRED_MESSAGE);
+
+      globalThis.__pcSpecEnv.getMusicUrl = async () => {
+        const err = new Error("forbidden");
+        err.response = { status: 403 };
+        throw err;
+      };
+      const http403Fail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887774 }, true);
+      assert.equal(http403Fail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.OFFICIAL_UNAVAILABLE_MESSAGE);
+
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { code: 403, data: [{ url: null }] },
+      });
+      const body403Fail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887775 }, true);
+      assert.equal(body403Fail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.OFFICIAL_UNAVAILABLE_MESSAGE);
+
+      // 5) Official trial + fallback succeeds -> playing cleanly with idle banner (no failure disturbance)
       globalThis.__pcSpecEnv.getMusicUrl = async () => ({
         data: { data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] },
       });

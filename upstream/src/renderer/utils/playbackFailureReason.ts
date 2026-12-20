@@ -1,12 +1,21 @@
 export const OFFICIAL_TRIAL_ONLY_MESSAGE = '官方源仅提供试听，备用音源暂不可用';
 export const ACCOUNT_PERMISSION_RESTRICTED_MESSAGE = '当前账号暂无该曲完整播放权限，备用音源暂不可用';
+export const LOGIN_EXPIRED_MESSAGE = '官方账号登录可能已失效，请检查账号状态；备用音源暂不可用';
+export const OFFICIAL_UNAVAILABLE_MESSAGE = '官方源暂不可用，备用音源暂不可用';
 const DEFAULT_NO_SOURCE_MESSAGE = '这首歌暂无可用音源';
 const DEFAULT_TIMEOUT_MESSAGE = '播放加载超时，请点击重试';
 
-export type OfficialFailureEvidence = 'official-trial' | 'account-restricted' | null;
+export type OfficialFailureEvidence =
+  | 'official-trial'
+  | 'account-restricted'
+  | 'login-expired'
+  | 'official-unavailable'
+  | null;
 export type TerminalPlaybackFailureReason =
   | 'official-trial'
   | 'account-restricted'
+  | 'login-expired'
+  | 'official-unavailable'
   | 'no-source'
   | 'timeout';
 
@@ -16,7 +25,7 @@ export interface TerminalPlaybackFailureResolution {
   message: string;
 }
 
-const RESTRICTED_CODES = new Set([301, 401, 403]);
+const LOGIN_EXPIRED_CODES = new Set([301, 401]);
 
 function defaultIsRestrictedAudioPreview(
   audio: { freeTrialInfo?: unknown; time?: unknown; dt?: unknown } | null | undefined,
@@ -52,17 +61,20 @@ export function classifyOfficialUrlResponse(
   }
   const respCode = Number(responseData?.code);
   const detailCode = Number(detail?.code);
-  const hasExplicitPermissionCode = RESTRICTED_CODES.has(respCode) || RESTRICTED_CODES.has(detailCode);
-  const hasCannotListenReason = detail?.freeTrialPrivilege?.cannotListenReason != null;
-  const fee = Number(detail?.fee);
-  const hasUnpaidFeeFlag =
-    (fee === 1 || fee === 4) &&
-    detail?.payed !== undefined &&
-    detail?.payed !== null &&
-    Number(detail.payed) === 0;
-
-  if (hasExplicitPermissionCode || hasCannotListenReason || hasUnpaidFeeFlag) {
+  if (LOGIN_EXPIRED_CODES.has(respCode) || LOGIN_EXPIRED_CODES.has(detailCode)) {
+    return 'login-expired';
+  }
+  const rawCannotListen = detail?.freeTrialPrivilege?.cannotListenReason;
+  const hasCannotListenReason =
+    typeof rawCannotListen === 'number' &&
+    Number.isInteger(rawCannotListen) &&
+    rawCannotListen > 0;
+  const hasExplicitRestrictedDetailCode = !detail?.url && detailCode === -110;
+  if (hasCannotListenReason || hasExplicitRestrictedDetailCode) {
     return 'account-restricted';
+  }
+  if (respCode === 403 || detailCode === 403) {
+    return 'official-unavailable';
   }
   return null;
 }
@@ -77,8 +89,11 @@ export function classifyOfficialResolveError(error: unknown): OfficialFailureEvi
   };
   const httpStatus = Number(err.response?.status);
   const bodyCode = Number(err.response?.data?.code);
-  if (httpStatus === 401 || httpStatus === 403 || RESTRICTED_CODES.has(bodyCode)) {
-    return 'account-restricted';
+  if (LOGIN_EXPIRED_CODES.has(httpStatus) || LOGIN_EXPIRED_CODES.has(bodyCode)) {
+    return 'login-expired';
+  }
+  if (httpStatus === 403 || bodyCode === 403) {
+    return 'official-unavailable';
   }
   return null;
 }
@@ -132,6 +147,28 @@ export function resolveTerminalPlaybackFailure(params: {
         params.translate,
         'player.playbackFailure.accountRestricted',
         ACCOUNT_PERMISSION_RESTRICTED_MESSAGE
+      )
+    };
+  }
+  if (params.officialEvidence === 'login-expired') {
+    return {
+      status: 'no-source',
+      reason: 'login-expired',
+      message: resolveLocalized(
+        params.translate,
+        'player.playbackFailure.loginExpired',
+        LOGIN_EXPIRED_MESSAGE
+      )
+    };
+  }
+  if (params.officialEvidence === 'official-unavailable') {
+    return {
+      status: 'no-source',
+      reason: 'official-unavailable',
+      message: resolveLocalized(
+        params.translate,
+        'player.playbackFailure.officialUnavailable',
+        OFFICIAL_UNAVAILABLE_MESSAGE
       )
     };
   }
