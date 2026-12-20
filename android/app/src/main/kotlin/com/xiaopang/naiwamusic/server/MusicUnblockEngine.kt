@@ -1744,13 +1744,19 @@ class MusicUnblockEngine internal constructor(
         return true
     }
 
-    private fun validateCandidateAudioUrl(
+    internal fun validateCandidateAudioUrl(
         url: String,
         expectedDurationMs: Long = 0L,
-        bitrateBps: Int = 0
+        bitrateBps: Int = 0,
+        skipProbe: Boolean = activeWorkerContext.get()?.skipProbe == true
     ): Boolean {
         if (isSuspiciousKuwoPlaceholderUrl(url)) return false
-        if (activeWorkerContext.get()?.skipProbe == true) return true
+        if (skipProbe) {
+            // Ordinary-looking Kuwo URLs also return a short spoken notice. Don't
+            // let that response win the race and enter the song's media cache.
+            val host = runCatching { URI(url).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: return false
+            if (host != "kuwo.cn" && !host.endsWith(".kuwo.cn") && !host.contains("kwcdn")) return true
+        }
         return checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
     }
 

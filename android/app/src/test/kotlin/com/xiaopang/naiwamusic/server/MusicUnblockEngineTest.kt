@@ -20,6 +20,23 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     @Test
+    fun fastRaceStillChecksKuwoForShortNoticesBeforePickingWinner() {
+        val requests = AtomicInteger()
+        val fast = MusicUnblockEngine(customProbeExecutor = { req ->
+            requests.incrementAndGet()
+            localClient.newCall(req.newBuilder().url(baseUrl + req.url.encodedPath).build()).execute()
+        })
+        fun accepts(host: String, file: String) = fast.validateCandidateAudioUrl(
+            "https://$host/$file.mp3", 180_000L, 320_000, skipProbe = true
+        )
+        assertFalse(accepts("kw-bj.kuwo.cn", "kuwo-450kb"))
+        assertTrue(accepts("sycdn.kuwo.cn", "normal-3mb"))
+        assertEquals(2, requests.get())
+        assertTrue(accepts("cdn.example.org", "normal-3mb"))
+        assertEquals(2, requests.get())
+    }
+
+    @Test
     fun simultaneousMissesDoNotCancelLastProvider() {
         repeat(12) {
             val bothStarted = CountDownLatch(2)
