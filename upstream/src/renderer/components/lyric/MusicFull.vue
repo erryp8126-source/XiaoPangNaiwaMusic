@@ -137,6 +137,13 @@
                 <span>{{ t('player.lrc.noAutoScroll') }}</span>
               </div>
               <div
+                v-if="playbackVersionDiffHint.visible"
+                class="music-lrc-text version-diff-tip"
+                role="status"
+              >
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </div>
+              <div
                 v-for="(item, index) in lrcArray"
                 :id="`music-lrc-text-${index}`"
                 :key="index"
@@ -200,6 +207,7 @@ import {
   lrcArray,
   nowIndex,
   nowTime,
+  playbackVersionDiffHint,
   playMusic,
   setAudioTime,
   textColors,
@@ -1050,5 +1058,13 @@ defineExpose({
     opacity: 1 !important;
     pointer-events: auto !important;
   }
+}
+
+.version-diff-tip {
+  font-size: 12px !important;
+  line-height: 1.4 !important;
+  opacity: 0.72;
+  padding-top: 2px;
+  padding-bottom: 6px;
 }
 </style>

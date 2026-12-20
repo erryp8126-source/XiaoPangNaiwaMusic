@@ -19,6 +19,7 @@ import { getTextColors } from '@/utils/linearColor';
 import { readPlayingTrack } from '@/utils/bridge/playingTrack';
 import { inferPlaybackMetaFromUrl, withAndroidStreamQuality } from '@/utils/playbackMeta';
 import { preloadNextTrackCover } from '@/utils/playerUtils';
+import { resolvePlaybackVersionDiffHint } from '@/utils/playbackVersionHint';
 import {
   notifyPlaybackBufferingRetry,
   notifyPlaybackUnavailable
@@ -220,8 +221,11 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
     } else {
       nowTime.value = 0;
     }
-    if (typeof payload.duration === 'number' && payload.duration > 0) {
+    if (typeof payload.duration === 'number' && Number.isFinite(payload.duration) && payload.duration > 0) {
       allTime.value = payload.duration;
+      measuredTrackDurationSec.value = payload.duration;
+      measuredTrackId.value = String(updatedSong.id);
+      measuredTrackSource.value = String(updatedSong.source || '');
     }
 
     // 异步补全历史记录、定时关闭计数与歌词（绝不阻塞或打断播放）
@@ -562,10 +566,53 @@ export const lrcArray = ref<ILyricText[]>([]); // 歌词数组
 export const lrcTimeArray = ref<number[]>([]); // 歌词时间数组
 export const nowTime = ref(0); // 当前播放时间
 export const allTime = ref(0); // 总播放时间
+export const measuredTrackDurationSec = ref(0); // 当前音轨真实解码/原生上报时长（秒）
+export const measuredTrackId = ref('');
+export const measuredTrackSource = ref('');
 export const nowIndex = ref(0); // 当前播放歌词
 export const currentLrcProgress = ref(0); // 来存储当前歌词的进度
 export const sound = ref<Howl | null>(audioService.getCurrentSound());
 let previousTrackSound: Howl | null = null;
+
+function readMeasuredDurationSec(currentSound: any): number {
+  if (!currentSound) return 0;
+  const raw =
+    typeof currentSound.measuredDuration === 'function'
+      ? Number(currentSound.measuredDuration())
+      : Number(typeof currentSound.duration === 'function' ? currentSound.duration() : 0);
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function syncMeasuredDurationFromSound(currentSound: any): void {
+  const track = playerStore?.playMusic;
+  if (!track?.id || !currentSound) return;
+  const dur = readMeasuredDurationSec(currentSound);
+  if (dur > 0) {
+    measuredTrackDurationSec.value = dur;
+    measuredTrackId.value = String(track.id);
+    measuredTrackSource.value = String(track.source || '');
+  }
+}
+
+export const playbackVersionDiffHint = computed(() => {
+  const track = playerStore?.playMusic;
+  const currentSound = getSoundForDisplayedTrack();
+  const trackIdStr = track?.id !== undefined && track?.id !== null ? String(track.id) : '';
+  const trackSourceStr = String(track?.source || '');
+  const activeTrack = audioService.getCurrentTrack();
+  const matchesMeasured =
+    measuredTrackDurationSec.value > 0 &&
+    measuredTrackId.value === trackIdStr &&
+    (!trackSourceStr || !measuredTrackSource.value || measuredTrackSource.value === trackSourceStr);
+  return resolvePlaybackVersionDiffHint({
+    displayedTrack: track,
+    activeAudioTrackId: activeTrack?.id,
+    activeAudioTrackSource: activeTrack?.source,
+    isLoaded: Boolean(currentSound),
+    isCurrentSound: Boolean(currentSound),
+    measuredDurationSec: matchesMeasured ? measuredTrackDurationSec.value : 0
+  });
+});
 
 function getSoundForDisplayedTrack() {
   const displayedTrack = playerStore?.playMusic;
@@ -687,6 +734,9 @@ const setupMusicWatchers = () => {
       const track = store.playMusic;
       const durationMs = Number(track?.dt || track?.duration || track?.song?.duration || 0);
       allTime.value = Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : 0;
+      measuredTrackDurationSec.value = 0;
+      measuredTrackId.value = '';
+      measuredTrackSource.value = '';
       nowIndex.value = 0;
       currentLrcProgress.value = 0;
     },
@@ -845,6 +895,7 @@ const setupAudioListeners = () => {
         }
 
         allTime.value = (currentSound.duration() as number) || allTime.value;
+        syncMeasuredDurationFromSound(currentSound);
 
         // 用户正在拖动进度条时，禁止定时器回写 nowTime / 歌词，避免滑块来回跳动
         if (isUserSeeking.value) {
@@ -967,6 +1018,7 @@ const setupAudioListeners = () => {
         if (typeof currentTime === 'number' && !Number.isNaN(currentTime)) {
           nowTime.value = currentTime;
           allTime.value = currentSound.duration() || allTime.value;
+          syncMeasuredDurationFromSound(currentSound);
         }
       } catch (error) {
         console.error('初始化时间和进度失败:', error);
@@ -977,8 +1029,13 @@ const setupAudioListeners = () => {
   // 立即执行一次更新
   updateCurrentTimeAndDuration();
 
-  // 监听播放
+  // 监听加载完成与播放
+  audioService.on('load', () => {
+    updateCurrentTimeAndDuration();
+  });
+
   audioService.on('play', () => {
+    updateCurrentTimeAndDuration();
     getPlayerStore().setPlayMusic(true);
     if (isElectron) {
       window.api.sendSong(cloneDeep(getPlayerStore().playMusic));

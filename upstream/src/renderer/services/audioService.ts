@@ -1345,6 +1345,12 @@ class AudioService {
       attachOnly: true,
       fixedInstanceId: payload.instanceId,
       initialPosition: typeof payload.position === 'number' ? payload.position : 0,
+      initialDuration:
+        typeof payload.duration === 'number' &&
+        Number.isFinite(payload.duration) &&
+        payload.duration > 0
+          ? payload.duration
+          : 0,
       initialPlaying: payload.playing !== false
     });
 

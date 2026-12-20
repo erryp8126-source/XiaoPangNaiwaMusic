@@ -31,6 +31,7 @@ export class NativeHowl {
   private _playing = false;
   private _position = 0;
   private _duration = 0;
+  private _measuredDuration = 0;
   private _volume = 1;
   private _rate = 1;
   private _initialSeekTime = 0;
@@ -52,6 +53,7 @@ export class NativeHowl {
     deferLoad?: boolean;
     fixedInstanceId?: number;
     initialPosition?: number;
+    initialDuration?: number;
     initialPlaying?: boolean;
     onload?: () => void;
     onloaderror?: (_id: any, err: any) => void;
@@ -108,6 +110,14 @@ export class NativeHowl {
       this._state = 'loaded';
       this.loadedEmitted = true;
       this._position = Math.max(0, options.initialPosition || 0);
+      if (
+        typeof options.initialDuration === 'number' &&
+        Number.isFinite(options.initialDuration) &&
+        options.initialDuration > 0
+      ) {
+        this._duration = options.initialDuration;
+        this._measuredDuration = options.initialDuration;
+      }
       this._playing = Boolean(options.initialPlaying);
     } else if (!options.deferLoad) {
       this.activateAndLoad(Boolean(options.autoplay));
@@ -228,6 +238,7 @@ export class NativeHowl {
     }
     if (typeof evt.duration === 'number' && evt.duration > 0 && Number.isFinite(evt.duration)) {
       this._duration = evt.duration;
+      this._measuredDuration = evt.duration;
     }
     const prevPlaying = this._playing;
     if (typeof evt.playing === 'boolean') {
@@ -457,6 +468,10 @@ export class NativeHowl {
 
   public playing(): boolean {
     return this._playing;
+  }
+
+  public measuredDuration(): number {
+    return this._measuredDuration;
   }
 
   public state(): 'loading' | 'loaded' | 'unloaded' {

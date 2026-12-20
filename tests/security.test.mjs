@@ -13461,14 +13461,28 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       `export const cloneDeep = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));`,
     ],
     [
+      "virtual:pc-i18n",
+      `export default { global: { t: (k) => k } };`,
+    ],
+    [
       "virtual:pc-api-music",
-      `export const getMusicUrl = async () => ({ data: { data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] } });
+      `export const getMusicUrl = async () => {
+         const fn = globalThis.__pcSpecEnv?.getMusicUrl;
+         if (typeof fn === 'function') return fn();
+         return { data: { data: [{ url: null }] } };
+       };
        export const getParsingMusicUrl = async () => ({ data: { code: 404, message: 'not found' } });`,
     ],
     [
       "virtual:pc-music-parser",
-      `export const probeAudioUrlViaBackend = async () => false;
+      `export const probeAudioUrlViaBackend = async (_url) => {
+         const fn = globalThis.__pcSpecEnv?.probeAudio;
+         if (typeof fn === 'function') return fn(_url);
+         return false;
+       };
        export const resolveSingleUnblockSource = async (_id, _data, srcKey) => {
+         const fn = globalThis.__pcSpecEnv?.resolveFallback;
+         if (typeof fn === 'function') return fn(srcKey);
          if (srcKey === 'pyncmd') return { url: 'https://cdn.example.net/404.mp3', source: 'pyncmd', br: 320000 };
          return null;
        };`,
@@ -13573,6 +13587,7 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       if (specifier === "vue") return { url: "virtual:pc-vue", shortCircuit: true };
       if (specifier === "pinia") return { url: "virtual:pc-pinia", shortCircuit: true };
       if (specifier === "lodash") return { url: "virtual:pc-lodash", shortCircuit: true };
+      if (specifier === "@/../i18n/renderer") return { url: "virtual:pc-i18n", shortCircuit: true };
       if (specifier === "@/api/music") return { url: "virtual:pc-api-music", shortCircuit: true };
       if (specifier === "@/api/musicParser") return { url: "virtual:pc-music-parser", shortCircuit: true };
       if (specifier === "@/hooks/usePlayerHooks") return { url: "virtual:pc-player-hooks", shortCircuit: true };
@@ -13668,6 +13683,55 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     // Clicking "导入本地文件" triggers the registered local file import entrypoint
     playerCore.triggerImportLocalFile();
     assert.equal(localImportOpened, 1, "Clicking '导入本地文件' must open local import entrypoint");
+
+    // R20: Evidence-based terminal failure notices & zero disturbance when fallback succeeds
+    const failureMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/playbackFailureReason.ts")).href}?pc_spec=1`
+    );
+    const noticeStateMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/playbackNoticeState.ts")).href}?pc_spec=1`
+    );
+
+    // 1) Official trial + all fallbacks fail -> OFFICIAL_TRIAL_ONLY_MESSAGE; mounted surface suppresses duplicate toast
+    const unmountNotice = noticeStateMod.playbackNoticeRegistry.mount();
+    try {
+      const toastsBefore = globalThis.__pcSpecEnv.toasts.length;
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] },
+      });
+      globalThis.__pcSpecEnv.resolveFallback = async () => null;
+      const trialFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887767 }, true);
+      assert.equal(trialFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.OFFICIAL_TRIAL_ONLY_MESSAGE);
+      assert.equal(globalThis.__pcSpecEnv.toasts.length, toastsBefore, "Mounted notice must suppress duplicate no-source toast");
+
+      // 2) Official explicit account restriction + all fallbacks fail -> ACCOUNT_PERMISSION_RESTRICTED_MESSAGE
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { data: [{ url: null, freeTrialPrivilege: { cannotListenReason: 1 } }] },
+      });
+      const restrictedFail = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887768 }, true);
+      assert.equal(restrictedFail, "failed");
+      assert.equal(playerCore.playbackStatusBanner.value.message, failureMod.ACCOUNT_PERMISSION_RESTRICTED_MESSAGE);
+
+      // 3) Official trial + fallback succeeds -> playing cleanly with idle banner (no failure disturbance)
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({
+        data: { data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] },
+      });
+      globalThis.__pcSpecEnv.resolveFallback = async (srcKey) =>
+        srcKey === "migu"
+          ? { url: "https://cdn.example.net/full.mp3", source: "migu", br: 320000 }
+          : null;
+      globalThis.__pcSpecEnv.probeAudio = async (u) => u === "https://cdn.example.net/full.mp3";
+      const fallbackOk = await playerCore.handlePlayMusicWithOutcome({ ...unplayableTrack, id: 99887769 }, true);
+      assert.equal(fallbackOk, "playing");
+      assert.equal(playerCore.playbackStatusBanner.value.status, "idle");
+      assert.equal(playerCore.playbackStatusBanner.value.message, "");
+    } finally {
+      unmountNotice();
+      delete globalThis.__pcSpecEnv.getMusicUrl;
+      delete globalThis.__pcSpecEnv.resolveFallback;
+      delete globalThis.__pcSpecEnv.probeAudio;
+    }
 
     // Verify PlaybackUnavailableNotice.vue template mounts exact copy & entrypoint across player surfaces
     const noticeVue = fs.readFileSync(

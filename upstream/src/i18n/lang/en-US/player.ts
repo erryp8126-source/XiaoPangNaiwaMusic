@@ -33,7 +33,14 @@ export default {
   },
   lrc: {
     noLrc: 'No lyrics, please enjoy',
-    noAutoScroll: 'This lyrics does not support auto-scroll'
+    noAutoScroll: 'This lyrics does not support auto-scroll',
+    versionDiffHint: 'Version may differ; lyrics can be adjusted'
+  },
+  playbackFailure: {
+    officialTrial: 'Official source only provides a preview, and fallback sources are unavailable',
+    accountRestricted: 'This account cannot play the full track, and fallback sources are unavailable',
+    noSource: 'No playable source is available for this track',
+    timeout: 'Playback timed out. Please retry.'
   },
   reparse: {
     title: 'Select Music Source',

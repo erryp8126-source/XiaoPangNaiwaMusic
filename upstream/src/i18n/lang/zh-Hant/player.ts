@@ -32,7 +32,14 @@ export default {
   },
   lrc: {
     noLrc: '暫無歌詞, 請欣賞',
-    noAutoScroll: '本歌詞不支持自動滾動'
+    noAutoScroll: '本歌詞不支持自動滾動',
+    versionDiffHint: '版本可能不同，歌詞可微調'
+  },
+  playbackFailure: {
+    officialTrial: '官方來源僅提供試聽，備用音源暫不可用',
+    accountRestricted: '目前帳號暫無該曲完整播放權限，備用音源暫不可用',
+    noSource: '這首歌暫無可用音源',
+    timeout: '播放載入逾時，請點擊重試'
   },
   reparse: {
     title: '選擇解析音源',

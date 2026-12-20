@@ -28,9 +28,20 @@ import {
   resolveLibraryBatchDeletePlan
 } from '../src/renderer/utils/libraryFilter.ts';
 import {
+  ACCOUNT_PERMISSION_RESTRICTED_MESSAGE,
+  classifyOfficialResolveError,
+  classifyOfficialUrlResponse,
+  OFFICIAL_TRIAL_ONLY_MESSAGE,
+  resolveTerminalPlaybackFailure
+} from '../src/renderer/utils/playbackFailureReason.ts';
+import {
   createPlaybackNoticeRegistry,
   resolvePlaybackNoticeModel
 } from '../src/renderer/utils/playbackNoticeState.ts';
+import {
+  PLAYBACK_VERSION_DIFF_HINT_TEXT,
+  resolvePlaybackVersionDiffHint
+} from '../src/renderer/utils/playbackVersionHint.ts';
 import {
   assertValidNormalSearchResponse,
   createEmptySearchBuckets,
@@ -1010,4 +1021,138 @@ test('断网不清缓存，恢复网络后卡住才原位重试，正常缓冲�
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;
   }
+});
+
+test('播放版本差异提示严格在真实在线时长差>10秒时显示，排除本地/播客/B站/过期或无效时长且不修改原song.dt', () => {
+  const baseTrack = {
+    id: 108134,
+    source: 'netease',
+    dt: 229500,
+    playLoading: false,
+    playMusicUrl: 'https://kw-er.kuwo.cn/track.mp3',
+    playbackMeta: { sourceCategory: 'unblock' }
+  };
+  const check = (override = {}) =>
+    resolvePlaybackVersionDiffHint({
+      displayedTrack: baseTrack,
+      activeAudioTrackId: 108134,
+      activeAudioTrackSource: 'netease',
+      isLoaded: true,
+      isCurrentSound: true,
+      measuredDurationSec: 209.084,
+      ...override
+    });
+
+  // Real R17 diffs: 学不会 (20.416s) and Santa Tell Me (10.265s) -> visible, original dt intact
+  const xue = check();
+  assert.equal(xue.visible, true);
+  assert.equal(xue.message, PLAYBACK_VERSION_DIFF_HINT_TEXT);
+  assert.equal(baseTrack.dt, 229500);
+  const santa = check({
+    displayedTrack: { ...baseTrack, id: 29753938, dt: 204093 },
+    activeAudioTrackId: 29753938,
+    measuredDurationSec: 193.828
+  });
+  assert.equal(santa.visible, true);
+
+  // Strict 10s boundary
+  assert.equal(check({ measuredDurationSec: 219.5 }).visible, false); // exact 10.0s diff
+  assert.equal(check({ measuredDurationSec: 239.5 }).visible, false); // exact +10.0s diff
+  assert.equal(check({ measuredDurationSec: 219.4 }).visible, true); // 10.1s diff
+
+  // Stale callback / track switch / source mismatch / unloaded / playLoading
+  assert.equal(check({ activeAudioTrackId: 999999 }).visible, false);
+  assert.equal(check({ activeAudioTrackSource: 'joox' }).visible, false);
+  assert.equal(check({ isLoaded: false }).visible, false);
+  assert.equal(check({ isCurrentSound: false }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playLoading: true } }).visible, false);
+
+  // Invalid durations
+  for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(check({ measuredDurationSec: bad }).visible, false);
+  }
+  assert.equal(check({ displayedTrack: { ...baseTrack, dt: 0 } }).visible, false);
+
+  // Excluded non-network / podcast / bilibili / local / downloaded tracks
+  assert.equal(check({ displayedTrack: { ...baseTrack, isPodcast: true } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, source: 'bilibili' }, activeAudioTrackSource: 'bilibili' }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, bvid: 'BV1xx411c7mD' } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, id: 'BV1xx411c7mD' }, activeAudioTrackId: 'BV1xx411c7mD' }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, source: 'local' }, activeAudioTrackSource: 'local' }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, id: 'local_1' }, activeAudioTrackId: 'local_1' }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playbackMeta: { sourceCategory: 'local' } } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playbackMeta: { sourceCategory: 'downloaded' } } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playMusicUrl: 'file:///a.mp3' } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playMusicUrl: '/local-file?path=a.mp3' } }).visible, false);
+  assert.equal(check({ displayedTrack: { ...baseTrack, playMusicUrl: '' } }).visible, false);
+
+  // Cached online track with local proxy URL still shows hint when real duration differs >10s
+  assert.equal(
+    check({
+      displayedTrack: {
+        ...baseTrack,
+        playMusicUrl: '/local-file?cache=1',
+        playbackMeta: { sourceCategory: 'cache' }
+      }
+    }).visible,
+    true
+  );
+});
+
+test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超时，不凭空URL猜测VIP或版权', () => {
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: 'https://m8.music.126.net/full.mp3', time: 220000 }] }, 220000),
+    null
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, freeTrialInfo: { start: 0, end: 30 } }] }, 229328),
+    'official-trial'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: 'https://m8.music.126.net/p.mp3', time: 30000 }] }, 229328),
+    'official-trial'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, freeTrialPrivilege: { cannotListenReason: 1 } }] }, 229328),
+    'account-restricted'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 200, data: [{ url: null, fee: 1, payed: 0 }] }, 229328),
+    'account-restricted'
+  );
+  assert.equal(
+    classifyOfficialUrlResponse({ code: 403, data: [{ url: null }] }, 229328),
+    'account-restricted'
+  );
+  // Empty URL without explicit trial/permission evidence must stay generic null
+  assert.equal(classifyOfficialUrlResponse({ code: 200, data: [{ url: null }] }, 229328), null);
+  assert.equal(classifyOfficialUrlResponse({ code: 404, data: [] }, 229328), null);
+  assert.equal(classifyOfficialResolveError({ response: { status: 403 } }), 'account-restricted');
+  assert.equal(classifyOfficialResolveError({ response: { data: { code: 301 } } }), 'account-restricted');
+  assert.equal(classifyOfficialResolveError({ response: { status: 500 } }), null);
+
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: 'official-trial' }).message,
+    OFFICIAL_TRIAL_ONLY_MESSAGE
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: 'account-restricted' }).message,
+    ACCOUNT_PERMISSION_RESTRICTED_MESSAGE
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: null }).message,
+    '这首歌暂无可用音源'
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({ outcome: 'timeout', officialEvidence: 'official-trial' }).status,
+    'timeout'
+  );
+  assert.equal(
+    resolveTerminalPlaybackFailure({
+      outcome: 'no-source',
+      officialEvidence: 'official-trial',
+      translate: (k) => (k === 'player.playbackFailure.officialTrial' ? 'Preview only' : k)
+    }).message,
+    'Preview only'
+  );
 });

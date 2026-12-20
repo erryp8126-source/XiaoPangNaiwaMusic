@@ -2,6 +2,7 @@ import { cloneDeep } from 'lodash';
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 
+import i18n from '@/../i18n/renderer';
 import { getMusicUrl, getParsingMusicUrl } from '@/api/music';
 import { probeAudioUrlViaBackend, resolveSingleUnblockSource } from '@/api/musicParser';
 import { useLyrics, useSongDetail } from '@/hooks/usePlayerHooks';
@@ -51,6 +52,12 @@ import {
   notifyPlaybackUnavailable,
   openPlaybackLocalImport
 } from '@/utils/playbackFeedback';
+import {
+  classifyOfficialResolveError,
+  classifyOfficialUrlResponse,
+  type OfficialFailureEvidence,
+  resolveTerminalPlaybackFailure
+} from '@/utils/playbackFailureReason';
 import { playbackNoticeRegistry } from '@/utils/playbackNoticeState';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { resolveSeededFirstSong } from '@/utils/playlistIndexSync';
@@ -502,6 +509,7 @@ export const usePlayerCoreStore = defineStore(
           (settingsStore.setData?.enabledMusicSources || []).includes('custom')) &&
         Boolean(settingsStore.setData?.customApiPlugin);
 
+      let officialFailureEvidence: OfficialFailureEvidence = null;
       const officialProvider: SourceProviderDescriptor | null =
         isNumericNetease && !songCustomConfig && !useCustomApi
           ? {
@@ -509,12 +517,31 @@ export const usePlayerCoreStore = defineStore(
               isOfficial: true,
               resolve: async ({ signal, timeoutMs }) => {
                 if (signal.aborted) return null;
-                const { data } = await getMusicUrl(numericId, false, expectedDurationMs, { signal, timeoutMs });
+                let data: any;
+                try {
+                  const resp = await getMusicUrl(numericId, false, expectedDurationMs, {
+                    signal,
+                    timeoutMs
+                  });
+                  data = resp?.data;
+                } catch (err) {
+                  if (!signal.aborted) {
+                    const evidence = classifyOfficialResolveError(err);
+                    if (evidence) officialFailureEvidence = evidence;
+                  }
+                  throw err;
+                }
                 if (signal.aborted) return null;
                 const detail = data?.data?.[0];
                 if (!detail?.url || isRestrictedAudioPreview(detail, expectedDurationMs)) {
+                  officialFailureEvidence = classifyOfficialUrlResponse(
+                    data,
+                    expectedDurationMs,
+                    isRestrictedAudioPreview
+                  );
                   return null;
                 }
+                officialFailureEvidence = null;
                 return {
                   url: String(detail.url),
                   source: 'official',
@@ -654,8 +681,15 @@ export const usePlayerCoreStore = defineStore(
       }
 
       const cacheKey = `${String(originalMusic.id)}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}`;
-      return { expectedDurationMs, useCustomApi, officialProvider, fallbackProviders, cacheKey,
-        preserveSourceOrder: Boolean(songCustomConfig || isExtTrack) };
+      return {
+        expectedDurationMs,
+        useCustomApi,
+        officialProvider,
+        fallbackProviders,
+        cacheKey,
+        preserveSourceOrder: Boolean(songCustomConfig || isExtTrack),
+        getOfficialFailureEvidence: () => officialFailureEvidence
+      };
     };
 
     let stopStreamWatch: (() => void) | undefined;
@@ -1011,8 +1045,15 @@ export const usePlayerCoreStore = defineStore(
 
         if (useCoordinatorPipeline) {
           refreshCoverColors();
-          const { expectedDurationMs, useCustomApi, officialProvider, fallbackProviders,
-            cacheKey, preserveSourceOrder } = await buildSources(originalMusic, settingsStore, currentQuality);
+          const {
+            expectedDurationMs,
+            useCustomApi,
+            officialProvider,
+            fallbackProviders,
+            cacheKey,
+            preserveSourceOrder,
+            getOfficialFailureEvidence
+          } = await buildSources(originalMusic, settingsStore, currentQuality);
           if (!playbackRequestManager.isRequestValid(requestId)) return 'cancelled';
           let autoplayBlockedDuringCoord = false;
           const resolveElectronDiskUrl = async (rawUrl = '') => {
@@ -1222,14 +1263,27 @@ export const usePlayerCoreStore = defineStore(
               true, sameTrackPosition || undefined);
           }
 
+          const translateFailure = (key: string): string => {
+            try {
+              return String(i18n.global.t(key) || '');
+            } catch {
+              return '';
+            }
+          };
+
           if (coordResult.outcome === 'timeout') {
+            const terminalFailure = resolveTerminalPlaybackFailure({
+              outcome: 'timeout',
+              officialEvidence: getOfficialFailureEvidence(),
+              translate: translateFailure
+            });
             playMusicUrl.value = '';
             music.playMusicUrl = undefined;
             lastFailureCode.value = 'timeout';
-            lastPlaybackError.value = PLAYBACK_BUDGET_TIMEOUT_MESSAGE;
+            lastPlaybackError.value = terminalFailure.message;
             playbackStatusBanner.value = {
-              status: 'timeout',
-              message: PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
+              status: terminalFailure.status,
+              message: terminalFailure.message,
               actionLabel: IMPORT_LOCAL_FILE_LABEL
             };
             isBuffering.value = false;
@@ -1261,7 +1315,7 @@ export const usePlayerCoreStore = defineStore(
                       currentTrackId: playMusic.value?.id
                     })
                   ) {
-                    showFloatingToast(PLAYBACK_BUDGET_TIMEOUT_MESSAGE, 'ri-time-line', 4200);
+                    showFloatingToast(terminalFailure.message, 'ri-time-line', 4200);
                   }
                 })
                 .catch(() => {});
@@ -1272,11 +1326,16 @@ export const usePlayerCoreStore = defineStore(
           }
 
           // All sources failed ('no-source')
+          const terminalFailure = resolveTerminalPlaybackFailure({
+            outcome: 'no-source',
+            officialEvidence: getOfficialFailureEvidence(),
+            translate: translateFailure
+          });
           lastFailureCode.value = 'no-source';
-          lastPlaybackError.value = NO_AVAILABLE_SOURCE_MESSAGE;
+          lastPlaybackError.value = terminalFailure.message;
           playbackStatusBanner.value = {
-            status: 'no-source',
-            message: NO_AVAILABLE_SOURCE_MESSAGE,
+            status: terminalFailure.status,
+            message: terminalFailure.message,
             actionLabel: IMPORT_LOCAL_FILE_LABEL
           };
           isBuffering.value = false;
@@ -1290,14 +1349,20 @@ export const usePlayerCoreStore = defineStore(
           };
           playMusicUrl.value = '';
           setIsPlay(false);
-          if (!isOfflineNow() && typeof window !== 'undefined') {
+          if (
+            !isOfflineNow() &&
+            typeof window !== 'undefined' &&
+            !playbackNoticeRegistry.hasActiveSurface()
+          ) {
             void import('@/utils/shortcutToast')
-              .then(({ showFloatingToast }) =>
-                showFloatingToast(NO_AVAILABLE_SOURCE_MESSAGE, 'ri-music-2-line', 4500, {
-                  label: IMPORT_LOCAL_FILE_LABEL,
-                  onClick: () => openPlaybackLocalImport()
-                })
-              )
+              .then(({ showFloatingToast }) => {
+                if (!playbackNoticeRegistry.hasActiveSurface()) {
+                  showFloatingToast(terminalFailure.message, 'ri-music-2-line', 4500, {
+                    label: IMPORT_LOCAL_FILE_LABEL,
+                    onClick: () => openPlaybackLocalImport()
+                  });
+                }
+              })
               .catch(() => {});
           }
           playbackRequestManager.failRequest(requestId);

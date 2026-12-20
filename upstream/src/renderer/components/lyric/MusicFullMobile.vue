@@ -142,6 +142,21 @@
             <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
+            <div v-if="playbackVersionDiffHint.visible" class="version-diff-hint-row is-lyric-top" role="status">
+              <button
+                v-if="supportAutoScroll"
+                type="button"
+                class="version-diff-hint-pill"
+                @click.stop="openVersionDiffLyricAdjust"
+              >
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </button>
+              <span v-else class="version-diff-hint-pill is-static">
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </span>
+            </div>
             <div
               v-for="(item, index) in lrcArray"
               :key="index"
@@ -333,6 +348,25 @@
                 <span class="audio-meta-text">{{ playbackBadgeText }}</span>
               </span>
             </div>
+            <div
+              v-if="playbackVersionDiffHint.visible"
+              class="version-diff-hint-row landscape-hint-row"
+              role="status"
+            >
+              <button
+                v-if="supportAutoScroll"
+                type="button"
+                class="version-diff-hint-pill"
+                @click.stop="openVersionDiffLyricAdjust"
+              >
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </button>
+              <span v-else class="version-diff-hint-pill is-static">
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </span>
+            </div>
             <div class="time-info">
               <span class="current-time">{{ secondToMinute(displayTime) }}</span>
               <span class="total-time">{{ secondToMinute(allTime) }}</span>
@@ -410,6 +444,21 @@
             <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
+            <div v-if="playbackVersionDiffHint.visible" class="version-diff-hint-row is-lyric-top" role="status">
+              <button
+                v-if="supportAutoScroll"
+                type="button"
+                class="version-diff-hint-pill"
+                @click.stop="openVersionDiffLyricAdjust"
+              >
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </button>
+              <span v-else class="version-diff-hint-pill is-static">
+                <i class="ri-information-line" aria-hidden="true"></i>
+                <span>{{ t('player.lrc.versionDiffHint') }}</span>
+              </span>
+            </div>
             <div
               v-for="(item, index) in lrcArray"
               :key="index"
@@ -477,6 +526,25 @@
             <span class="audio-meta-text">{{ playbackBadgeText }}</span>
             <i class="ri-arrow-right-s-line text-xs opacity-70"></i>
           </button>
+        </div>
+        <div
+          v-if="!showFullLyrics && playbackVersionDiffHint.visible"
+          class="version-diff-hint-row"
+          role="status"
+        >
+          <button
+            v-if="supportAutoScroll"
+            type="button"
+            class="version-diff-hint-pill"
+            @click.stop="openVersionDiffLyricAdjust"
+          >
+            <i class="ri-information-line" aria-hidden="true"></i>
+            <span>{{ t('player.lrc.versionDiffHint') }}</span>
+          </button>
+          <span v-else class="version-diff-hint-pill is-static">
+            <i class="ri-information-line" aria-hidden="true"></i>
+            <span>{{ t('player.lrc.versionDiffHint') }}</span>
+          </span>
         </div>
 
         <!-- 进度条 (奶娃暖阳触控流畅版) -->
@@ -549,6 +617,7 @@ import {
   lrcArray,
   nowIndex,
   nowTime,
+  playbackVersionDiffHint,
   playMusic,
   refreshLyricPosition,
   resetCorrectionTime,
@@ -821,6 +890,15 @@ const showFullLyricScreen = () => {
 const supportAutoScroll = computed(() => {
   return lrcArray.value.length > 0 && lrcArray.value[0].startTime !== -1;
 });
+
+const openVersionDiffLyricAdjust = () => {
+  if (!isLandscape.value && !showFullLyrics.value) {
+    showFullLyricScreen();
+  }
+  if (supportAutoScroll.value) {
+    showLyricCorrection.value = true;
+  }
+};
 
 const releaseLyricScroll = () => {
   isTouchScrolling.value = false;
@@ -1595,6 +1673,36 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       &.source-unblock .audio-meta-icon,
       &.source-custom .audio-meta-icon {
         color: #7dd3fc;
+      }
+    }
+  }
+
+  .version-diff-hint-row {
+    @apply flex items-center justify-center mb-1;
+
+    &.landscape-hint-row {
+      @apply justify-start mb-1.5;
+    }
+
+    &.is-lyric-top {
+      @apply mb-2;
+    }
+
+    .version-diff-hint-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 9999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: rgba(255, 255, 255, 0.8);
+      font-size: 11px;
+      line-height: 1.35;
+      cursor: pointer;
+
+      &.is-static {
+        cursor: default;
       }
     }
   }

@@ -33,7 +33,14 @@ export default {
   },
   lrc: {
     noLrc: '歌詞がありません。お楽しみください',
-    noAutoScroll: '本歌詞は自動スクロールをサポートしていません'
+    noAutoScroll: '本歌詞は自動スクロールをサポートしていません',
+    versionDiffHint: 'バージョンが異なる可能性があり、歌詞を調整できます'
+  },
+  playbackFailure: {
+    officialTrial: '公式ソースは試聴のみで、代替音源も利用できません',
+    accountRestricted: 'このアカウントではフル再生の権限がなく、代替音源も利用できません',
+    noSource: 'この曲に利用可能な音源がありません',
+    timeout: '再生の読み込みがタイムアウトしました。再試行してください'
   },
   reparse: {
     title: '解析音源を選択',

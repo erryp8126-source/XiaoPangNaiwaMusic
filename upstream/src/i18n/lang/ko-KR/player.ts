@@ -33,7 +33,14 @@ export default {
   },
   lrc: {
     noLrc: '가사가 없습니다. 음악을 감상해주세요',
-    noAutoScroll: '본 가사는 자동 스크롤을 지원하지 않습니다'
+    noAutoScroll: '본 가사는 자동 스크롤을 지원하지 않습니다',
+    versionDiffHint: '버전이 다를 수 있으며 가사를 미세 조정할 수 있습니다'
+  },
+  playbackFailure: {
+    officialTrial: '공식 음원은 미리듣기만 제공되며 대체 음원도 사용할 수 없습니다',
+    accountRestricted: '현재 계정에 전체 재생 권한이 없으며 대체 음원도 사용할 수 없습니다',
+    noSource: '이 곡은 현재 재생 가능한 음원이 없습니다',
+    timeout: '재생 불러오기 시간이 초과되었습니다. 다시 시도해 주세요'
   },
   reparse: {
     title: '음원 선택',

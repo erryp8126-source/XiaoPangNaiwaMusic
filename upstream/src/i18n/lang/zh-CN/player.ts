@@ -32,7 +32,14 @@ export default {
   },
   lrc: {
     noLrc: '暂无歌词, 请欣赏',
-    noAutoScroll: '本歌词不支持自动滚动'
+    noAutoScroll: '本歌词不支持自动滚动',
+    versionDiffHint: '版本可能不同，歌词可微调'
+  },
+  playbackFailure: {
+    officialTrial: '官方源仅提供试听，备用音源暂不可用',
+    accountRestricted: '当前账号暂无该曲完整播放权限，备用音源暂不可用',
+    noSource: '这首歌暂无可用音源',
+    timeout: '播放加载超时，请点击重试'
   },
   reparse: {
     title: '选择解析音源',
