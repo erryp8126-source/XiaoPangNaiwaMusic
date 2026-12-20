@@ -142,6 +142,8 @@ export interface PlayWithCoordinatorOptions {
   canRetryColdStart?: () => boolean;
   canRetryTimeout?: () => boolean;
   preserveSourceOrder?: boolean;
+  preferredFallbackKey?: string | null;
+  onProviderFailure?: (providerKey: string) => void;
   forceRefresh?: boolean;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -162,6 +164,7 @@ export interface PlayWithCoordinatorOptions {
 export interface PlayWithCoordinatorResult {
   outcome: 'playing' | 'no-source' | 'timeout' | 'cancelled';
   winner?: ResolvedCandidateAudio;
+  winnerProviderKey?: string;
   fromCache: boolean;
   skippedProbe: boolean;
   switchedAfterFailure: boolean;
@@ -500,6 +503,7 @@ export class PlaybackSourceCoordinator {
     officialProvider: SourceProviderDescriptor | null;
     fallbackProviders: SourceProviderDescriptor[];
     preserveSourceOrder: boolean;
+    preferredFallbackKey?: string | null;
     officialOnly?: boolean;
     signal: AbortSignal;
     valid: () => boolean;
@@ -516,8 +520,19 @@ export class PlaybackSourceCoordinator {
     if (options.officialOnly && !options.officialProvider) return null;
     const providers = options.officialOnly ? [] : [...options.fallbackProviders];
     if (!options.preserveSourceOrder) {
-      providers.sort((a, b) => Number(this.cooling(a.key)) - Number(this.cooling(b.key)) ||
-        this.sourceScore(b.key) - this.sourceScore(a.key));
+      const preferredKey = options.preferredFallbackKey
+        ? options.preferredFallbackKey.replace(/#verified$/, '').toLowerCase()
+        : null;
+      const rank = (key: string) => {
+        if (this.cooling(key)) return -2;
+        const score = this.sourceScore(key);
+        const norm = key.replace(/#verified$/, '').toLowerCase();
+        if (preferredKey && norm === preferredKey && score >= 0) {
+          return 1.5 + score * 0.25;
+        }
+        return score;
+      };
+      providers.sort((a, b) => rank(b.key) - rank(a.key));
     }
     if (options.officialProvider) providers.unshift(options.officialProvider);
     // One request at a time, without foreground retries or failure notifications.
@@ -909,12 +924,20 @@ export class PlaybackSourceCoordinator {
       const fallbackList: SourceProviderDescriptor[] = [...opts.fallbackProviders];
       if (!opts.preserveSourceOrder) {
         const pinned = new Set(['custom', 'lxMusic', 'qq-bound']);
+        const preferredKey = opts.preferredFallbackKey
+          ? opts.preferredFallbackKey.replace(/#verified$/, '').toLowerCase()
+          : null;
         // 本轮曾经返回正常长度链接的源优先，仍重新解析并执行校验。不要复用失败的链接。
         const priority = (key: string) => {
           if (this.cooling(key)) return -2;
           if (retry && delivered.has(key)) return 2;
           if (retry && delivered.size === 0 && key === opts.fallbackProviders[0]?.key) return 1;
-          return this.sourceScore(key);
+          const score = this.sourceScore(key);
+          const norm = key.replace(/#verified$/, '').toLowerCase();
+          if (preferredKey && norm === preferredKey && score >= 0 && !pinned.has(key)) {
+            return 1.5 + score * 0.25;
+          }
+          return score;
         };
         const ranked = fallbackList.filter(p => !pinned.has(p.key))
           .sort((a, b) => priority(b.key) - priority(a.key));
@@ -1045,6 +1068,7 @@ export class PlaybackSourceCoordinator {
           resolveRace({
             outcome: 'playing',
             winner: finalWinner,
+            winnerProviderKey: source?.key,
             fromCache: false,
             skippedProbe: didSkipProbe,
             switchedAfterFailure: didSwitch,
@@ -1357,6 +1381,7 @@ export class PlaybackSourceCoordinator {
                     (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
                     (!workerCtrl.signal.aborted || optimisticFailed || rotated)) {
                   this.observe(key, false, this.nowFn() - at);
+                  opts.onProviderFailure?.(key);
                 }
                 running.delete(service);
                 if (!settled && !masterAbort.signal.aborted && (serviceError || rotated)) {
