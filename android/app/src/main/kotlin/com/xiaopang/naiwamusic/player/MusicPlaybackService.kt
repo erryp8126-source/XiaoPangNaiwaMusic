@@ -495,11 +495,11 @@ class MusicPlaybackService : MediaSessionService() {
     private var currentInstanceId: Int = 0
     private var nativeInstanceSeq: Int = 0
     @Volatile
-    private var cachedPositionSec: Double = 0.0
-    @Volatile
-    private var cachedDurationSec: Double = 0.0
-    @Volatile
-    private var cachedIsPlaying: Boolean = false
+    private var progress = BufferingRecovery.Progress(0, "")
+    private fun currentProgress() = progress.forTrack(currentInstanceId, currentSongId)
+    private val cachedPositionSec get() = currentProgress().position
+    private val cachedDurationSec get() = currentProgress().duration
+    private val cachedIsPlaying get() = currentProgress().playing
 
     @Volatile
     private var currentSongId: String = ""
@@ -858,17 +858,17 @@ class MusicPlaybackService : MediaSessionService() {
     private fun snapshotPlayerState() {
         if (!::exoPlayer.isInitialized) return
         preparing.position(currentInstanceId)?.let {
-            cachedPositionSec = it / 1000.0
-            cachedDurationSec = currentExpectedDurationMs.coerceAtLeast(0L) / 1000.0
-            cachedIsPlaying = false
+            progress = BufferingRecovery.Progress(currentInstanceId, currentSongId,
+                it / 1000.0, currentExpectedDurationMs.coerceAtLeast(0L) / 1000.0)
             return
         }
+        // stop() can synchronously emit callbacks for the item we just replaced.
+        if (exoPlayer.currentMediaItem?.mediaId != currentSongId) return
         val pending = pausedRecoveryState?.forInstance(currentInstanceId)
         val posMs = pending?.resumePosMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
         val durMs = pending?.expectedDurationMs?.takeIf { it > 0 } ?: exoPlayer.duration
-        cachedPositionSec = posMs / 1000.0
-        cachedDurationSec = if (durMs > 0 && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0
-        cachedIsPlaying = exoPlayer.isPlaying
+        progress = BufferingRecovery.Progress(currentInstanceId, currentSongId, posMs / 1000.0,
+            if (durMs > 0 && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0, exoPlayer.isPlaying)
     }
 
     private fun captureStreamQuality(): Map<String, Any>? {
@@ -2438,9 +2438,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBitmap = null
         currentArtworkBytes = null
         currentPlayUrl = ""
-        cachedPositionSec = 0.0
-        cachedDurationSec = 0.0
-        cachedIsPlaying = autoplay
+        progress = BufferingRecovery.Progress(currentInstanceId, currentSongId)
         shortAudioRetryJob?.cancel()
         shortAudioRetryJob = null
         pausedRecoveryState = null
@@ -3121,8 +3119,10 @@ class MusicPlaybackService : MediaSessionService() {
                     dt = (expectedDurSec * 1000.0).toLong(),
                     isPodcast = isPodcastFlag
                 )
-                exoPlayer.stop()
                 val initialMs = (initialSeekSec * 1000.0).toLong().coerceAtLeast(0L)
+                val ticket = preparing.begin(currentInstanceId, initialMs)
+                snapshotPlayerState()
+                exoPlayer.stop()
                 val applyPreparedMediaItem = { mediaItem: MediaItem, positionMs: Long ->
                     exoPlayer.setMediaItem(mediaItem, positionMs)
                     syncExoPlayerRepeatMode()
@@ -3141,9 +3141,9 @@ class MusicPlaybackService : MediaSessionService() {
                     updateNotification()
                 }
                 if (!discardPartial) {
-                    applyPreparedMediaItem(buildMediaItemWithMeta(currentItem, url, nativeQueueIndex, nativeIsFm), initialMs)
+                    val start = preparing.finish(ticket, currentInstanceId, userPaused) ?: return@post
+                    applyPreparedMediaItem(buildMediaItemWithMeta(currentItem, url, nativeQueueIndex, nativeIsFm), start.positionMs)
                 } else {
-                    val ticket = preparing.begin(currentInstanceId, initialMs)
                     exoPlayer.clearMediaItems()
                     audioRecoveryGeneration++
                     serviceScope.launch {
@@ -3438,12 +3438,13 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     fun getStateJson(): String {
+        val state = currentProgress()
         return gson.toJson(
             mapOf(
-                "instanceId" to currentInstanceId,
-                "position" to cachedPositionSec,
-                "duration" to cachedDurationSec,
-                "playing" to cachedIsPlaying
+                "instanceId" to state.instanceId,
+                "position" to state.position,
+                "duration" to state.duration,
+                "playing" to state.playing
             )
         )
     }
@@ -3453,7 +3454,8 @@ class MusicPlaybackService : MediaSessionService() {
      * 避免前端初始化逻辑误覆盖/暂停或跳转正在后台播放的歌曲。
      */
     fun getActiveTrackJson(): String {
-        val hasTrack = currentSongId.isNotBlank() && (currentPlayUrl.isNotBlank() || isTransitioningTrack) && currentInstanceId != 0
+        val state = currentProgress()
+        val hasTrack = state.songId.isNotBlank() && (currentPlayUrl.isNotBlank() || isTransitioningTrack) && state.instanceId != 0
         if (!hasTrack) {
             return """{"hasActiveTrack":false}"""
         }
@@ -3461,19 +3463,19 @@ class MusicPlaybackService : MediaSessionService() {
             mapOf(
                 "hasActiveTrack" to true,
                 "streamQuality" to streamQuality?.takeIf {
-                    it["instanceId"] == currentInstanceId && it["songId"] == currentSongId
+                    it["instanceId"] == state.instanceId && it["songId"] == state.songId
                 },
-                "instanceId" to currentInstanceId,
+                "instanceId" to state.instanceId,
                 "index" to nativeQueueIndex,
-                "songId" to currentSongId,
+                "songId" to state.songId,
                 "url" to sanitizeSyncUrl(currentPlayUrl),
                 "title" to currentTitle,
                 "artist" to currentArtist,
                 "album" to currentAlbum,
                 "cover" to currentCoverUrl,
-                "position" to cachedPositionSec,
-                "duration" to cachedDurationSec,
-                "playing" to (cachedIsPlaying || isTransitioningTrack),
+                "position" to state.position,
+                "duration" to state.duration,
+                "playing" to (state.playing || isTransitioningTrack),
                 "isFm" to nativeIsFm
             )
         )

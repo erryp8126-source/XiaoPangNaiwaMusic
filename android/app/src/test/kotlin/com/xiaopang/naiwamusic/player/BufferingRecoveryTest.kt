@@ -9,6 +9,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BufferingRecoveryTest {
+    @Test fun bridgeDoesNotAttachTheOldPositionToANewSongOrReplay() {
+        val first = BufferingRecovery.Progress(7, "old", 1.369, 170.04, true)
+        assertSame(first, first.forTrack(7, "old"))
+        assertEquals(BufferingRecovery.Progress(8, "new"), first.forTrack(8, "new"))
+        assertEquals(0.0, first.forTrack(8, "old").position, 0.0)
+        assertEquals(0.0, first.forTrack(7, "new").duration, 0.0)
+        assertFalse(first.forTrack(8, "old").playing)
+    }
+
     @Test fun pauseWhileResolvingSelectsOnlyTheNewSongInTheSameSession() {
         val queue = listOf("old", "new", "third")
         fun select(song: String, instance: Int = 7, paused: Boolean = true) =

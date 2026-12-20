@@ -10,6 +10,15 @@ internal object BufferingRecovery {
 
     data class Candidate(val url: String, val bitrate: Int, val source: String)
 
+    /** Read on the WebView bridge thread while Media3 changes songs on the main thread. */
+    data class Progress(
+        val instanceId: Int, val songId: String, val position: Double = 0.0,
+        val duration: Double = 0.0, val playing: Boolean = false
+    ) {
+        fun forTrack(instance: Int, id: String) =
+            if (instance == instanceId && id == songId) this else Progress(instance, id)
+    }
+
     /** Recheck after waiting for the cache lock. A brief outage must not be reported as a bad source. */
     class ReplacementCheck(private val online: () -> Boolean, private val current: () -> Boolean) {
         var lostNetwork = false
