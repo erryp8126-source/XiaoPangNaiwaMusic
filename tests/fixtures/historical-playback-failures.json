@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 1,
+  "name": "historical-playback-failures",
+  "description": "最小化公开历史失败歌曲复测样本库（按网易云公开 ID 去重，不含任何 URL、Cookie 或账号信息）。历史结果不可自动视作本轮通过。",
+  "historicalResultsDoNotAutoPass": true,
+  "sources": [
+    "r22/r23-100-samples.json",
+    "r23/r23-analysis.json",
+    "r24/r24-analysis.json",
+    "r25/r25-analysis.json",
+    "bug/2026-12-20-终轮百首实测与快切验收.md"
+  ],
+  "samples": [
+    {
+      "id": 3452898433,
+      "source": "netease",
+      "r23Seq": 4,
+      "name": "君ロス",
+      "artist": "乃木坂46",
+      "expectedDurationMs": 315663,
+      "sourceRounds": ["R25"],
+      "faultCategory": "insufficient_evidence",
+      "historicalNote": "R25 为 unconfirmed（store=none; no_audio_playout_in_window）；R12 与 R23 曾确认起播。"
+    },
+    {
+      "id": 1394617453,
+      "source": "netease",
+      "r23Seq": 23,
+      "name": "肖邦: 夜曲",
+      "artist": "Noble Music Project",
+      "expectedDurationMs": 248438,
+      "sourceRounds": ["R25"],
+      "faultCategory": "timeout",
+      "historicalNote": "R25 起播 timeout（16586ms）；R23 慢起播 10179ms。"
+    },
+    {
+      "id": 3383947322,
+      "source": "netease",
+      "r23Seq": 53,
+      "name": "ぱわーオブらぶ",
+      "artist": "FRUITS ZIPPER",
+      "expectedDurationMs": 241853,
+      "sourceRounds": ["R25"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R25 起播 fail（8461ms）；R12/R23 曾确认起播。"
+    },
+    {
+      "id": 3445505050,
+      "source": "netease",
+      "r23Seq": 68,
+      "name": "IGNITE",
+      "artist": "JO1",
+      "expectedDurationMs": 209999,
+      "sourceRounds": ["R25"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R25 起播 fail（9955ms）；R12/R23 曾确认起播。"
+    },
+    {
+      "id": 3467083068,
+      "source": "netease",
+      "r23Seq": 91,
+      "name": "该怎么写我",
+      "artist": "程响",
+      "expectedDurationMs": 229328,
+      "sourceRounds": ["R23", "R24", "R25"],
+      "faultCategory": "timeout",
+      "historicalNote": "R23/R24/R25 连续三轮 timeout（约 16.5s）；R12 曾 477ms。"
+    },
+    {
+      "id": 2717089390,
+      "source": "netease",
+      "r23Seq": 88,
+      "name": "とてと",
+      "artist": "パペットスンスン",
+      "expectedDurationMs": 163481,
+      "sourceRounds": ["R12", "R23", "R24"],
+      "faultCategory": "timeout",
+      "historicalNote": "R12/R23/R24 均失败（R23 为 16584ms timeout）；R25 曾 1133ms 确认起播。"
+    },
+    {
+      "id": 1334270252,
+      "source": "netease",
+      "r23Seq": 90,
+      "name": "谢谢一辈子",
+      "artist": "成龙",
+      "expectedDurationMs": 292905,
+      "sourceRounds": ["R23"],
+      "faultCategory": "timeout",
+      "historicalNote": "R23 为 16552ms timeout；R24/R25 走咪咕备用源确认起播。"
+    },
+    {
+      "id": 1442253642,
+      "source": "netease",
+      "r23Seq": 82,
+      "name": "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2",
+      "artist": "Noble Music Project",
+      "expectedDurationMs": 316160,
+      "sourceRounds": ["R24"],
+      "faultCategory": "timeout",
+      "historicalNote": "R24 定向 20 首复测 timeout；R23/R25 命中预取快速起播。"
+    },
+    {
+      "id": 21924988,
+      "source": "netease",
+      "r23Seq": 87,
+      "name": "Fairytale Of New York",
+      "artist": "The Pogues",
+      "expectedDurationMs": 275896,
+      "sourceRounds": ["R24"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R24 定向 20 首复测 fail；R23/R25 确认起播。"
+    },
+    {
+      "id": 560780790,
+      "source": "netease",
+      "r23Seq": 89,
+      "name": "Canon in D",
+      "artist": "Johann Pachelbel",
+      "expectedDurationMs": 245000,
+      "sourceRounds": ["R24"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R24 定向 20 首复测 fail；R23 慢起播 8160ms，R25 为 947ms。"
+    },
+    {
+      "id": 561408611,
+      "source": "netease",
+      "r23Seq": 26,
+      "name": "Rockin' Around the Christmas Tree",
+      "artist": "Brenda Lee",
+      "expectedDurationMs": 123759,
+      "sourceRounds": ["R12"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R12 失败；R23/R25 经咪咕备用源确认起播。"
+    },
+    {
+      "id": 27682855,
+      "source": "netease",
+      "r23Seq": 27,
+      "name": "Suite bergamasque, L.75 - 3. Clair de lune",
+      "artist": "Pascal Rogé",
+      "expectedDurationMs": 331720,
+      "sourceRounds": ["R12"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R12 失败；R23/R25 确认起播（R25 走酷我）。"
+    },
+    {
+      "id": 287398,
+      "source": "netease",
+      "r23Seq": 62,
+      "name": "我不难过",
+      "artist": "孙燕姿",
+      "expectedDurationMs": 320400,
+      "sourceRounds": ["R12"],
+      "faultCategory": "playback_failed",
+      "historicalNote": "R12 失败；R23/R25 经 pyncmd 确认起播。"
+    },
+    {
+      "id": 547223724,
+      "source": "netease",
+      "r23Seq": 45,
+      "name": "Jingle Bell Rock",
+      "artist": "Bobby Helms",
+      "expectedDurationMs": 130973,
+      "sourceRounds": ["R23", "R25"],
+      "faultCategory": "version_mismatch",
+      "historicalNote": "时长差异负例：R23/R25 咪咕备用源实测 141844ms（+10871ms，超出 10s 阈值）。"
+    },
+    {
+      "id": 29753938,
+      "source": "netease",
+      "r23Seq": 56,
+      "name": "Santa Tell Me",
+      "artist": "Ariana Grande",
+      "expectedDurationMs": 204093,
+      "sourceRounds": ["R12", "R23", "R25"],
+      "faultCategory": "version_mismatch",
+      "historicalNote": "时长差异负例：R12/R23/R25 咪咕备用源实测 193828ms（-10265ms，超出 10s 阈值）。"
+    },
+    {
+      "id": 2096364214,
+      "source": "netease",
+      "r23Seq": 14,
+      "name": "Rockin' Around The Christmas Tree",
+      "artist": "Brenda Lee",
+      "expectedDurationMs": 123506,
+      "sourceRounds": ["R23", "R25"],
+      "faultCategory": "control",
+      "historicalNote": "正常对照（酷我备用源）：R23 1737ms / R25 2335ms 确认起播。"
+    },
+    {
+      "id": 2163210456,
+      "source": "netease",
+      "r23Seq": 1,
+      "name": "两 难",
+      "artist": "加木",
+      "expectedDurationMs": 170000,
+      "sourceRounds": ["R23", "R25"],
+      "faultCategory": "control",
+      "historicalNote": "正常对照（官方源）：R23 1715ms / R25 1495ms 确认起播。"
+    },
+    {
+      "id": 3400868815,
+      "source": "netease",
+      "r23Seq": 22,
+      "name": "Great Expectation",
+      "artist": "SIENNA SPIRO",
+      "expectedDurationMs": 173975,
+      "sourceRounds": ["R23", "R25"],
+      "faultCategory": "control",
+      "historicalNote": "正常对照（咪咕备用源）：R23 2483ms / R25 2014ms 确认起播。"
+    }
+  ]
+}

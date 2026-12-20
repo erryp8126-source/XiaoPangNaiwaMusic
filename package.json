@@ -8,7 +8,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/patch-netease-cloud-module.mjs",
-    "test:security": "node --test tests/security.test.mjs"
+    "test:security": "node --test tests/security.test.mjs tests/playback-regression-verifier.test.mjs"
   },
   "dependencies": {
     "@netlify/blobs": "^11.1.9",
