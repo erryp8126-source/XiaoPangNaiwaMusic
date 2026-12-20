@@ -398,11 +398,25 @@ class MusicUnblockEngine internal constructor(
         private val CONTENT_RANGE_INFO_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
         private val AUDIO_URL_EXT_REGEX = Regex("""\.(?:mp3|flac|m4a|aac|ogg|oga|wav|opus)(?:$|[?#])""", RegexOption.IGNORE_CASE)
         private val DURATION_CLOCK_REGEX = Regex("""^(\d+):(\d{1,2})(?::(\d{1,2}))?$""")
-        private val ARTIST_SPLIT_REGEX = Regex("""[\s/,&、+·;；|]+""")
+        private val ARTIST_SPLIT_REGEX = Regex("""[\s/,&、+·;；|×]+""")
         private val TRAILING_VERSION_DASH_REGEX = Regex(
-            """\s+-\s+(?:live|现场|dj|remix|伴奏|翻唱|cover|片段|铃声|纯音乐|instrumental|karaoke|ktv|试听|串烧|高潮版|slowed|sped\s+up|speed\s+up|ver\.?|version|edit|mix|acoustic).*$""",
+            """\s+[\-–—]\s+(?:live|现场|dj|remix|伴奏|翻唱|cover|片段|铃声|纯音乐|instrumental|karaoke|ktv|试听|串烧|高潮版|slowed|sped\s+up|speed\s+up|ver\.?|version|edit|mix|acoustic|single|album(?:\s+version)?|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+(?:remaster(?:ed)?|ver\.?|version|mix|live)|radio(?:\s+edit)?|studio|original|原版|专辑|电影|电视剧|影视|主题曲|插曲|片尾曲|片头曲|ost).*$""",
             RegexOption.IGNORE_CASE
         )
+        private val TRAILING_FEAT_REGEX = Regex(
+            """\s+(?:feat\.?|ft\.?|featuring)(?:\s+.*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ALIAS_NOISE_ASCII_MARKERS = listOf(
+            "feat", "ft", "featuring", "ver", "version", "edit", "mix", "acoustic",
+            "remaster", "remastered", "single", "album", "studio", "demo",
+            "original", "ost", "vip", "from", "radio"
+        )
+        private val ALIAS_NOISE_CN_MARKERS = listOf(
+            "专辑", "电影", "电视剧", "影视", "原声", "主题曲", "插曲",
+            "片尾曲", "片头曲", "原版", "完整版", "官方", "版"
+        )
+        private val ARTIST_CONNECTOR_TOKENS = setOf("feat", "ft", "featuring")
         private val SEVERE_ASCII_VERSION_MARKERS = listOf(
             "dj",
             "remix",
@@ -469,6 +483,95 @@ class MusicUnblockEngine internal constructor(
                 }
             }
             return false
+        }
+
+        private fun hasMissingRequestedSevereVersion(candNorm: String, targetNorm: String): Boolean {
+            for (marker in SEVERE_ASCII_VERSION_MARKERS) {
+                if (containsAsciiWord(targetNorm, marker) && !containsAsciiWord(candNorm, marker)) {
+                    return true
+                }
+            }
+            for (marker in SEVERE_CN_VERSION_MARKERS) {
+                if (targetNorm.contains(marker) && !candNorm.contains(marker)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun extractBracketGroupsContent(text: String): List<String> {
+            if (text.isBlank()) return emptyList()
+            val groups = ArrayList<String>()
+            val current = StringBuilder()
+            var parenDepth = 0
+            var squareDepth = 0
+            var curlyDepth = 0
+            fun totalDepth() = parenDepth + squareDepth + curlyDepth
+            for (ch in text) {
+                when (ch) {
+                    '(' -> {
+                        if (totalDepth() > 0) current.append(ch)
+                        parenDepth++
+                    }
+                    ')' -> if (parenDepth > 0) {
+                        parenDepth--
+                        if (totalDepth() == 0) {
+                            val item = current.toString().trim()
+                            if (item.isNotEmpty()) groups.add(item)
+                            current.setLength(0)
+                        } else {
+                            current.append(ch)
+                        }
+                    }
+                    '[' -> {
+                        if (totalDepth() > 0) current.append(ch)
+                        squareDepth++
+                    }
+                    ']' -> if (squareDepth > 0) {
+                        squareDepth--
+                        if (totalDepth() == 0) {
+                            val item = current.toString().trim()
+                            if (item.isNotEmpty()) groups.add(item)
+                            current.setLength(0)
+                        } else {
+                            current.append(ch)
+                        }
+                    }
+                    '{' -> {
+                        if (totalDepth() > 0) current.append(ch)
+                        curlyDepth++
+                    }
+                    '}' -> if (curlyDepth > 0) {
+                        curlyDepth--
+                        if (totalDepth() == 0) {
+                            val item = current.toString().trim()
+                            if (item.isNotEmpty()) groups.add(item)
+                            current.setLength(0)
+                        } else {
+                            current.append(ch)
+                        }
+                    }
+                    else -> if (totalDepth() > 0) current.append(ch)
+                }
+            }
+            return groups
+        }
+
+        private fun containsNoiseVersionMarker(groupNorm: String): Boolean {
+            if (hasLiveMarker(groupNorm)) return true
+            if (SEVERE_ASCII_VERSION_MARKERS.any { containsAsciiWord(groupNorm, it) }) return true
+            if (SEVERE_CN_VERSION_MARKERS.any { groupNorm.contains(it) }) return true
+            if (ALIAS_NOISE_ASCII_MARKERS.any { containsAsciiWord(groupNorm, it) }) return true
+            if (ALIAS_NOISE_CN_MARKERS.any { groupNorm.contains(it) }) return true
+            return false
+        }
+
+        private fun extractTitleAliases(normalized: String): List<String> {
+            return extractBracketGroupsContent(normalized)
+                .filterNot { containsNoiseVersionMarker(it) }
+                .map { compactTrackText(it) }
+                .filter { it.length >= 2 }
+                .distinct()
         }
 
         private fun stripBracketGroups(text: String): String {
@@ -569,6 +672,7 @@ class MusicUnblockEngine internal constructor(
             if (normalized.isBlank()) return ""
             val stripped = stripBracketGroups(normalized)
                 .replace(TRAILING_VERSION_DASH_REGEX, "")
+                .replace(TRAILING_FEAT_REGEX, "")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
             return stripped.ifBlank { normalized }
@@ -585,13 +689,38 @@ class MusicUnblockEngine internal constructor(
             return sb.toString()
         }
 
-        private fun splitArtistTokens(artists: String?): List<String> {
-            val norm = normalizeTrackText(artists)
-            if (norm.isBlank()) return emptyList()
-            return norm.split(ARTIST_SPLIT_REGEX)
-                .map { compactTrackText(stripBracketSuffixes(it)) }
-                .filter { it.isNotEmpty() }
+        private data class ArtistTokenSets(
+            val primary: List<String>,
+            val aliases: List<String>
+        )
+
+        private fun tokenizeArtistPart(part: String): List<String> {
+            if (part.isBlank()) return emptyList()
+            return part.split(ARTIST_SPLIT_REGEX)
+                .map { compactTrackText(it) }
+                .filter { it.isNotEmpty() && it !in ARTIST_CONNECTOR_TOKENS }
                 .distinct()
+        }
+
+        private fun extractArtistTokenSets(artists: String?): ArtistTokenSets {
+            val norm = normalizeTrackText(artists)
+            if (norm.isBlank()) return ArtistTokenSets(emptyList(), emptyList())
+            val primary = tokenizeArtistPart(stripBracketGroups(norm)).ifEmpty { tokenizeArtistPart(norm) }
+            val aliases = extractBracketGroupsContent(norm)
+                .filterNot { g ->
+                    hasLiveMarker(g) ||
+                        SEVERE_ASCII_VERSION_MARKERS.any { containsAsciiWord(g, it) } ||
+                        SEVERE_CN_VERSION_MARKERS.any { g.contains(it) }
+                }
+                .flatMap { tokenizeArtistPart(it) }
+                .filter { it !in primary }
+                .distinct()
+            return ArtistTokenSets(primary, aliases)
+        }
+
+        private fun splitArtistTokens(artists: String?): List<String> {
+            val sets = extractArtistTokenSets(artists)
+            return (sets.primary + sets.aliases).distinct()
         }
 
         internal fun parseDurationToMs(raw: String?): Long {
@@ -644,24 +773,23 @@ class MusicUnblockEngine internal constructor(
             // 1. 歌名匹配（硬性防串歌闸门）
             if (targetCore.isNotEmpty()) {
                 if (candCore.isEmpty()) return REJECT_CANDIDATE_SCORE
-                when {
+                val targetAliases = extractTitleAliases(targetRawNorm)
+                val candAliases = extractTitleAliases(candRawNorm)
+                val aliasMatched = (targetCore.length >= 2 && candAliases.any { it == targetCore }) ||
+                    (candCore.length >= 2 && targetAliases.any { it == candCore }) ||
+                    (targetAliases.isNotEmpty() && candAliases.any { it in targetAliases })
+                score += when {
                     candCore == targetCore || (candRawCompact.isNotEmpty() && candRawCompact == targetRawCompact) -> {
-                        score += 60
-                        if (candRawCompact == targetRawCompact) {
-                            score += 10
-                        }
+                        if (candRawCompact == targetRawCompact) 70 else 60
                     }
-                    targetCore.length >= 2 && candCore.contains(targetCore) -> {
-                        score += 42
-                    }
+                    aliasMatched -> 52
+                    targetCore.length >= 2 && candCore.contains(targetCore) -> 42
                     candCore.length >= 2 && targetCore.contains(candCore) &&
-                        candCore.length.toDouble() / targetCore.length.toDouble() >= 0.5 -> {
-                        score += 32
-                    }
+                        candCore.length.toDouble() / targetCore.length.toDouble() >= 0.5 -> 32
                     else -> {
                         val targetTokens = extractWordTokens(targetCoreStr)
                         if (targetTokens.size >= 2 && targetTokens.all { candCore.contains(it) }) {
-                            score += 30
+                            30
                         } else {
                             return REJECT_CANDIDATE_SCORE
                         }
@@ -670,36 +798,45 @@ class MusicUnblockEngine internal constructor(
             }
 
             // 2. 歌手匹配
-            val targetArtistTokens = splitArtistTokens(targetArtists)
-            val candArtistTokens = splitArtistTokens(candidateArtists)
-            if (targetArtistTokens.isNotEmpty() && candArtistTokens.isNotEmpty()) {
-                val matchedCount = targetArtistTokens.count { t ->
-                    candArtistTokens.any { c ->
-                        c == t || (minOf(c.length, t.length) >= 2 && (c.contains(t) || t.contains(c)))
-                    }
-                }
+            val targetSet = extractArtistTokenSets(targetArtists)
+            val candSet = extractArtistTokenSets(candidateArtists)
+            val candAll = (candSet.primary + candSet.aliases).distinct()
+            fun tokenMatches(t: String, pool: List<String>): Boolean = pool.any { c ->
+                c == t || (minOf(c.length, t.length) >= 2 && (c.contains(t) || t.contains(c)))
+            }
+            if ((targetSet.primary.isNotEmpty() || targetSet.aliases.isNotEmpty()) && candAll.isNotEmpty()) {
+                val primaryMatched = targetSet.primary.count { tokenMatches(it, candAll) }
+                val aliasMatched = targetSet.aliases.count { tokenMatches(it, candAll) }
                 score += when {
-                    matchedCount == targetArtistTokens.size -> 40
-                    matchedCount > 0 -> 30
+                    targetSet.primary.isNotEmpty() && primaryMatched == targetSet.primary.size -> 40
+                    targetSet.aliases.isNotEmpty() && aliasMatched == targetSet.aliases.size -> 40
+                    primaryMatched > 0 || aliasMatched > 0 -> 30
                     else -> -65
                 }
             }
 
-            // 3. 版本黑名单降权/过滤（原曲本身未带对应标识时才惩罚；英文单词边界匹配，避免误伤 Alive/Discover 等词）
+            // 3. 版本黑名单降权/过滤（原曲本身未带对应标识时惩罚；用户明确搜索 Live/伴奏等版本时降权缺失该标识的候选）
             if (hasLiveMarker(candRawNorm) && !hasLiveMarker(targetRawNorm)) {
                 score -= 45
+            }
+            if (hasLiveMarker(targetRawNorm) && !hasLiveMarker(candRawNorm)) {
+                score -= 30
             }
             if (hasSevereVersionMismatch(candRawNorm, targetRawNorm)) {
                 score -= 105
             }
+            if (hasMissingRequestedSevereVersion(candRawNorm, targetRawNorm)) {
+                score -= 30
+            }
 
-            // 4. 时长一致性校验
+            // 4. 时长一致性校验（分档优选：<=3s > 3~10s > >10s且<=20% > 未知时长 > 20%~35% > >35%）
             if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && candidateDurationMs > 0L) {
                 val diffMs = abs(candidateDurationMs - expectedDurationMs)
                 val ratio = diffMs.toDouble() / expectedDurationMs.toDouble()
                 score += when {
-                    diffMs <= 15_000L -> 25
-                    ratio <= 0.20 -> 10
+                    diffMs <= 3_000L -> 25
+                    diffMs <= 10_000L && ratio <= 0.20 -> 18
+                    ratio <= 0.20 -> 8
                     ratio <= 0.35 -> -15
                     else -> -85
                 }
@@ -715,6 +852,7 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs: Long,
             extractor: (T) -> TrackCandidate
         ): List<ScoredCandidate<T>> {
+            data class RankedEntry<E>(val candidate: ScoredCandidate<E>, val durationDiffMs: Long)
             return items.mapIndexedNotNull { idx, item ->
                 val info = extractor(item)
                 val score = scoreCandidateMatch(
@@ -725,8 +863,21 @@ class MusicUnblockEngine internal constructor(
                     candidateArtists = info.artists,
                     candidateDurationMs = info.durationMs
                 )
-                if (score >= MIN_CANDIDATE_PASS_SCORE) ScoredCandidate(item, score, idx) else null
-            }.sortedWith(compareByDescending<ScoredCandidate<T>> { it.score }.thenBy { it.index })
+                if (score >= MIN_CANDIDATE_PASS_SCORE) {
+                    val durationDiffMs = if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && info.durationMs > 0L) {
+                        abs(info.durationMs - expectedDurationMs)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    RankedEntry(ScoredCandidate(item, score, idx), durationDiffMs)
+                } else {
+                    null
+                }
+            }.sortedWith(
+                compareByDescending<RankedEntry<T>> { it.candidate.score }
+                    .thenBy { it.durationDiffMs }
+                    .thenBy { it.candidate.index }
+            ).map { it.candidate }
         }
     }
 

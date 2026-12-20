@@ -2,6 +2,7 @@ package com.xiaopang.naiwamusic.server
 
 import android.util.Base64
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,6 +12,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -57,6 +59,45 @@ class PlatformAuthProxy {
                 e += (e shl 5) + ch.code
             }
             return e and 2147483647
+        }
+
+        internal fun selectQqBoundCandidates(
+            songList: JsonArray?,
+            targetTitle: String,
+            targetArtists: String,
+            expectedDurationMs: Long
+        ): List<JsonObject> {
+            if (songList == null || songList.size() == 0) return emptyList()
+            val rawItems = (0 until minOf(8, songList.size())).mapNotNull { idx ->
+                runCatching { songList[idx].asJsonObject }.getOrNull()
+            }
+            return MusicUnblockEngine.rankCandidates(
+                items = rawItems,
+                targetTitle = targetTitle,
+                targetArtists = targetArtists,
+                expectedDurationMs = expectedDurationMs
+            ) { obj ->
+                val title = obj.get("name")?.takeIf { !it.isJsonNull }?.asString
+                    ?: obj.get("title")?.takeIf { !it.isJsonNull }?.asString
+                    ?: ""
+                val artists = obj.getAsJsonArray("singer")?.mapNotNull { s ->
+                    runCatching { s.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString }.getOrNull()
+                }?.joinToString(" ").orEmpty()
+                val intervalSec = obj.get("interval")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+                val durationMs = if (intervalSec > 0L) intervalSec * 1000L else 0L
+                MusicUnblockEngine.TrackCandidate(title = title, artists = artists, durationMs = durationMs)
+            }.map { it.item }
+        }
+
+        internal fun inferQqBitrateFromPurl(purl: String): Int {
+            val file = purl.substringBefore('?').substringAfterLast('/').uppercase(Locale.ROOT)
+            return when {
+                file.startsWith("F000") || file.endsWith(".FLAC") -> 999_000
+                file.startsWith("M800") -> 320_000
+                file.startsWith("M500") || file.startsWith("C400") || file.startsWith("C200") ||
+                    file.startsWith("C100") || file.startsWith("O400") || file.endsWith(".M4A") -> 128_000
+                else -> 320_000
+            }
         }
 
         internal fun parseQqPtuiCB(rawText: String): QqPtuiResult {
@@ -841,6 +882,7 @@ class PlatformAuthProxy {
     private fun resolveQqBoundUnblock(params: Map<String, String>): String {
         val songName = params["name"]?.trim().orEmpty()
         val artist = params["artist"]?.trim().orEmpty()
+        val expectedDurationMs = params["dt"]?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
         val rawCookie = params["cookie"]?.trim().orEmpty()
         val cookieMap = extractQqCookieMap(emptyList(), rawCookie)
         val uid = normalizeQqUin(cookieMap["uin"] ?: cookieMap["p_uin"])
@@ -859,7 +901,7 @@ class PlatformAuthProxy {
                     "param" to mapOf(
                         "query" to keyword,
                         "page_num" to 1,
-                        "num_per_page" to 5,
+                        "num_per_page" to 8,
                         "search_type" to 0
                     )
                 )
@@ -878,59 +920,62 @@ class PlatformAuthProxy {
             ?.getAsJsonObject("body")
             ?.getAsJsonObject("song")
             ?.getAsJsonArray("list")
-        val firstMid = songList?.firstOrNull()?.asJsonObject?.get("mid")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-        if (firstMid.isEmpty()) {
+        val rankedCandidates = selectQqBoundCandidates(songList, songName, artist, expectedDurationMs).take(3)
+        if (rankedCandidates.isEmpty()) {
             return gson.toJson(mapOf("code" to 404, "message" to "QQ 音乐未匹配到可用曲目"))
         }
 
-        val vkeyPayload = gson.toJson(
-            mapOf(
-                "comm" to mapOf("uin" to (uid.toLongOrNull() ?: 0L), "format" to "json", "ct" to 24, "cv" to 0),
-                "req_vkey" to mapOf(
-                    "module" to "music.vkey.GetVkey",
-                    "method" to "CgiGetVkey",
-                    "param" to mapOf(
-                        "guid" to "8912432100",
-                        "songmid" to listOf(firstMid),
-                        "songtype" to listOf(0),
-                        "uin" to uid,
-                        "loginflag" to 1,
-                        "platform" to "20"
+        for (candidate in rankedCandidates) {
+            val mid = candidate.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            if (mid.isEmpty()) continue
+            val vkeyPayload = gson.toJson(
+                mapOf(
+                    "comm" to mapOf("uin" to (uid.toLongOrNull() ?: 0L), "format" to "json", "ct" to 24, "cv" to 0),
+                    "req_vkey" to mapOf(
+                        "module" to "music.vkey.GetVkey",
+                        "method" to "CgiGetVkey",
+                        "param" to mapOf(
+                            "guid" to "8912432100",
+                            "songmid" to listOf(mid),
+                            "songtype" to listOf(0),
+                            "uin" to uid,
+                            "loginflag" to 1,
+                            "platform" to "20"
+                        )
                     )
                 )
             )
-        )
-        val vkeyRaw = executePostJson(
-            "https://u.y.qq.com/cgi-bin/musicu.fcg",
-            vkeyPayload,
-            mapOf("Referer" to QQ_REFERER, "Origin" to "https://y.qq.com", "Cookie" to normalizedCookie),
-            qqClient,
-            SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
-        )
-        val vkeyRoot = JsonParser.parseString(vkeyRaw).asJsonObject
-        val vkeyData = vkeyRoot.getAsJsonObject("req_vkey")?.getAsJsonObject("data")
-        val purl = vkeyData?.getAsJsonArray("midurlinfo")?.firstOrNull()?.asJsonObject
-            ?.get("purl")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-        if (purl.isEmpty()) {
-            return gson.toJson(mapOf("code" to 404, "message" to "当前 QQ 凭据未能取得该曲目播放链接"))
-        }
-        val sipRaw = vkeyData?.getAsJsonArray("sip")?.firstOrNull()?.takeIf { !it.isJsonNull }?.asString
-            ?: "https://ws.stream.qqmusic.qq.com/"
-        val baseSip = upgradeHttps(sipRaw).trimEnd('/') + "/"
-        val finalUrl = upgradeHttps("$baseSip$purl")
-        return gson.toJson(
-            mapOf(
-                "code" to 200,
-                "message" to "success",
-                "data" to mapOf(
-                    "url" to finalUrl,
-                    "br" to 320000,
-                    "size" to 0,
-                    "platform" to "qq-bound",
-                    "gain" to 0
+            val vkeyRaw = executePostJson(
+                "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                vkeyPayload,
+                mapOf("Referer" to QQ_REFERER, "Origin" to "https://y.qq.com", "Cookie" to normalizedCookie),
+                qqClient,
+                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
+            )
+            val vkeyRoot = JsonParser.parseString(vkeyRaw).asJsonObject
+            val vkeyData = vkeyRoot.getAsJsonObject("req_vkey")?.getAsJsonObject("data")
+            val purl = vkeyData?.getAsJsonArray("midurlinfo")?.firstOrNull()?.asJsonObject
+                ?.get("purl")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            if (purl.isEmpty()) continue
+            val sipRaw = vkeyData?.getAsJsonArray("sip")?.firstOrNull()?.takeIf { !it.isJsonNull }?.asString
+                ?: "https://ws.stream.qqmusic.qq.com/"
+            val baseSip = upgradeHttps(sipRaw).trimEnd('/') + "/"
+            val finalUrl = upgradeHttps("$baseSip$purl")
+            return gson.toJson(
+                mapOf(
+                    "code" to 200,
+                    "message" to "success",
+                    "data" to mapOf(
+                        "url" to finalUrl,
+                        "br" to inferQqBitrateFromPurl(purl),
+                        "size" to 0,
+                        "platform" to "qq-bound",
+                        "gain" to 0
+                    )
                 )
             )
-        )
+        }
+        return gson.toJson(mapOf("code" to 404, "message" to "当前 QQ 凭据未能取得该曲目播放链接"))
     }
 
     internal fun searchQqCatalogPage(

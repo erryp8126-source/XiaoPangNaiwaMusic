@@ -1341,4 +1341,183 @@ class MusicUnblockEngineTest {
         assertFalse(posEngine.mp3XingHeaderMatchesDuration(kuwoBytes, 0L, Long.MAX_VALUE, 229_500L, 93))
         assertFalse(posEngine.mp3XingHeaderMatchesDuration(kuwoBytes, -1L, 3_345_983L, 229_500L, 93))
     }
+
+    @Test
+    fun `rankCandidates tiers duration diffs at 3s and 10s prefers smaller diff within tier orders unknown safely and preserves index stability`() {
+        val targetTitle = "学不会"
+        val targetArtist = "林俊杰"
+        val exp = 229_500L
+
+        val d500 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 500L)
+        val d2500 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp + 2_500L)
+        val d3000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 3_000L)
+        val d3001 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 3_001L)
+        val d4000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp + 4_000L)
+        val d9000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 9_000L)
+        val d10000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 10_000L)
+        val d10001 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 10_001L)
+        val d12000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 12_000L)
+        val d20416 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, 209_084L) // real R17 kuwo diff (~8.9%)
+        val d25000 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 25_000L)
+        val unknown = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, 0L)
+        val ratio25 = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 58_000L) // ~25.3% diff
+
+        // Exact 3s and 10s boundaries
+        val s3000 = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, d3000.title, d3000.artists, d3000.durationMs)
+        val s3001 = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, d3001.title, d3001.artists, d3001.durationMs)
+        val s10000 = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, d10000.title, d10000.artists, d10000.durationMs)
+        val s10001 = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, d10001.title, d10001.artists, d10001.durationMs)
+        val sUnknown = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, unknown.title, unknown.artists, unknown.durationMs)
+        val sRatio25 = MusicUnblockEngine.scoreCandidateMatch(targetTitle, targetArtist, exp, ratio25.title, ratio25.artists, ratio25.durationMs)
+
+        assertEquals(135, s3000)
+        assertEquals(128, s3001)
+        assertEquals(128, s10000)
+        assertEquals(118, s10001)
+        assertEquals(110, sUnknown) // never treated as a perfect 135 match
+        assertEquals(95, sRatio25)
+
+        val ranked = MusicUnblockEngine.rankCandidates(
+            items = listOf(ratio25, unknown, d25000, d20416, d12000, d10001, d10000, d9000, d4000, d3001, d3000, d2500, d500),
+            targetTitle = targetTitle,
+            targetArtists = targetArtist,
+            expectedDurationMs = exp
+        ) { it }
+        assertEquals(
+            listOf(d500, d2500, d3000, d3001, d4000, d9000, d10000, d10001, d12000, d20416, d25000, unknown, ratio25),
+            ranked.map { it.item }
+        )
+
+        // Equal-score and equal-diff ties preserve original upstream index order
+        val tieA = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp - 2_000L)
+        val tieB = MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, exp + 2_000L)
+        val tiedRanked = MusicUnblockEngine.rankCandidates(listOf(tieA, tieB), targetTitle, targetArtist, exp) { it }
+        assertEquals(listOf(0, 1), tiedRanked.map { it.index })
+        val tiedUnknown = MusicUnblockEngine.rankCandidates(
+            listOf(MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, 0L), MusicUnblockEngine.TrackCandidate(targetTitle, targetArtist, 0L)),
+            targetTitle, targetArtist, exp
+        ) { it }
+        assertEquals(listOf(0, 1), tiedUnknown.map { it.index })
+
+        // Single credible fallback (>10s within 20%, or unknown duration) remains usable
+        val soloFallback = MusicUnblockEngine.rankCandidates(listOf(d20416), targetTitle, targetArtist, exp) { it }
+        assertEquals(listOf(d20416), soloFallback.map { it.item })
+        val soloUnknown = MusicUnblockEngine.rankCandidates(listOf(unknown), targetTitle, targetArtist, exp) { it }
+        assertEquals(listOf(unknown), soloUnknown.map { it.item })
+    }
+
+    @Test
+    fun `duration cannot override wrong artist trials or version mismatches and explicit live or accompaniment queries are protected`() {
+        val exp = 229_500L
+        val target = "推开世界的门"
+        val artist = "杨乃文"
+
+        val wrongArtistExact = MusicUnblockEngine.TrackCandidate(target, "陌生歌手", exp)
+        val trial30s = MusicUnblockEngine.TrackCandidate(target, artist, 30_000L)
+        val accompExact = MusicUnblockEngine.TrackCandidate("$target (伴奏)", artist, exp)
+        val coverExact = MusicUnblockEngine.TrackCandidate("$target (翻唱)", artist, exp)
+        val djExact = MusicUnblockEngine.TrackCandidate("$target (DJ)", artist, exp)
+        val remixExact = MusicUnblockEngine.TrackCandidate("$target - Remix", artist, exp)
+        val liveExact = MusicUnblockEngine.TrackCandidate("$target (Live)", artist, exp)
+        val studioDiff20s = MusicUnblockEngine.TrackCandidate(target, artist, exp - 20_000L)
+        val studioUnknown = MusicUnblockEngine.TrackCandidate(target, artist, 0L)
+
+        for (bad in listOf(wrongArtistExact, trial30s, accompExact, coverExact, djExact, remixExact)) {
+            assertTrue(
+                "Expected ${bad.title}/${bad.artists}/${bad.durationMs} to be rejected",
+                MusicUnblockEngine.scoreCandidateMatch(target, artist, exp, bad.title, bad.artists, bad.durationMs) <
+                    MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE
+            )
+        }
+
+        // Studio with 20s diff or unknown duration must still outrank Live with 0ms diff
+        assertEquals(
+            listOf(studioDiff20s, studioUnknown, liveExact),
+            MusicUnblockEngine.rankCandidates(listOf(liveExact, studioUnknown, studioDiff20s), target, artist, exp) { it }.map { it.item }
+        )
+
+        // Explicit Live search ranks Live / 现场 above studio (preserving input order on tied score/diff) while keeping studio usable as solo fallback
+        val liveQuery = "$target (Live)"
+        val liveVersion = MusicUnblockEngine.TrackCandidate("$target (Live版)", artist, exp)
+        val xianchang = MusicUnblockEngine.TrackCandidate("$target (现场)", artist, exp)
+        val studioPlain = MusicUnblockEngine.TrackCandidate(target, artist, exp)
+        val liveRanked = MusicUnblockEngine.rankCandidates(listOf(studioPlain, xianchang, liveVersion), liveQuery, artist, exp) { it }
+        assertEquals(listOf(xianchang, liveVersion, studioPlain), liveRanked.map { it.item })
+        assertTrue(liveRanked[0].score > liveRanked[2].score && liveRanked[1].score > liveRanked[2].score)
+        assertEquals(listOf(studioPlain), MusicUnblockEngine.rankCandidates(listOf(studioPlain), liveQuery, artist, exp) { it }.map { it.item })
+
+        // Explicit 伴奏 search ranks 伴奏 above studio
+        val accompQuery = "$target (伴奏)"
+        val accompRanked = MusicUnblockEngine.rankCandidates(listOf(studioPlain, accompExact), accompQuery, artist, exp) { it }
+        assertEquals(listOf(accompExact, studioPlain), accompRanked.map { it.item })
+        assertTrue(accompRanked[0].score > accompRanked[1].score)
+    }
+
+    @Test
+    fun `matches opencc aliases feat artists punctuation and edition suffixes while rejecting shared ost brackets`() {
+        val exp = 229_500L
+
+        // OpenCC Trad/Simp title and artist
+        assertEquals(
+            135,
+            MusicUnblockEngine.scoreCandidateMatch("学不会", "林俊杰", exp, "學不會", "林俊傑", exp)
+        )
+
+        // Title bracket alias positive match
+        val aliasScore = MusicUnblockEngine.scoreCandidateMatch(
+            "告白气球 (Love Confession)", "周杰伦", 215_000L, "Love Confession", "周杰伦", 215_000L
+        )
+        assertTrue("Expected bracket alias score >= 115, got $aliasScore", aliasScore >= 115)
+
+        // Shared OST bracket must NOT cause unrelated songs to match
+        assertEquals(
+            MusicUnblockEngine.REJECT_CANDIDATE_SCORE,
+            MusicUnblockEngine.scoreCandidateMatch(
+                "我的少女时代 (电影《我的少女时代》主题曲)", "某歌手", 200_000L,
+                "小幸运 (电影《我的少女时代》主题曲)", "某歌手", 200_000L
+            )
+        )
+
+        // Unbracketed feat. / ft. and dash edition/album suffixes
+        val featTitle = MusicUnblockEngine.scoreCandidateMatch(
+            "See You Again feat. Charlie Puth", "Wiz Khalifa / Charlie Puth", 229_000L,
+            "See You Again", "Wiz Khalifa feat. Charlie Puth", 229_000L
+        )
+        assertTrue("Expected feat title & artist match >= 120, got $featTitle", featTitle >= 120)
+
+        val santaSingle = MusicUnblockEngine.scoreCandidateMatch(
+            "Santa Tell Me", "Ariana Grande", 204_093L,
+            "Santa Tell Me - Single", "Ariana Grande", 204_093L
+        )
+        val santaRemaster = MusicUnblockEngine.scoreCandidateMatch(
+            "Santa Tell Me", "Ariana Grande", 204_093L,
+            "Santa Tell Me - 2020 Remastered", "Ariana Grande", 204_093L
+        )
+        val albumSuffix = MusicUnblockEngine.scoreCandidateMatch(
+            "晴天", "周杰伦", 269_000L,
+            "晴天 - 专辑《叶惠美》", "周杰伦", 269_000L
+        )
+        assertEquals(125, santaSingle)
+        assertEquals(125, santaRemaster)
+        assertEquals(125, albumSuffix)
+
+        // Artist punctuation × and bracket aliases
+        assertEquals(
+            135,
+            MusicUnblockEngine.scoreCandidateMatch("千里之外", "周杰伦 / 费玉清", 256_000L, "千里之外", "周杰伦×费玉清", 256_000L)
+        )
+        assertEquals(
+            135,
+            MusicUnblockEngine.scoreCandidateMatch("给我一个理由忘记", "黄丽玲(A-Lin)", 285_000L, "给我一个理由忘记", "A-Lin", 285_000L)
+        )
+        assertEquals(
+            135,
+            MusicUnblockEngine.scoreCandidateMatch("七里香", "周杰伦(Jay Chou)", 299_000L, "七里香", "Jay Chou", 299_000L)
+        )
+        // Artist alias alone should still fail when unrelated artist is given
+        assertTrue(
+            MusicUnblockEngine.scoreCandidateMatch("七里香", "周杰伦", 299_000L, "七里香", "Jay Chou", 299_000L) <
+                MusicUnblockEngine.MIN_CANDIDATE_PASS_SCORE
+        )
+    }
 }

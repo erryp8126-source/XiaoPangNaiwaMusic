@@ -80,4 +80,40 @@ class PlatformAuthProxyTest {
         assertEquals(200, status)
         assertTrue(body.contains("\"status\":\"error\""))
     }
+
+    @Test
+    fun ranksQqBoundCandidatesByDurationAndFiltersInvalidVersionsWhileInferringBitrate() {
+        val listJson = """
+            [
+              {"mid":"wrongArtist","name":"学不会","singer":[{"name":"翻唱甲"}],"interval":229},
+              {"mid":"accomp","name":"学不会 (伴奏)","singer":[{"name":"林俊杰"}],"interval":229},
+              {"mid":"trial","name":"学不会","singer":[{"name":"林俊杰"}],"interval":30},
+              {"mid":"live","name":"学不会 (Live)","singer":[{"name":"林俊杰"}],"interval":229},
+              {"mid":"fallback20s","name":"學不會","singer":[{"name":"林俊傑"}],"interval":209},
+              {"mid":"near10s","name":"学不会","singer":[{"name":"林俊杰"}],"interval":222},
+              {"mid":"exact","name":"学不会","singer":[{"name":"林俊杰"}],"interval":230}
+            ]
+        """.trimIndent()
+        val songList = com.google.gson.JsonParser.parseString(listJson).asJsonArray
+        val ranked = PlatformAuthProxy.selectQqBoundCandidates(songList, "学不会", "林俊杰", 229_500L)
+        assertEquals(
+            listOf("exact", "near10s", "fallback20s", "live"),
+            ranked.map { it.get("mid").asString }
+        )
+
+        // Single credible fallback remains available
+        val soloJson = """[{"mid":"onlyFallback","name":"學不會","singer":[{"name":"林俊傑"}],"interval":209}]"""
+        val solo = PlatformAuthProxy.selectQqBoundCandidates(
+            com.google.gson.JsonParser.parseString(soloJson).asJsonArray,
+            "学不会", "林俊杰", 229_500L
+        )
+        assertEquals(listOf("onlyFallback"), solo.map { it.get("mid").asString })
+
+        // Bitrate inference from QQ purl filename prefixes/extensions
+        assertEquals(128_000, PlatformAuthProxy.inferQqBitrateFromPurl("C400001abc.m4a?guid=1&vkey=x"))
+        assertEquals(128_000, PlatformAuthProxy.inferQqBitrateFromPurl("M500001abc.mp3?guid=1"))
+        assertEquals(320_000, PlatformAuthProxy.inferQqBitrateFromPurl("M800001abc.mp3?guid=1"))
+        assertEquals(999_000, PlatformAuthProxy.inferQqBitrateFromPurl("F000001abc.flac?guid=1"))
+        assertEquals(320_000, PlatformAuthProxy.inferQqBitrateFromPurl("unknown.bin?guid=1"))
+    }
 }
