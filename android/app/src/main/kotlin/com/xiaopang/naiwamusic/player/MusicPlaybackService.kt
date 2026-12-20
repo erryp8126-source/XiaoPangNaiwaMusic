@@ -576,6 +576,19 @@ class MusicPlaybackService : MediaSessionService() {
     private data class Preparation(val instance: Int, val quality: String, val index: Int,
                                    val target: String?, val fm: Boolean)
     private var pendingPreparation: Preparation? = null
+    // An audioLoad can still be waiting for the service or main thread when
+    // another song is selected. Use identity even for A → B → A.
+    internal class PendingLoads {
+        class Ticket(val song: String)
+        private val current = java.util.concurrent.atomic.AtomicReference<Ticket>()
+        fun begin(song: String) = Ticket(song).also { current.set(it) }
+        fun isCurrent(ticket: Ticket): Boolean = current.get() === ticket
+        fun supersede(target: String) {
+            val ticket = current.get() ?: return
+            if (target.isNotBlank() && ticket.song != target) current.compareAndSet(ticket, null)
+        }
+    }
+
     internal data class PreparedStart(val instance: Int, val song: String, val startedAt: Long) {
         fun supersededBy(target: String, activeInstance: Int, activeSong: String, now: Long): Boolean =
             target.isNotBlank() && target != song && activeInstance == instance && activeSong == song &&
@@ -2994,8 +3007,9 @@ class MusicPlaybackService : MediaSessionService() {
 
     // ==================== 播放控制接口 ====================
 
-    fun loadAndPrepare(payload: JsonObject) {
+    fun loadAndPrepare(payload: JsonObject, stillSelected: () -> Boolean) {
         uiHandler.post {
+            if (!stillSelected()) return@post
             runCatching {
                 clearPendingSeek()
                 cancelNativeAutoAdvance()
@@ -3067,6 +3081,9 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asBoolean
                     ?: false
+                preparedStart = if (autoplay) {
+                    PreparedStart(currentInstanceId, currentSongId, SystemClock.elapsedRealtime())
+                } else null
                 userPaused = !autoplay
                 isTransitioningTrack = autoplay
                 if (autoplay) {
@@ -3146,7 +3163,8 @@ class MusicPlaybackService : MediaSessionService() {
                 val ticket = preparing.begin(currentInstanceId, initialMs)
                 snapshotPlayerState()
                 exoPlayer.stop()
-                val applyPreparedMediaItem = { mediaItem: MediaItem, positionMs: Long ->
+                val applyPreparedMediaItem = apply@{ mediaItem: MediaItem, positionMs: Long ->
+                    if (!stillSelected() || currentInstanceId != ticket.instanceId) return@apply
                     exoPlayer.setMediaItem(mediaItem, positionMs)
                     syncExoPlayerRepeatMode()
                     val shouldPlay = !userPaused

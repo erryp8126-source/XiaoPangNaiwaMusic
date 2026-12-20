@@ -458,11 +458,14 @@ class AndroidJsBridge(
 
     // ==================== 原生 Media3 ExoPlayer 音频控制 ====================
 
+    private val pendingLoads = MusicPlaybackService.PendingLoads()
+
     @JavascriptInterface
     fun audioLoad(payloadJson: String) {
         val obj = runCatching { JsonParser.parseString(payloadJson).asJsonObject }.getOrNull() ?: return
+        val ticket = pendingLoads.begin(obj.get("songId")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
         MusicPlaybackService.ensureStarted(activity) { svc ->
-            svc.loadAndPrepare(obj)
+            svc.loadAndPrepare(obj) { pendingLoads.isCurrent(ticket) }
         }
     }
 
@@ -522,6 +525,7 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun audioCancelPreparedStart(target: String) {
+        pendingLoads.supersede(target)
         MusicPlaybackService.instance?.stopPlayback(supersededBy = target)
     }
 

@@ -14,6 +14,24 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun queuedLoadsAreInvalidatedByAnotherTapEvenIfTheUserComesBack() {
+        val loads = MusicPlaybackService.PendingLoads()
+        val first = loads.begin("A")
+        loads.supersede("A")
+        assertTrue(loads.isCurrent(first))
+        loads.supersede("B")
+        assertFalse(loads.isCurrent(first))
+        val b = loads.begin("B")
+        val second = loads.begin("A")
+        assertFalse(loads.isCurrent(b))
+        assertFalse(loads.isCurrent(first))
+        assertTrue(loads.isCurrent(second))
+        val retry = loads.begin("A")
+        assertFalse(loads.isCurrent(second))
+        assertTrue(loads.isCurrent(retry))
+    }
+
+    @Test
     fun onlyRapidReplacementOfTheSamePreparedInstanceCanStopIt() {
         val start = MusicPlaybackService.PreparedStart(-12, "B", 1000L)
         assertTrue(start.supersededBy("C", -12, "B", 1188L))
