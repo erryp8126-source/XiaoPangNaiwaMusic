@@ -14940,6 +14940,346 @@ test("retry refreshes the source that delivered a candidate before a stalled pro
   assert.deepEqual(calls.filter(([, refresh]) => refresh)[0], ["fast", true]);
 });
 
+test("retry keeps an official slot after first-round rotation or explicit resolve timeout without leaking state", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    }, { once: true });
+  });
+
+  // 1. Official rotated by 2500ms timer in round 1 gets a slot in round 2 alongside an independent fallback and wins
+  {
+    const coordinator = new PlaybackSourceCoordinator();
+    const calls = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-rotate",
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, timeoutMs, forceRefresh }) => {
+          const round = calls.filter(c => c.key === "official").length + 1;
+          calls.push({ key: "official", round, timeoutMs, forceRefresh: Boolean(forceRefresh) });
+          if (round === 1) {
+            await wait(3200, signal);
+            return { url: "https://official.example/r1.mp3", source: "official" };
+          }
+          await wait(300, signal);
+          return { url: "https://official.example/r2.mp3", source: "official" };
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          calls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(2500);
+    await flush();
+    t.mock.timers.tick(5500);
+    await flush();
+    t.mock.timers.tick(300);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "official");
+    assert.equal(res.winner?.url, "https://official.example/r2.mp3");
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(
+      calls.filter(c => c.forceRefresh).map(c => c.key),
+      ["official", "fb1"]
+    );
+  }
+
+  // 2. Official explicit request timeout error (ECONNABORTED) in round 1 keeps an official slot in round 2 and wins
+  {
+    const coordinator = new PlaybackSourceCoordinator();
+    const calls = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-timeout-err",
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          const round = calls.filter(c => c.key === "official").length + 1;
+          calls.push({ key: "official", round, forceRefresh: Boolean(forceRefresh) });
+          if (round === 1) {
+            const err = new Error("timeout of 2500ms exceeded");
+            err.code = "ECONNABORTED";
+            throw err;
+          }
+          await wait(200, signal);
+          return { url: "https://official.example/recovered.mp3", source: "official" };
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          calls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(8000);
+    await flush();
+    t.mock.timers.tick(200);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "official");
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(
+      calls.filter(c => c.forceRefresh).map(c => c.key),
+      ["official", "fb1"]
+    );
+  }
+
+  // 3. Official explicit empty / restricted trial preview / non-timeout error still defers official on retry
+  for (const mode of ["empty", "trial", "http-500"]) {
+    const coordinator = new PlaybackSourceCoordinator();
+    const calls = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r15-defer-${mode}`,
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ forceRefresh }) => {
+          calls.push({ key: "official", forceRefresh: Boolean(forceRefresh) });
+          if (mode === "empty") return null;
+          if (mode === "trial") {
+            return { url: "https://official.example/trial.mp3", source: "official", freeTrialInfo: { start: 0, end: 30 } };
+          }
+          throw new Error("Request failed with status code 500");
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          calls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          if (forceRefresh && key === "fb2") {
+            await wait(100, signal);
+            return { url: "https://fb.example/fb2.mp3", source: key };
+          }
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(8000);
+    await flush();
+    t.mock.timers.tick(100);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing", mode);
+    assert.equal(res.winner?.source, "fb2", mode);
+    assert.equal(res.maxObservedConcurrency, 2, mode);
+    assert.deepEqual(
+      calls.filter(c => c.forceRefresh).map(c => c.key),
+      ["fb1", "fb2"],
+      mode
+    );
+  }
+
+  // 4. External cancel / track switch does not leak officialResolveTimedOut to next playback
+  {
+    const coordinator = new PlaybackSourceCoordinator();
+    const external = new AbortController();
+    const firstJob = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-cancel-a",
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      externalSignal: external.signal,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal }) => {
+          await wait(4000, signal);
+          return { url: "https://official.example/a.mp3", source: "official" };
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal }) => {
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(2500);
+    await flush();
+    external.abort();
+    assert.equal((await firstJob).outcome, "cancelled");
+
+    const secondCalls = [];
+    const secondJob = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-cancel-b",
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ forceRefresh }) => {
+          secondCalls.push({ key: "official", forceRefresh: Boolean(forceRefresh) });
+          return null;
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          secondCalls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          if (forceRefresh && key === "fb2") {
+            await wait(100, signal);
+            return { url: "https://fb.example/b-fb2.mp3", source: key };
+          }
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(8000);
+    await flush();
+    t.mock.timers.tick(100);
+    await flush();
+    const secondRes = await secondJob;
+    assert.equal(secondRes.outcome, "playing");
+    assert.equal(secondRes.winner?.source, "fb2");
+    assert.equal(secondRes.maxObservedConcurrency, 2);
+    assert.deepEqual(
+      secondCalls.filter(c => c.forceRefresh).map(c => c.key),
+      ["fb1", "fb2"]
+    );
+  }
+
+  // 5. Post-resolve probe timeout with no retry candidate for official still keeps officialResolveTimedOut=false
+  // (Official delivered in round 1 is refreshed per existing delivered rule; test verifies preserveSourceOrder and non-official timeout stay isolated)
+  {
+    const coordinator = new PlaybackSourceCoordinator();
+    const calls = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-preserve-order",
+      budgetMs: 8000,
+      preserveSourceOrder: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ forceRefresh }) => {
+          calls.push({ key: "official", forceRefresh: Boolean(forceRefresh) });
+          if (!forceRefresh) return null;
+          return { url: "https://official.example/ordered.mp3", source: "official" };
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          calls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(8000);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "official");
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(
+      calls.filter(c => c.forceRefresh).map(c => c.key),
+      ["official", "fb1"]
+    );
+  }
+
+  // 6. Post-resolve probe timeout on a short/unusable official result does NOT masquerade as resolve timeout
+  {
+    const coordinator = new PlaybackSourceCoordinator();
+    coordinator.recordOfficialFailure();
+    const calls = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r15-post-resolve-probe-timeout",
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ forceRefresh }) => {
+          calls.push({ key: "official", forceRefresh: Boolean(forceRefresh) });
+          if (!forceRefresh) {
+            return { url: "https://official.example/bad-probe.mp3", source: "official", time: 30000, dt: 200000 };
+          }
+          return { url: "https://official.example/r2.mp3", source: "official" };
+        }
+      },
+      fallbackProviders: ["fb1", "fb2"].map(key => ({
+        key,
+        resolve: async ({ signal, forceRefresh }) => {
+          calls.push({ key, forceRefresh: Boolean(forceRefresh) });
+          if (forceRefresh && key === "fb2") {
+            await wait(100, signal);
+            return { url: "https://fb.example/probe-fb2.mp3", source: key };
+          }
+          await wait(15000, signal);
+          return { url: `https://fb.example/${key}.mp3`, source: key };
+        }
+      })),
+      probeUrl: async (url) => {
+        if (url.includes("bad-probe")) {
+          throw new Error("probe timeout ECONNABORTED");
+        }
+        return true;
+      },
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(8000);
+    await flush();
+    t.mock.timers.tick(100);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "fb2");
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(
+      calls.filter(c => c.forceRefresh).map(c => c.key),
+      ["fb1", "fb2"]
+    );
+  }
+});
+
 test("source ranking respects pinned order, recent success and latency, then expires", async () => {
   const { PlaybackSourceCoordinator } = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href

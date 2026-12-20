@@ -578,14 +578,14 @@ export class PlaybackSourceCoordinator {
       return this.playAttempt(opts);
     }
     this.coldStartPending = false;
-    const delivered = new Set<string>();
+    const attemptState = { delivered: new Set<string>(), officialResolveTimedOut: false };
     const first = await this.playAttempt({
       ...opts,
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? this.searchBudget() : undefined),
       onStateChange: state => {
         if (state.status !== 'timeout') opts.onStateChange?.(state);
       }
-    }, delivered);
+    }, attemptState);
     if (!first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
       this.slowUntil = this.nowFn() + 90000;
     }
@@ -600,15 +600,16 @@ export class PlaybackSourceCoordinator {
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? 10000 : undefined),
       initialPositionSec: first.preservedPositionSec,
       forceRefresh: true
-    }, delivered, true);
+    }, attemptState, true);
     return { ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs };
   }
 
   private async playAttempt(
     opts: PlayWithCoordinatorOptions,
-    delivered = new Set<string>(),
+    attemptState = { delivered: new Set<string>(), officialResolveTimedOut: false },
     retry = false
   ): Promise<PlayWithCoordinatorResult> {
+    const { delivered } = attemptState;
     const startedAt = this.nowFn();
     let firstStartMs: number | null = null;
     let rotations = 0;
@@ -855,8 +856,13 @@ export class PlaybackSourceCoordinator {
       }
       let officialAttemptedAndFailed = false;
       if (opts.officialProvider) {
-        // 首轮官方接口未给出可用地址时，重试先让两个备用源并发，保留官方兜底。
-        const defer = retry && !delivered.has(opts.officialProvider.key) && !opts.preserveSourceOrder;
+        // 首轮官方接口未给出可用地址时，重试先让两个备用源并发，保留官方兜底；
+        // 若首轮官方仅因轮换计时器或明确请求超时未返回，重试保留首位官方并发位，另一位仍跑独立备用源。
+        const defer =
+          retry &&
+          !delivered.has(opts.officialProvider.key) &&
+          !attemptState.officialResolveTimedOut &&
+          !opts.preserveSourceOrder;
         fallbackList.splice(defer ? PLAYBACK_MAX_CONCURRENT_SOURCES : 0, 0, opts.officialProvider);
         officialAttemptedAndFailed = defer;
       }
@@ -1093,6 +1099,9 @@ export class PlaybackSourceCoordinator {
                 const timer = timeoutMs < fullTimeout ? setTimeout(() => {
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
                   rotated = requestTimedOut = true;
+                  if (!retry && provider.isOfficial) {
+                    attemptState.officialResolveTimedOut = true;
+                  }
                   rotations++;
                   workerCtrl.abort();
                 }, timeoutMs) : undefined;
@@ -1101,6 +1110,19 @@ export class PlaybackSourceCoordinator {
                   rawCand = await provider.resolve({
                     signal: workerCtrl.signal, skipProbe: useSkipProbe, forceRefresh, timeoutMs
                   });
+                } catch (error) {
+                  const errText = `${String(error)} ${String((error as any)?.code ?? '')} ${String((error as any)?.name ?? '')}`;
+                  if (
+                    !retry &&
+                    provider.isOfficial &&
+                    !settled &&
+                    !masterAbort.signal.aborted &&
+                    !workerCtrl.signal.aborted &&
+                    /timeout|timed out|ECONNABORTED/i.test(errText)
+                  ) {
+                    attemptState.officialResolveTimedOut = true;
+                  }
+                  throw error;
                 } finally {
                   clearTimeout(timer);
                 }
