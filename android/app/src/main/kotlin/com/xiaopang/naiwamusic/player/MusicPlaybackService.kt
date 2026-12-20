@@ -3650,7 +3650,7 @@ class MusicPlaybackService : MediaSessionService() {
                     currentSongId,
                     currentTitle,
                     currentArtist,
-                    (expectedDurSec * 1000.0).toLong()
+                    Math.round(expectedDurSec * 1000.0)
                 )
 
                 val sourceStr = payload.get("source")

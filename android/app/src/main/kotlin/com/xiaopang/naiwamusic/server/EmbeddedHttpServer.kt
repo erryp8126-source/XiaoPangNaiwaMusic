@@ -46,6 +46,11 @@ class EmbeddedHttpServer(
         private val CONTENT_AUDIO_MEDIA_REGEX = Regex("^content://media/external/audio/media/\\d+$")
         private val CONTENT_ALBUM_ART_REGEX = Regex("^content://media/external/audio/albumart(?:/\\d+)?$")
 
+        internal fun resolveUnblockOriginalSource(params: Map<String, String>): String? {
+            return params["source"]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: params["externalSource"]?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        }
+
         internal fun resolveHttpStatus(statusCode: Int): Response.IStatus {
             val safeCode = if (statusCode in 100..599) statusCode else 500
             Response.Status.lookup(safeCode)?.let { return it }
@@ -329,8 +334,7 @@ class EmbeddedHttpServer(
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
 
         val timeoutSeen = AtomicBoolean()
-        val originalSource = params["source"]?.trim()?.takeIf { it.isNotEmpty() }
-            ?: externalSource.takeIf { it.isNotEmpty() }
+        val originalSource = resolveUnblockOriginalSource(params)
         val result = unblockEngine.unblock(
             songId = songId,
             songName = songName,

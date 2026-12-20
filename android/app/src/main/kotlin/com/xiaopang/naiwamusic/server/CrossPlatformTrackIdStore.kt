@@ -88,19 +88,39 @@ internal data class TrackIdentity(
         private const val MAX_SONG_ID_LENGTH = 180
         private val SOURCE_REGEX = Regex("""^[a-z0-9_-]{1,24}$""")
         private val EXCLUDED_SOURCES = setOf("local", "podcast")
+        private val ARTIST_KEY_SEPARATOR_REGEX = Regex("""[\s/,，、;；]+""")
+        private val PLACEHOLDER_ARTISTS = setOf("未知歌手", "unknown artist")
+
+        internal fun durationBucket(expectedDurationMs: Long): Long {
+            if (expectedDurationMs <= 0L) return 0L
+            return ((expectedDurationMs + 1_000L) / 2_000L).coerceAtLeast(1L)
+        }
+
+        internal fun normalizeArtistsForKey(artists: String): String {
+            val norm = MusicUnblockEngine.normalizeTrackText(artists)
+            if (norm.isEmpty() || norm in PLACEHOLDER_ARTISTS) return ""
+            return norm.split(ARTIST_KEY_SEPARATOR_REGEX).filter { it.isNotEmpty() }.joinToString(" ")
+        }
 
         fun normalizeOriginalSource(rawSource: String?, songId: String): String? {
             val cleanId = songId.trim()
             if (cleanId.isEmpty() || cleanId.length > MAX_SONG_ID_LENGTH) return null
             val explicit = rawSource?.trim()?.lowercase(Locale.ROOT).orEmpty()
             if (explicit in EXCLUDED_SOURCES) return null
+            val decodedExt = MusicUnblockEngine.decodeExternalTrackId(cleanId)
+            if (decodedExt != null) {
+                val canonical = "ext_${decodedExt.first}"
+                return if (explicit.isEmpty() || explicit == "external" ||
+                    explicit == decodedExt.first || explicit == canonical
+                ) {
+                    canonical
+                } else {
+                    null
+                }
+            }
             if (explicit.isNotEmpty() && explicit != "external") {
                 if (!SOURCE_REGEX.matches(explicit)) return null
                 return explicit
-            }
-            val decodedExt = MusicUnblockEngine.decodeExternalTrackId(cleanId)
-            if (decodedExt != null) {
-                return "ext_${decodedExt.first}"
             }
             if (explicit == "external") return "external"
             if (cleanId.all { it.isDigit() }) return "netease"
@@ -119,10 +139,10 @@ internal data class TrackIdentity(
             val source = normalizeOriginalSource(originalSource, cleanId) ?: return null
             val normTitle = MusicUnblockEngine.normalizeTrackText(songName)
             if (normTitle.isEmpty()) return null
-            val normArtists = MusicUnblockEngine.normalizeTrackText(artists)
+            val normArtists = normalizeArtistsForKey(artists)
             val safeDuration = expectedDurationMs.coerceAtLeast(0L)
-            val durationBucket = if (safeDuration > 0L) (safeDuration + 1_000L) / 2_000L else 0L
-            val storageKey = sha256Hex("$source|$cleanId|$normTitle|$normArtists|$durationBucket").take(32)
+            val bucket = durationBucket(safeDuration)
+            val storageKey = sha256Hex("$source|$cleanId|$normTitle|$normArtists|$bucket").take(32)
             return TrackIdentity(
                 storageKey = storageKey,
                 originalSource = source,
