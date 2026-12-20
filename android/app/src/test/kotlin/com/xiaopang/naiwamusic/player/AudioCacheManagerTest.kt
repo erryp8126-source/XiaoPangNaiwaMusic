@@ -14,6 +14,17 @@ import java.nio.file.Files
 
 class AudioCacheManagerTest {
     @Test
+    fun onlyChangingRemoteSourceWithinOneTrackRequiresPrefixCheck() {
+        val a = "https://a.example/song.mp3"
+        val b = "https://b.example/song.mp3"
+        assertTrue(MusicPlaybackService.replacesRemoteStream("42", a, "42", b))
+        assertFalse(MusicPlaybackService.replacesRemoteStream("42", a, "42", a))
+        assertFalse(MusicPlaybackService.replacesRemoteStream("42", a, "43", b))
+        assertFalse(MusicPlaybackService.replacesRemoteStream("42", a, "42", "local:///music/a.mp3"))
+        assertFalse(MusicPlaybackService.replacesRemoteStream("42", "http://localhost/a", "42", b))
+    }
+
+    @Test
     fun pausedQueueEditsDropStalePreloadsWithoutStartingNetworkWork() {
         fun update(next: String?, sourceChanged: Boolean = false, settingsChanged: Boolean = false,
                    paused: Boolean = true): List<String> {

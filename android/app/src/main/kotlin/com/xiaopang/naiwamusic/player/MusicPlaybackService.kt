@@ -272,6 +272,10 @@ class MusicPlaybackService : MediaSessionService() {
             return true
         }
 
+        internal fun replacesRemoteStream(oldId: String, oldUrl: String, newId: String, newUrl: String): Boolean =
+            oldId.isNotBlank() && oldId == newId && oldUrl != newUrl &&
+                isRemoteCacheableHttpUrl(oldUrl) && isRemoteCacheableHttpUrl(newUrl)
+
         internal fun interruptedAudioResumePosition(
             positionMs: Long, hasCacheKey: Boolean, playingRequested: Boolean
         ): Long? = positionMs.takeIf { it >= 0L && hasCacheKey && playingRequested }
@@ -1897,10 +1901,12 @@ class MusicPlaybackService : MediaSessionService() {
         songId: String,
         url: String,
         discardPartialCache: Boolean,
-        allowRecentStream: Boolean = false
+        allowRecentStream: Boolean = false,
+        rejectedCacheKey: String? = null
     ): String? {
         val cacheKey = defaultRemoteCacheKey(songId, url) ?: return null
-        val replacePartial = discardPartialCache && AudioCacheManager.hasPartialCache(this, cacheKey)
+        val replacePartial = cacheKey == rejectedCacheKey ||
+            (discardPartialCache && AudioCacheManager.hasPartialCache(this, cacheKey))
         if (allowRecentStream && playedStreams.matchesStream(songId, nativeMusicQuality, url)) {
             if (replacePartial) Log.i(TAG, "Reusing verified prefix for recent queue item")
             return cacheKey
@@ -3003,6 +3009,7 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asInt
                     ?: (currentInstanceId + 1)
+                val previousSongId = currentSongId
                 currentSongId = payload.get("songId")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asString
@@ -3026,6 +3033,7 @@ class MusicPlaybackService : MediaSessionService() {
                     ?: ""
                 currentArtworkBitmap = null
                 currentArtworkBytes = null
+                val replacingStream = replacesRemoteStream(previousSongId, currentPlayUrl, currentSongId, url)
                 currentPlayUrl = url
                 if (currentSongId.isNotBlank()) {
                     resolvedUrlCache.put(currentSongId, nativeMusicQuality, url)
@@ -3105,7 +3113,12 @@ class MusicPlaybackService : MediaSessionService() {
                 val isPodcastFlag = payload.get("isPodcast")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asBoolean == true
-                val discardPartial = payload.get("discardPartialAudioCache")
+                // A frontend retry can arrive before native recovery evicts the old response.
+                // Keep complete tracks, except when the active item itself is a short notice.
+                val rejectedKey = if (replacingStream && !isPodcastFlag &&
+                    shouldTriggerShortAudioRecovery(exoPlayer.duration, currentExpectedDurationMs, 0, true)
+                ) exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey else null
+                val discardPartial = replacingStream || payload.get("discardPartialAudioCache")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asBoolean == true
                 val currentItem = NativeQueueItem(
@@ -3148,7 +3161,7 @@ class MusicPlaybackService : MediaSessionService() {
                     audioRecoveryGeneration++
                     serviceScope.launch {
                         val resolvedCacheKey = prepareCacheKeyOffMainThread(
-                            currentItem.id, url, discardPartialCache = true
+                            currentItem.id, url, discardPartialCache = true, rejectedCacheKey = rejectedKey
                         )
                         uiHandler.post {
                             val start = preparing.finish(ticket, currentInstanceId, userPaused) ?: return@post
