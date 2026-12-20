@@ -1813,7 +1813,9 @@ class MusicUnblockEngine internal constructor(
         expectedMs: Long,
         scanStart: Int = 0
     ): Boolean {
-        if (expectedMs < 90_000L || totalBytes < MIN_VALID_AUDIO_BYTES) return false
+        if (baseOffset < 0L || expectedMs !in 90_000L..86_400_000L ||
+            totalBytes < MIN_VALID_AUDIO_BYTES || totalBytes > 0xFFFF_FFFFL
+        ) return false
         if (scanStart < 0 || scanStart >= buf.size - 4) return false
         val brV1L3 = intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
         val brV2L3 = intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
@@ -1875,14 +1877,14 @@ class MusicUnblockEngine internal constructor(
             if ((flags and 0x01) == 0 || (flags and 0x02) == 0) return false
             val frames = readU32(xOff + 8)
             val tagBytes = readU32(xOff + 12)
-            if (frames <= 0L || tagBytes <= 0L) return false
+            if (frames <= 0L || frames > 20_000_000L || tagBytes <= 0L) return false
             val audioOff = baseOffset + i.toLong()
             val actualAudioBytes = totalBytes - audioOff
             if (actualAudioBytes <= 0L) return false
             val diffBytes = actualAudioBytes - tagBytes
-            if (diffBytes !in -2048L..16_384L || abs(diffBytes) * 100L > actualAudioBytes * 5L) return false
+            if (diffBytes !in 0L..16_384L || diffBytes * 100L > actualAudioBytes * 5L) return false
             val durationMs = (frames * samplesPerFrame * 1000L) / sr.toLong()
-            if (durationMs <= 0L || durationMs * 100L < expectedMs * 55L || durationMs * 100L > expectedMs * 135L) {
+            if (durationMs <= 0L || abs(durationMs - expectedMs) * 10L > expectedMs) {
                 return false
             }
             val avgBps = (tagBytes * 8000L) / durationMs
@@ -1904,6 +1906,8 @@ class MusicUnblockEngine internal constructor(
         fun fetchSlice(start: Long, maxLen: Long): ByteArray? {
             val end = minOf(start + maxLen - 1L, totalBytes - 1L)
             if (start < 0L || end < start) return null
+            val expectedLen = end - start + 1L
+            if (expectedLen !in 1L..MP3_HEADER_SLICE_BYTES) return null
             val sliceReq = Request.Builder()
                 .url(url)
                 .get()
@@ -1912,23 +1916,31 @@ class MusicUnblockEngine internal constructor(
                 .build()
             return runProbe(sliceReq).use { resp ->
                 if (resp.code != 206) return@use null
+                val sliceCt = resp.header("Content-Type")
+                if (!isValidAudioContentType(sliceCt, url) || !isMp3Candidate(sliceCt, url)) return@use null
                 val cr = resp.header("Content-Range")?.trim().orEmpty()
                 val match = CONTENT_RANGE_INFO_REGEX.matchEntire(cr) ?: return@use null
                 val rStart = match.groupValues[1].toLongOrNull() ?: return@use null
                 val rEnd = match.groupValues[2].toLongOrNull() ?: return@use null
                 val rTotal = match.groupValues[3].toLongOrNull() ?: return@use null
-                if (rStart != start || rEnd < rStart || rTotal != totalBytes) return@use null
+                if (rStart != start || rEnd != end || rTotal != totalBytes) return@use null
+                val contentLengthRaw = resp.header("Content-Length")?.trim()
+                if (!contentLengthRaw.isNullOrEmpty()) {
+                    val cl = contentLengthRaw.toLongOrNull() ?: return@use null
+                    if (cl != expectedLen) return@use null
+                }
                 val src = resp.body?.source() ?: return@use null
-                val need = minOf(maxLen, rEnd - rStart + 1L).toInt()
+                val need = expectedLen.toInt()
                 val out = ByteArrayOutputStream(need)
                 val tmp = ByteArray(1024)
                 var left = need
                 while (left > 0) {
                     val read = src.read(tmp, 0, minOf(tmp.size, left))
-                    if (read <= 0) break
+                    if (read <= 0) return@use null
                     out.write(tmp, 0, read)
                     left -= read
                 }
+                if (out.size() != need) return@use null
                 out.toByteArray()
             }
         }
@@ -2070,12 +2082,17 @@ class MusicUnblockEngine internal constructor(
                         else -> 0L
                     }
                     val totalBytes = rangeInfo.totalBytes
+                    val initLenRaw = resp.header("Content-Length")?.trim()
+                    val initLenOk = initLenRaw.isNullOrEmpty() || initLenRaw.toLongOrNull() == 2L
                     if (economyPositionMs == null && resp.code == 206 && totalBytes != null &&
-                        expectedDurationMs >= 90_000L &&
-                        totalBytes >= resolveMinValidAudioBytes(expectedDurationMs) &&
+                        expectedDurationMs in 90_000L..86_400_000L &&
+                        totalBytes in resolveMinValidAudioBytes(expectedDurationMs)..0xFFFF_FFFFL &&
                         totalBytes >= (expectedDurationMs / 1000L) * 4400L &&
                         normalizedBps in 128_001L..320_000L &&
                         isMp3Candidate(resp.header("Content-Type"), url) &&
+                        resp.header("Content-Range")?.trim()?.equals("bytes 0-1/$totalBytes", ignoreCase = true) == true &&
+                        initLenOk &&
+                        resp.body?.source()?.request(2L) == true &&
                         verifyMp3XingHeader(url, totalBytes, expectedDurationMs, runProbe)
                     ) {
                         return true
