@@ -14835,6 +14835,40 @@ test("a complete local recording survives link expiry and a broken file falls ba
   assert.deepEqual(requests, [true]);
 });
 
+test("startup error stays with one fallback race; later expiry and cancelled starts are released", async () => {
+  const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
+  const coordinator = new PlaybackSourceCoordinator();
+  const starts = [];
+  const url = key => "https://cdn.example.org/" + key + ".mp3";
+  const options = {
+    cacheKey: "one-owner", budgetMs: 2000, probeUrl: async () => true,
+    fallbackProviders: ["broken", "working"].map(key => ({
+      key, resolve: async () => ({ url: url(key), source: key })
+    })),
+    startPlayer: async candidate => {
+      starts.push([candidate.source, coordinator.ownsStartupError(candidate.url),
+        coordinator.ownsStartupError(url("unrelated"))]);
+      if (candidate.source === "broken") throw new Error("container unsupported");
+    }
+  };
+  const result = await coordinator.playWithVerificationAndFallback(options);
+  assert.equal(result.outcome, "playing");
+  assert.deepEqual(starts, [["broken", true, false], ["working", true, false]]);
+  assert.equal(coordinator.ownsStartupError(url("working")), false);
+  assert.equal(coordinator.ownsStartupError(url("broken")), false);
+
+  const controller = new AbortController();
+  const pending = coordinator.playWithVerificationAndFallback({
+    ...options, externalSignal: controller.signal,
+    startPlayer: () => new Promise(() => {})
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(coordinator.ownsStartupError(url("working")), true);
+  controller.abort();
+  assert.equal((await pending).outcome, "cancelled");
+  assert.equal(coordinator.ownsStartupError(url("working")), false);
+});
+
 test("retry refreshes the source that delivered a candidate before a stalled probe", async t => {
   const { PlaybackSourceCoordinator } = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href

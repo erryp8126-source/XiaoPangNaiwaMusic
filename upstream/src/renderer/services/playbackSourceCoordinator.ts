@@ -385,6 +385,18 @@ export class PlaybackSourceCoordinator {
   }
 
   private readonly nowFn: () => number;
+  private readonly pendingStarts = new Map<AbortSignal, string>();
+
+  // A player error also emits url_expired. While startPlayer is outstanding its
+  // rejection already drives fallback, including any verified standby candidate.
+  public ownsStartupError(url?: string): boolean {
+    if (!url) return false;
+    for (const activeUrl of this.pendingStarts.values()) {
+      if (activeUrl === url) return true;
+    }
+    return false;
+  }
+
   private readonly verifiedCache = new Map<string, VerifiedCacheRecord>();
   private officialUnstableUntilMs = 0;
   private coldStartPending = true;
@@ -670,10 +682,14 @@ export class PlaybackSourceCoordinator {
       opts.onPhase?.('starting');
       const attempt = { deadline: Math.min(this.nowFn() + startupWindow, hardDeadline), signal };
       starting = attempt;
+      this.pendingStarts.set(masterAbort.signal, candidate.url);
       try {
         await opts.startPlayer(candidate, position, signal, reusedRemoteUrl);
       } finally {
-        if (starting === attempt) starting = undefined;
+        if (starting === attempt) {
+          starting = undefined;
+          this.pendingStarts.delete(masterAbort.signal);
+        }
       }
     };
 
@@ -707,6 +723,7 @@ export class PlaybackSourceCoordinator {
     opts.externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const cleanupMaster = () => {
+      this.pendingStarts.delete(masterAbort.signal);
       clearTimeout(budgetTimer);
       opts.externalSignal?.removeEventListener('abort', onExternalAbort);
     };

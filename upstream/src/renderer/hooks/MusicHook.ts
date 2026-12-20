@@ -3,6 +3,7 @@ import { computed, type ComputedRef, nextTick, onUnmounted, ref, watch } from 'v
 
 import { audioService } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import type { usePlayerStore } from '@/store';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
@@ -1640,6 +1641,7 @@ audioService.on('url_expired', async (expiredTrack) => {
   if (!expiredId || !activeId || expiredId !== activeId) {
     return;
   }
+  if (playbackSourceCoordinator.ownsStartupError(expiredTrack.playMusicUrl)) return;
 
   const isLocal = Boolean(
     expiredTrack.playMusicUrl?.startsWith('local://') ||
@@ -1696,10 +1698,7 @@ audioService.on('url_expired', async (expiredTrack) => {
   notifyPlaybackBufferingRetry(expiredTrack.name, { isOffline });
 
   try {
-    const [{ CacheManager }, { playbackSourceCoordinator }] = await Promise.all([
-      import('@/api/musicParser'),
-      import('@/services/playbackSourceCoordinator')
-    ]);
+    const { CacheManager } = await import('@/api/musicParser');
     playbackSourceCoordinator.invalidateSongCache(expiredTrack.id);
     await CacheManager.clearMusicCache(expiredTrack.id);
 
