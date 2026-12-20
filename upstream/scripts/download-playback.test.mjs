@@ -2045,3 +2045,163 @@ test('R28 TTL 过期、容量 LRU、字节上限、坏数据与 QuotaExceededErr
   assert.equal(storage.getItem(TRACK_SOURCE_PREF_STORAGE_KEY), null);
   assert.equal(storage.getItem('favoriteList'), '["keep-user-data"]');
 });
+
+test('R36 连续单曲未匹配/试听/探测拒绝不污染全局健康或压制他曲 R28 偏好，真实故障仍降级且取消不扣分', async () => {
+  const storage = createMemoryStorage();
+  let now = 1_700_000_000_000;
+  const prefStore = new TrackSourcePreferenceStore({ storage, nowFn: () => now });
+  const songB = { id: 3467083068, source: 'netease', name: '该怎么写我', ar: [{ name: '程响' }], dt: 229328 };
+  const idB = buildTrackPreferenceIdentity(songB);
+  prefStore.recordConfirmedSuccess(idB, 'migu');
+  assert.equal(prefStore.getPreferredProvider(idB), 'migu');
+
+  const coord = new PlaybackSourceCoordinator({ nowFn: () => now });
+
+  // 1) A 歌连续出现合法无结果(null)、试听URL拒绝、probeUrl 返回 false，不得压制 B 歌对 migu 的优先权
+  for (let i = 0; i < 3; i++) {
+    const mode = i === 0 ? 'empty' : i === 1 ? 'trial' : 'probe_fail';
+    await coord.playWithVerificationAndFallback({
+      cacheKey: `song-a-${i}`,
+      expectedDurationMs: 200000,
+      fallbackProviders: [
+        {
+          key: 'migu',
+          resolve: async () => {
+            if (mode === 'empty') return null;
+            if (mode === 'trial') {
+              return { url: 'https://migu.example/t.mp3', source: 'migu', freeTrialInfo: { start: 0, end: 30 } };
+            }
+            return { url: 'https://migu.example/bad-probe.mp3', source: 'migu', platform: 'migu', time: 200000 };
+          }
+        }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+  }
+  const orderForB = [];
+  const resB = await coord.playWithVerificationAndFallback({
+    cacheKey: 'song-b-after-a-misses',
+    expectedDurationMs: 229328,
+    preferredFallbackKey: prefStore.getPreferredProvider(idB),
+    fallbackProviders: [
+      { key: 'kuwo', resolve: async () => { orderForB.push('kuwo'); return null; } },
+      { key: 'kugou', resolve: async () => { orderForB.push('kugou'); return null; } },
+      {
+        key: 'migu',
+        resolve: async () => {
+          orderForB.push('migu');
+          return { url: 'https://migu.example/b-ok.mp3', source: 'migu', platform: 'migu', time: 229328 };
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {}
+  });
+  assert.equal(resB.outcome, 'playing');
+  assert.equal(resB.winnerProviderKey, 'migu');
+  assert.equal(orderForB[0], 'migu', 'A 歌无匹配/试听/探测拒绝不得将 B 歌记住的 migu 挤出首位');
+
+  // 2) 用户取消（外部 AbortSignal 及 AbortError/ERR_CANCELED 即使消息含 timeout）不得扣健康分、不得触发 onProviderFailure
+  const cancelFailed = [];
+  const coordCancel = new PlaybackSourceCoordinator({ nowFn: () => now });
+  const prefCancelId = buildTrackPreferenceIdentity({ id: 547223724, source: 'netease', name: 'X', dt: 130973 });
+  prefStore.recordConfirmedSuccess(prefCancelId, 'kuwo');
+  for (const errSpec of [
+    { name: 'AbortError', message: 'timeout aborted' },
+    { code: 'ERR_CANCELED', message: 'request timeout canceled' }
+  ]) {
+    await coordCancel.playWithVerificationAndFallback({
+      cacheKey: `cancel-err-${errSpec.name || errSpec.code}`,
+      preferredFallbackKey: prefStore.getPreferredProvider(prefCancelId),
+      onProviderFailure: (k) => {
+        cancelFailed.push(k);
+        prefStore.recordPlaybackFailure(prefCancelId, k);
+      },
+      fallbackProviders: [
+        {
+          key: 'kuwo',
+          resolve: async () => {
+            throw Object.assign(new Error(errSpec.message), errSpec);
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+  }
+  assert.deepEqual(cancelFailed, []);
+  assert.equal(prefStore.getPreferredProvider(prefCancelId), 'kuwo');
+  const orderAfterCancel = [];
+  await coordCancel.playWithVerificationAndFallback({
+    cacheKey: 'after-cancel-order',
+    preferredFallbackKey: prefStore.getPreferredProvider(prefCancelId),
+    fallbackProviders: [
+      { key: 'migu', resolve: async () => { orderAfterCancel.push('migu'); return null; } },
+      { key: 'kuwo', resolve: async () => { orderAfterCancel.push('kuwo'); return null; } }
+    ],
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  assert.equal(orderAfterCancel[0], 'kuwo');
+
+  // 3) 真实服务故障（503 / 429 / ETIMEDOUT / Playback source timeout / ECONNREFUSED）仍触发全局降权与 gdstudio 冷却
+  const coordFault = new PlaybackSourceCoordinator({ nowFn: () => now });
+  for (const fault of [
+    new Error('Request failed with status code 503'),
+    Object.assign(new Error('rate limited'), { message: 'status code 429' }),
+    Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' })
+  ]) {
+    await coordFault.playWithVerificationAndFallback({
+      cacheKey: `gd-fault-${fault.message}`,
+      fallbackProviders: [{ key: 'pyncmd', resolve: async () => { throw fault; } }],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+  }
+  const orderAfterFault = [];
+  const resAfterFault = await coordFault.playWithVerificationAndFallback({
+    cacheKey: 'after-gd-fault',
+    preferredFallbackKey: 'pyncmd',
+    fallbackProviders: [
+      { key: 'pyncmd', resolve: async () => { orderAfterFault.push('pyncmd'); return null; } },
+      { key: 'gdmusic', resolve: async () => { orderAfterFault.push('gdmusic'); return null; } },
+      {
+        key: 'migu',
+        resolve: async () => {
+          orderAfterFault.push('migu');
+          return { url: 'https://migu.example/independent.mp3', source: 'migu', platform: 'migu', time: 200000 };
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {}
+  });
+  assert.equal(resAfterFault.outcome, 'playing');
+  assert.equal(resAfterFault.winnerProviderKey, 'migu');
+  assert.equal(orderAfterFault[0], 'migu');
+
+  // 独立源真实超时也应降权（但另一健康独立源照常竞速获胜）
+  const coordInd = new PlaybackSourceCoordinator({ nowFn: () => now });
+  await coordInd.playWithVerificationAndFallback({
+    cacheKey: 'ind-timeout',
+    fallbackProviders: [
+      { key: 'kugou', resolve: async () => { throw Object.assign(new Error('boom'), { code: 'ETIMEDOUT' }); } },
+      { key: 'kuwo', resolve: async () => { throw new Error('Playback source timeout'); } }
+    ],
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  const indOrder = [];
+  await coordInd.playWithVerificationAndFallback({
+    cacheKey: 'after-ind-timeout',
+    preferredFallbackKey: 'kugou',
+    fallbackProviders: [
+      { key: 'kugou', resolve: async () => { indOrder.push('kugou'); return null; } },
+      { key: 'migu', resolve: async () => { indOrder.push('migu'); return null; } }
+    ],
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  assert.equal(indOrder[0], 'migu', 'kugou 遭遇真实超时后应降权，不压制健康的 migu');
+});

@@ -15,19 +15,43 @@ function isRestrictedAudioPreview(
   );
 }
 
-function isResolveTimeoutError(error: unknown, aborted: boolean): boolean {
-  if (aborted || error == null) return false;
-  const err = error as { code?: unknown; name?: unknown; message?: unknown };
+function isCancelError(error: unknown): boolean {
+  if (error == null) return false;
+  const err = error as { code?: unknown; name?: unknown };
   const name = typeof err.name === 'string' ? err.name : '';
   const code = typeof err.code === 'string' ? err.code : '';
-  if (
+  return (
     name === 'AbortError' ||
     name === 'CanceledError' ||
     code === 'ERR_CANCELED' ||
     code === 'ABORT_ERR'
+  );
+}
+
+function isServiceFaultError(error: unknown): boolean {
+  if (error == null || isCancelError(error)) return false;
+  const err = error as { code?: unknown; name?: unknown };
+  const name = typeof err.name === 'string' ? err.name : '';
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (name === 'TimeoutError') return true;
+  if (
+    /^(?:ETIMEDOUT|ECONNABORTED|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ERR_NETWORK|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i.test(
+      code
+    )
   ) {
-    return false;
+    return true;
   }
+  const msg = typeof (err as { message?: unknown }).message === 'string'
+    ? String((err as { message?: unknown }).message)
+    : String(error);
+  return /timeout|timed out|ECONN|ENOTFOUND|network|status code (429|5\d\d)/i.test(msg);
+}
+
+function isResolveTimeoutError(error: unknown, aborted: boolean): boolean {
+  if (aborted || error == null || isCancelError(error)) return false;
+  const err = error as { code?: unknown; name?: unknown; message?: unknown };
+  const name = typeof err.name === 'string' ? err.name : '';
+  const code = typeof err.code === 'string' ? err.code : '';
   if (
     name === 'TimeoutError' ||
     /^(?:ETIMEDOUT|ECONNABORTED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i.test(code)
@@ -1172,6 +1196,7 @@ export class PlaybackSourceCoordinator {
               const timeoutMs = rotate ? Math.min(fullTimeout, budgetMs >= 12000 ? 4000 : 2500) : fullTimeout;
               let rotated = false;
               let resolveTimedOut = false;
+              let cancelledByError = false;
               let serviceError = false;
               let candidate: ResolvedCandidateAudio | undefined;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
@@ -1372,19 +1397,25 @@ export class PlaybackSourceCoordinator {
                   await tryConsumeStandbyVerified();
                 }
               } catch (error) {
+                cancelledByError = isCancelError(error);
                 serviceError =
-                  resolveTimedOut ||
-                  (!workerCtrl.signal.aborted &&
-                    /timeout|timed out|ECONN|network|status code (429|5\d\d)/i.test(String(error)));
+                  !cancelledByError &&
+                  !workerCtrl.signal.aborted &&
+                  !masterAbort.signal.aborted &&
+                  (resolveTimedOut || isServiceFaultError(error));
               } finally {
-                if (!settled && !masterAbort.signal.aborted &&
-                    (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
-                    (!workerCtrl.signal.aborted || optimisticFailed || rotated)) {
-                  this.observe(key, false, this.nowFn() - at);
+                if (
+                  !settled &&
+                  !masterAbort.signal.aborted &&
+                  !cancelledByError &&
+                  (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
+                  (!workerCtrl.signal.aborted || optimisticFailed || rotated)
+                ) {
                   opts.onProviderFailure?.(key);
                 }
                 running.delete(service);
-                if (!settled && !masterAbort.signal.aborted && (serviceError || rotated)) {
+                if (!settled && !masterAbort.signal.aborted && !cancelledByError && (serviceError || rotated)) {
+                  this.observe(key, false, this.nowFn() - at);
                   this.recordService(key, false);
                   if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
                     opts.onPhase?.('switching');
