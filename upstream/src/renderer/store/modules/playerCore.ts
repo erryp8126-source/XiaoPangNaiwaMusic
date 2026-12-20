@@ -478,6 +478,42 @@ export const usePlayerCoreStore = defineStore(
       }, timeout);
     };
 
+    // 仅内存、不含身份信息或哈希片段的上下文代次同步（用于隔离网易云与 QQ 绑定播放缓存）
+    let lastObservedToken: string | null = null;
+    let lastObservedQqState: { bound: boolean; cookie: string } | null = null;
+    const syncPlaybackContextGenerations = (qqBound: boolean, qqCookie: string) => {
+      let token = '';
+      try {
+        token = (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null)?.trim() || '';
+      } catch {
+        token = '';
+      }
+      const cleanQqCookie = String(qqCookie || '').trim();
+      const effectiveQqBound = Boolean(qqBound && cleanQqCookie);
+      if (lastObservedToken === null) {
+        lastObservedToken = token;
+      } else if (lastObservedToken !== token) {
+        lastObservedToken = token;
+        playbackSourceCoordinator.bumpAuthContext();
+      }
+      if (lastObservedQqState === null) {
+        lastObservedQqState = { bound: effectiveQqBound, cookie: cleanQqCookie };
+      } else if (
+        lastObservedQqState.bound !== effectiveQqBound ||
+        lastObservedQqState.cookie !== cleanQqCookie
+      ) {
+        lastObservedQqState = { bound: effectiveQqBound, cookie: cleanQqCookie };
+        playbackSourceCoordinator.bumpQqBindingContext();
+      }
+      const authGen = playbackSourceCoordinator.getAuthContextGeneration();
+      const qqGen = playbackSourceCoordinator.getQqBindingGeneration();
+      return {
+        authTag: token ? `a${authGen}` : `g${authGen}`,
+        qqTag: effectiveQqBound ? `qb${qqGen}` : `qu${qqGen}`,
+        cacheEpoch: playbackSourceCoordinator.getCacheEpoch()
+      };
+    };
+
     /**
      * 核心播放处理函数（显式区分成功 / 被新切歌取消 / 失败 / 浏览器自动播放拦截）
      */
@@ -585,6 +621,7 @@ export const usePlayerCoreStore = defineStore(
         });
       }
 
+      let ctxForUnblock: { authTag: string; qqTag: string; cacheEpoch: number } | null = null;
       if (unblockEnabled) {
         if (configuredSources.includes('lxMusic')) {
           fallbackProviders.push({
@@ -613,40 +650,55 @@ export const usePlayerCoreStore = defineStore(
           });
         }
 
+        let acctStoreRef: any = null;
+        let qqBoundAtStart = false;
+        let qqCookieAtStart = '';
         try {
           const { usePlatformAccountsStore } = await import('./platformAccounts');
-          const acctStore = usePlatformAccountsStore();
-          if (acctStore.isQqBound && acctStore.getQqCookie() && originalMusic.name) {
-            fallbackProviders.push({
-              key: 'qq-bound',
-              resolve: async ({ signal }) => {
-                if (signal.aborted) return null;
-                const { resolveQqBoundUnblockUrl } = await import('@/api/platformBind');
-                const artistStr = Array.isArray((originalMusic as any)?.ar)
-                  ? (originalMusic as any).ar.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-                  : Array.isArray((originalMusic as any)?.song?.artists)
-                    ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-                    : '';
-                const qqRes = await resolveQqBoundUnblockUrl({
-                  name: String(originalMusic.name),
-                  artist: artistStr,
-                  dt: expectedDurationMs,
-                  cookie: acctStore.getQqCookie()
-                });
-                const qData = qqRes?.data?.data;
-                if (!qData?.url) return null;
-                return {
-                  url: String(qData.url),
-                  source: 'qq-bound',
-                  strategy: 'qq-bound',
-                  platform: 'qq-bound',
-                  br: qData.br
-                };
-              }
-            });
-          }
+          acctStoreRef = usePlatformAccountsStore();
+          qqBoundAtStart = Boolean(acctStoreRef.isQqBound);
+          qqCookieAtStart = acctStoreRef.getQqCookie?.() || '';
         } catch {
           // ignore if platformAccounts store unavailable
+        }
+        const ctx = syncPlaybackContextGenerations(qqBoundAtStart, qqCookieAtStart);
+        ctxForUnblock = ctx;
+        const qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
+
+        if (qqBoundAtStart && qqCookieAtStart && originalMusic.name) {
+          fallbackProviders.push({
+            key: 'qq-bound',
+            resolve: async ({ signal }) => {
+              const stillSameQq = () =>
+                !signal.aborted &&
+                Boolean(acctStoreRef?.isQqBound) &&
+                playbackSourceCoordinator.getQqBindingGeneration() === qqGenAtStart;
+              if (!stillSameQq()) return null;
+              const { resolveQqBoundUnblockUrl } = await import('@/api/platformBind');
+              if (!stillSameQq()) return null;
+              const artistStr = Array.isArray((originalMusic as any)?.ar)
+                ? (originalMusic as any).ar.map((a: any) => a?.name || '').filter(Boolean).join(' ')
+                : Array.isArray((originalMusic as any)?.song?.artists)
+                  ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
+                  : '';
+              const qqRes = await resolveQqBoundUnblockUrl({
+                name: String(originalMusic.name),
+                artist: artistStr,
+                dt: expectedDurationMs,
+                cookie: qqCookieAtStart
+              });
+              if (!stillSameQq()) return null;
+              const qData = qqRes?.data?.data;
+              if (!qData?.url) return null;
+              return {
+                url: String(qData.url),
+                source: 'qq-bound',
+                strategy: 'qq-bound',
+                platform: 'qq-bound',
+                br: qData.br
+              };
+            }
+          });
         }
 
         const decodedExt = decodeExternalTrackId(originalMusic.id);
@@ -680,21 +732,18 @@ export const usePlayerCoreStore = defineStore(
         }
       }
 
-      const getAccountCacheTag = (): string => {
-        try {
-          const token = (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null)?.trim();
-          if (!token) return 'guest';
-          let hash = 0x811c9dc5;
-          for (let i = 0; i < token.length; i += 1) {
-            hash ^= token.charCodeAt(i);
-            hash = Math.imul(hash, 0x01000193) >>> 0;
-          }
-          return `u${hash.toString(16).padStart(8, '0')}`;
-        } catch {
-          return 'guest';
-        }
-      };
-      const cacheKey = `${String(originalMusic.id)}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}|${getAccountCacheTag()}`;
+      const ctxForKey =
+        ctxForUnblock ??
+        syncPlaybackContextGenerations(
+          Boolean(lastObservedQqState?.bound),
+          lastObservedQqState?.cookie || ''
+        );
+      const normalizedSource =
+        String(originalMusic.source || (isExtTrack ? 'external' : 'netease'))
+          .trim()
+          .toLowerCase()
+          .replace(/\|/g, '_') || 'netease';
+      const cacheKey = `${idStr}|${normalizedSource}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}|${ctxForKey.authTag}|${ctxForKey.qqTag}`;
       return {
         expectedDurationMs,
         useCustomApi,
@@ -732,13 +781,19 @@ export const usePlayerCoreStore = defineStore(
       const controller = preparation;
       if (!controller || controller.signal.aborted) return false;
       const { signal } = controller;
-      const valid = () => !signal.aborted && stillNext() && canPrepare();
+      const startEpoch = playbackSourceCoordinator.getCacheEpoch();
+      const valid = () =>
+        !signal.aborted &&
+        stillNext() &&
+        canPrepare() &&
+        playbackSourceCoordinator.getCacheEpoch() === startEpoch;
       let url = song.playMusicUrl;
       if (urlOnly) {
         // Second-track prefetch only resolves & caches an official URL for uncached NetEase numeric tracks.
         const songSource = String(song.source || 'netease').toLowerCase();
-        if (url || songSource === 'external' || songSource === 'local' ||
-            songSource === 'bilibili' || /^(local_|dl_|ext_)/.test(String(song.id)) ||
+        if (url || isExternalSong(song) || isExternalTrackId(song.id) ||
+            songSource !== 'netease' ||
+            /^(local_|dl_|ext_)/.test(String(song.id)) ||
             !/^\d+$/.test(String(song.id))) return false;
         const settings = (await import('./settings')).useSettingsStore();
         const quality = settings.setData.musicQuality || 'higher';
@@ -1010,7 +1065,34 @@ export const usePlayerCoreStore = defineStore(
           Boolean((originalMusic as any)?.bvid) ||
           /^BV[0-9A-Za-z]+/.test(idStr);
 
-        const expiredUrl = Boolean(originalMusic.expiredAt && originalMusic.expiredAt <= Date.now() && !isLocalInput);
+        let qqBoundNow = false;
+        let qqCookieNow = '';
+        try {
+          const { usePlatformAccountsStore } = await import('./platformAccounts');
+          const acctStore = usePlatformAccountsStore();
+          qqBoundNow = Boolean(acctStore.isQqBound);
+          qqCookieNow = acctStore.getQqCookie?.() || '';
+        } catch {
+          // ignore if platformAccounts store unavailable
+        }
+        syncPlaybackContextGenerations(qqBoundNow, qqCookieNow);
+        if (!playbackRequestManager.isRequestValid(requestId)) {
+          lastPlaybackOutcome.value = 'cancelled';
+          return 'cancelled';
+        }
+        const savedFromQqBound =
+          originalMusic.playbackMeta?.platform === 'qq-bound' ||
+          (originalMusic.playbackMeta as any)?.rawSource === 'qq-bound' ||
+          (originalMusic.playbackMeta as any)?.strategy === 'qq-bound';
+        const savedEpoch = (originalMusic as any)._playbackCacheEpoch;
+        const staleSavedEpoch =
+          savedEpoch !== undefined && savedEpoch !== playbackSourceCoordinator.getCacheEpoch();
+        const expiredUrl = Boolean(
+          !isLocalInput && (
+            (originalMusic.expiredAt && originalMusic.expiredAt <= Date.now()) ||
+            (originalMusic.playMusicUrl && (savedFromQqBound || staleSavedEpoch))
+          )
+        );
         if (expiredUrl) {
           originalMusic.playMusicUrl = undefined;
         }
@@ -1209,6 +1291,10 @@ export const usePlayerCoreStore = defineStore(
                   });
 
               const nowMs = Date.now();
+              const isQqBoundWinner =
+                cand.source === 'qq-bound' ||
+                cand.strategy === 'qq-bound' ||
+                cand.platform === 'qq-bound';
               const nextTrackState: SongResult = {
                 ...originalMusic,
                 ...(playMusic.value && String(playMusic.value.id) === String(originalMusic.id)
@@ -1221,11 +1307,12 @@ export const usePlayerCoreStore = defineStore(
                 lyric: resolvedLyric || originalMusic.lyric,
                 playMusicUrl: finalPlayUrl,
                 createdAt: nowMs,
-                expiredAt: nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
+                expiredAt: isQqBoundWinner ? 1 : nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
                 discardPartialAudioCache,
                 playbackMeta: meta,
                 playLoading: true
               };
+              (nextTrackState as any)._playbackCacheEpoch = playbackSourceCoordinator.getCacheEpoch();
 
               playMusic.value = nextTrackState;
               playMusicUrl.value = finalPlayUrl;

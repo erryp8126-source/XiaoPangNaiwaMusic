@@ -13466,23 +13466,31 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     ],
     [
       "virtual:pc-api-music",
-      `export const getMusicUrl = async () => {
+      `export const getMusicUrl = async (...args) => {
          const fn = globalThis.__pcSpecEnv?.getMusicUrl;
-         if (typeof fn === 'function') return fn();
+         if (typeof fn === 'function') return fn(...args);
          return { data: { data: [{ url: null }] } };
        };
        export const getParsingMusicUrl = async () => ({ data: { code: 404, message: 'not found' } });`,
     ],
     [
+      "virtual:pc-api-platform-bind",
+      `export const resolveQqBoundUnblockUrl = async (...args) => {
+         const fn = globalThis.__pcSpecEnv?.resolveQqBound;
+         if (typeof fn === 'function') return fn(...args);
+         return { data: { data: null } };
+       };`,
+    ],
+    [
       "virtual:pc-music-parser",
-      `export const probeAudioUrlViaBackend = async (_url) => {
+      `export const probeAudioUrlViaBackend = async (_url, _opts) => {
          const fn = globalThis.__pcSpecEnv?.probeAudio;
-         if (typeof fn === 'function') return fn(_url);
+         if (typeof fn === 'function') return fn(_url, _opts);
          return false;
        };
-       export const resolveSingleUnblockSource = async (_id, _data, srcKey) => {
+       export const resolveSingleUnblockSource = async (_id, _data, srcKey, _opts) => {
          const fn = globalThis.__pcSpecEnv?.resolveFallback;
-         if (typeof fn === 'function') return fn(srcKey);
+         if (typeof fn === 'function') return fn(srcKey, _id, _data, _opts);
          if (srcKey === 'pyncmd') return { url: 'https://cdn.example.net/404.mp3', source: 'pyncmd', br: 320000 };
          return null;
        };`,
@@ -13570,7 +13578,10 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
          },
        });
        export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
-       export const usePlatformAccountsStore = () => ({ isQqBound: false, getQqCookie: () => '' });
+       export const usePlatformAccountsStore = () => {
+         const qq = globalThis.__pcSpecEnv?.qqAccount || { isQqBound: false, cookie: '' };
+         return { isQqBound: Boolean(qq.isQqBound), getQqCookie: () => String(qq.cookie || '') };
+       };
        export const usePlaylistStore = () => ({ playList: [], preloadNextSongs() {}, updateSong() {} });`,
     ],
   ]);
@@ -13589,6 +13600,7 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       if (specifier === "lodash") return { url: "virtual:pc-lodash", shortCircuit: true };
       if (specifier === "@/../i18n/renderer") return { url: "virtual:pc-i18n", shortCircuit: true };
       if (specifier === "@/api/music") return { url: "virtual:pc-api-music", shortCircuit: true };
+      if (specifier === "@/api/platformBind") return { url: "virtual:pc-api-platform-bind", shortCircuit: true };
       if (specifier === "@/api/musicParser") return { url: "virtual:pc-music-parser", shortCircuit: true };
       if (specifier === "@/hooks/usePlayerHooks") return { url: "virtual:pc-player-hooks", shortCircuit: true };
       if (specifier === "@/services/audioService") return { url: "virtual:pc-audio-service", shortCircuit: true };
@@ -13786,6 +13798,175 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
     );
     assert.match(noticeVue, /导入本地文件/);
     assert.match(noticeVue, /triggerImportLocalFile/);
+
+    // R22: Source isolation, QQ-bound non-caching & switch/unbind invalidation, token isolation (zero identity leak), and click cancelling prefetch
+    const coordSpecMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "services/playbackSourceCoordinator.ts")).href}?pc_spec=1`
+    );
+    const coord = coordSpecMod.playbackSourceCoordinator;
+    try {
+      coord.clearAllCache();
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: false, cookie: "" };
+      globalThis.__pcSpecEnv.probeAudio = async () => true;
+
+      // (a) Same numeric ID: netease vs external must not share cache
+      let ncmOfficialCalls = 0;
+      let extFallbackCalls = 0;
+      globalThis.__pcSpecEnv.getMusicUrl = async (id) => {
+        if (String(id) === "55555") {
+          ncmOfficialCalls += 1;
+          return { data: { data: [{ url: "https://m7.music.126.net/55555-ncm.mp3", time: 210000 }] } };
+        }
+        return { data: { data: [{ url: null }] } };
+      };
+      globalThis.__pcSpecEnv.resolveFallback = async (srcKey, id, data) => {
+        if (String(id) === "55555" && srcKey === "migu" && data?.source === "external") {
+          extFallbackCalls += 1;
+          return { url: "https://cdn.example.net/55555-ext.mp3", source: "migu", br: 320000 };
+        }
+        return null;
+      };
+      const ncmPlay = await playerCore.handlePlayMusicWithOutcome(
+        { id: 55555, name: "同ID测试", source: "netease", dt: 210000, ar: [{ name: "歌手" }] },
+        true
+      );
+      assert.equal(ncmPlay, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://m7.music.126.net/55555-ncm.mp3");
+      const extPlay = await playerCore.handlePlayMusicWithOutcome(
+        { id: 55555, name: "同ID测试", source: "external", dt: 210000, ar: [{ name: "歌手" }] },
+        true
+      );
+      assert.equal(extPlay, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://cdn.example.net/55555-ext.mp3");
+      assert.equal(ncmOfficialCalls, 1);
+      assert.equal(extFallbackCalls, 1);
+
+      // (b) Direct -> bind QQ -> qq-bound never caches in verifiedCache & marks expiredAt=1; switch/unbind forces re-resolve
+      let qqResolveCalls = 0;
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({ data: { data: [{ url: null }] } });
+      globalThis.__pcSpecEnv.resolveFallback = async () => null;
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: true, cookie: "SECRET_QQ_COOKIE_ALPHA_12345" };
+      globalThis.__pcSpecEnv.resolveQqBound = async () => {
+        qqResolveCalls += 1;
+        return { data: { data: { url: `https://cdn.example.net/qq-run-${qqResolveCalls}.mp3`, br: 320000 } } };
+      };
+      const qqTrack1 = { id: 66666, name: "绑定测试", source: "netease", dt: 210000, ar: [{ name: "歌手" }] };
+      const qqPlay1 = await playerCore.handlePlayMusicWithOutcome(qqTrack1, true);
+      assert.equal(qqPlay1, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://cdn.example.net/qq-run-1.mp3");
+      assert.equal(playerCore.playMusic.value.expiredAt, 1, "qq-bound URL must not receive a reusable TTL");
+      const savedQqSong = { ...playerCore.playMusic.value };
+
+      // Switching QQ account must discard saved qq-bound URL and resolve fresh for the new account
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: true, cookie: "SECRET_QQ_COOKIE_BETA_67890" };
+      const qqPlay2 = await playerCore.handlePlayMusicWithOutcome(savedQqSong, true);
+      assert.equal(qqPlay2, "playing");
+      assert.equal(qqResolveCalls, 2);
+      assert.equal(playerCore.playMusicUrl.value, "https://cdn.example.net/qq-run-2.mp3");
+
+      // Unbinding QQ discards old qq-bound URL and must NOT fall back to it
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: false, cookie: "" };
+      const qqAfterUnbind = await playerCore.handlePlayMusicWithOutcome({ ...playerCore.playMusic.value }, true);
+      assert.equal(qqAfterUnbind, "failed");
+      assert.equal(qqResolveCalls, 2);
+
+      // (c) In-flight qq-bound resolve invalidated by unbind/bump returns null and never caches
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: true, cookie: "SECRET_QQ_COOKIE_GAMMA" };
+      let lateQqInvoked = 0;
+      globalThis.__pcSpecEnv.resolveQqBound = async () => {
+        lateQqInvoked += 1;
+        coord.bumpQqBindingContext();
+        globalThis.__pcSpecEnv.qqAccount = { isQqBound: false, cookie: "" };
+        return { data: { data: { url: "https://cdn.example.net/qq-stale.mp3", br: 320000 } } };
+      };
+      const lateQqRes = await playerCore.handlePlayMusicWithOutcome(
+        { id: 66667, name: "晚到测试", source: "netease", dt: 210000, ar: [{ name: "歌手" }] },
+        true
+      );
+      assert.equal(lateQqInvoked, 1);
+      assert.equal(lateQqRes, "failed");
+
+      // (d) NetEase token switch isolates cache without leaking token/cookie/hash into cacheKey
+      let tokCalls = 0;
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: false, cookie: "" };
+      mockLs.setItem("token", "SECRET_NETEASE_TOKEN_ONE_XYZ");
+      globalThis.__pcSpecEnv.getMusicUrl = async () => {
+        tokCalls += 1;
+        return { data: { data: [{ url: `https://m7.music.126.net/tok-${tokCalls}.mp3`, time: 210000 }] } };
+      };
+      const tTrack = { id: 77778, name: "账号隔离", source: "netease", dt: 210000, ar: [{ name: "歌手" }] };
+      assert.equal(await playerCore.handlePlayMusicWithOutcome(tTrack, true), "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://m7.music.126.net/tok-1.mp3");
+      const savedNcmSong = { ...playerCore.playMusic.value };
+
+      mockLs.setItem("token", "SECRET_NETEASE_TOKEN_TWO_ABC");
+      assert.equal(await playerCore.handlePlayMusicWithOutcome(savedNcmSong, true), "playing");
+      assert.equal(tokCalls, 2, "Switching NetEase token must invalidate cached URL and saved song URL");
+      assert.equal(playerCore.playMusicUrl.value, "https://m7.music.126.net/tok-2.mp3");
+
+      // Inspect internal verifiedCache keys strictly to confirm zero credential or hash leakage
+      for (const k of coord.verifiedCache.keys()) {
+        assert.doesNotMatch(k, /SECRET_NETEASE_TOKEN|SECRET_QQ_COOKIE|\|u[0-9a-f]{8}$/);
+      }
+
+      // (e) Foreground click cancels an active background prepareNextSong immediately and plays cleanly
+      let bgSignalAborted = false;
+      let releaseBg;
+      let markBgEntered;
+      const bgEntered = new Promise((resolve) => {
+        markBgEntered = resolve;
+      });
+      const bgGate = new Promise((resolve) => {
+        releaseBg = resolve;
+      });
+      globalThis.__pcSpecEnv.getMusicUrl = async (id, _br, _dt, opts) => {
+        if (String(id) === "88881") {
+          markBgEntered();
+          opts?.signal?.addEventListener("abort", () => {
+            bgSignalAborted = true;
+            releaseBg();
+          }, { once: true });
+          await bgGate;
+          return { data: { data: [{ url: "https://m7.music.126.net/bg.mp3", time: 210000 }] } };
+        }
+        return { data: { data: [{ url: "https://m7.music.126.net/fg.mp3", time: 210000 }] } };
+      };
+      // Trigger foreground track so scheduleNext creates an active preparation controller;
+      // stubbed audioService does not emit 'play', so clear buffering to simulate steady playback.
+      assert.equal(
+        await playerCore.handlePlayMusicWithOutcome(
+          { id: 88880, name: "当前", source: "netease", dt: 210000, ar: [{ name: "歌手" }] },
+          true
+        ),
+        "playing"
+      );
+      playerCore.isBuffering.value = false;
+      const bgPrepPromise = playerCore.prepareNextSong(
+        { id: 88881, name: "预取", source: "netease", dt: 210000, ar: [{ name: "歌手" }] },
+        () => true,
+        { urlOnly: true }
+      );
+      await Promise.race([
+        bgEntered,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("bg prefetch did not enter getMusicUrl")), 1000))
+      ]);
+      const fgPlay = await playerCore.handlePlayMusicWithOutcome(
+        { id: 88882, name: "点选", source: "netease", dt: 210000, ar: [{ name: "歌手" }] },
+        true
+      );
+      assert.equal(fgPlay, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://m7.music.126.net/fg.mp3");
+      assert.equal(bgSignalAborted, true, "Foreground click must abort in-flight background prefetch");
+      assert.equal(await bgPrepPromise, false);
+    } finally {
+      mockLs.removeItem("token");
+      delete globalThis.__pcSpecEnv.qqAccount;
+      delete globalThis.__pcSpecEnv.resolveQqBound;
+      delete globalThis.__pcSpecEnv.getMusicUrl;
+      delete globalThis.__pcSpecEnv.resolveFallback;
+      delete globalThis.__pcSpecEnv.probeAudio;
+      coord.clearAllCache();
+    }
   } finally {
     pcHook.deregister();
     delete globalThis.__pcSpecEnv;

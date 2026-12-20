@@ -393,6 +393,17 @@ export function watchRemotePlayback(
   return dispose;
 }
 
+function isNonCacheableBoundCandidate(
+  candidate: { source?: unknown; strategy?: unknown; platform?: unknown } | null | undefined
+): boolean {
+  if (!candidate) return false;
+  return (
+    candidate.source === 'qq-bound' ||
+    candidate.strategy === 'qq-bound' ||
+    candidate.platform === 'qq-bound'
+  );
+}
+
 export class PlaybackSourceCoordinator {
   // Keep only coarse timings in memory. Never store URLs, track IDs or provider errors.
   private readonly timings: Array<{
@@ -422,6 +433,9 @@ export class PlaybackSourceCoordinator {
   }
 
   private readonly verifiedCache = new Map<string, VerifiedCacheRecord>();
+  private cacheEpoch = 0;
+  private authEpoch = 0;
+  private qqBindEpoch = 0;
   private officialUnstableUntilMs = 0;
   private coldStartPending = true;
   private slowUntil = 0;
@@ -492,7 +506,8 @@ export class PlaybackSourceCoordinator {
     probe: (url: string, opts: ProbeAudioOptions) => Promise<boolean>;
   }): Promise<ResolvedCandidateAudio | null> {
     const { signal, cacheKey, expectedDurationMs } = options;
-    const active = () => !signal.aborted && options.valid();
+    const startEpoch = this.cacheEpoch;
+    const active = () => !signal.aborted && options.valid() && this.cacheEpoch === startEpoch;
     if (!active()) return null;
     const cached = this.getCachedVerifiedUrl(cacheKey);
     if (cached) return cached;
@@ -519,7 +534,7 @@ export class PlaybackSourceCoordinator {
         });
         if (!active()) return null;
         if (!ok) continue;
-        this.setCachedVerifiedUrl(cacheKey, candidate, VERIFIED_PLAYBACK_URL_TTL_MS, true);
+        this.setCachedVerifiedUrl(cacheKey, candidate, VERIFIED_PLAYBACK_URL_TTL_MS, true, startEpoch);
         return candidate;
       } catch {
         // Foreground playback retains its own source selection and retry budget.
@@ -549,9 +564,11 @@ export class PlaybackSourceCoordinator {
     cacheKey: string,
     candidate: ResolvedCandidateAudio,
     ttlMs = VERIFIED_PLAYBACK_URL_TTL_MS,
-    prepared = false
+    prepared = false,
+    expectedEpoch?: number
   ): void {
-    if (!cacheKey || !candidate?.url) return;
+    if (!cacheKey || !candidate?.url || isNonCacheableBoundCandidate(candidate)) return;
+    if (expectedEpoch !== undefined && expectedEpoch !== this.cacheEpoch) return;
     if (this.verifiedCache.size >= MAX_VERIFIED_CACHE_ENTRIES && !this.verifiedCache.has(cacheKey)) {
       const oldest = this.verifiedCache.keys().next().value;
       if (oldest !== undefined) {
@@ -564,6 +581,30 @@ export class PlaybackSourceCoordinator {
       preparedAt: prepared ? this.nowFn() : undefined,
       expiresAt: this.nowFn() + Math.max(1000, ttlMs)
     });
+  }
+
+  public getCacheEpoch(): number {
+    return this.cacheEpoch;
+  }
+
+  public getAuthContextGeneration(): number {
+    return this.authEpoch;
+  }
+
+  public getQqBindingGeneration(): number {
+    return this.qqBindEpoch;
+  }
+
+  public bumpAuthContext(): number {
+    this.authEpoch += 1;
+    this.clearAllCache();
+    return this.authEpoch;
+  }
+
+  public bumpQqBindingContext(): number {
+    this.qqBindEpoch += 1;
+    this.clearAllCache();
+    return this.qqBindEpoch;
   }
 
   public invalidateCache(cacheKey: string): void {
@@ -581,6 +622,7 @@ export class PlaybackSourceCoordinator {
   }
 
   public clearAllCache(): void {
+    this.cacheEpoch += 1;
     this.verifiedCache.clear();
   }
 
@@ -636,6 +678,7 @@ export class PlaybackSourceCoordinator {
     retry = false
   ): Promise<PlayWithCoordinatorResult> {
     const { delivered } = attemptState;
+    const startEpoch = this.cacheEpoch;
     const startedAt = this.nowFn();
     let firstStartMs: number | null = null;
     let rotations = 0;
@@ -991,7 +1034,7 @@ export class PlaybackSourceCoordinator {
           if (finalWinner.fromOfficial) {
             this.recordOfficialSuccess();
           }
-          this.setCachedVerifiedUrl(opts.cacheKey, finalWinner);
+          this.setCachedVerifiedUrl(opts.cacheKey, finalWinner, VERIFIED_PLAYBACK_URL_TTL_MS, false, startEpoch);
           const playingState: CoordinatorUiState = {
             status: 'playing',
             message: '',

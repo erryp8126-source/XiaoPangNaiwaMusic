@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
+import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import {
   isAndroid,
   nativeSecureGetSecret,
@@ -78,6 +79,8 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
   // Web/PWA 仅内存驻留，原生端由 SecureCredentialStore / Keychain 硬件加密托管
   const bilibiliSessionCookie = ref('');
   const qqSessionCookie = ref('');
+  // 仅内存、不含任何身份信息的 QQ 绑定代次，用于即时隔离播放缓存与丢弃过期解析
+  const qqBindGeneration = ref(0);
 
   const persistProfiles = () => {
     writeStoredProfiles({
@@ -140,6 +143,8 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
       isVip: Boolean(profile.isVip),
       boundAt: Date.now()
     };
+    qqBindGeneration.value += 1;
+    playbackSourceCoordinator.bumpQqBindingContext();
     persistProfiles();
   };
 
@@ -149,12 +154,15 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
       nativeSecureRemoveSecret(QQMUSIC_SECRET_KEY);
     }
     qqProfile.value = null;
+    qqBindGeneration.value += 1;
+    playbackSourceCoordinator.bumpQqBindingContext();
     persistProfiles();
   };
 
   return {
     bilibiliProfile,
     qqProfile,
+    qqBindGeneration,
     isBilibiliBound,
     isQqBound,
     getBilibiliCookie,

@@ -1415,6 +1415,8 @@ test('顺序播放下第二首仅串行预取官方URL且命中缓存，跳过�
     { id: 1003, source: 'netease', isPodcast: true },
     { id: 1003, source: 'netease', playMusicUrl: 'https://cdn.example.net/pre.mp3' },
     { id: 1003, source: 'external' },
+    { id: 1003, externalProvider: 'qq' },
+    { id: 1003, externalId: 'qq_abc' },
     { id: 'ext_migu_1003', source: 'external' },
     { id: 'local_1', source: 'local' },
     { id: 'BV1xx411c7mD', source: 'bilibili' }
@@ -1422,5 +1424,111 @@ test('顺序播放下第二首仅串行预取官方URL且命中缓存，跳过�
     assert.deepEqual(await runPlaylistCase([trackA, trackB, skipC]), [
       { id: 1002, urlOnly: false }
     ]);
+  }
+});
+
+test('PlaybackSourceCoordinator 按来源与音质隔离缓存，禁止缓存 qq-bound 且代次变更拦截晚到写入', async () => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const pc = new PlaybackSourceCoordinator();
+
+  // 1) Valid reuse + source/quality isolation + invalidateSongCache prefix safety
+  const ncmKey = '12345|netease|higher|pyncmd,migu|multi|g0|qu0';
+  const extKey = '12345|external|higher|pyncmd,migu|multi|g0|qu0';
+  const hqKey = '12345|netease|lossless|pyncmd,migu|multi|g0|qu0';
+  const neighborKey = '123450|netease|higher|pyncmd,migu|multi|g0|qu0';
+
+  pc.setCachedVerifiedUrl(ncmKey, { url: 'https://m7.music.126.net/ncm.mp3', source: 'official' });
+  pc.setCachedVerifiedUrl(extKey, { url: 'https://cdn.example.net/ext.mp3', source: 'migu' });
+  pc.setCachedVerifiedUrl(hqKey, { url: 'https://m7.music.126.net/hq.flac', source: 'official' });
+  pc.setCachedVerifiedUrl(neighborKey, { url: 'https://m7.music.126.net/neighbor.mp3', source: 'official' });
+
+  assert.equal(pc.getCachedVerifiedUrl(ncmKey)?.url, 'https://m7.music.126.net/ncm.mp3');
+  assert.equal(pc.getCachedVerifiedUrl(extKey)?.url, 'https://cdn.example.net/ext.mp3');
+  assert.equal(pc.getCachedVerifiedUrl(hqKey)?.url, 'https://m7.music.126.net/hq.flac');
+
+  pc.invalidateSongCache('12345');
+  assert.equal(pc.getCachedVerifiedUrl(ncmKey), null);
+  assert.equal(pc.getCachedVerifiedUrl(extKey), null);
+  assert.equal(pc.getCachedVerifiedUrl(hqKey), null);
+  assert.equal(pc.getCachedVerifiedUrl(neighborKey)?.url, 'https://m7.music.126.net/neighbor.mp3');
+
+  // 2) qq-bound winners must NEVER enter verifiedCache (via setter or playWithVerificationAndFallback)
+  const qqKey = '77777|netease|higher|migu|multi|g0|qb1';
+  for (const field of ['source', 'strategy', 'platform']) {
+    pc.setCachedVerifiedUrl(qqKey, { url: 'https://cdn.example.net/qq.mp3', [field]: 'qq-bound' });
+    assert.equal(pc.getCachedVerifiedUrl(qqKey), null);
+  }
+  const qqPlay = await pc.playWithVerificationAndFallback({
+    cacheKey: qqKey,
+    expectedDurationMs: 200000,
+    officialProvider: null,
+    fallbackProviders: [
+      {
+        key: 'qq-bound',
+        resolve: async () => ({
+          url: 'https://cdn.example.net/qq-win.mp3',
+          source: 'qq-bound',
+          strategy: 'qq-bound',
+          platform: 'qq-bound'
+        })
+      }
+    ],
+    preserveSourceOrder: true,
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer() {}
+  });
+  assert.equal(qqPlay.outcome, 'playing');
+  assert.equal(pc.getCachedVerifiedUrl(qqKey), null);
+
+  // 3) Late write from in-flight prepareNext / playAttempt after bumpQqBindingContext, bumpAuthContext, or clearAllCache is blocked
+  for (const trigger of ['qq', 'auth', 'clear']) {
+    const c = new PlaybackSourceCoordinator();
+    const key = `88888|netease|higher|migu|multi|g0|qu0`;
+    const bump = () => {
+      if (trigger === 'qq') return c.bumpQqBindingContext();
+      if (trigger === 'auth') return c.bumpAuthContext();
+      c.clearAllCache();
+    };
+    const prep = await c.prepareNext({
+      cacheKey: key,
+      expectedDurationMs: 200000,
+      officialProvider: {
+        key: 'official',
+        resolve: async () => ({ url: 'https://m7.music.126.net/late.mp3', source: 'official', time: 200000 })
+      },
+      fallbackProviders: [],
+      preserveSourceOrder: true,
+      officialOnly: true,
+      signal: new AbortController().signal,
+      valid: () => true,
+      probe: async () => {
+        bump();
+        return true;
+      }
+    });
+    assert.equal(prep, null);
+    assert.equal(c.getCachedVerifiedUrl(key), null);
+
+    const epochBeforePlay = c.getCacheEpoch();
+    const playRes = await c.playWithVerificationAndFallback({
+      cacheKey: key,
+      expectedDurationMs: 200000,
+      officialProvider: {
+        key: 'official',
+        resolve: async () => ({ url: 'https://m7.music.126.net/late-play.mp3', source: 'official', time: 200000 })
+      },
+      fallbackProviders: [],
+      preserveSourceOrder: true,
+      probeUrl: async () => {
+        bump();
+        return true;
+      },
+      startPlayer: async () => {},
+      stopPlayer() {}
+    });
+    assert.equal(playRes.outcome, 'playing');
+    assert.ok(c.getCacheEpoch() > epochBeforePlay);
+    assert.equal(c.getCachedVerifiedUrl(key), null);
   }
 });

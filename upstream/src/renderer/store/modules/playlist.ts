@@ -203,8 +203,9 @@ export const usePlaylistStore = defineStore(
       const second = list[secondIndex];
       if (!second || second.id === current.id || second.id === next.id) return;
       if (second.isPodcast || second.playMusicUrl ||
-          second.source === 'external' || second.source === 'local' ||
-          second.source === 'bilibili' || (second as any).bvid ||
+          (second.source && second.source !== 'netease') ||
+          (second as any).externalProvider || (second as any).externalId ||
+          (second as any).bvid ||
           /^(local_|dl_|ext_|BV)/.test(String(second.id)) ||
           !/^\d+$/.test(String(second.id))) return;
       await core.prepareNextSong(

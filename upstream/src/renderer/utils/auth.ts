@@ -5,6 +5,7 @@
  * 在组件内部，建议直接使用 userStore 中的状态。
  */
 
+import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import {
   getNativeNeteaseCookieFromStore,
   isAndroid,
@@ -94,10 +95,15 @@ export function hasPermission(requireAuth: boolean = false): boolean {
 export function persistNeteaseAuthToken(token: string): void {
   const clean = typeof token === 'string' ? token.trim() : '';
   if (!clean) return;
+  let prev = '';
   try {
+    prev = (localStorage.getItem('token') || '').trim();
     localStorage.setItem('token', clean);
   } catch {
     // ignore storage errors
+  }
+  if (clean !== prev) {
+    playbackSourceCoordinator.bumpAuthContext();
   }
   if (isAndroid()) {
     nativeSecureSetSecret(NATIVE_NETEASE_COOKIE_SECRET_KEY, clean);
@@ -113,6 +119,7 @@ export function removeNeteaseAuthToken(): void {
   } catch {
     // ignore
   }
+  playbackSourceCoordinator.bumpAuthContext();
   if (isAndroid()) {
     nativeSecureRemoveSecret(NATIVE_NETEASE_COOKIE_SECRET_KEY);
   }
