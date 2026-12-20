@@ -27,6 +27,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.URI
 import java.net.URLEncoder
@@ -36,6 +37,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
@@ -63,6 +65,18 @@ class MusicUnblockEngine internal constructor(
     private var customHttpTextExecutor: ((String, Map<String, String>) -> String?)? = null
 
     @Volatile
+    private var customTextHttpExecutor: ((Request) -> Response)? = null
+
+    @Volatile
+    private var sourceOutcomeObserver: ((RequestDiagnostics) -> Unit)? = null
+
+    @Volatile
+    private var testRaceTimeoutMs: Long? = null
+
+    @Volatile
+    private var testGdRetryDelayMs: Long? = null
+
+    @Volatile
     private var crossPlatformIdStore: CrossPlatformTrackIdStore? = null
 
     @Volatile
@@ -70,6 +84,10 @@ class MusicUnblockEngine internal constructor(
 
     fun setCrossPlatformTrackIdStore(store: CrossPlatformTrackIdStore?) {
         crossPlatformIdStore = store
+    }
+
+    fun setSourceOutcomeObserver(observer: ((RequestDiagnostics) -> Unit)?) {
+        sourceOutcomeObserver = observer
     }
 
     internal fun configureCrossPlatformTesting(
@@ -82,8 +100,63 @@ class MusicUnblockEngine internal constructor(
         idMappingObserver = observer
     }
 
+    internal fun configureSourceDiagnosticsTesting(
+        textHttpExecutor: ((Request) -> Response)? = null,
+        observer: ((RequestDiagnostics) -> Unit)? = null,
+        raceTimeoutMs: Long? = null,
+        gdRetryDelayMs: Long? = null
+    ) {
+        customTextHttpExecutor = textHttpExecutor
+        sourceOutcomeObserver = observer
+        testRaceTimeoutMs = raceTimeoutMs
+        testGdRetryDelayMs = gdRetryDelayMs
+    }
+
     internal val healthTracker = SourceHealthTracker(clockMs = clockMs)
     private val idMappingStats = ConcurrentHashMap<String, AtomicLong>()
+    private val requestIdSeq = AtomicLong(0L)
+    private val sourceOutcomeStats = ConcurrentHashMap<String, AtomicLong>()
+    private val diagnosticsLock = Any()
+    private val recentDiagnostics = ArrayDeque<RequestDiagnostics>()
+
+    private fun recordRequestDiagnostics(
+        songId: String,
+        winnerSource: String?,
+        fromCache: Boolean,
+        outcomes: Map<String, SourceAttemptRecord>
+    ) {
+        val safeSongId = songId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
+        val snapshot = LinkedHashMap<String, SourceAttemptRecord>(outcomes.size)
+        for ((k, v) in outcomes.entries.sortedBy { it.key }) {
+            snapshot[k] = v
+            val statKey = "${v.source}_${v.category.code}"
+            sourceOutcomeStats.computeIfAbsent(statKey) { AtomicLong(0L) }.incrementAndGet()
+        }
+        val diag = RequestDiagnostics(
+            requestId = requestIdSeq.incrementAndGet(),
+            songId = safeSongId,
+            winnerSource = winnerSource,
+            fromCache = fromCache,
+            outcomes = snapshot,
+            timestampMs = clockMs()
+        )
+        synchronized(diagnosticsLock) {
+            if (recentDiagnostics.size >= MAX_RECENT_DIAGNOSTICS) {
+                recentDiagnostics.removeFirst()
+            }
+            recentDiagnostics.addLast(diag)
+        }
+        sourceOutcomeObserver?.let { obs -> runCatching { obs.invoke(diag) } }
+    }
+
+    fun getRecentRequestDiagnostics(): List<RequestDiagnostics> =
+        synchronized(diagnosticsLock) { recentDiagnostics.toList() }
+
+    fun getLastRequestDiagnostics(): RequestDiagnostics? =
+        synchronized(diagnosticsLock) { recentDiagnostics.lastOrNull() }
+
+    fun getSourceOutcomeSummary(): Map<String, Long> =
+        sourceOutcomeStats.entries.associate { it.key to it.value.get() }
 
     private fun recordIdMappingEvent(platform: String, hitType: IdMappingHitType) {
         val statKey = "${platform}_${hitType.name.lowercase(Locale.ROOT)}"
@@ -133,8 +206,35 @@ class MusicUnblockEngine internal constructor(
         val timeoutSeen: AtomicBoolean,
         val cancelCallbacks: CopyOnWriteArrayList<() -> Unit> = CopyOnWriteArrayList(),
         val cancelled: AtomicBoolean = AtomicBoolean(false),
-        val skipProbe: Boolean = false
+        val skipProbe: Boolean = false,
+        val startedAtMs: Long = 0L,
+        val workerTimeoutSeen: AtomicBoolean = AtomicBoolean(false),
+        val outcomeRef: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
+        val lastHttpOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
+        val lastProbeOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null)
     )
+
+    private fun setWorkerOutcome(category: SourceOutcomeCategory) {
+        activeWorkerContext.get()?.outcomeRef?.set(category)
+    }
+
+    private fun recordAttemptIfAbsent(
+        sink: ConcurrentHashMap<String, SourceAttemptRecord>?,
+        source: String,
+        category: SourceOutcomeCategory,
+        penalizedHealth: Boolean,
+        elapsedMs: Long
+    ) {
+        sink?.putIfAbsent(
+            source,
+            SourceAttemptRecord(
+                source = source,
+                category = category,
+                penalizedHealth = penalizedHealth,
+                elapsedMs = elapsedMs.coerceAtLeast(0L)
+            )
+        )
+    }
 
     private class RaceWorkerHandle(
         val job: Job,
@@ -192,6 +292,71 @@ class MusicUnblockEngine internal constructor(
         internal const val MAX_CONCURRENT_SOURCES = 2
         internal const val VERIFIED_URL_CACHE_TTL_MS = 4L * 60L * 1000L
         internal const val MAX_VERIFIED_CACHE_ENTRIES = 300
+        internal const val MAX_RECENT_DIAGNOSTICS = 32
+
+        enum class SourceOutcomeCategory(val code: String, val penalizesHealth: Boolean) {
+            OK("ok", false),
+            HTTP_EMPTY("http_empty", true),
+            TIMEOUT("timeout", true),
+            NETWORK_ERROR("network_error", true),
+            RATE_LIMITED_OR_SERVICE_ERROR("rate_limited_or_service_error", true),
+            UNAUTHORIZED_OR_NOT_FOUND("unauthorized_or_not_found", false),
+            PARSE_ERROR("parse_error", true),
+            SEARCH_EMPTY("search_empty", false),
+            CANDIDATES_FILTERED("candidates_filtered", false),
+            URL_EMPTY_OR_INVALID("url_empty_or_invalid", false),
+            AUDIO_REJECTED_NOTICE("audio_rejected_notice", false),
+            AUDIO_REJECTED_DURATION("audio_rejected_duration", false),
+            AUDIO_REJECTED_CONTENT("audio_rejected_content", false),
+            CANCELLED("cancelled", false),
+            COOLED_SKIPPED("cooled_skipped", false),
+            UNKNOWN_FAILURE("unknown_failure", true)
+        }
+
+        data class SourceAttemptRecord(
+            val source: String,
+            val category: SourceOutcomeCategory,
+            val penalizedHealth: Boolean,
+            val elapsedMs: Long
+        )
+
+        data class RequestDiagnostics(
+            val requestId: Long,
+            val songId: String,
+            val winnerSource: String?,
+            val fromCache: Boolean,
+            val outcomes: Map<String, SourceAttemptRecord>,
+            val timestampMs: Long
+        )
+
+        internal fun selectAggregatedOutcome(observed: List<SourceOutcomeCategory>): SourceOutcomeCategory {
+            if (observed.isEmpty()) return SourceOutcomeCategory.UNKNOWN_FAILURE
+            val trackLevelOrder = listOf(
+                SourceOutcomeCategory.AUDIO_REJECTED_NOTICE,
+                SourceOutcomeCategory.AUDIO_REJECTED_DURATION,
+                SourceOutcomeCategory.AUDIO_REJECTED_CONTENT,
+                SourceOutcomeCategory.URL_EMPTY_OR_INVALID,
+                SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND,
+                SourceOutcomeCategory.CANDIDATES_FILTERED,
+                SourceOutcomeCategory.SEARCH_EMPTY
+            )
+            for (cat in trackLevelOrder) {
+                if (cat in observed) return cat
+            }
+            val faultOrder = listOf(
+                SourceOutcomeCategory.TIMEOUT,
+                SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+                SourceOutcomeCategory.NETWORK_ERROR,
+                SourceOutcomeCategory.PARSE_ERROR,
+                SourceOutcomeCategory.HTTP_EMPTY,
+                SourceOutcomeCategory.CANCELLED,
+                SourceOutcomeCategory.UNKNOWN_FAILURE
+            )
+            for (cat in faultOrder) {
+                if (cat in observed) return cat
+            }
+            return SourceOutcomeCategory.UNKNOWN_FAILURE
+        }
 
         internal fun buildVerifiedCacheKey(
             originalSource: String?,
@@ -1139,6 +1304,10 @@ class MusicUnblockEngine internal constructor(
             candidates = allCandidates
         )
 
+        val requestOutcomes = ConcurrentHashMap<String, SourceAttemptRecord>()
+        var winnerSourceForDiag: String? = null
+        var fromCacheForDiag = false
+
         if (!rejectedUrl.isNullOrBlank()) {
             crossPlatformIdStore?.discardPendingByUrl(rejectedUrl)
         }
@@ -1146,7 +1315,10 @@ class MusicUnblockEngine internal constructor(
             verifiedUrlCache.remove(cacheKey)
         } else if (!skipProbe) {
             getCachedVerifiedResult(cacheKey)?.let { cached ->
-                safeLogD("Unblock cache hit [$keyword/$songId] via ${cached.platform}")
+                winnerSourceForDiag = cached.platform
+                fromCacheForDiag = true
+                recordRequestDiagnostics(songId, winnerSourceForDiag, true, emptyMap())
+                safeLogD("Unblock cache hit [$songId] via ${cached.platform}")
                 return cached
             }
         }
@@ -1154,59 +1326,70 @@ class MusicUnblockEngine internal constructor(
         if (allCandidates.isEmpty()) return null
 
         val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
-        val deadlineMs = clockMs() + TOTAL_UNBLOCK_TIMEOUT_MS
+        val deadlineMs = clockMs() + (testRaceTimeoutMs ?: TOTAL_UNBLOCK_TIMEOUT_MS)
 
-        if (healthySources.isNotEmpty()) {
-            val orderedHealthy = healthySources.filter { it in PRIMARY_TIER_SOURCES } +
-                healthySources.filter { it !in PRIMARY_TIER_SOURCES }
-            val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
-            val racedWinner = raceConcurrentSources(
-                independentFirst(orderedHealthy),
-                songId,
-                keyword,
-                songName,
-                artists,
-                expectedDurationMs,
-                raceBudgetMs,
-                isCancelled,
-                skipProbe,
-                timeoutSeen,
-                rejectedUrl,
-                identity,
-                clearGen
-            )
-            if (isCancelled?.invoke() == true) return null
-            if (racedWinner != null && racedWinner.url.startsWith("http")) {
-                if (!skipProbe) putCachedVerifiedResult(cacheKey, racedWinner)
-                safeLogD("Unblocked [$keyword/$songId] via ${racedWinner.platform} (race<=2): ${racedWinner.url.take(80)}")
-                return racedWinner
+        try {
+            if (healthySources.isNotEmpty()) {
+                for (cSrc in cooledSources) {
+                    recordAttemptIfAbsent(requestOutcomes, cSrc, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
+                }
+                val orderedHealthy = healthySources.filter { it in PRIMARY_TIER_SOURCES } +
+                    healthySources.filter { it !in PRIMARY_TIER_SOURCES }
+                val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
+                val racedWinner = raceConcurrentSources(
+                    independentFirst(orderedHealthy),
+                    songId,
+                    keyword,
+                    songName,
+                    artists,
+                    expectedDurationMs,
+                    raceBudgetMs,
+                    isCancelled,
+                    skipProbe,
+                    timeoutSeen,
+                    rejectedUrl,
+                    identity,
+                    clearGen,
+                    requestOutcomes
+                )
+                if (isCancelled?.invoke() == true) return null
+                if (racedWinner != null && racedWinner.url.startsWith("http")) {
+                    if (!skipProbe) putCachedVerifiedResult(cacheKey, racedWinner)
+                    winnerSourceForDiag = racedWinner.platform
+                    safeLogD("Unblocked [$songId] via ${racedWinner.platform} (race<=2)")
+                    return racedWinner
+                }
+            } else if (cooledSources.isNotEmpty()) {
+                // 若所有源均处于冷却期（如短暂断网后恢复），保留最多 2 个源并行保底尝试避免彻底无声
+                val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
+                val fallbackWinner = raceConcurrentSources(
+                    cooledSources.take(MAX_CONCURRENT_SOURCES),
+                    songId,
+                    keyword,
+                    songName,
+                    artists,
+                    expectedDurationMs,
+                    raceBudgetMs,
+                    isCancelled,
+                    skipProbe,
+                    timeoutSeen,
+                    rejectedUrl,
+                    identity,
+                    clearGen,
+                    requestOutcomes
+                )
+                if (isCancelled?.invoke() == true) return null
+                if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
+                    if (!skipProbe) putCachedVerifiedResult(cacheKey, fallbackWinner)
+                    winnerSourceForDiag = fallbackWinner.platform
+                    safeLogD("Unblocked [$songId] via cooled fallback ${fallbackWinner.platform}")
+                    return fallbackWinner
+                }
             }
-        } else if (cooledSources.isNotEmpty()) {
-            // 若所有源均处于冷却期（如短暂断网后恢复），保留最多 2 个源并行保底尝试避免彻底无声
-            val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
-            val fallbackWinner = raceConcurrentSources(
-                cooledSources.take(MAX_CONCURRENT_SOURCES),
-                songId,
-                keyword,
-                songName,
-                artists,
-                expectedDurationMs,
-                raceBudgetMs,
-                isCancelled,
-                skipProbe,
-                timeoutSeen,
-                rejectedUrl,
-                identity,
-                clearGen
-            )
-            if (isCancelled?.invoke() == true) return null
-            if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
-                if (!skipProbe) putCachedVerifiedResult(cacheKey, fallbackWinner)
-                safeLogD("Unblocked [$keyword/$songId] via cooled fallback ${fallbackWinner.platform}")
-                return fallbackWinner
-            }
+            return null
+        } finally {
+            recordRequestDiagnostics(songId, winnerSourceForDiag, fromCacheForDiag, requestOutcomes)
         }
-        return null
     }
 
     private fun executeSourceSearch(
@@ -1253,13 +1436,14 @@ class MusicUnblockEngine internal constructor(
         timeoutSeen: AtomicBoolean,
         rejectedUrl: String?,
         identity: TrackIdentity? = null,
-        clearGen: Long = crossPlatformClearGeneration()
+        clearGen: Long = crossPlatformClearGeneration(),
+        requestOutcomes: ConcurrentHashMap<String, SourceAttemptRecord>? = null
     ): UnblockResult? {
         if (sources.isEmpty() || timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         if (sources.size == 1) {
             return runSourceWithTimeout(
                 sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs,
-                isCancelled, skipProbe, timeoutSeen, rejectedUrl, identity, clearGen
+                isCancelled, skipProbe, timeoutSeen, rejectedUrl, identity, clearGen, requestOutcomes
             )
         }
         return runBlocking {
@@ -1273,6 +1457,7 @@ class MusicUnblockEngine internal constructor(
             val queueLock = Any()
             val queue = ArrayDeque(sources)
             val pendingSources = ConcurrentHashMap.newKeySet<String>()
+            val pendingContexts = ConcurrentHashMap<String, WorkerCancelContext>()
             val handles = CopyOnWriteArrayList<RaceWorkerHandle>()
 
             fun launchWorkersLocked() {
@@ -1286,7 +1471,9 @@ class MusicUnblockEngine internal constructor(
                     val src = queue.removeFirst()
                     inFlight++
                     pendingSources.add(src)
-                    val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe)
+                    val startedAt = clockMs()
+                    val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe, startedAtMs = startedAt)
+                    pendingContexts[src] = ctx
                     val job = raceWorkerScope.launch(start = CoroutineStart.LAZY) {
                         try {
                             val res = runInterruptible {
@@ -1297,12 +1484,17 @@ class MusicUnblockEngine internal constructor(
                                     activeWorkerContext.remove()
                                 }
                             }
-                            if (res != null && res.url == rejectedUrl) return@launch
+                            val elapsed = clockMs() - startedAt
+                            if (res != null && res.url == rejectedUrl) {
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed)
+                                return@launch
+                            }
                             if (res != null && res.url.startsWith("http")) {
                                 if (!ctx.cancelled.get() && !externalCancelled.get() && !timedOut.get() &&
                                     winnerClaimed.compareAndSet(false, true)
                                 ) {
                                     healthTracker.recordSuccess(src)
+                                    recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.OK, false, elapsed)
                                     val finalRes = res.copy(verified = !skipProbe)
                                     handles.forEach { h ->
                                         if (h.ctx !== ctx) h.cancelAll()
@@ -1310,15 +1502,26 @@ class MusicUnblockEngine internal constructor(
                                     winner.complete(finalRes)
                                 }
                             } else if (!winnerClaimed.get() && !ctx.cancelled.get() && !externalCancelled.get() && !timedOut.get()) {
-                                healthTracker.recordFailure(src)
+                                val cat = ctx.outcomeRef.get() ?: SourceOutcomeCategory.UNKNOWN_FAILURE
+                                val shouldPenalize = cat.penalizesHealth
+                                if (shouldPenalize) {
+                                    healthTracker.recordFailure(src)
+                                }
+                                recordAttemptIfAbsent(requestOutcomes, src, cat, shouldPenalize, elapsed)
+                            } else {
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed)
                             }
                         } catch (_: CancellationException) {
-                            // 被胜出源或切歌取消时不计为失败
+                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt)
                         } catch (_: InterruptedException) {
-                            // 被中断取消时不计为失败
+                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt)
                         } catch (_: Throwable) {
+                            val elapsed = clockMs() - startedAt
                             if (!winnerClaimed.get() && !ctx.cancelled.get() && !externalCancelled.get() && !timedOut.get()) {
                                 healthTracker.recordFailure(src)
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.UNKNOWN_FAILURE, true, elapsed)
+                            } else {
+                                recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed)
                             }
                         } finally {
                             pendingSources.remove(src)
@@ -1356,13 +1559,17 @@ class MusicUnblockEngine internal constructor(
             } else null
 
             var timedOutSources: List<String> = emptyList()
+            var unstartedQueued: List<String> = emptyList()
             val raced = try {
                 // A completed search with no match is distinct from an expired deadline.
                 val result = withTimeoutOrNull(timeoutMs) { Result.success(winner.await()) }
                 if (result == null && !winnerClaimed.get() && !externalCancelled.get()) {
                     timeoutSeen.set(true)
                     timedOut.set(true)
-                    timedOutSources = pendingSources.toList()
+                    synchronized(queueLock) {
+                        timedOutSources = pendingSources.toList()
+                        unstartedQueued = queue.toList()
+                    }
                 }
                 result?.getOrNull()
             } finally {
@@ -1371,7 +1578,16 @@ class MusicUnblockEngine internal constructor(
             }
 
             timedOutSources.forEach { timedOutSrc ->
-                healthTracker.recordFailure(timedOutSrc)
+                val ctx = pendingContexts[timedOutSrc]
+                val elapsed = if (ctx != null) (clockMs() - ctx.startedAtMs).coerceAtLeast(0L) else 0L
+                val penalize = (ctx?.workerTimeoutSeen?.get() == true) || elapsed >= SEARCH_HTTP_TIMEOUT_MS
+                if (penalize) {
+                    healthTracker.recordFailure(timedOutSrc)
+                }
+                recordAttemptIfAbsent(requestOutcomes, timedOutSrc, SourceOutcomeCategory.TIMEOUT, penalize, elapsed)
+            }
+            unstartedQueued.forEach { queuedSrc ->
+                recordAttemptIfAbsent(requestOutcomes, queuedSrc, SourceOutcomeCategory.CANCELLED, false, 0L)
             }
             raced
         }
@@ -1390,14 +1606,20 @@ class MusicUnblockEngine internal constructor(
         timeoutSeen: AtomicBoolean,
         rejectedUrl: String?,
         identity: TrackIdentity? = null,
-        clearGen: Long = crossPlatformClearGeneration()
+        clearGen: Long = crossPlatformClearGeneration(),
+        requestOutcomes: ConcurrentHashMap<String, SourceAttemptRecord>? = null
     ): UnblockResult? {
-        if (timeoutMs <= 0L || isCancelled?.invoke() == true) return null
+        if (timeoutMs <= 0L || isCancelled?.invoke() == true) {
+            recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, 0L)
+            return null
+        }
         return runBlocking {
             val completedNormal = AtomicBoolean(false)
             val externalCancelled = AtomicBoolean(false)
+            val thrownUnexpected = AtomicBoolean(false)
             val deferred = CompletableDeferred<UnblockResult?>()
-            val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe)
+            val startedAt = clockMs()
+            val ctx = WorkerCancelContext(timeoutSeen, skipProbe = skipProbe, startedAtMs = startedAt)
             val workerJob = raceWorkerScope.launch {
                 try {
                     val out = runInterruptible {
@@ -1420,6 +1642,7 @@ class MusicUnblockEngine internal constructor(
                     deferred.complete(null)
                 } catch (_: Throwable) {
                     if (!ctx.cancelled.get() && !externalCancelled.get()) {
+                        thrownUnexpected.set(true)
                         completedNormal.set(true)
                     }
                     deferred.complete(null)
@@ -1448,16 +1671,36 @@ class MusicUnblockEngine internal constructor(
                 handle.cancelAll()
             }
 
-            if (externalCancelled.get() || (res != null && res.url == rejectedUrl)) {
+            val elapsed = clockMs() - startedAt
+            if (externalCancelled.get()) {
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, elapsed)
+                null
+            } else if (res != null && res.url == rejectedUrl) {
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed)
                 null
             } else if (res != null && res.url.startsWith("http")) {
                 healthTracker.recordSuccess(sourceKey)
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed)
                 res.copy(verified = !skipProbe)
-            } else {
-                // 仅当源真实失败或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
-                if (completedNormal.get() || timeoutMs >= SEARCH_HTTP_TIMEOUT_MS) {
+            } else if (completedNormal.get()) {
+                val cat = if (thrownUnexpected.get()) {
+                    SourceOutcomeCategory.UNKNOWN_FAILURE
+                } else {
+                    ctx.outcomeRef.get() ?: SourceOutcomeCategory.UNKNOWN_FAILURE
+                }
+                val penalize = cat.penalizesHealth
+                if (penalize) {
                     healthTracker.recordFailure(sourceKey)
                 }
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, cat, penalize, elapsed)
+                null
+            } else {
+                // 仅当源实际遇到超时或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
+                val penalize = ctx.workerTimeoutSeen.get() || timeoutMs >= SEARCH_HTTP_TIMEOUT_MS
+                if (penalize) {
+                    healthTracker.recordFailure(sourceKey)
+                }
+                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.TIMEOUT, penalize, elapsed)
                 null
             }
         }
@@ -1468,21 +1711,37 @@ class MusicUnblockEngine internal constructor(
      */
     private fun searchPyncmd(songId: String, expectedDurationMs: Long = 0L): UnblockResult? {
         val cleanId = songId.trim()
-        if (cleanId.isEmpty() || !cleanId.all { it.isDigit() }) return null
+        if (cleanId.isEmpty() || !cleanId.all { it.isDigit() }) {
+            setWorkerOutcome(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
+        val observed = ArrayList<SourceOutcomeCategory>()
         for (br in listOf("999", "320")) {
             val urlEndpoint = "$baseUrl?types=url&source=netease&id=$cleanId&br=$br"
-            val urlBody = httpGetGdText(urlEndpoint) ?: continue
-            val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
+            val urlBody = httpGetGdText(urlEndpoint) ?: run {
+                observed.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+                continue
+            }
+            val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: run {
+                observed.add(SourceOutcomeCategory.PARSE_ERROR)
+                continue
+            }
             val rawUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
             if (!rawUrl.isNullOrBlank() && rawUrl.startsWith("http")) {
                 val playUrl = NeteaseApiClient.normalizePlaybackUrl(rawUrl)
                 val bitrate = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
-                if (!validateCandidateAudioUrl(playUrl, expectedDurationMs, bitrate)) continue
+                if (!validateCandidateAudioUrl(playUrl, expectedDurationMs, bitrate)) {
+                    observed.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    continue
+                }
                 val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
                 return UnblockResult(url = playUrl, br = bitrate, size = size, platform = "pyncmd")
+            } else {
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             }
         }
+        setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
     }
 
@@ -1522,9 +1781,13 @@ class MusicUnblockEngine internal constructor(
         rejectedUrl: String? = null,
         fastIdBudget: Boolean = false,
         lookupDeadlineMs: Long = Long.MAX_VALUE,
-        timeoutOverride: AtomicBoolean? = null
+        timeoutOverride: AtomicBoolean? = null,
+        observedOutcomes: MutableList<SourceOutcomeCategory>? = null
     ): UnblockResult? {
-        val valid = KuwoTrackId.parse(trackId.rid) ?: return null
+        val valid = KuwoTrackId.parse(trackId.rid) ?: run {
+            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
         if (isCurrentWorkerCancelled()) throw InterruptedException()
         val encodedRid = enc(valid.rid)
         val urlApi = "https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=$encodedRid&format=mp3"
@@ -1534,15 +1797,28 @@ class MusicUnblockEngine internal constructor(
             fastIdBudget = fastIdBudget,
             timeoutOverride = timeoutOverride
         )
-        val urlJson = urlBody?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
-        val playUrl = urlJson?.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
-        if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && playUrl != rejectedUrl &&
-            validateCandidateAudioUrl(playUrl, expectedDurationMs, 320_000)
-        ) {
-            return UnblockResult(url = playUrl, br = 320000, platform = "kuwo")
+        if (urlBody == null) {
+            observedOutcomes?.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+        } else {
+            val urlJson = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull()
+            if (urlJson == null) {
+                observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
+            } else {
+                val playUrl = urlJson.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                if (playUrl.isNullOrBlank() || !playUrl.startsWith("http") || playUrl == rejectedUrl) {
+                    observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, 320_000)) {
+                    return UnblockResult(url = playUrl, br = 320000, platform = "kuwo")
+                } else {
+                    observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                }
+            }
         }
         if (isCurrentWorkerCancelled()) throw InterruptedException()
-        if (fastIdBudget && clockMs() >= lookupDeadlineMs) return null
+        if (fastIdBudget && clockMs() >= lookupDeadlineMs) {
+            observedOutcomes?.add(SourceOutcomeCategory.TIMEOUT)
+            return null
+        }
         // convert_url3 返回酷我短提示音或失效时，继续尝试备选 playUrl 接口
         val altApi = "http://www.kuwo.cn/api/v1/www/music/playUrl?mid=$encodedRid&type=music&httpsStatus=1&br=320kmp3"
         val altBody = httpGetText(
@@ -1550,14 +1826,23 @@ class MusicUnblockEngine internal constructor(
             mapOf("User-Agent" to DEFAULT_UA, "Referer" to "http://www.kuwo.cn/"),
             fastIdBudget = fastIdBudget,
             timeoutOverride = timeoutOverride
-        ) ?: return null
-        val altJson = runCatching { JsonParser.parseString(altBody).asJsonObject }.getOrNull()
-        val altUrl = altJson?.getAsJsonObject("data")?.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
-        if (!altUrl.isNullOrBlank() && altUrl.startsWith("http") && altUrl != rejectedUrl &&
-            validateCandidateAudioUrl(altUrl, expectedDurationMs, 320_000)
-        ) {
+        ) ?: run {
+            observedOutcomes?.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            return null
+        }
+        val altJson = runCatching { JsonParser.parseString(altBody).asJsonObject }.getOrNull() ?: run {
+            observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
+        val altUrl = altJson.getAsJsonObject("data")?.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
+        if (altUrl.isNullOrBlank() || !altUrl.startsWith("http") || altUrl == rejectedUrl) {
+            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
+        if (validateCandidateAudioUrl(altUrl, expectedDurationMs, 320_000)) {
             return UnblockResult(url = altUrl, br = 320000, platform = "kuwo")
         }
+        observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         return null
     }
 
@@ -1595,19 +1880,37 @@ class MusicUnblockEngine internal constructor(
                     recordIdMappingEvent(TargetPlatform.KUWO.key, IdMappingHitType.EVICTED)
                 }
                 recordIdMappingEvent(TargetPlatform.KUWO.key, IdMappingHitType.ID_MAP_FALLBACK)
+                activeWorkerContext.get()?.lastHttpOutcome?.set(null)
+                activeWorkerContext.get()?.lastProbeOutcome?.set(null)
             }
         }
 
         val q = enc(keyword)
         val searchUrl =
             "http://search.kuwo.cn/r.s?all=$q&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=$MAX_SEARCH_CANDIDATES"
-        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: return null
-        val root = parseKuwoSearchJson(body) ?: return null
-        val list = root.getAsJsonArray("abslist") ?: return null
-        if (list.size() == 0) return null
+        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: run {
+            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            return null
+        }
+        val root = parseKuwoSearchJson(body) ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
+        val list = root.getAsJsonArray("abslist") ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
+        if (list.size() == 0) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
 
         val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, list.size())).mapNotNull { idx ->
             runCatching { list[idx].asJsonObject }.getOrNull()
+        }
+        if (rawItems.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
         }
         val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
             val title = obj.get("SONGNAME")?.takeIf { !it.isJsonNull }?.asString
@@ -1617,13 +1920,21 @@ class MusicUnblockEngine internal constructor(
             val durMs = parseDurationFromJson(obj, "DURATION", "duration")
             TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
+        if (ranked.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
+            return null
+        }
 
+        val observed = ArrayList<SourceOutcomeCategory>()
         for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
             val obj = candidate.item
             val trackId = KuwoTrackId.parse(
                 obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString
-            ) ?: continue
-            val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl) ?: continue
+            ) ?: run {
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                continue
+            }
+            val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = observed) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             if (identity != null) {
                 crossPlatformIdStore?.recordPendingCandidate(res.url, identity, trackId, expectedDurationMs, clearGen)
@@ -1631,6 +1942,7 @@ class MusicUnblockEngine internal constructor(
             recordIdMappingEvent(TargetPlatform.KUWO.key, IdMappingHitType.KEYWORD_SEARCH)
             return res
         }
+        setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
     }
 
@@ -1643,11 +1955,28 @@ class MusicUnblockEngine internal constructor(
         val q = enc(keyword)
         val searchUrl =
             "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$q&page=1&pagesize=$MAX_SEARCH_CANDIDATES&showtype=1"
-        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: return null
-        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return null
-        val info = root.getAsJsonObject("data")?.getAsJsonArray("info") ?: return null
+        val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA)) ?: run {
+            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            return null
+        }
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
+        val info = root.getAsJsonObject("data")?.getAsJsonArray("info") ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
+        if (info.size() == 0) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
         val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, info.size())).mapNotNull { idx ->
             runCatching { info[idx].asJsonObject }.getOrNull()
+        }
+        if (rawItems.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
         }
         val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
             val title = obj.get("songname_original")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
@@ -1658,12 +1987,20 @@ class MusicUnblockEngine internal constructor(
             val durMs = parseDurationFromJson(obj, "duration", "timelength")
             TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
+        if (ranked.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
+            return null
+        }
 
+        val observed = ArrayList<SourceOutcomeCategory>()
         for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
             val obj = candidate.item
             val hash = obj.get("320hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
                 ?: obj.get("hash")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-                ?: continue
+                ?: run {
+                    observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                    continue
+                }
             val albumId = obj.get("album_id")?.takeIf { !it.isJsonNull }?.asString ?: ""
             val playApi =
                 "https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=$hash&album_id=$albumId&mid=1"
@@ -1673,16 +2010,27 @@ class MusicUnblockEngine internal constructor(
                     "User-Agent" to DEFAULT_UA,
                     "Cookie" to "kg_mid=2333; kg_dfid=2333"
                 )
-            ) ?: continue
-            val playJson = runCatching { JsonParser.parseString(playBody).asJsonObject }.getOrNull()
-            val data = playJson?.getAsJsonObject("data")
+            ) ?: run {
+                observed.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+                continue
+            }
+            val playJson = runCatching { JsonParser.parseString(playBody).asJsonObject }.getOrNull() ?: run {
+                observed.add(SourceOutcomeCategory.PARSE_ERROR)
+                continue
+            }
+            val data = playJson.getAsJsonObject("data")
             val playUrl = data?.get("play_url")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.startsWith("http") }
                 ?: data?.get("play_backup_url")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.startsWith("http") }
             val bitrate = (data?.get("bitrate")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
-            if (!playUrl.isNullOrBlank() && validateCandidateAudioUrl(playUrl, expectedDurationMs, bitrate)) {
+            if (playUrl.isNullOrBlank()) {
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, bitrate)) {
                 return UnblockResult(url = playUrl, br = bitrate, platform = "kugou")
+            } else {
+                observed.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
             }
         }
+        setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
     }
 
@@ -1692,9 +2040,13 @@ class MusicUnblockEngine internal constructor(
         rejectedUrl: String? = null,
         fastIdBudget: Boolean = false,
         lookupDeadlineMs: Long = Long.MAX_VALUE,
-        timeoutOverride: AtomicBoolean? = null
+        timeoutOverride: AtomicBoolean? = null,
+        observedOutcomes: MutableList<SourceOutcomeCategory>? = null
     ): UnblockResult? {
-        val valid = MiguTrackId.parse(trackId.copyrightId, trackId.contentId) ?: return null
+        val valid = MiguTrackId.parse(trackId.copyrightId, trackId.contentId) ?: run {
+            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
         if (isCurrentWorkerCancelled()) throw InterruptedException()
         val encodedCopyrightId = enc(valid.copyrightId)
         val encodedContentId = enc(valid.contentId)
@@ -1706,34 +2058,55 @@ class MusicUnblockEngine internal constructor(
             fastIdBudget = fastIdBudget,
             timeoutOverride = timeoutOverride
         )
-        val uRoot = urlBody?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
-        val resArr = uRoot?.getAsJsonArray("resource")
-        if (resArr != null && resArr.size() > 0) {
-            val resObj = resArr[0].asJsonObject
-            val formats = resObj.getAsJsonArray("newRateFormats") ?: resObj.getAsJsonArray("rateFormats")
-            if (formats != null && formats.size() > 0) {
-                for (i in formats.size() - 1 downTo 0) {
-                    val f = formats[i].asJsonObject
-                    val rawPath = f.get("androidUrl")?.takeIf { !it.isJsonNull }?.asString
-                        ?: f.get("url")?.takeIf { !it.isJsonNull }?.asString
-                        ?: continue
-                    val finalUrl = rawPath.replace(Regex("ftp://[^/]+"), "https://freetyst.nf.migu.cn")
-                    if (finalUrl.startsWith("http") && finalUrl != rejectedUrl &&
-                        validateCandidateAudioUrl(finalUrl, expectedDurationMs, 320_000)
-                    ) {
-                        return UnblockResult(url = finalUrl, br = 320000, platform = "migu")
+        if (urlBody == null) {
+            observedOutcomes?.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+        } else {
+            val uRoot = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull()
+            if (uRoot == null) {
+                observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
+            } else {
+                val resArr = uRoot.getAsJsonArray("resource")
+                val formats = resArr?.takeIf { it.size() > 0 }?.get(0)?.asJsonObject
+                    ?.let { it.getAsJsonArray("newRateFormats") ?: it.getAsJsonArray("rateFormats") }
+                var sawFormatCandidate = false
+                if (formats != null && formats.size() > 0) {
+                    for (i in formats.size() - 1 downTo 0) {
+                        val f = formats[i].asJsonObject
+                        val rawPath = f.get("androidUrl")?.takeIf { !it.isJsonNull }?.asString
+                            ?: f.get("url")?.takeIf { !it.isJsonNull }?.asString
+                            ?: continue
+                        sawFormatCandidate = true
+                        val finalUrl = rawPath.replace(Regex("ftp://[^/]+"), "https://freetyst.nf.migu.cn")
+                        if (!finalUrl.startsWith("http") || finalUrl == rejectedUrl) {
+                            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                        } else if (validateCandidateAudioUrl(finalUrl, expectedDurationMs, 320_000)) {
+                            return UnblockResult(url = finalUrl, br = 320000, platform = "migu")
+                        } else {
+                            observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                        }
                     }
+                }
+                if (!sawFormatCandidate) {
+                    observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                 }
             }
         }
         if (isCurrentWorkerCancelled()) throw InterruptedException()
-        if (fastIdBudget && clockMs() >= lookupDeadlineMs) return null
+        if (fastIdBudget && clockMs() >= lookupDeadlineMs) {
+            observedOutcomes?.add(SourceOutcomeCategory.TIMEOUT)
+            return null
+        }
         // 备选直接拼接
         val direct =
             "https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId=$encodedCopyrightId&contentId=$encodedContentId&toneFlag=HQ&resourceType=2&userId=15548614588710179085069&netType=00"
-        if (direct != rejectedUrl && validateCandidateAudioUrl(direct, expectedDurationMs, 320_000)) {
+        if (direct == rejectedUrl) {
+            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
+        if (validateCandidateAudioUrl(direct, expectedDurationMs, 320_000)) {
             return UnblockResult(url = direct, br = 320000, platform = "migu")
         }
+        observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         return null
     }
 
@@ -1771,6 +2144,8 @@ class MusicUnblockEngine internal constructor(
                     recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.EVICTED)
                 }
                 recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.ID_MAP_FALLBACK)
+                activeWorkerContext.get()?.lastHttpOutcome?.set(null)
+                activeWorkerContext.get()?.lastProbeOutcome?.set(null)
             }
         }
 
@@ -1784,11 +2159,28 @@ class MusicUnblockEngine internal constructor(
                 "Referer" to "https://m.music.migu.cn/",
                 "channel" to "0140210"
             )
-        ) ?: return null
-        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return null
-        val resultList = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: return null
+        ) ?: run {
+            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            return null
+        }
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
+        val resultList = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
+        if (resultList.size() == 0) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
+        }
         val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, resultList.size())).mapNotNull { idx ->
             runCatching { resultList[idx].asJsonObject }.getOrNull()
+        }
+        if (rawItems.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.SEARCH_EMPTY)
+            return null
         }
         val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { obj ->
             val title = obj.get("name")?.takeIf { !it.isJsonNull }?.asString
@@ -1803,14 +2195,22 @@ class MusicUnblockEngine internal constructor(
             val durMs = parseDurationFromJson(obj, "duration", "length", "songTime")
             TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
+        if (ranked.isEmpty()) {
+            setWorkerOutcome(SourceOutcomeCategory.CANDIDATES_FILTERED)
+            return null
+        }
 
+        val observed = ArrayList<SourceOutcomeCategory>()
         for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
             val obj = candidate.item
             val trackId = MiguTrackId.parse(
                 copyrightId = obj.get("copyrightId")?.takeIf { !it.isJsonNull }?.asString,
                 contentId = obj.get("contentId")?.takeIf { !it.isJsonNull }?.asString
-            ) ?: continue
-            val res = resolveMiguById(trackId, expectedDurationMs, rejectedUrl) ?: continue
+            ) ?: run {
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                continue
+            }
+            val res = resolveMiguById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = observed) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             if (identity != null) {
                 crossPlatformIdStore?.recordPendingCandidate(res.url, identity, trackId, expectedDurationMs, clearGen)
@@ -1818,6 +2218,7 @@ class MusicUnblockEngine internal constructor(
             recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.KEYWORD_SEARCH)
             return res
         }
+        setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
     }
 
@@ -1830,13 +2231,27 @@ class MusicUnblockEngine internal constructor(
     ): UnblockResult? {
         val sources = listOf("joox", "netease")
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
+        val observed = ArrayList<SourceOutcomeCategory>()
         for (source in sources) {
             val searchUrl = "$baseUrl?types=search&source=$source&name=${enc(keyword)}&count=$MAX_SEARCH_CANDIDATES&pages=1"
-            val body = httpGetGdText(searchUrl) ?: continue
-            val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: continue
-            if (arr.size() == 0) continue
+            val body = httpGetGdText(searchUrl) ?: run {
+                observed.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+                continue
+            }
+            val arr = runCatching { JsonParser.parseString(body).asJsonArray }.getOrNull() ?: run {
+                observed.add(SourceOutcomeCategory.PARSE_ERROR)
+                continue
+            }
+            if (arr.size() == 0) {
+                observed.add(SourceOutcomeCategory.SEARCH_EMPTY)
+                continue
+            }
             val rawItems = (0 until minOf(MAX_SEARCH_CANDIDATES, arr.size())).mapNotNull { idx ->
                 runCatching { arr[idx].asJsonObject }.getOrNull()
+            }
+            if (rawItems.isEmpty()) {
+                observed.add(SourceOutcomeCategory.SEARCH_EMPTY)
+                continue
             }
             val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { item ->
                 val title = item.get("name")?.takeIf { !it.isJsonNull }?.asString ?: ""
@@ -1844,22 +2259,40 @@ class MusicUnblockEngine internal constructor(
                 val durMs = parseDurationFromJson(item, "duration", "dt", "time")
                 TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
             }
+            if (ranked.isEmpty()) {
+                observed.add(SourceOutcomeCategory.CANDIDATES_FILTERED)
+                continue
+            }
             for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
                 val item = candidate.item
-                val trackId = item.get("id")?.takeIf { !it.isJsonNull }?.asString ?: continue
+                val trackId = item.get("id")?.takeIf { !it.isJsonNull }?.asString ?: run {
+                    observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                    continue
+                }
                 val trackSource = item.get("source")?.takeIf { !it.isJsonNull }?.asString ?: source
                 val urlEndpoint = "$baseUrl?types=url&source=$trackSource&id=$trackId&br=999"
-                val urlBody = httpGetGdText(urlEndpoint) ?: continue
-                val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: continue
+                val urlBody = httpGetGdText(urlEndpoint) ?: run {
+                    observed.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+                    continue
+                }
+                val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: run {
+                    observed.add(SourceOutcomeCategory.PARSE_ERROR)
+                    continue
+                }
                 val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
                     ?.let { NeteaseApiClient.normalizePlaybackUrl(it) }
                 val br = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
-                if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") && validateCandidateAudioUrl(playUrl, expectedDurationMs, br)) {
+                if (playUrl.isNullOrBlank() || !playUrl.startsWith("http")) {
+                    observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, br)) {
                     val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
                     return UnblockResult(url = playUrl, br = br, size = size, platform = "gdmusic:$trackSource")
+                } else {
+                    observed.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
             }
         }
+        setWorkerOutcome(selectAggregatedOutcome(observed))
         return null
     }
 
@@ -1877,17 +2310,32 @@ class MusicUnblockEngine internal constructor(
         expectedDurationMs: Long = 0L,
         skipProbe: Boolean = false
     ): UnblockResult? {
-        if (provider != "joox" || externalId.isBlank()) return null
+        if (provider != "joox" || externalId.isBlank()) {
+            setWorkerOutcome(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
         val baseUrl = "https://music-api.gdstudio.xyz/api.php"
         val urlEndpoint = "$baseUrl?types=url&source=joox&id=${enc(externalId)}&br=320"
-        val urlBody = httpGetGdText(urlEndpoint) ?: return null
-        val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: return null
+        val urlBody = httpGetGdText(urlEndpoint) ?: run {
+            setWorkerOutcome(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            return null
+        }
+        val urlObj = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: run {
+            setWorkerOutcome(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
         val playUrl = urlObj.get("url")?.takeIf { !it.isJsonNull }?.asString?.replace("\\", "")?.trim()
         val resolvedBr = (urlObj.get("br")?.takeIf { !it.isJsonNull }?.asInt ?: 320) * 1000
-        if (!playUrl.isNullOrBlank() && playUrl.startsWith("http") &&
-            !isSuspiciousKuwoPlaceholderUrl(playUrl) &&
-            (skipProbe || checkAudioUrlReachable(playUrl, expectedDurationMs, resolvedBr))
-        ) {
+        if (playUrl.isNullOrBlank() || !playUrl.startsWith("http")) {
+            setWorkerOutcome(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+            return null
+        }
+        if (isSuspiciousKuwoPlaceholderUrl(playUrl)) {
+            activeWorkerContext.get()?.lastProbeOutcome?.set(SourceOutcomeCategory.AUDIO_REJECTED_NOTICE)
+            setWorkerOutcome(SourceOutcomeCategory.AUDIO_REJECTED_NOTICE)
+            return null
+        }
+        if (skipProbe || checkAudioUrlReachable(playUrl, expectedDurationMs, resolvedBr)) {
             val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
             return UnblockResult(
                 url = playUrl,
@@ -1897,6 +2345,7 @@ class MusicUnblockEngine internal constructor(
                 verified = !skipProbe
             )
         }
+        setWorkerOutcome(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         return null
     }
 
@@ -2382,11 +2831,19 @@ class MusicUnblockEngine internal constructor(
         bitrateBps: Int = 0,
         skipProbe: Boolean = activeWorkerContext.get()?.skipProbe == true
     ): Boolean {
-        if (isSuspiciousKuwoPlaceholderUrl(url)) return false
+        val ctx = activeWorkerContext.get()
+        ctx?.lastProbeOutcome?.set(null)
+        if (isSuspiciousKuwoPlaceholderUrl(url)) {
+            ctx?.lastProbeOutcome?.set(SourceOutcomeCategory.AUDIO_REJECTED_NOTICE)
+            return false
+        }
         if (skipProbe) {
             // Kuwo can return a spoken notice. Migu's playback endpoint can return
             // HTTP 200 with a JSON error instead of audio. Check both before use.
-            val host = runCatching { URI(url).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: return false
+            val host = runCatching { URI(url).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: run {
+                ctx?.lastProbeOutcome?.set(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                return false
+            }
             val needsProbe = host == "app.pd.nf.migu.cn" || host == "kuwo.cn" ||
                 host.endsWith(".kuwo.cn") || host.contains("kwcdn")
             if (!needsProbe) return true
@@ -2400,10 +2857,13 @@ class MusicUnblockEngine internal constructor(
                     if (recentStrictProbes.size >= 8) recentStrictProbes.remove(recentStrictProbes.keys.first())
                     recentStrictProbes[key] = now
                 }
+                if (ok) ctx?.lastProbeOutcome?.set(null)
                 return ok
             }
         }
-        return checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
+        val ok = checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
+        if (ok) ctx?.lastProbeOutcome?.set(null)
+        return ok
     }
 
     private fun safeLogD(message: String) {
@@ -2422,12 +2882,18 @@ class MusicUnblockEngine internal constructor(
         timeoutSeen: AtomicBoolean? = activeWorkerContext.get()?.timeoutSeen,
         economyPositionMs: Long? = null
     ): Boolean {
-        if (strictProbeEndpoint && SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null) {
+        val ctx = activeWorkerContext.get()
+        ctx?.lastProbeOutcome?.set(null)
+        fun failProbe(category: SourceOutcomeCategory): Boolean {
+            ctx?.lastProbeOutcome?.set(category)
             return false
         }
+        if (strictProbeEndpoint && SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null) {
+            return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+        }
         if (isSuspiciousKuwoPlaceholderUrl(url)) {
-            safeLogW("Rejected suspicious Kuwo notice/audition URL: ${url.take(100)}")
-            return false
+            safeLogW("Rejected suspicious Kuwo notice/audition URL")
+            return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_NOTICE)
         }
         val runProbe: (Request) -> Response = { req ->
             customProbeExecutor?.invoke(req)
@@ -2443,7 +2909,9 @@ class MusicUnblockEngine internal constructor(
             // the requested position; only the player uses this stronger probe.
             val rangeStart = if (economyPositionMs != null) {
                 if (expectedDurationMs <= 2_000L || bitrateBps !in 1..150_000 ||
-                    economyPositionMs !in 1L until expectedDurationMs) return false
+                    economyPositionMs !in 1L until expectedDurationMs) {
+                    return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
+                }
                 (minOf(economyPositionMs, expectedDurationMs - 2_000L) * (bitrateBps / 8000.0)).toLong()
             } else 0L
             val inspectLossless = economyPositionMs == null && expectedDurationMs >= 90_000L &&
@@ -2460,11 +2928,17 @@ class MusicUnblockEngine internal constructor(
                 .header("Range", "bytes=$rangeStart-$rangeEnd")
                 .build()
             runProbe(rangeReq).use { resp ->
+                if (resp.code == 429 || resp.code >= 500) {
+                    return failProbe(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
+                }
+                if (resp.code in 400..499) {
+                    return failProbe(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND)
+                }
                 if (resp.code != 200 && resp.code != 206) {
-                    return false
+                    return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
                 if (!isValidAudioContentType(resp.header("Content-Type"), url)) {
-                    return false
+                    return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
                 val rangeInfo = parseContentRangeInfo(
                     resp.code,
@@ -2472,18 +2946,24 @@ class MusicUnblockEngine internal constructor(
                     resp.header("Content-Range")
                 )
                 if (!rangeInfo.valid) {
-                    return false
+                    return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
                 if (economyPositionMs != null) {
-                    val bytes = rangeInfo.totalBytes ?: return false
+                    val bytes = rangeInfo.totalBytes ?: return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                     val range = CONTENT_RANGE_INFO_REGEX.matchEntire(resp.header("Content-Range")?.trim().orEmpty())
-                        ?: return false
+                        ?: return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                     if (resp.code != 206 || bytes <= rangeEnd ||
                         range.groupValues[1].toLongOrNull() != rangeStart ||
-                        range.groupValues[2].toLongOrNull() != rangeEnd) return false
+                        range.groupValues[2].toLongOrNull() != rangeEnd) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    }
                     val actual = bytes * 8000.0 / expectedDurationMs
-                    if (actual !in bitrateBps * 0.85..minOf(150_000.0, bitrateBps * 1.15)) return false
-                    if (resp.body?.source()?.request(rangeEnd - rangeStart + 1L) != true) return false
+                    if (actual !in bitrateBps * 0.85..minOf(150_000.0, bitrateBps * 1.15)) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
+                    }
+                    if (resp.body?.source()?.request(rangeEnd - rangeStart + 1L) != true) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    }
                 }
                 if (!isReasonableAudioByteSize(rangeInfo.totalBytes, expectedDurationMs, bitrateBps)) {
                     // Keep the size floor and require a valid bounded response.
@@ -2519,8 +2999,8 @@ class MusicUnblockEngine internal constructor(
                     ) {
                         return true
                     }
-                    safeLogW("Rejected undersized/trial audio (${rangeInfo.totalBytes}B) via Range GET: ${url.take(100)}")
-                    return false
+                    safeLogW("Rejected undersized/trial audio (${rangeInfo.totalBytes}B) via Range GET")
+                    return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
                 }
                 true
             }
@@ -2529,57 +3009,105 @@ class MusicUnblockEngine internal constructor(
         } catch (e: InterruptedIOException) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             timeoutSeen?.set(true)
-            false
+            ctx?.workerTimeoutSeen?.set(true)
+            failProbe(SourceOutcomeCategory.TIMEOUT)
+        } catch (_: IOException) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
+            failProbe(SourceOutcomeCategory.NETWORK_ERROR)
         } catch (_: Exception) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
-            false
+            failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         }
     }
 
     private fun httpGetGdText(url: String): String? {
         val response = fetchGdResponse(url)
-        if (!isCurrentWorkerCancelled()) healthTracker.recordGdConnection(response != null)
+        if (!isCurrentWorkerCancelled()) {
+            if (response != null) {
+                healthTracker.recordGdConnection(true)
+            } else {
+                val cat = activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.UNKNOWN_FAILURE
+                if (cat.penalizesHealth) {
+                    healthTracker.recordGdConnection(false)
+                }
+            }
+        }
         return response
     }
 
     private fun fetchGdResponse(url: String): String? {
         val headers = gdHeaders()
+        val ctx = activeWorkerContext.get()
+        ctx?.lastHttpOutcome?.set(null)
+        val rawExecutor = customTextHttpExecutor
         for (attempt in 0 until 3) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             var retryableStatus = false
             val text = try {
                 val builder = Request.Builder().url(url).get()
                 headers.forEach { (k, v) -> builder.header(k, v) }
-                SafeHttpGuard.executeWithSafeRedirects(
+                val req = builder.build()
+                val resp = rawExecutor?.invoke(req) ?: SafeHttpGuard.executeWithSafeRedirects(
                     searchClient,
-                    builder.build(),
+                    req,
                     SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
                     onCallCreated = ::registerActiveCall
-                ).use { resp ->
-                    if (resp.code == 503 || resp.code == 429) {
-                        retryableStatus = true
-                        null
-                    } else if (!resp.isSuccessful) {
-                        null
-                    } else {
-                        readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
+                )
+                resp.use { r ->
+                    when {
+                        r.code == 503 || r.code == 429 -> {
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
+                            retryableStatus = true
+                            null
+                        }
+                        r.code >= 500 -> {
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
+                            null
+                        }
+                        r.code in 400..499 -> {
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND)
+                            null
+                        }
+                        !r.isSuccessful -> {
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.HTTP_EMPTY)
+                            null
+                        }
+                        else -> {
+                            val body = readBoundedResponseText(r, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
+                            if (body.isBlank()) {
+                                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.HTTP_EMPTY)
+                                null
+                            } else {
+                                ctx?.lastHttpOutcome?.set(null)
+                                body
+                            }
+                        }
                     }
                 }
             } catch (e: InterruptedException) {
                 throw e
             } catch (e: InterruptedIOException) {
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
-                activeWorkerContext.get()?.timeoutSeen?.set(true)
+                ctx?.timeoutSeen?.set(true)
+                ctx?.workerTimeoutSeen?.set(true)
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.TIMEOUT)
+                retryableStatus = attempt < 2
+                null
+            } catch (_: IOException) {
+                if (isCurrentWorkerCancelled()) throw InterruptedException()
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.NETWORK_ERROR)
                 retryableStatus = attempt < 2
                 null
             } catch (_: Exception) {
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.UNKNOWN_FAILURE)
                 retryableStatus = attempt < 2
                 null
             }
             if (text != null) return text
             if (retryableStatus && attempt < 2) {
-                Thread.sleep(if (attempt == 0) 550L else 950L)
+                val delayMs = testGdRetryDelayMs ?: if (attempt == 0) 550L else 950L
+                if (delayMs > 0L) Thread.sleep(delayMs)
                 continue
             }
             return null
@@ -2594,21 +3122,35 @@ class MusicUnblockEngine internal constructor(
         fastIdBudget: Boolean = false,
         timeoutOverride: AtomicBoolean? = null
     ): String? {
+        val ctx = activeWorkerContext.get()
+        ctx?.lastHttpOutcome?.set(null)
         val textExecutor = customHttpTextExecutor
         if (!strict && textExecutor != null) {
             return try {
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
                 val text = textExecutor.invoke(url, headers)
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
-                text
+                if (text.isNullOrBlank()) {
+                    ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.HTTP_EMPTY)
+                    null
+                } else {
+                    text
+                }
             } catch (e: InterruptedException) {
                 throw e
             } catch (e: InterruptedIOException) {
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
-                (timeoutOverride ?: activeWorkerContext.get()?.timeoutSeen)?.set(true)
+                (timeoutOverride ?: ctx?.timeoutSeen)?.set(true)
+                ctx?.workerTimeoutSeen?.set(true)
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.TIMEOUT)
+                null
+            } catch (_: IOException) {
+                if (isCurrentWorkerCancelled()) throw InterruptedException()
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.NETWORK_ERROR)
                 null
             } catch (_: Exception) {
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
+                ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.UNKNOWN_FAILURE)
                 null
             }
         }
@@ -2617,27 +3159,51 @@ class MusicUnblockEngine internal constructor(
             headers.forEach { (k, v) -> builder.header(k, v) }
             val targetClient = if (strict) catalogClient else searchClient
             val requestClient = if (!strict && fastIdBudget) idLookupClient else targetClient
-            SafeHttpGuard.executeWithSafeRedirects(
+            val req = builder.build()
+            val rawExecutor = if (!strict) customTextHttpExecutor else null
+            val resp = rawExecutor?.invoke(req) ?: SafeHttpGuard.executeWithSafeRedirects(
                 requestClient,
-                builder.build(),
+                req,
                 SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS,
                 onCallCreated = ::registerActiveCall
-            ).use { resp ->
-                if (!resp.isSuccessful) {
-                    if (strict) throw java.io.IOException("Catalog HTTP ${resp.code}")
+            )
+            resp.use { r ->
+                if (!r.isSuccessful) {
+                    if (strict) throw java.io.IOException("Catalog HTTP ${r.code}")
+                    when {
+                        r.code == 429 || r.code >= 500 ->
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
+                        r.code in 400..499 ->
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND)
+                        else ->
+                            ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.HTTP_EMPTY)
+                    }
                     return null
                 }
-                readBoundedResponseText(resp, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
+                val body = readBoundedResponseText(r, MAX_UNBLOCK_TEXT_BYTES, throwOnOverflow = true)
+                if (body.isBlank()) {
+                    if (!strict) ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.HTTP_EMPTY)
+                    return null
+                }
+                body
             }
         } catch (e: InterruptedException) {
             throw e
         } catch (e: InterruptedIOException) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
-            (timeoutOverride ?: activeWorkerContext.get()?.timeoutSeen)?.set(true)
+            (timeoutOverride ?: ctx?.timeoutSeen)?.set(true)
+            ctx?.workerTimeoutSeen?.set(true)
+            if (!strict) ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.TIMEOUT)
+            if (strict) throw e
+            null
+        } catch (e: IOException) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
+            if (!strict) ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.NETWORK_ERROR)
             if (strict) throw e
             null
         } catch (e: Exception) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
+            if (!strict) ctx?.lastHttpOutcome?.set(SourceOutcomeCategory.UNKNOWN_FAILURE)
             if (strict) throw e
             null
         }
