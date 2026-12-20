@@ -20,6 +20,21 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MusicUnblockEngineTest {
     @Test
+    fun fastRaceSkipsMiguJsonErrorAndCanStillSelectPlayableResponse() {
+        val requests = mutableListOf<String?>()
+        val fast = MusicUnblockEngine(customProbeExecutor = { req ->
+            requests.add(req.header("Range"))
+            localClient.newCall(req.newBuilder().url(baseUrl + req.url.encodedPath).build()).execute()
+        })
+        val root = "https://app.pd.nf.migu.cn"
+        val winner = listOf("$root/listenSong.do", "$root/normal-3mb.mp3").firstOrNull {
+            fast.validateCandidateAudioUrl(it, 123_759L, 320_000, skipProbe = true)
+        }
+        assertEquals("$root/normal-3mb.mp3", winner)
+        assertEquals(listOf("bytes=0-1", "bytes=0-1"), requests)
+    }
+
+    @Test
     fun fastRaceStillChecksKuwoForShortNoticesBeforePickingWinner() {
         val requests = AtomicInteger()
         val fast = MusicUnblockEngine(customProbeExecutor = { req ->
@@ -302,6 +317,12 @@ class MusicUnblockEngineTest {
                 }
                 ex.close()
             }
+        }
+
+        server.createContext("/listenSong.do") { ex ->
+            ex.responseHeaders.add("Content-Type", "application/json;charset=utf-8")
+            ex.sendResponseHeaders(200, 0)
+            ex.responseBody.use { it.write("{}".toByteArray()) }
         }
 
         server.createContext("/html-error.mp3") { ex ->

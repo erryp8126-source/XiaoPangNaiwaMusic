@@ -1752,10 +1752,12 @@ class MusicUnblockEngine internal constructor(
     ): Boolean {
         if (isSuspiciousKuwoPlaceholderUrl(url)) return false
         if (skipProbe) {
-            // Ordinary-looking Kuwo URLs also return a short spoken notice. Don't
-            // let that response win the race and enter the song's media cache.
+            // Kuwo can return a spoken notice. Migu's playback endpoint can return
+            // HTTP 200 with a JSON error instead of audio. Check both before use.
             val host = runCatching { URI(url).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: return false
-            if (host != "kuwo.cn" && !host.endsWith(".kuwo.cn") && !host.contains("kwcdn")) return true
+            val needsProbe = host == "app.pd.nf.migu.cn" || host == "kuwo.cn" ||
+                host.endsWith(".kuwo.cn") || host.contains("kwcdn")
+            if (!needsProbe) return true
         }
         return checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
     }
