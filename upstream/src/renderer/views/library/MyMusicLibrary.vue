@@ -642,6 +642,7 @@ import MultiPlatformAccountsCard from '@/components/account/MultiPlatformAccount
 import PlaylistCover from '@/components/common/PlaylistCover.vue';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import CrossPlatformImportModal from '@/components/playlist/CrossPlatformImportModal.vue';
+import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import { useLocalMusicStore } from '@/store/modules/localMusic';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
@@ -1328,6 +1329,7 @@ const handleClearAllAudioCache = () => {
     negativeText: '取消',
     onPositiveClick: async () => {
       const ok = Boolean((window as any).AlgerAndroid?.clearAudioCache?.());
+      trackSourcePreferenceStore.clear();
       refreshAudioCacheSize();
       await offlineStore.refresh();
       if (ok) message.success('已清空音频缓存');
@@ -1385,6 +1387,7 @@ const confirmBatchDelete = () => {
         if (nativeCapabilities.supportsAudioCache) {
           (window as any).AlgerAndroid?.clearAudioCache?.();
         }
+        trackSourcePreferenceStore.clear();
         refreshAudioCacheSize();
         await offlineStore.refresh();
         message.success('已清理音频缓存，红心记录已保留');

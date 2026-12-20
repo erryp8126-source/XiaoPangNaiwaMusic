@@ -390,6 +390,7 @@ import { useI18n } from 'vue-i18n';
 import EqControl from '@/components/EQControl.vue';
 import AudioDeviceSettings from '@/components/settings/AudioDeviceSettings.vue';
 import MusicSourceSettings from '@/components/settings/MusicSourceSettings.vue';
+import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { type Platform } from '@/types/music';
 import { isAndroid, isElectron, isNative, isRealAndroid } from '@/utils';
 import {
@@ -671,6 +672,7 @@ const handleSelectAudioCacheMaxMb = (val: string | number | boolean) => {
 const handleClearAudioCache = () => {
   if (!nativeCapabilities.supportsAudioCache) return;
   const ok = Boolean((window as any).AlgerAndroid?.clearAudioCache?.());
+  trackSourcePreferenceStore.clear();
   audioCacheBytes.value = Number((window as any).AlgerAndroid?.getAudioCacheSize?.() || 0);
   audioCacheMaxMb.value = getNativeAudioCacheMaxMb();
   showBottomToast(ok ? '已清理音频缓存' : '缓存清理失败');

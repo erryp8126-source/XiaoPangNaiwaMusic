@@ -378,6 +378,7 @@ import { useRouter } from 'vue-router';
 import EqControl from '@/components/EQControl.vue';
 import { useDownload } from '@/hooks/useDownload';
 import { audioService } from '@/services/audioService';
+import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
 import { isAndroid } from '@/utils';
@@ -467,6 +468,7 @@ const audioCacheMaxLabel = computed(() => formatAudioCacheLimitMb(audioCacheMaxM
 const handleClearCacheInDrawer = () => {
   if (!nativeCapabilities.supportsAudioCache) return;
   const ok = Boolean((window as any).AlgerAndroid?.clearAudioCache?.());
+  trackSourcePreferenceStore.clear();
   refreshAudioCacheSize();
   showBottomToast(ok ? '已清理音频缓存' : '缓存清理失败');
 };

@@ -58,6 +58,15 @@ import {
   isNativeActiveTrackDifferent,
   resolvePreparedAdjacentHandoff
 } from '../src/renderer/utils/playlistIndexSync.ts';
+import { PlaybackSourceCoordinator } from '../src/renderer/services/playbackSourceCoordinator.ts';
+import {
+  buildTrackPreferenceIdentity,
+  createTrackSourceLearner,
+  normalizeTrackFallbackProviderKey,
+  resolveLearnableFallbackProviderKey,
+  TRACK_SOURCE_PREF_STORAGE_KEY,
+  TrackSourcePreferenceStore
+} from '../src/renderer/services/trackSourcePreference.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1631,4 +1640,408 @@ test('R26 相邻预取交接同步淘汰过时准备实例，命中保留收益�
     ),
     false
   );
+});
+
+function createMemoryStorage(overrides = {}) {
+  const data = new Map();
+  return {
+    data,
+    getItem(key) {
+      if (overrides.getItem) return overrides.getItem(key, data);
+      return data.has(key) ? data.get(key) : null;
+    },
+    setItem(key, val) {
+      if (overrides.setItem) return overrides.setItem(key, val, data);
+      data.set(key, String(val));
+    },
+    removeItem(key) {
+      if (overrides.removeItem) return overrides.removeItem(key, data);
+      data.delete(key);
+    }
+  };
+}
+
+test('R28 逐曲来源偏好持久化重载后仅提升自动备用顺位，保留官方首位与双路并发且不存敏感数据', async () => {
+  const storage = createMemoryStorage();
+  let now = 1_700_000_000_000;
+  const track = {
+    id: 3467083068,
+    source: 'netease',
+    name: '秘密测试歌名_绝不落盘',
+    ar: [{ name: '测试歌手' }],
+    al: { id: 998877 },
+    dt: 229328
+  };
+  const identity = buildTrackPreferenceIdentity(track);
+  assert.ok(identity);
+
+  // 白名单与映射校验（#verified、qq/joox->gdmusic、拒绝 official/custom/lxMusic/qq-bound/local/cache）
+  assert.equal(normalizeTrackFallbackProviderKey('migu#verified'), 'migu');
+  assert.equal(normalizeTrackFallbackProviderKey('qq'), 'gdmusic');
+  assert.equal(normalizeTrackFallbackProviderKey('joox'), 'gdmusic');
+  assert.equal(normalizeTrackFallbackProviderKey('official'), null);
+  assert.equal(normalizeTrackFallbackProviderKey('custom'), null);
+  assert.equal(normalizeTrackFallbackProviderKey('lxMusic'), null);
+  assert.equal(normalizeTrackFallbackProviderKey('qq-bound'), null);
+  assert.equal(normalizeTrackFallbackProviderKey('local'), null);
+  assert.equal(normalizeTrackFallbackProviderKey('cache'), null);
+  assert.equal(
+    resolveLearnableFallbackProviderKey({ providerKey: 'migu#verified', source: 'migu', platform: 'migu' }),
+    'migu'
+  );
+  assert.equal(
+    resolveLearnableFallbackProviderKey({ providerKey: 'migu', source: 'qq-bound', platform: 'qq-bound' }),
+    null
+  );
+  assert.equal(
+    resolveLearnableFallbackProviderKey({ providerKey: 'official', source: 'official', fromOfficial: true }),
+    null
+  );
+  assert.equal(
+    resolveLearnableFallbackProviderKey({ providerKey: 'migu', source: 'migu', freeTrialInfo: { start: 0, end: 30 } }),
+    null
+  );
+
+  // 写入并序列化校验：零 URL、零明文歌名、零 Cookie/账号字段
+  const store1 = new TrackSourcePreferenceStore({ storage, nowFn: () => now });
+  assert.equal(store1.recordConfirmedSuccess(identity, 'migu#verified'), true);
+  assert.equal(store1.recordConfirmedSuccess(identity, 'migu'), true);
+  const rawJson = storage.getItem(TRACK_SOURCE_PREF_STORAGE_KEY);
+  assert.ok(rawJson);
+  assert.equal(/https?:\/\/|秘密测试歌名|测试歌手|cookie|token|qq-bound|MUSIC_U/i.test(rawJson), false);
+
+  // 模拟重启/重载：新 Store 实例从同一 storage 读取，并由真实 coordinator 按偏好排序（原 URL 过期仍重新解析）
+  const store2 = new TrackSourcePreferenceStore({ storage, nowFn: () => now });
+  const preferred = store2.getPreferredProvider(identity);
+  assert.equal(preferred, 'migu');
+
+  const coordinator = new PlaybackSourceCoordinator({ nowFn: () => now });
+  const callOrder = [];
+  const makeProvider = (key, shouldReturnUrl = true) => ({
+    key,
+    resolve: async () => {
+      callOrder.push(key);
+      if (!shouldReturnUrl) return null;
+      return { url: `https://${key}.example/fresh-re-resolved.mp3`, source: key, platform: key, time: 229328 };
+    }
+  });
+  const res = await coordinator.playWithVerificationAndFallback({
+    cacheKey: '3467083068|netease|higher|pyncmd,gdmusic,migu|multi|g0|qu0',
+    expectedDurationMs: 229328,
+    preferredFallbackKey: preferred,
+    officialProvider: {
+      key: 'official',
+      isOfficial: true,
+      resolve: async () => {
+        callOrder.push('official');
+        return null;
+      }
+    },
+    fallbackProviders: [makeProvider('pyncmd', false), makeProvider('gdmusic', false), makeProvider('migu', true)],
+    probeUrl: async () => true,
+    startPlayer: async () => {}
+  });
+  assert.equal(res.outcome, 'playing');
+  assert.equal(res.winnerProviderKey, 'migu');
+  assert.equal(res.fromCache, false);
+  assert.ok(res.maxObservedConcurrency <= 2);
+  // 官方保留首位并发位，记忆的 migu 被提升为第一备用并发位，先于 pyncmd/gdmusic
+  assert.equal(callOrder[0], 'official');
+  assert.equal(callOrder[1], 'migu');
+});
+
+test('R28 记忆源故障自动降权遗忘并回退，用户取消不误降权；冷却/禁用/手动/异源/异版本严格隔离', async () => {
+  const storage = createMemoryStorage();
+  let now = 1_700_000_000_000;
+  const store = new TrackSourcePreferenceStore({ storage, nowFn: () => now });
+  const trackNetease = { id: 560780790, source: 'netease', name: 'Canon in D', ar: [{ name: 'A' }], al: { id: 1 }, dt: 245000 };
+  const trackExternal = { id: 560780790, source: 'external', name: 'Canon in D', ar: [{ name: 'A' }], al: { id: 1 }, dt: 245000 };
+  const trackAltVer = { id: 560780790, source: 'netease', name: 'Canon in D', ar: [{ name: 'A' }], al: { id: 2 }, dt: 195000 };
+  const idN = buildTrackPreferenceIdentity(trackNetease);
+  const idE = buildTrackPreferenceIdentity(trackExternal);
+  const idV = buildTrackPreferenceIdentity(trackAltVer);
+  assert.notEqual(idN, idE);
+  assert.notEqual(idN, idV);
+
+  store.recordConfirmedSuccess(idN, 'kuwo');
+  assert.equal(store.getPreferredProvider(idN), 'kuwo');
+  assert.equal(store.getPreferredProvider(idE), null);
+  assert.equal(store.getPreferredProvider(idV), null);
+
+  // 用户取消（AbortController.abort()）不得触发 onProviderFailure 或遗忘偏好
+  {
+    const coord = new PlaybackSourceCoordinator({ nowFn: () => now });
+    const ac = new AbortController();
+    let failedKeys = [];
+    const p = coord.playWithVerificationAndFallback({
+      cacheKey: 'k-cancel',
+      expectedDurationMs: 245000,
+      preferredFallbackKey: store.getPreferredProvider(idN),
+      externalSignal: ac.signal,
+      onProviderFailure: (k) => {
+        failedKeys.push(k);
+        store.recordPlaybackFailure(idN, k);
+      },
+      fallbackProviders: [
+        {
+          key: 'kuwo',
+          resolve: ({ signal }) =>
+            new Promise((resolve) => {
+              signal.addEventListener('abort', () => resolve(null), { once: true });
+            })
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    ac.abort();
+    const res = await p;
+    assert.equal(res.outcome, 'cancelled');
+    assert.deepEqual(failedKeys, []);
+    assert.equal(store.getPreferredProvider(idN), 'kuwo');
+  }
+
+  // 记忆源故障：降权遗忘并自动回退到下一个备用源
+  {
+    const coord = new PlaybackSourceCoordinator({ nowFn: () => now });
+    const tried = [];
+    const res = await coord.playWithVerificationAndFallback({
+      cacheKey: 'k-failover',
+      expectedDurationMs: 245000,
+      preferredFallbackKey: store.getPreferredProvider(idN),
+      onProviderFailure: (k) => store.recordPlaybackFailure(idN, k),
+      fallbackProviders: [
+        {
+          key: 'migu',
+          resolve: async () => {
+            tried.push('migu');
+            return { url: 'https://migu.example/ok.mp3', source: 'migu', platform: 'migu', time: 245000 };
+          }
+        },
+        {
+          key: 'kuwo',
+          resolve: async () => {
+            tried.push('kuwo');
+            throw new Error('upstream network status code 502');
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(tried[0], 'kuwo');
+    assert.equal(store.getPreferredProvider(idN), null);
+  }
+
+  // 冷却（gdstudio 3 连败）、手动保序（preserveSourceOrder=true）、禁用源（不在列表）
+  {
+    const coord = new PlaybackSourceCoordinator({ nowFn: () => now });
+    // Trigger 3 gdstudio failures to enter 60s cooldown
+    await coord.playWithVerificationAndFallback({
+      cacheKey: 'k-cool-1',
+      fallbackProviders: [
+        { key: 'pyncmd', resolve: async () => { throw new Error('status code 503'); } },
+        { key: 'gdmusic', resolve: async () => { throw new Error('status code 503'); } },
+        { key: 'qq', resolve: async () => { throw new Error('status code 503'); } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    const orderAfterCool = [];
+    await coord.playWithVerificationAndFallback({
+      cacheKey: 'k-cool-2',
+      preferredFallbackKey: 'gdmusic',
+      fallbackProviders: [
+        { key: 'gdmusic', resolve: async () => { orderAfterCool.push('gdmusic'); return null; } },
+        { key: 'migu', resolve: async () => { orderAfterCool.push('migu'); return null; } },
+        { key: 'kuwo', resolve: async () => { orderAfterCool.push('kuwo'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    assert.equal(orderAfterCool[0], 'migu');
+    assert.equal(orderAfterCool[1], 'kuwo');
+
+    // 手动保序不得被记忆覆盖
+    const manualOrder = [];
+    await coord.playWithVerificationAndFallback({
+      cacheKey: 'k-manual',
+      preserveSourceOrder: true,
+      preferredFallbackKey: 'kuwo',
+      fallbackProviders: [
+        { key: 'migu', resolve: async () => { manualOrder.push('migu'); return null; } },
+        { key: 'kuwo', resolve: async () => { manualOrder.push('kuwo'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    assert.deepEqual(manualOrder, ['migu', 'kuwo']);
+
+    // 禁用源（不在 fallbackProviders）绝不会新增请求
+    const enabledOrder = [];
+    await coord.playWithVerificationAndFallback({
+      cacheKey: 'k-disabled',
+      preferredFallbackKey: 'kugou',
+      fallbackProviders: [
+        { key: 'migu', resolve: async () => { enabledOrder.push('migu'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    assert.deepEqual(enabledOrder, ['migu']);
+  }
+});
+
+test('R28 仅真实非试听且时长可信并持续推进的当前播放才学习来源；预加载/无推进/切歌/过期/试听/差异>10s 均不写入', async () => {
+  const storage = createMemoryStorage();
+  const store = new TrackSourcePreferenceStore({ storage });
+  const track = { id: 1973665667, source: 'netease', name: 'Sample', dt: 200000 };
+  const identity = buildTrackPreferenceIdentity(track);
+
+  const runLearner = (samples, overrides = {}) => {
+    const queue = [];
+    let idx = 0;
+    const handle = createTrackSourceLearner(store, {
+      identity,
+      providerKey: 'migu',
+      targetTrackId: track.id,
+      targetTrackSource: track.source,
+      expectedDurationMs: track.dt,
+      startUrl: 'https://migu.example/song.mp3',
+      isStillCurrent: overrides.isStillCurrent ?? (() => true),
+      hasPlayIntent: overrides.hasPlayIntent ?? (() => true),
+      sample: () => samples[Math.min(idx++, samples.length - 1)] ?? null,
+      setTimer: (fn) => {
+        queue.push(fn);
+        return queue.length;
+      },
+      clearTimer: () => {}
+    });
+    if (overrides.disposeBeforeTick) handle.dispose();
+    while (queue.length > 0) queue.shift()();
+    return handle;
+  };
+
+  const soundA = { id: 'a' };
+  const soundB = { id: 'b' };
+  const baseSample = {
+    sound: soundA,
+    url: 'https://migu.example/song.mp3',
+    trackId: track.id,
+    trackSource: 'netease',
+    playing: true,
+    positionSec: 0.4,
+    durationSec: 200.2
+  };
+
+  // 1. 仅 URL / 仅探测 / play() 无推进
+  runLearner([baseSample, { ...baseSample, positionSec: 0.4 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  // 2. 切歌/暂停/过期回调
+  runLearner([baseSample, { ...baseSample, positionSec: 1.2 }], { disposeBeforeTick: true });
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([baseSample, { ...baseSample, positionSec: 1.2 }], { isStillCurrent: () => false });
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([baseSample, { ...baseSample, positionSec: 1.2 }], { hasPlayIntent: () => false });
+  assert.equal(store.getPreferredProvider(identity), null);
+  // 3. 错曲 / 异源 / 换实例
+  runLearner([baseSample, { ...baseSample, trackId: 999, positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([baseSample, { ...baseSample, trackSource: 'external', positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([baseSample, { ...baseSample, sound: soundB, positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  // 4. 试听短片 / 显著版本差异 > 10s
+  runLearner([{ ...baseSample, durationSec: 30 }, { ...baseSample, durationSec: 30, positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([{ ...baseSample, freeTrialInfo: { end: 30 } }, { ...baseSample, freeTrialInfo: { end: 30 }, positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+  runLearner([{ ...baseSample, durationSec: 215 }, { ...baseSample, durationSec: 215, positionSec: 1.2 }]);
+  assert.equal(store.getPreferredProvider(identity), null);
+
+  // 5. prepareNext 预加载绝不触发学习
+  const coord = new PlaybackSourceCoordinator();
+  await coord.prepareNext({
+    cacheKey: 'prep-no-learn',
+    expectedDurationMs: 200000,
+    officialProvider: null,
+    fallbackProviders: [
+      {
+        key: 'migu',
+        resolve: async () => ({ url: 'https://migu.example/p.mp3', source: 'migu', platform: 'migu', time: 200000 })
+      }
+    ],
+    preserveSourceOrder: false,
+    signal: new AbortController().signal,
+    valid: () => true,
+    probe: async () => true
+  });
+  assert.equal(store.getPreferredProvider(identity), null);
+
+  // 6. 合法真实播放推进 -> 成功学习
+  runLearner([baseSample, { ...baseSample, positionSec: 1.15 }]);
+  assert.equal(store.getPreferredProvider(identity), 'migu');
+});
+
+test('R28 TTL 过期、容量 LRU、字节上限、坏数据与 QuotaExceededError 静默降级不清理用户其他数据', () => {
+  let now = 1_700_000_000_000;
+  const storage = createMemoryStorage();
+  storage.setItem('favoriteList', '["keep-user-data"]');
+
+  const store = new TrackSourcePreferenceStore({
+    storage,
+    ttlMs: 10_000,
+    maxEntries: 3,
+    maxBytes: 1024,
+    nowFn: () => now
+  });
+
+  const ids = [1, 2, 3, 4].map((n) => buildTrackPreferenceIdentity({ id: n, source: 'netease', dt: 180000 }));
+  store.recordConfirmedSuccess(ids[0], 'migu');
+  now += 100;
+  store.recordConfirmedSuccess(ids[1], 'kuwo');
+  now += 100;
+  store.recordConfirmedSuccess(ids[2], 'kugou');
+  now += 100;
+  store.recordConfirmedSuccess(ids[3], 'gdmusic');
+  assert.equal(store.size(), 3);
+  assert.equal(store.getPreferredProvider(ids[0]), null); // LRU evicted
+  assert.equal(store.getPreferredProvider(ids[3]), 'gdmusic');
+
+  // TTL 过期
+  now += 10_500;
+  assert.equal(store.getPreferredProvider(ids[3]), null);
+  assert.equal(store.size(), 0);
+
+  // 坏 JSON 容错且不影响 favoriteList
+  storage.setItem(TRACK_SOURCE_PREF_STORAGE_KEY, '{not-valid-json');
+  store.reloadFromStorage();
+  assert.equal(store.size(), 0);
+  assert.equal(storage.getItem('favoriteList'), '["keep-user-data"]');
+
+  // QuotaExceededError 静默降级，不抛异常、不清用户其他数据
+  const fullStorage = createMemoryStorage({
+    setItem(key, val, data) {
+      if (key === TRACK_SOURCE_PREF_STORAGE_KEY) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      data.set(key, val);
+    }
+  });
+  fullStorage.setItem('favoriteList', '["keep-me"]');
+  const degradedStore = new TrackSourcePreferenceStore({ storage: fullStorage, nowFn: () => now });
+  assert.doesNotThrow(() => degradedStore.recordConfirmedSuccess(ids[0], 'migu'));
+  assert.equal(fullStorage.getItem('favoriteList'), '["keep-me"]');
+
+  // 清播放缓存入口 clear()
+  store.recordConfirmedSuccess(ids[1], 'migu');
+  assert.equal(store.getPreferredProvider(ids[1]), 'migu');
+  store.clear();
+  assert.equal(store.getPreferredProvider(ids[1]), null);
+  assert.equal(storage.getItem(TRACK_SOURCE_PREF_STORAGE_KEY), null);
+  assert.equal(storage.getItem('favoriteList'), '["keep-user-data"]');
 });

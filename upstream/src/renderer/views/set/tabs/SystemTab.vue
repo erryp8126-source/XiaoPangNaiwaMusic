@@ -124,6 +124,7 @@ import { useI18n } from 'vue-i18n';
 
 import localData from '@/../main/set.json';
 import ClearCacheSettings from '@/components/settings/ClearCacheSettings.vue';
+import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { useUserStore } from '@/store/modules/user';
 import { isElectron } from '@/utils';
 import { openDirectory, selectDirectory } from '@/utils/fileOperation';
@@ -465,6 +466,7 @@ const clearCache = async (selectedCacheTypes: string[]) => {
         }
         localStorage.removeItem('lyricCache');
         localStorage.removeItem('musicUrlCache');
+        trackSourcePreferenceStore.clear();
         if (window.caches) {
           try {
             const cache = await window.caches.open('music-images');

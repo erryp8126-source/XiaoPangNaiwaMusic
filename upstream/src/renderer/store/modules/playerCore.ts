@@ -24,6 +24,13 @@ import {
 } from '@/services/playbackSourceCoordinator';
 import { preloadService } from '@/services/preloadService';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
+import {
+  buildTrackPreferenceIdentity,
+  createTrackSourceLearner,
+  resolveLearnableFallbackProviderKey,
+  trackSourcePreferenceStore,
+  type TrackSourceLearnerHandle
+} from '@/services/trackSourcePreference';
 import type { AudioOutputDevice } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
@@ -131,9 +138,15 @@ export const usePlayerCoreStore = defineStore(
     const MAX_CHECKPLAYBACK_RETRIES = MAX_SINGLE_TRACK_RETRIES; // 严格限制单曲最大重试 <= 2 次
     let scrobbleTimer: number | null = null;
     let seedLaunchPromise: Promise<boolean> | null = null;
+    let activeSourceLearner: TrackSourceLearnerHandle | null = null;
+    const disposeSourceLearner = () => {
+      activeSourceLearner?.dispose();
+      activeSourceLearner = null;
+    };
 
     // 监听 Web / Safari PWA 自动播放策略拦截事件：静默停在待播态，绝不弹出报错提示
     audioService.on('autoplay_blocked', () => {
+      disposeSourceLearner();
       if (checkPlayTime) {
         clearTimeout(checkPlayTime);
         checkPlayTime = null;
@@ -169,6 +182,7 @@ export const usePlayerCoreStore = defineStore(
       }
     });
     audioService.on('recovery-failed', (reason: string) => {
+      disposeSourceLearner();
       cancelPlaybackCheck();
       clearBufferingState();
       setIsPlay(false);
@@ -744,13 +758,23 @@ export const usePlayerCoreStore = defineStore(
           .toLowerCase()
           .replace(/\|/g, '_') || 'netease';
       const cacheKey = `${idStr}|${normalizedSource}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}|${ctxForKey.authTag}|${ctxForKey.qqTag}`;
+      const preserveSourceOrder = Boolean(songCustomConfig || isExtTrack);
+      const trackPrefIdentity =
+        !preserveSourceOrder && !useCustomApi && unblockEnabled
+          ? buildTrackPreferenceIdentity(originalMusic)
+          : null;
+      const preferredFallbackKey = trackPrefIdentity
+        ? trackSourcePreferenceStore.getPreferredProvider(trackPrefIdentity)
+        : null;
       return {
         expectedDurationMs,
         useCustomApi,
         officialProvider,
         fallbackProviders,
         cacheKey,
-        preserveSourceOrder: Boolean(songCustomConfig || isExtTrack),
+        preserveSourceOrder,
+        trackPrefIdentity,
+        preferredFallbackKey,
         getOfficialFailureEvidence: () => officialFailureEvidence
       };
     };
@@ -889,6 +913,7 @@ export const usePlayerCoreStore = defineStore(
       shouldPlay: boolean = true,
       resumePosition?: number
     ): Promise<PlayMusicOutcome> => {
+      disposeSourceLearner();
       stopStreamWatch?.();
       cancelPreparation(music.id);
       // 如果是新歌曲，重置已尝试的音源和重试计数
@@ -1170,6 +1195,8 @@ export const usePlayerCoreStore = defineStore(
             fallbackProviders,
             cacheKey,
             preserveSourceOrder,
+            trackPrefIdentity,
+            preferredFallbackKey,
             getOfficialFailureEvidence
           } = await buildSources(originalMusic, settingsStore, currentQuality);
           if (!playbackRequestManager.isRequestValid(requestId)) return 'cancelled';
@@ -1211,6 +1238,13 @@ export const usePlayerCoreStore = defineStore(
               if (playbackRequestManager.isRequestValid(requestId)) playbackPhase.value = phase;
             },
             preserveSourceOrder,
+            preferredFallbackKey,
+            onProviderFailure:
+              trackPrefIdentity && !preserveSourceOrder && !useCustomApi
+                ? (failedKey) => {
+                    trackSourcePreferenceStore.recordPlaybackFailure(trackPrefIdentity, failedKey);
+                  }
+                : undefined,
             startupWindowMs: isAndroid() ? NATIVE_STARTUP_WINDOW_MS : 6500,
             canReplacePendingStart: window.AlgerAndroid?.audioGetState ? url => {
               const sound = getActiveNativeHowl();
@@ -1255,6 +1289,7 @@ export const usePlayerCoreStore = defineStore(
               return sameTrackPosition;
             },
             stopPlayer: () => {
+              disposeSourceLearner();
               try {
                 audioService.stop();
               } catch {
@@ -1373,6 +1408,60 @@ export const usePlayerCoreStore = defineStore(
               notifyPlaybackAutoFallback(playMusic.value.name, { isOffline: isOfflineNow() });
             }
             checkPlaybackState(playMusic.value, requestId);
+
+            if (
+              !coordResult.fromCache &&
+              !useCustomApi &&
+              !preserveSourceOrder &&
+              trackPrefIdentity &&
+              coordResult.winner?.url
+            ) {
+              const learnableKey = resolveLearnableFallbackProviderKey({
+                providerKey: coordResult.winnerProviderKey,
+                source: coordResult.winner.source,
+                platform: coordResult.winner.platform,
+                strategy: coordResult.winner.strategy,
+                fromOfficial: coordResult.winner.fromOfficial,
+                freeTrialInfo: coordResult.winner.freeTrialInfo
+              });
+              if (learnableKey) {
+                const startSound = audioService.getCurrentSound();
+                const startUrl = coordResult.winner.url;
+                disposeSourceLearner();
+                activeSourceLearner = createTrackSourceLearner(trackSourcePreferenceStore, {
+                  identity: trackPrefIdentity,
+                  providerKey: learnableKey,
+                  targetTrackId: originalMusic.id,
+                  targetTrackSource: originalMusic.source,
+                  expectedDurationMs,
+                  startUrl,
+                  isStillCurrent: () =>
+                    playbackRequestManager.isRequestValid(requestId) &&
+                    String(playMusic.value?.id ?? '') === String(originalMusic.id),
+                  hasPlayIntent: () => Boolean(userPlayIntent.value && play.value),
+                  sample: () => {
+                    const curSound = audioService.getCurrentSound();
+                    const curTrack = audioService.getCurrentTrack();
+                    if (!curSound || !startSound || curSound !== startSound) return null;
+                    const measuredDur =
+                      typeof (curSound as any).measuredDuration === 'function'
+                        ? Number((curSound as any).measuredDuration())
+                        : Number(typeof curSound.duration === 'function' ? curSound.duration() : 0);
+                    const pos = Number(typeof curSound.seek === 'function' ? curSound.seek() : 0);
+                    return {
+                      sound: curSound,
+                      url: playMusicUrl.value,
+                      trackId: curTrack?.id,
+                      trackSource: curTrack?.source,
+                      playing: audioService.isActuallyPlaying(),
+                      positionSec: pos,
+                      durationSec: measuredDur,
+                      freeTrialInfo: coordResult.winner?.freeTrialInfo
+                    };
+                  }
+                });
+              }
+            }
 
             scheduleNext(requestId, resumePosition !== undefined);
             playbackRequestManager.completeRequest(requestId);
@@ -1871,6 +1960,7 @@ export const usePlayerCoreStore = defineStore(
      * 暂停播放
      */
     const handlePause = async () => {
+      disposeSourceLearner();
       stopStreamWatch?.();
       cancelPreparation();
       userPlayIntent.value = false;
