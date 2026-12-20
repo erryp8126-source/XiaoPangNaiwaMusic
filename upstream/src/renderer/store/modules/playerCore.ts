@@ -1053,6 +1053,18 @@ export const usePlayerCoreStore = defineStore(
             },
             preserveSourceOrder,
             startupWindowMs: isAndroid() ? NATIVE_STARTUP_WINDOW_MS : 6500,
+            canReplacePendingStart: window.AlgerAndroid?.audioGetState ? url => {
+              const sound = getActiveNativeHowl();
+              if (!sound || sound.state() !== 'loading' || !userPlayIntent.value || isOfflineNow() ||
+                  !playbackRequestManager.isRequestValid(requestId) || playMusicUrl.value !== url ||
+                  String(playMusic.value?.id) !== String(originalMusic.id)) return false;
+              try {
+                const state = JSON.parse(window.AlgerAndroid!.audioGetState());
+                return state.instanceId === sound.instanceId && state.playing === false && state.position === 0;
+              } catch {
+                return false;
+              }
+            } : undefined,
             canRetryTimeout: () =>
               userPlayIntent.value && !isOfflineNow() && playbackRequestManager.isRequestValid(requestId) &&
               String(playMusic.value?.id) === String(originalMusic.id) && !autoplayBlockedDuringCoord,

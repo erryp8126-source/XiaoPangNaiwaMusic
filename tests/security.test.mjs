@@ -14835,6 +14835,50 @@ test("a complete local recording survives link expiry and a broken file falls ba
   assert.deepEqual(requests, [true]);
 });
 
+test("slow native startup switches once only with a verified distinct standby and a still-pending player", async t => {
+  const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  for (const mode of ["slow", "playing", "same", "invalid", "cancelled", "resume", "late"]) {
+    const coordinator = new PlaybackSourceCoordinator();
+    const urls = ["https://a.example/song.mp3", "https://b.example/song.mp3"];
+    const starts = [];
+    const external = new AbortController();
+    const original = Promise.withResolvers();
+    const backup = Promise.withResolvers();
+    const task = coordinator.playWithVerificationAndFallback({
+      cacheKey: mode, budgetMs: 8000, externalSignal: external.signal,
+      initialPositionSec: mode === "resume" ? 23 : 0,
+      officialProvider: { key: "official", isOfficial: true,
+        resolve: async () => ({ url: urls[0], source: "official" }) },
+      fallbackProviders: [{ key: "backup", resolve: () => backup.promise }],
+      canReplacePendingStart: url => mode !== "playing" && url === urls[0],
+      probeUrl: async () => mode !== "invalid",
+      startPlayer: async (candidate, pos, signal) => {
+        starts.push({ url: candidate.url, signal });
+        if (starts.length === 1) await original.promise;
+      }
+    });
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    await flush();
+    if (mode === "late") t.mock.timers.tick(3000);
+    backup.resolve({ url: urls[mode === "same" ? 0 : 1], source: "backup" });
+    await flush();
+    if (mode === "cancelled") external.abort();
+    if (mode !== "late") t.mock.timers.tick(2499);
+    await flush();
+    assert.equal(starts.length, 1, mode);
+    t.mock.timers.tick(1);
+    await flush();
+    const switched = mode === "slow" || mode === "late";
+    assert.equal(starts.length, switched ? 2 : 1, mode);
+    if (switched) assert.equal(starts[0].signal.aborted, true);
+    original.resolve();
+    const result = await task;
+    assert.equal(result.outcome, mode === "cancelled" ? "cancelled" : "playing", mode);
+    if (mode !== "cancelled") assert.equal(result.winner.url, urls[switched ? 1 : 0], mode);
+  }
+});
+
 test("startup error stays with one fallback race; later expiry and cancelled starts are released", async () => {
   const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
   const coordinator = new PlaybackSourceCoordinator();
