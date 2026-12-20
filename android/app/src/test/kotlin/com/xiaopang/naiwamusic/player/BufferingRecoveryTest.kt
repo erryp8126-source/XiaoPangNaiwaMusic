@@ -221,4 +221,167 @@ class BufferingRecoveryTest {
         assertNull(get(true))
         assertEquals("$original?attempt=3", get()?.url)
     }
+
+    @Test fun resolvedUrlCacheIsolatesSourceQualityAccountAndBlocksStaleEpochWrites() {
+        var now = 1_000L
+        val cache = MusicPlaybackService.ResolvedUrlCache(ttlMs = 60_000L, maxEntries = 8, clockMs = { now })
+        val accA = MusicPlaybackService.accountCacheFingerprint("MUSIC_U=alpha;")
+        val accB = MusicPlaybackService.accountCacheFingerprint("MUSIC_U=beta;")
+        val guest = MusicPlaybackService.accountCacheFingerprint("   ")
+        assertEquals("guest", guest)
+        assertEquals(12, accA.length)
+        assertNotEquals(accA, accB)
+
+        val epoch0 = cache.currentEpoch()
+        assertTrue(cache.putIfEpochMatches(epoch0, "1001", "higher", "https://m7.music.126.net/a.mp3", "netease", accA))
+        assertEquals("https://m7.music.126.net/a.mp3", cache.get("1001", "higher", "netease", accA))
+        assertNull(cache.get("1001", "higher", "external", accA))
+        assertNull(cache.get("1001", "lossless", "netease", accA))
+        assertNull(cache.get("1001", "higher", "netease", accB))
+        assertNull(cache.get("1001", "higher", "netease", guest))
+
+        // invalidateSong("1001") must remove all 1001|* entries without touching "10010|*"
+        assertTrue(cache.putIfEpochMatches(epoch0, "10010", "higher", "https://m7.music.126.net/other.mp3", "netease", accA))
+        assertTrue(cache.putIfEpochMatches(epoch0, "1001", "lossless", "https://m7.music.126.net/fl.mp3", "external", accB))
+        cache.invalidateSong("1001")
+        assertNull(cache.get("1001", "higher", "netease", accA))
+        assertNull(cache.get("1001", "lossless", "external", accB))
+        assertEquals("https://m7.music.126.net/other.mp3", cache.get("10010", "higher", "netease", accA))
+
+        // clear() bumps epoch and rejects delayed writes from prior account/quality/queue snapshot
+        cache.clear()
+        assertNotEquals(epoch0, cache.currentEpoch())
+        assertFalse(cache.putIfEpochMatches(epoch0, "1001", "higher", "https://m7.music.126.net/stale.mp3", "netease", accA))
+        assertNull(cache.get("1001", "higher", "netease", accA))
+        assertTrue(cache.putIfEpochMatches(cache.currentEpoch(), "1001", "higher", "https://m7.music.126.net/fresh.mp3", "netease", accB))
+        assertEquals("https://m7.music.126.net/fresh.mp3", cache.get("1001", "higher", "netease", accB))
+
+        // TTL expiry
+        now += 60_000L
+        assertNull(cache.get("1001", "higher", "netease", accB))
+    }
+
+    @Test fun secondPrefetchGuardsRejectAllUnsafeOrRedundantCases() {
+        val a = MusicPlaybackService.PrefetchTrackMeta("1001", "netease", "")
+        val b = MusicPlaybackService.PrefetchTrackMeta("1002", "netease", "")
+        val c = MusicPlaybackService.PrefetchTrackMeta("1003", "netease", "")
+        val queue = listOf(a, b, c)
+
+        fun pick(
+            q: List<MusicPlaybackService.PrefetchTrackMeta> = queue,
+            curIdx: Int = 0,
+            curId: String = "1001",
+            firstIdx: Int = 1,
+            firstId: String = "1002",
+            mode: Int = 0,
+            fm: Boolean = false,
+            stopAfter: Boolean = false,
+            paused: Boolean = false,
+            playing: Boolean = true,
+            buffering: Boolean = false,
+            transitioning: Boolean = false,
+            online: Boolean = true,
+            metered: Boolean = false,
+            restrictData: Boolean = false,
+            durMs: Long = 200_000L,
+            posMs: Long = 10_000L,
+            hasUrl: Boolean = false,
+            hasDisk: Boolean = false
+        ) = MusicPlaybackService.selectSecondPrefetchTarget(
+            q, curIdx, curId, firstIdx, firstId, mode, fm, stopAfter,
+            paused, playing, buffering, transitioning, online, metered, restrictData,
+            durMs, posMs, { hasUrl }, { hasDisk }
+        )
+
+        assertEquals(c, pick())
+        assertEquals(c, pick(durMs = 0L, posMs = 50_000L)) // unknown duration allowed
+        assertEquals(c, pick(durMs = 112_001L, posMs = 100_000L)) // >12s remaining
+        assertNull(pick(durMs = 112_000L, posMs = 100_000L)) // exact 12s remaining skipped
+        assertNull(pick(q = listOf(a, b))) // queue size < 3
+        assertNull(pick(q = listOf(a, b, a))) // duplicate of current
+        assertNull(pick(q = listOf(a, b, b))) // duplicate of first next
+        assertNull(pick(firstIdx = 2, firstId = "1003")) // B skipped forward
+        assertNull(pick(mode = 1)) // single loop
+        assertNull(pick(mode = 2)) // shuffle
+        assertNull(pick(mode = 3)) // intelligence
+        assertNull(pick(fm = true))
+        assertNull(pick(stopAfter = true))
+        assertNull(pick(paused = true))
+        assertNull(pick(playing = false))
+        assertNull(pick(buffering = true))
+        assertNull(pick(transitioning = true))
+        assertNull(pick(online = false))
+        assertNull(pick(metered = true))
+        assertNull(pick(restrictData = true))
+        assertNull(pick(hasUrl = true))
+        assertNull(pick(hasDisk = true))
+        assertNull(pick(q = listOf(a, b, c.copy(isPodcast = true))))
+        assertNull(pick(q = listOf(a, b, c.copy(url = "https://cdn.example.net/pre.mp3"))))
+        assertNull(pick(q = listOf(a, b, c.copy(source = "external"))))
+        assertNull(pick(q = listOf(a, b, c.copy(source = "bilibili"))))
+        assertNull(pick(q = listOf(a, b, c.copy(id = "ext_migu_1003"))))
+    }
+
+    @Test fun serialTwoStepPrefetchCachesSecondOnlyAfterFirstAndDropsStaleOrTrialResults() = kotlinx.coroutines.runBlocking {
+        val events = mutableListOf<String>()
+        val cache = MusicPlaybackService.ResolvedUrlCache(ttlMs = 60_000L)
+        val epoch = cache.currentEpoch()
+        val acc = MusicPlaybackService.accountCacheFingerprint("MUSIC_U=user1;")
+
+        // Happy path: A -> B queued -> delay -> C official-only cached -> B -> C hits cache
+        val ok = MusicPlaybackService.runTwoStepSequentialPrefetch(
+            prepareFirst = { events.add("queue-B"); true },
+            waitBeforeSecond = { events.add("delay-300ms") },
+            stillEligibleForSecond = { true },
+            resolveSecondOfficialOnly = {
+                events.add("resolve-C-official")
+                val url = MusicPlaybackService.parseVerifiedOfficialUrl(
+                    """{"data":[{"url":"https://m8.music.126.net/full-c.mp3","time":210000,"freeTrialInfo":null}]}""",
+                    210_000L
+                )
+                assertNotNull(url)
+                assertTrue(cache.putIfEpochMatches(epoch, "1003", "higher", url!!, "netease", acc))
+            }
+        )
+        assertTrue(ok)
+        assertEquals(listOf("queue-B", "delay-300ms", "resolve-C-official"), events)
+        assertEquals("https://m8.music.126.net/full-c.mp3", cache.get("1003", "higher", "netease", acc))
+
+        // Trial response for C is rejected and never cached
+        assertNull(
+            MusicPlaybackService.parseVerifiedOfficialUrl(
+                """{"data":[{"url":"https://m8.music.126.net/trial.mp3","time":30000,"freeTrialInfo":{"start":0,"end":30}}]}""",
+                210_000L
+            )
+        )
+        assertNull(
+            MusicPlaybackService.parseVerifiedOfficialUrl(
+                """{"data":[{"url":"https://m8.music.126.net/short.mp3","time":45000}]}""",
+                210_000L
+            )
+        )
+
+        // Rapid switch / cancel during wait prevents second resolution completely
+        events.clear()
+        var checks = 0
+        val aborted = MusicPlaybackService.runTwoStepSequentialPrefetch(
+            prepareFirst = { events.add("queue-B"); true },
+            waitBeforeSecond = { events.add("delay-300ms") },
+            stillEligibleForSecond = { ++checks == 1 },
+            resolveSecondOfficialOnly = { events.add("MUST_NOT_RUN") }
+        )
+        assertFalse(aborted)
+        assertEquals(listOf("queue-B", "delay-300ms"), events)
+
+        // Failed B preparation skips C completely
+        events.clear()
+        val firstFailed = MusicPlaybackService.runTwoStepSequentialPrefetch(
+            prepareFirst = { events.add("queue-B-fail"); false },
+            waitBeforeSecond = { events.add("MUST_NOT_WAIT") },
+            stillEligibleForSecond = { true },
+            resolveSecondOfficialOnly = { events.add("MUST_NOT_RUN") }
+        )
+        assertFalse(firstFailed)
+        assertEquals(listOf("queue-B-fail"), events)
+    }
 }
