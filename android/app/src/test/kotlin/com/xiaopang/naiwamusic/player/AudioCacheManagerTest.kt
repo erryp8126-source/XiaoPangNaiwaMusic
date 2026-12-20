@@ -43,6 +43,64 @@ class AudioCacheManagerTest {
     }
 
     @Test
+    fun failedAdjacentHandoffCancelsOnlyStaleUnpausedPreparedStartWithinWindow() {
+        val preparedB = MusicPlaybackService.PreparedStart(-20, "B", 1000L)
+        // Rapid B -> C while B is still buffering within 600ms: must cancel B immediately
+        assertTrue(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "C", activeInstance = -20, activeSong = "B", userPaused = false, now = 1194L
+            )
+        )
+        // Normal playback past 600ms window must NOT be stopped
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "C", activeInstance = -20, activeSong = "B", userPaused = false, now = 1601L
+            )
+        )
+        // Paused same-track state must NOT be stopped
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "C", activeInstance = -20, activeSong = "B", userPaused = true, now = 1180L
+            )
+        )
+        // Same-track tap or newer instance or missing pending must NOT be stopped
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "B", activeInstance = -20, activeSong = "B", userPaused = false, now = 1180L
+            )
+        )
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "C", activeInstance = -21, activeSong = "B", userPaused = false, now = 1180L
+            )
+        )
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                null, target = "C", activeInstance = -20, activeSong = "B", userPaused = false, now = 1180L
+            )
+        )
+        // Rapid A -> B -> A: cancelling stale B for target A stops B, while a fresh A load remains current
+        val loads = MusicPlaybackService.PendingLoads()
+        val staleBLoad = loads.begin("B")
+        loads.supersede("A")
+        assertFalse(loads.isCurrent(staleBLoad))
+        val freshALoad = loads.begin("A")
+        assertTrue(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                preparedB, target = "A", activeInstance = -20, activeSong = "B", userPaused = false, now = 1180L
+            )
+        )
+        // Once A establishes its own newer instance, stale cancellation targeting A cannot stop A
+        assertFalse(
+            MusicPlaybackService.shouldCancelPreparedStartOnFailedHandoff(
+                MusicPlaybackService.PreparedStart(-21, "A", 1200L),
+                target = "A", activeInstance = -21, activeSong = "A", userPaused = false, now = 1210L
+            )
+        )
+        assertTrue(loads.isCurrent(freshALoad))
+    }
+
+    @Test
     fun onlyChangingRemoteSourceWithinOneTrackRequiresPrefixCheck() {
         val a = "https://a.example/song.mp3"
         val b = "https://b.example/song.mp3"

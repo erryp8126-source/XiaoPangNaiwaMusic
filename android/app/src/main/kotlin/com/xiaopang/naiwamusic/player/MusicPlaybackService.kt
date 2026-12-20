@@ -527,6 +527,16 @@ class MusicPlaybackService : MediaSessionService() {
         ) = sameInstance && current.isNotBlank() && current == expectedCurrent &&
             prepared.isNotBlank() && prepared != current && prepared == expectedNext && prepared == queueNext
 
+        internal fun shouldCancelPreparedStartOnFailedHandoff(
+            pending: PreparedStart?,
+            target: String,
+            activeInstance: Int,
+            activeSong: String,
+            userPaused: Boolean,
+            now: Long
+        ): Boolean =
+            pending != null && !userPaused && pending.supersededBy(target, activeInstance, activeSong, now)
+
         internal suspend fun resolveAfterReconnect(
             online: () -> Boolean, wait: suspend (Long) -> Unit, resolve: suspend () -> String?
         ): String? {
@@ -2513,6 +2523,7 @@ class MusicPlaybackService : MediaSessionService() {
         nativeInstanceSeq -= 1
         queueRevision += 1L
         currentInstanceId = nativeInstanceSeq
+        preparedStart = null
         currentSongId = songId
         currentSource = source
         currentTitle = title
@@ -2756,31 +2767,37 @@ class MusicPlaybackService : MediaSessionService() {
     // If the main thread is busy, withdraw the request before the JS fallback starts.
     fun tryPreparedAdjacent(from: String, target: String, previous: Boolean): Boolean {
         fun attempt(): Boolean {
-            if (!::exoPlayer.isInitialized || userPaused || nativeIsFm || stopAfterCurrent ||
-                nativePlayMode == 1 || isTransitioningTrack || nativeQueue.size < 2 ||
-                nativeQueueIndex !in nativeQueue.indices || !exoPlayer.isPlaying) return false
-            if (previous) {
-                val prev = (nativeQueueIndex + nativeQueue.size - 1) % nativeQueue.size
-                val prevItem = nativeQueue[prev]
-                val accountKey = accountCacheFingerprint(nativeUserCookie)
-                val url = resolvedUrlCache.get(target, nativeMusicQuality, prevItem.source, accountKey) ?: return false
-                if (from != currentSongId || from == target || prevItem.id != target ||
-                    !playedStreams.matchesStream(target, nativeMusicQuality, url, prevItem.source, accountKey)) return false
-                advanceNativeQueue(-1, false)
-                return true
+            val accepted = run {
+                if (!::exoPlayer.isInitialized || userPaused || nativeIsFm || stopAfterCurrent ||
+                    nativePlayMode == 1 || isTransitioningTrack || nativeQueue.size < 2 ||
+                    nativeQueueIndex !in nativeQueue.indices || !exoPlayer.isPlaying) return@run false
+                if (previous) {
+                    val prev = (nativeQueueIndex + nativeQueue.size - 1) % nativeQueue.size
+                    val prevItem = nativeQueue[prev]
+                    val accountKey = accountCacheFingerprint(nativeUserCookie)
+                    val url = resolvedUrlCache.get(target, nativeMusicQuality, prevItem.source, accountKey) ?: return@run false
+                    if (from != currentSongId || from == target || prevItem.id != target ||
+                        !playedStreams.matchesStream(target, nativeMusicQuality, url, prevItem.source, accountKey)) return@run false
+                    advanceNativeQueue(-1, false)
+                    return@run true
+                }
+                val next = (nativeQueueIndex + 1) % nativeQueue.size
+                if (!matchesPreparedNext(currentSongId, from, prequeuedNextSongId, target,
+                        nativeQueue[next].id, prequeuedForInstanceId == currentInstanceId)) return@run false
+                val idx = exoPlayer.currentMediaItemIndex + 1
+                if (idx !in 1 until exoPlayer.mediaItemCount) return@run false
+                val extras = exoPlayer.getMediaItemAt(idx).mediaMetadata.extras ?: return@run false
+                if (extras.getString("songId") != target || extras.getInt("queueIndex", -1) != next) return@run false
+                advanceNativeQueue(1, false)
+                if (currentSongId == target) {
+                    preparedStart = PreparedStart(currentInstanceId, target, SystemClock.elapsedRealtime())
+                }
+                return@run true
             }
-            val next = (nativeQueueIndex + 1) % nativeQueue.size
-            if (!matchesPreparedNext(currentSongId, from, prequeuedNextSongId, target,
-                    nativeQueue[next].id, prequeuedForInstanceId == currentInstanceId)) return false
-            val idx = exoPlayer.currentMediaItemIndex + 1
-            if (idx !in 1 until exoPlayer.mediaItemCount) return false
-            val extras = exoPlayer.getMediaItemAt(idx).mediaMetadata.extras ?: return false
-            if (extras.getString("songId") != target || extras.getInt("queueIndex", -1) != next) return false
-            advanceNativeQueue(1, false)
-            if (currentSongId == target) {
-                preparedStart = PreparedStart(currentInstanceId, target, SystemClock.elapsedRealtime())
+            if (!accepted) {
+                stopPlaybackOnMainThread(supersededBy = target)
             }
-            return true
+            return accepted
         }
         if (Looper.myLooper() == Looper.getMainLooper()) return attempt()
         val pending = java.util.concurrent.atomic.AtomicBoolean(true)
@@ -2817,6 +2834,7 @@ class MusicPlaybackService : MediaSessionService() {
     private fun showQueueSelection(candidate: NativeQueueItem, index: Int, autoplay: Boolean) {
         nativeInstanceSeq -= 1
         currentInstanceId = nativeInstanceSeq
+        preparedStart = null
         nativeQueueIndex = index
         currentSongId = candidate.id
         isNativeManagedTrack = true
@@ -3196,6 +3214,7 @@ class MusicPlaybackService : MediaSessionService() {
             currentArtworkBitmap = null
             currentArtworkBytes = null
         }
+        preparedStart = null
         val preservedArtworkBytes = if (reuseOptimisticState) currentArtworkBytes else null
         queueRevision += 1L
         nativeQueueIndex = index
@@ -3737,6 +3756,7 @@ class MusicPlaybackService : MediaSessionService() {
         uiHandler.post {
             pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
             pendingBluetoothResumeRunnable = null
+            preparedStart = null
             userPaused = true
             isTransitioningTrack = false
             pendingFadeInOnReady = false
@@ -3767,37 +3787,45 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun stopPlaybackOnMainThread(supersededBy: String? = null): Boolean {
+        if (supersededBy != null) {
+            val pending = preparedStart
+            // Never stop a later load or an already paused track.
+            if (!shouldCancelPreparedStartOnFailedHandoff(
+                    pending, supersededBy, currentInstanceId, currentSongId, userPaused, SystemClock.elapsedRealtime()
+                )
+            ) return false
+            pendingTrackSyncJson = null
+        }
+        preparedStart = null
+        pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingBluetoothResumeRunnable = null
+        bluetoothResumeGuard.onPlaybackStopped()
+        clearPendingSeek()
+        pausedRecoveryState = null
+        interruptedRetryInstanceId = null
+        userPaused = true
+        isTransitioningTrack = false
+        pendingFadeInOnReady = false
+        cancelNativeAutoAdvance()
+        cancelVolumeFade()
+        uiHandler.removeCallbacks(progressTicker)
+        releaseTransitionWakeLock()
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.stop()
+            exoPlayer.volume = effectiveTargetVolume()
+            snapshotPlayerState()
+        }
+        updateNotification()
+        return true
+    }
+
     fun stopPlayback(supersededBy: String? = null) {
         val pending = preparedStart
         if (supersededBy != null && pending == null) return
         uiHandler.post {
-            if (supersededBy != null) {
-                // Never stop a later load or an already paused track.
-                if (pending !== preparedStart || userPaused || pending?.supersededBy(
-                        supersededBy, currentInstanceId, currentSongId, SystemClock.elapsedRealtime()
-                    ) != true) return@post
-                pendingTrackSyncJson = null
-            }
-            preparedStart = null
-            pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
-            pendingBluetoothResumeRunnable = null
-            bluetoothResumeGuard.onPlaybackStopped()
-            clearPendingSeek()
-            pausedRecoveryState = null
-            interruptedRetryInstanceId = null
-            userPaused = true
-            isTransitioningTrack = false
-            pendingFadeInOnReady = false
-            cancelNativeAutoAdvance()
-            cancelVolumeFade()
-            uiHandler.removeCallbacks(progressTicker)
-            releaseTransitionWakeLock()
-            if (::exoPlayer.isInitialized) {
-                exoPlayer.stop()
-                exoPlayer.volume = effectiveTargetVolume()
-                snapshotPlayerState()
-            }
-            updateNotification()
+            if (supersededBy != null && pending !== preparedStart) return@post
+            stopPlaybackOnMainThread(supersededBy)
         }
     }
 

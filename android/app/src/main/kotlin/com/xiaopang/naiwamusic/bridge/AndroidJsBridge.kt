@@ -530,12 +530,16 @@ class AndroidJsBridge(
     }
 
     @JavascriptInterface
-    fun audioTryPreparedNext(from: String, target: String): Boolean =
-        MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = false) == true
+    fun audioTryPreparedNext(from: String, target: String): Boolean {
+        pendingLoads.supersede(target)
+        return MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = false) == true
+    }
 
     @JavascriptInterface
-    fun audioTryPreparedPrevious(from: String, target: String): Boolean =
-        MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = true) == true
+    fun audioTryPreparedPrevious(from: String, target: String): Boolean {
+        pendingLoads.supersede(target)
+        return MusicPlaybackService.instance?.tryPreparedAdjacent(from, target, previous = true) == true
+    }
 
     @JavascriptInterface
     fun audioSyncQueue(queueJson: String) {
