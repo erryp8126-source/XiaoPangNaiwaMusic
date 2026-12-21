@@ -1302,6 +1302,7 @@ export const usePlayerCoreStore = defineStore(
             canReplacePendingStart: window.AlgerAndroid?.audioGetState ? url => {
               const sound = getActiveNativeHowl();
               if (!sound || sound.state() !== 'loading' || !userPlayIntent.value || isOfflineNow() ||
+                  autoplayBlockedDuringCoord ||
                   !playbackRequestManager.isRequestValid(requestId) || playMusicUrl.value !== url ||
                   String(playMusic.value?.id) !== String(originalMusic.id)) return false;
               try {
@@ -1989,10 +1990,12 @@ export const usePlayerCoreStore = defineStore(
         );
 
         // 播放后再次验证请求
-        if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+        if (sourceSignal?.aborted || (requestId && !playbackRequestManager.isRequestValid(requestId))) {
           console.log(`[playAudio] 播放后请求已失效: ${requestId}`);
-          newSound.stop();
-          newSound.unload();
+          if (newSound === audioService.getCurrentSound()) {
+            newSound.stop();
+            newSound.unload();
+          }
           return null;
         }
 

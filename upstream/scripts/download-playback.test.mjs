@@ -3147,3 +3147,299 @@ test('R49 超时重试 delivered 为空时不再置顶已超时 GD、避免同�
     assert.equal(kuwoOrder[0], 'kuwo');
   }
 });
+
+test('R50 普通首发备用源装载卡顿时按 startCandidate 起算 2500ms 安全接管（含提前与迟到 standby），不触发永久失败或重复请求', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 50_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // 1) 提前到达的已验证不同 URL 备用源：kuwo 0ms 开始播放，800ms 过 probe，migu 1200ms 过 probe -> 仍须等到 2500ms（非 1200+2500）
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const starts = [];
+    const failures = [];
+    const resolveCalls = [];
+    const uiStates = [];
+    const phases = [];
+    const origPlay = Promise.withResolvers();
+    const kuwoProbe = Promise.withResolvers();
+    const miguResolve = Promise.withResolvers();
+
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r50-early-standby',
+      budgetMs: 8000,
+      expectedDurationMs: 220_000,
+      onProviderFailure: (k) => failures.push(k),
+      onStateChange: (s) => uiStates.push(s.status),
+      onPhase: (p) => phases.push(p),
+      canReplacePendingStart: (url) => url === 'https://kuwo.example/a.mp3',
+      fallbackProviders: [
+        {
+          key: 'kuwo',
+          resolve: async () => {
+            resolveCalls.push('kuwo');
+            return { url: 'https://kuwo.example/a.mp3', source: 'kuwo', platform: 'kuwo', time: 220_000 };
+          }
+        },
+        {
+          key: 'migu',
+          resolve: () => {
+            resolveCalls.push('migu');
+            return miguResolve.promise;
+          }
+        }
+      ],
+      probeUrl: (url) => (url.includes('kuwo') ? kuwoProbe.promise : Promise.resolve(true)),
+      startPlayer: async (cand, pos, signal) => {
+        starts.push({ url: cand.url, pos, signal });
+        if (cand.url.includes('kuwo')) {
+          await origPlay.promise;
+        }
+      }
+    });
+
+    await flush();
+    assert.equal(starts.length, 1);
+    t.mock.timers.tick(800);
+    kuwoProbe.resolve(true);
+    await flush();
+
+    t.mock.timers.tick(400); // t=1200ms
+    miguResolve.resolve({ url: 'https://migu.example/b.mp3', source: 'migu', platform: 'migu', time: 220_000 });
+    await flush();
+    assert.equal(starts.length, 1);
+
+    t.mock.timers.tick(1299); // t=2499ms
+    await flush();
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].signal.aborted, false);
+
+    t.mock.timers.tick(1); // t=2500ms（自 startCandidate 起算）
+    await flush();
+    assert.equal(starts.length, 2);
+    assert.equal(starts[0].signal.aborted, true);
+    assert.equal(starts[1].url, 'https://migu.example/b.mp3');
+
+    const res = await job;
+    // 旧首发迟到成功不得覆盖胜者或 UI
+    origPlay.resolve();
+    await flush();
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(res.elapsedMs, 2500);
+    assert.equal(res.switchedAfterFailure, true);
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(pc.getPendingStartTakeoverCount(), 1);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(resolveCalls, ['kuwo', 'migu']);
+    assert.equal(uiStates.filter((s) => s === 'playing').length, 1);
+    assert.equal(phases.includes('switching'), true);
+  }
+
+  // 2) 迟到到达的已验证备用源（3200ms > 2500ms 门槛）-> 到齐后立即接管
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const starts = [];
+    const origPlay = Promise.withResolvers();
+    const miguResolve = Promise.withResolvers();
+
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r50-late-standby',
+      budgetMs: 8000,
+      expectedDurationMs: 220_000,
+      canReplacePendingStart: (url) => url === 'https://kuwo.example/slow.mp3',
+      fallbackProviders: [
+        {
+          key: 'kuwo',
+          resolve: async () => ({ url: 'https://kuwo.example/slow.mp3', source: 'kuwo', time: 220_000 })
+        },
+        {
+          key: 'migu',
+          resolve: () => miguResolve.promise
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand, _pos, signal) => {
+        starts.push({ url: cand.url, signal });
+        if (cand.url.includes('kuwo')) await origPlay.promise;
+      }
+    });
+
+    await flush();
+    t.mock.timers.tick(3200);
+    miguResolve.resolve({ url: 'https://migu.example/late-ok.mp3', source: 'migu', time: 220_000 });
+    await flush();
+    assert.equal(starts.length, 1);
+    t.mock.timers.tick(1);
+    await flush();
+    const res = await job;
+    origPlay.resolve();
+    await flush();
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(starts[0].signal.aborted, true);
+    assert.equal(pc.getPendingStartTakeoverCount(), 1);
+    assert.equal(res.elapsedMs, 3201);
+  }
+});
+
+test('R50 接管后旧首发迟到拒绝无未捕获异常，备用源起播失败继续回退剩余来源且并发<=2', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 60_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // A) 旧首发迟到 reject + 接管后不再回写 UI
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const origPlay = Promise.withResolvers();
+    const uiStates = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r50-late-reject',
+      budgetMs: 8000,
+      onStateChange: (s) => uiStates.push(s.status),
+      canReplacePendingStart: (url) => url === 'https://a.example/1.mp3',
+      fallbackProviders: [
+        { key: 'kuwo', resolve: async () => ({ url: 'https://a.example/1.mp3', source: 'kuwo', time: 200_000 }) },
+        { key: 'migu', resolve: async () => ({ url: 'https://b.example/2.mp3', source: 'migu', time: 200_000 }) }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        if (cand.url.includes('a.example')) await origPlay.promise;
+      }
+    });
+    await flush();
+    t.mock.timers.tick(2500);
+    await flush();
+    const res = await job;
+    origPlay.reject(new Error('late decode error'));
+    await flush();
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(uiStates[uiStates.length - 1], 'playing');
+    assert.equal(uiStates.filter((s) => s === 'playing').length, 1);
+  }
+
+  // B) 备用 migu 接管后 startPlayer 报错 -> 回退至第 3 路 kugou 胜出，不复用被弃 URL
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const starts = [];
+    const origPlay = Promise.withResolvers();
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r50-standby-fail-fallthrough',
+      budgetMs: 8000,
+      canReplacePendingStart: (url) => url === 'https://a.example/1.mp3',
+      fallbackProviders: [
+        { key: 'kuwo', resolve: async () => ({ url: 'https://a.example/1.mp3', source: 'kuwo', time: 200_000 }) },
+        { key: 'migu', resolve: async () => ({ url: 'https://b.example/2.mp3', source: 'migu', time: 200_000 }) },
+        { key: 'kugou', resolve: async () => ({ url: 'https://c.example/3.mp3', source: 'kugou', time: 200_000 }) }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        starts.push(cand.url);
+        if (cand.url.includes('a.example')) await origPlay.promise;
+        if (cand.url.includes('b.example')) throw new Error('standby decode error');
+      }
+    });
+    await flush();
+    t.mock.timers.tick(2500);
+    await flush();
+    const res = await job;
+    origPlay.resolve();
+    await flush();
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+    assert.equal(res.maxObservedConcurrency <= 2, true);
+    assert.deepEqual(starts, [
+      'https://a.example/1.mp3',
+      'https://b.example/2.mp3',
+      'https://c.example/3.mp3'
+    ]);
+  }
+});
+
+test('R50 严格防误切换守卫：同 URL/未验证/桌面无原生严判/手选/非零进度/守卫拒切/取消/按时完成均不接管', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 70_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  const cases = [
+    'same-url',
+    'unverified-standby',
+    'desktop-no-guard',
+    'manual-order',
+    'initial-seek',
+    'live-nonzero-pos',
+    'guard-false-at-deadline',
+    'cancelled',
+    'original-ready-before-2500'
+  ];
+
+  for (const mode of cases) {
+    const pc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    const starts = [];
+    const origPlay = Promise.withResolvers();
+    let livePos = 0;
+
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r50-guard-${mode}`,
+      budgetMs: 8000,
+      externalSignal: ac.signal,
+      preserveSourceOrder: mode === 'manual-order',
+      initialPositionSec: mode === 'initial-seek' ? 18 : 0,
+      getPlayerPositionSec: () => livePos,
+      canReplacePendingStart:
+        mode === 'desktop-no-guard'
+          ? undefined
+          : (url) => mode !== 'guard-false-at-deadline' && url === 'https://a.example/1.mp3',
+      fallbackProviders: [
+        {
+          key: 'kuwo',
+          resolve: async () => ({ url: 'https://a.example/1.mp3', source: 'kuwo', time: 200_000 })
+        },
+        {
+          key: 'migu',
+          resolve: async () => ({
+            url: mode === 'same-url' ? 'https://a.example/1.mp3' : 'https://b.example/2.mp3',
+            source: 'migu',
+            time: 200_000
+          })
+        }
+      ],
+      probeUrl: async (url) => !(mode === 'unverified-standby' && url.includes('b.example')),
+      startPlayer: async (cand, _pos, signal) => {
+        starts.push({ url: cand.url, signal });
+        if (starts.length === 1) await origPlay.promise;
+      }
+    });
+
+    await flush();
+    if (mode === 'live-nonzero-pos') livePos = 1.2;
+    if (mode === 'cancelled') ac.abort();
+    if (mode === 'original-ready-before-2500') {
+      t.mock.timers.tick(1200);
+      origPlay.resolve();
+      await flush();
+    } else {
+      t.mock.timers.tick(2600);
+      await flush();
+    }
+
+    assert.equal(starts.length, 1, mode);
+    assert.equal(pc.getPendingStartTakeoverCount(), 0, mode);
+    if (mode !== 'original-ready-before-2500') {
+      origPlay.resolve();
+    }
+    const res = await job;
+    assert.equal(res.outcome, mode === 'cancelled' ? 'cancelled' : 'playing', mode);
+    if (mode !== 'cancelled') {
+      assert.equal(res.winnerProviderKey, 'kuwo', mode);
+    }
+  }
+});

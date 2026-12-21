@@ -69,6 +69,7 @@ export const TOTAL_PLAYBACK_BUDGET_MS = 8000;
 // 原生播放要等解码器就绪才完成。只给已选中的音频留出缓冲时间，找源本身仍限时 8 秒。
 export const NATIVE_STARTUP_WINDOW_MS = 10_000;
 export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
+const PENDING_START_TAKEOVER_DELAY_MS = 2500;
 const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const BUDGET_STALL_RECORD_MS = 2500;
@@ -474,6 +475,12 @@ export class PlaybackSourceCoordinator {
   private officialUnstableUntilMs = 0;
   private coldStartPending = true;
   private slowUntil = 0;
+  private pendingStartTakeovers = 0;
+
+  // Read-only counter for QA/diagnostics (no URLs, track IDs, or user data).
+  public getPendingStartTakeoverCount(): number {
+    return this.pendingStartTakeovers;
+  }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
 
@@ -1049,47 +1056,92 @@ export class PlaybackSourceCoordinator {
 
         const activeWorkerControllers = new Set<AbortController>();
         const standbyVerifiedQueue: ResolvedCandidateAudio[] = [];
+        const abandonedPendingStartUrls = new Set<string>();
         let onStandbyReady: (() => void) | undefined;
 
-        // Only abandon a slow official start when another URL already passed
+        // Only abandon a slow pending start when another distinct URL already passed
         // verification and the device confirms that playback hasn't started.
-        const startOfficial = async (cand: ResolvedCandidateAudio, controller: AbortController) => {
-          const position = captureCurrentPosition();
-          const play = startCandidate({ ...cand, verified: true }, position, controller.signal);
-          if (!opts.canReplacePendingStart || position > 0 || opts.preserveSourceOrder) {
+        const awaitPendingStartWithStandby = async (
+          cand: ResolvedCandidateAudio,
+          controller: AbortController,
+          play: Promise<void>,
+          initialPositionSec: number,
+          startedLoadAt: number
+        ): Promise<boolean> => {
+          void play.catch(() => {});
+          if (
+            !opts.canReplacePendingStart ||
+            initialPositionSec > 0 ||
+            captureCurrentPosition() > 0 ||
+            opts.preserveSourceOrder
+          ) {
             await play;
             return true;
           }
-          const deadline = this.nowFn() + 2500;
+          const deadline = startedLoadAt + PENDING_START_TAKEOVER_DELAY_MS;
           let timer: ReturnType<typeof setTimeout> | undefined;
-          const cancelTimer = () => clearTimeout(timer);
-          controller.signal.addEventListener('abort', cancelTimer, { once: true });
-          const standby = new Promise<false>(resolve => {
+          const cancelTimer = () => {
+            clearTimeout(timer);
+            timer = undefined;
+          };
+          const onControllerAbort = () => {
+            cancelTimer();
+            onStandbyReady = undefined;
+          };
+          controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+          const standby = new Promise<false>((resolve) => {
             onStandbyReady = () => {
-              if (timer || !standbyVerifiedQueue.some(other => other.url !== cand.url)) return;
+              if (
+                timer ||
+                controller.signal.aborted ||
+                !standbyVerifiedQueue.some(
+                  (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
+                )
+              ) {
+                return;
+              }
               timer = setTimeout(() => {
-                if (settled || masterAbort.signal.aborted || controller.signal.aborted ||
-                    !opts.canReplacePendingStart?.(cand.url)) return;
-                const index = standbyVerifiedQueue.findIndex(other => other.url !== cand.url);
+                if (
+                  settled ||
+                  masterAbort.signal.aborted ||
+                  controller.signal.aborted ||
+                  captureCurrentPosition() > 0 ||
+                  !opts.canReplacePendingStart?.(cand.url)
+                ) {
+                  return;
+                }
+                const index = standbyVerifiedQueue.findIndex(
+                  (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
+                );
                 if (index < 0) return;
                 if (index > 0) standbyVerifiedQueue.unshift(...standbyVerifiedQueue.splice(index, 1));
                 resolve(false);
               }, Math.max(0, deadline - this.nowFn()));
+              (timer as any).unref?.();
             };
             onStandbyReady();
           });
           try {
             const ready = await Promise.race([play.then(() => true), standby]);
             if (!ready) {
+              this.pendingStartTakeovers += 1;
+              abandonedPendingStartUrls.add(cand.url);
               controller.abort();
               opts.onPhase?.('switching');
             }
             return ready;
           } finally {
             cancelTimer();
-            controller.signal.removeEventListener('abort', cancelTimer);
+            controller.signal.removeEventListener('abort', onControllerAbort);
             onStandbyReady = undefined;
           }
+        };
+
+        const startOfficial = async (cand: ResolvedCandidateAudio, controller: AbortController) => {
+          const position = captureCurrentPosition();
+          const startedLoadAt = this.nowFn();
+          const play = startCandidate({ ...cand, verified: true }, position, controller.signal);
+          return awaitPendingStartWithStandby(cand, controller, play, position, startedLoadAt);
         };
 
         const abortOtherWorkers = (keepCtrl?: AbortController) => {
@@ -1184,6 +1236,9 @@ export class PlaybackSourceCoordinator {
           try {
             while (!settled && standbyVerifiedQueue.length > 0 && !masterAbort.signal.aborted) {
               const nextCand = standbyVerifiedQueue.shift()!;
+              if (abandonedPendingStartUrls.has(nextCand.url)) {
+                continue;
+              }
               const seekSec = captureCurrentPosition();
               const switchCtrl = new AbortController();
               activeWorkerControllers.add(switchCtrl);
@@ -1291,6 +1346,7 @@ export class PlaybackSourceCoordinator {
                 : baseRotateMs;
               const timeoutMs = rotate ? Math.min(fullTimeout, rotateTimeoutMs) : fullTimeout;
               let rotated = false;
+              let replacedByPendingStandby = false;
               let resolveTimedOut = false;
               let cancelledByError = false;
               let serviceError = false;
@@ -1399,6 +1455,7 @@ export class PlaybackSourceCoordinator {
                   optimisticVerifiedAndFinishing = true;
                   try {
                     if (!await startOfficial(cand, workerCtrl)) {
+                      replacedByPendingStandby = true;
                       optimisticVerifiedAndFinishing = false;
                       officialAttemptedAndFailed = optimisticFailed = switchedAfterFailure = true;
                       return;
@@ -1423,6 +1480,7 @@ export class PlaybackSourceCoordinator {
                   optimisticClaimed = true;
 
                   const initialSeekSec = captureCurrentPosition();
+                  const startAttemptAt = this.nowFn();
                   let playErrorOccurred = false;
                   const probeAbort = new AbortController();
                   const forwardAbort = () => probeAbort.abort();
@@ -1458,7 +1516,20 @@ export class PlaybackSourceCoordinator {
                     // 保留并行中的备用源直到播放器实际就绪，避免首选链接通过探测却解码失败。
                     optimisticVerifiedAndFinishing = true;
                     try {
-                      await playPromise;
+                      const ready = await awaitPendingStartWithStandby(
+                        cand,
+                        workerCtrl,
+                        playPromise,
+                        initialSeekSec,
+                        startAttemptAt
+                      );
+                      if (!ready) {
+                        replacedByPendingStandby = true;
+                        optimisticVerifiedAndFinishing = false;
+                        optimisticFailed = true;
+                        switchedAfterFailure = true;
+                        return;
+                      }
                       if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
                         finishWithWinner(cand, workerCtrl, false);
                         return;
@@ -1525,6 +1596,7 @@ export class PlaybackSourceCoordinator {
                   !settled &&
                   !masterAbort.signal.aborted &&
                   !cancelledByError &&
+                  !replacedByPendingStandby &&
                   (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
                   (!workerCtrl.signal.aborted || optimisticFailed)
                 ) {
