@@ -136,4 +136,272 @@ class PlatformAuthProxyTest {
         )
         assertEquals(listOf("aliasOk"), validAliasRanked.map { it.get("mid").asString })
     }
+
+    private fun parseBody(pair: Pair<Int, String>) =
+        pair.first to com.google.gson.JsonParser.parseString(pair.second).asJsonObject
+
+    private fun extractMethod(payload: String): String {
+        val root = com.google.gson.JsonParser.parseString(payload).asJsonObject
+        return when {
+            root.has("req_vkey") -> "CgiGetVkey"
+            root.has("req_0") -> "DoSearchForQQMusicDesktop"
+            else -> "unknown"
+        }
+    }
+
+    private fun extractRequestedMid(payload: String): String {
+        val root = com.google.gson.JsonParser.parseString(payload).asJsonObject
+        return root.getAsJsonObject("req_vkey")
+            ?.getAsJsonObject("param")
+            ?.getAsJsonArray("songmid")
+            ?.firstOrNull()?.asString.orEmpty()
+    }
+
+    private fun vkeyOkJson(
+        mid: String,
+        purl: String,
+        sip: String = "https://ws.stream.qqmusic.qq.com/",
+        result: Int = 0,
+        retcode: Int = 0,
+        reqCode: Int = 0,
+        topCode: Int = 0,
+        echoedMid: String = mid
+    ): String = """
+        {
+          "code": $topCode,
+          "req_vkey": {
+            "code": $reqCode,
+            "data": {
+              "retcode": $retcode,
+              "sip": ["$sip"],
+              "midurlinfo": [{"songmid":"$echoedMid","purl":"$purl","result":$result,"subcode":0}]
+            }
+          }
+        }
+    """.trimIndent()
+
+    @Test
+    fun exactQqMidResolvesDirectlyWithoutSearchAndRejectsInvalidMid() {
+        assertTrue(PlatformAuthProxy.isValidQqSongMid("0039MnYb0qxYhV"))
+        assertFalse(PlatformAuthProxy.isValidQqSongMid("1234567890")) // pure numeric NetEase ID
+        assertFalse(PlatformAuthProxy.isValidQqSongMid("h_1234abcd")) // underscore hash
+        assertFalse(PlatformAuthProxy.isValidQqSongMid("abc")) // too short
+        assertFalse(PlatformAuthProxy.isValidQqSongMid("0039MnYb;evil=1"))
+
+        val fakeCookie = "uin=o12345678; qm_keyst=fake_key_alpha"
+        var searchCalls = 0
+        var vkeyCalls = 0
+        val requestedMids = mutableListOf<String>()
+        val proxy = PlatformAuthProxy(
+            qqPostExecutor = { _, body, _ ->
+                when (extractMethod(body)) {
+                    "DoSearchForQQMusicDesktop" -> {
+                        searchCalls++
+                        """{"code":0,"req_0":{"code":0,"data":{"body":{"song":{"list":[]}}}}}"""
+                    }
+                    "CgiGetVkey" -> {
+                        vkeyCalls++
+                        val m = extractRequestedMid(body)
+                        requestedMids.add(m)
+                        vkeyOkJson(m, "M800${m}.mp3?guid=8912432100&vkey=SYNTH_OK")
+                    }
+                    else -> "{}"
+                }
+            },
+            mediaProbeChecker = { url, _, br -> url.startsWith("https://ws.stream.qqmusic.qq.com/") && br == 320_000 }
+        )
+
+        val (status, json) = parseBody(
+            proxy.handle(
+                "/bind/qq/unblock",
+                mapOf(
+                    "mid" to "0039MnYb0qxYhV",
+                    "name" to "测试歌曲",
+                    "artist" to "测试歌手",
+                    "dt" to "210000",
+                    "cookie" to fakeCookie
+                )
+            )
+        )
+        assertEquals(200, status)
+        assertEquals(0, searchCalls)
+        assertEquals(1, vkeyCalls)
+        assertEquals(listOf("0039MnYb0qxYhV"), requestedMids)
+        val data = json.getAsJsonObject("data")
+        assertEquals("exact_mid", data.get("matchedBy").asString)
+        assertEquals("0039MnYb0qxYhV", data.get("mid").asString)
+        assertFalse(json.toString().contains("fake_key_alpha"))
+
+        // Pure numeric NetEase ID must NOT be sent as QQ mid
+        val (badStatus, _) = parseBody(
+            proxy.handle(
+                "/bind/qq/unblock",
+                mapOf("mid" to "3467083068", "name" to "", "artist" to "测试歌手", "cookie" to fakeCookie)
+            )
+        )
+        assertEquals(404, badStatus)
+        assertEquals(1, vkeyCalls)
+    }
+
+    @Test
+    fun failedExactMidFallsBackToStrictSearchDedupsAndCapsVkeyAtThree() {
+        val fakeCookie = "uin=o12345678; qm_keyst=fake_key_beta"
+        var searchCalls = 0
+        val vkeyMids = mutableListOf<String>()
+        val proxy = PlatformAuthProxy(
+            qqPostExecutor = { _, body, _ ->
+                when (extractMethod(body)) {
+                    "DoSearchForQQMusicDesktop" -> {
+                        searchCalls++
+                        """
+                        {
+                          "code": 0,
+                          "req_0": {
+                            "code": 0,
+                            "data": {
+                              "body": {
+                                "song": {
+                                  "list": [
+                                    {"mid":"001ExactFailAA","name":"晴空","singer":[{"name":"甲歌手"}],"interval":210},
+                                    {"mid":"001SubAccompBB","name":"晴空","subtitle":"伴奏","singer":[{"name":"甲歌手"}],"interval":210},
+                                    {"mid":"001NoSingerCCC","name":"晴空","singer":[],"interval":210},
+                                    {"mid":"001WrongDurDDD","name":"晴空","singer":[{"name":"甲歌手"}],"interval":245},
+                                    {"mid":"001LiveVerEEEE","name":"晴空 (Live)","singer":[{"name":"甲歌手"}],"interval":210},
+                                    {"mid":"001SearchTwoFF","name":"晴空","singer":[{"name":"甲歌手"}],"interval":211},
+                                    {"mid":"001SearchThrGG","name":"晴空","singer":[{"name":"甲歌手"}],"interval":212},
+                                    {"mid":"001SearchFouHH","name":"晴空","singer":[{"name":"甲歌手"}],"interval":213}
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    "CgiGetVkey" -> {
+                        val m = extractRequestedMid(body)
+                        vkeyMids.add(m)
+                        if (m == "001ExactFailAA") {
+                            vkeyOkJson(m, "", result = 104003)
+                        } else if (m == "001SearchTwoFF") {
+                            vkeyOkJson(m, "")
+                        } else {
+                            vkeyOkJson(m, "M500${m}.mp3?vkey=SYNTH_FALLBACK")
+                        }
+                    }
+                    else -> "{}"
+                }
+            }
+        )
+
+        val (status, json) = parseBody(
+            proxy.handle(
+                "/bind/qq/unblock",
+                mapOf(
+                    "mid" to "001ExactFailAA",
+                    "name" to "晴空",
+                    "artist" to "甲歌手",
+                    "dt" to "210000",
+                    "cookie" to fakeCookie
+                )
+            )
+        )
+        assertEquals(200, status)
+        assertEquals(1, searchCalls)
+        assertEquals(listOf("001ExactFailAA", "001SearchTwoFF", "001SearchThrGG"), vkeyMids)
+        assertEquals(3, vkeyMids.size)
+        val data = json.getAsJsonObject("data")
+        assertEquals("search", data.get("matchedBy").asString)
+        assertEquals("001SearchThrGG", data.get("mid").asString)
+    }
+
+    @Test
+    fun rejectsExpiredAuthUnsafeMediaTrialPurlMismatchAndSupportsInterrupt() {
+        val fakeCookie = "uin=o12345678; qm_keyst=fake_key_gamma"
+
+        // Missing auth key -> immediate 401
+        val (noAuthStatus, noAuthJson) = parseBody(
+            PlatformAuthProxy().handle("/bind/qq/unblock", mapOf("mid" to "0039MnYb0qxYhV", "cookie" to "uin=o12345678"))
+        )
+        assertEquals(401, noAuthStatus)
+        assertTrue(noAuthJson.get("authExpired").asBoolean)
+
+        // Upstream code=1000 -> immediate 401, NO search fallback
+        var searchAfterExpired = 0
+        val expiredProxy = PlatformAuthProxy(qqPostExecutor = { _, body, _ ->
+            if (extractMethod(body) == "DoSearchForQQMusicDesktop") searchAfterExpired++
+            """{"code":0,"req_vkey":{"code":1000,"data":{}}}"""
+        })
+        val (expStatus, expJson) = parseBody(
+            expiredProxy.handle(
+                "/bind/qq/unblock",
+                mapOf("mid" to "0039MnYb0qxYhV", "name" to "晴空", "artist" to "甲歌手", "cookie" to fakeCookie)
+            )
+        )
+        assertEquals(401, expStatus)
+        assertTrue(expJson.get("authExpired").asBoolean)
+        assertEquals(0, searchAfterExpired)
+
+        // Unsafe / foreign / trial / mismatched URLs & probe rejection
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("https://evil.example.com/", "M800abc.mp3?v=1"))
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("http://127.0.0.1/", "M800abc.mp3?v=1"))
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("https://user:pass@ws.stream.qqmusic.qq.com/", "M800abc.mp3?v=1"))
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("https://ws.stream.qqmusic.qq.com/", "RS0200abc.mp3?v=1"))
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("https://ws.stream.qqmusic.qq.com/", "M500abc.mp3?preview=1"))
+        assertEquals(null, PlatformAuthProxy.validateSafeQqMediaUrl("https://ws.stream.qqmusic.qq.com/", "https://evil.example.com/x.mp3"))
+        assertEquals(
+            "https://ws.stream.qqmusic.qq.com/M800abc.mp3?vkey=1",
+            PlatformAuthProxy.validateSafeQqMediaUrl("http://ws.stream.qqmusic.qq.com/", "M800abc.mp3?vkey=1")
+        )
+
+        val mismatchProxy = PlatformAuthProxy(
+            qqPostExecutor = { _, body, _ ->
+                if (extractMethod(body) == "CgiGetVkey") {
+                    vkeyOkJson("0039MnYb0qxYhV", "M800abc.mp3?vkey=1", echoedMid = "009OtherSongXX")
+                } else {
+                    """{"code":0,"req_0":{"code":0,"data":{"body":{"song":{"list":[]}}}}}"""
+                }
+            }
+        )
+        assertEquals(
+            404,
+            mismatchProxy.handle(
+                "/bind/qq/unblock",
+                mapOf("mid" to "0039MnYb0qxYhV", "allowSearchFallback" to "false", "cookie" to fakeCookie)
+            ).first
+        )
+
+        val probeRejectProxy = PlatformAuthProxy(
+            qqPostExecutor = { _, body, _ -> vkeyOkJson(extractRequestedMid(body), "M800abc.mp3?vkey=1") },
+            mediaProbeChecker = { _, _, _ -> false }
+        )
+        assertEquals(
+            404,
+            probeRejectProxy.handle(
+                "/bind/qq/unblock",
+                mapOf("mid" to "0039MnYb0qxYhV", "allowSearchFallback" to "false", "cookie" to fakeCookie)
+            ).first
+        )
+
+        // Interrupted thread cancels cleanly without invoking upstream
+        var calledOnInterrupt = 0
+        val interruptProxy = PlatformAuthProxy(qqPostExecutor = { _, _, _ ->
+            calledOnInterrupt++
+            vkeyOkJson("0039MnYb0qxYhV", "M800abc.mp3?vkey=1")
+        })
+        Thread.currentThread().interrupt()
+        try {
+            val (intStatus, intJson) = parseBody(
+                interruptProxy.handle(
+                    "/bind/qq/unblock",
+                    mapOf("mid" to "0039MnYb0qxYhV", "cookie" to fakeCookie)
+                )
+            )
+            assertEquals(499, intStatus)
+            assertTrue(intJson.get("cancelled").asBoolean)
+            assertEquals(0, calledOnInterrupt)
+        } finally {
+            Thread.interrupted()
+        }
+    }
 }

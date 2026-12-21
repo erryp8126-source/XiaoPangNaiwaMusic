@@ -36,6 +36,12 @@ object SafeHttpGuard {
         "graph.qq.com"
     )
 
+    val QQ_MEDIA_ALLOWED_DOMAINS: Set<String> = setOf(
+        "qqmusic.qq.com",
+        "tc.qq.com",
+        "y.qq.com"
+    )
+
     val PLATFORM_AUTH_ALLOWED_DOMAINS: Set<String> =
         BILIBILI_AUTH_ALLOWED_DOMAINS + QQ_AUTH_ALLOWED_DOMAINS
 
