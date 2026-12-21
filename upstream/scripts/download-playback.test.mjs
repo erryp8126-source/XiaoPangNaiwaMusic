@@ -67,6 +67,15 @@ import {
   TRACK_SOURCE_PREF_STORAGE_KEY,
   TrackSourcePreferenceStore
 } from '../src/renderer/services/trackSourcePreference.ts';
+import {
+  createQqBoundMidLearner,
+  QqBoundMidSessionCache
+} from '../src/renderer/services/qqBoundMidCache.ts';
+import {
+  encodeExternalTrackId,
+  extractVerifiedQqMidFromTrack,
+  isValidQqSongMid
+} from '../src/renderer/utils/externalTrack.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -2204,4 +2213,142 @@ test('R36 连续单曲未匹配/试听/探测拒绝不污染全局健康或压�
     startPlayer: async () => {}
   });
   assert.equal(indOrder[0], 'migu', 'kugou 遭遇真实超时后应降权，不压制健康的 migu');
+});
+
+test('R43 QQ 精确 mid 提取校验严格隔离来源与冲突，仅内存会话缓存须经真实双采样推进后学习', () => {
+  // 1) isValidQqSongMid & extractVerifiedQqMidFromTrack
+  assert.equal(isValidQqSongMid('0039MnYb0qxYhV'), true);
+  assert.equal(isValidQqSongMid('3467083068'), false);
+  assert.equal(isValidQqSongMid('h_1234abcd'), false);
+  assert.equal(isValidQqSongMid('0039MnYb;evil=1'), false);
+
+  const validQqId = encodeExternalTrackId('qq', '0039MnYb0qxYhV');
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: validQqId,
+      source: 'external',
+      externalTrack: { provider: 'qq', trackId: '0039MnYb0qxYhV' }
+    }),
+    '0039MnYb0qxYhV'
+  );
+  // 仅编码 ID 为 QQ 也接受
+  assert.equal(extractVerifiedQqMidFromTrack({ id: validQqId, source: 'external' }), '0039MnYb0qxYhV');
+  // 网易云 / 本地 / B 站 / migu / joox 绝不冒充 QQ mid
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: 3467083068,
+      source: 'netease',
+      externalTrack: { provider: 'qq', trackId: '0039MnYb0qxYhV' }
+    }),
+    null
+  );
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: encodeExternalTrackId('migu', '0039MnYb0qxYhV'),
+      source: 'external',
+      externalTrack: { provider: 'migu', trackId: '0039MnYb0qxYhV' }
+    }),
+    null
+  );
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: validQqId,
+      source: 'external',
+      externalTrack: { provider: 'qq', trackId: '009ConflictXXX' }
+    }),
+    null
+  );
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: encodeExternalTrackId('qq', '1234567890'),
+      source: 'external',
+      externalTrack: { provider: 'qq', trackId: '1234567890' }
+    }),
+    null
+  );
+
+  // 2) QqBoundMidSessionCache: 仅内存、代际隔离、容量/TTL 有界、不落盘 ordinary 来源偏好
+  let now = 1_700_000_000_000;
+  const cache = new QqBoundMidSessionCache({ ttlMs: 10_000, maxEntries: 2, nowFn: () => now });
+  const idA = buildTrackPreferenceIdentity({ id: 101, source: 'netease', name: '甲', dt: 200000, ar: [{ name: 'A' }] });
+  const idB = buildTrackPreferenceIdentity({ id: 102, source: 'netease', name: '乙', dt: 200000, ar: [{ name: 'B' }] });
+  const idC = buildTrackPreferenceIdentity({ id: 103, source: 'netease', name: '丙', dt: 200000, ar: [{ name: 'C' }] });
+  assert.equal(cache.recordConfirmedMid(idA, '001ValidMidAAA', 1), true);
+  assert.equal(cache.get(idA, 1), '001ValidMidAAA');
+  // 拒绝非 QQ mid
+  assert.equal(cache.recordConfirmedMid(idB, '12345678', 1), false);
+  // LRU 容量限制
+  cache.recordConfirmedMid(idB, '002ValidMidBBB', 1);
+  cache.recordConfirmedMid(idC, '003ValidMidCCC', 1);
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.get(idA, 1), null);
+  assert.equal(cache.get(idB, 1), '002ValidMidBBB');
+  // TTL 过期
+  now += 10_001;
+  assert.equal(cache.get(idB, 1), null);
+  // 绑定代际切换立即清空
+  cache.recordConfirmedMid(idA, '001ValidMidAAA', 1);
+  assert.equal(cache.get(idA, 2), null);
+  assert.equal(cache.size(), 0);
+
+  // 3) createQqBoundMidLearner: 双采样真实推进才学习，试听/停滞/代际变化一律拒绝
+  const runLearner = (samples, optsOverride = {}) => {
+    const c = new QqBoundMidSessionCache({ ttlMs: 60_000, nowFn: () => now });
+    const callbacks = [];
+    const learner = createQqBoundMidLearner(c, {
+      identity: idA,
+      qqMid: '004LearnedMidD',
+      qqBindingGeneration: 5,
+      targetTrackId: 101,
+      targetTrackSource: 'netease',
+      expectedDurationMs: 200_000,
+      startUrl: 'https://ws.stream.qqmusic.qq.com/M800.mp3',
+      isStillCurrent: () => true,
+      hasPlayIntent: () => true,
+      isStillQqBound: () => true,
+      getCurrentQqBindingGeneration: () => 5,
+      sample: () => samples.shift() ?? null,
+      scheduleFn: (cb) => { callbacks.push(cb); return callbacks.length; },
+      cancelFn: () => {},
+      ...optsOverride
+    });
+    while (callbacks.length > 0) callbacks.shift()();
+    learner.dispose();
+    return c.get(idA, 5);
+  };
+  const sameSound = {};
+  assert.equal(
+    runLearner([
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.0, durationSec: 200 },
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.8, durationSec: 200 }
+    ]),
+    '004LearnedMidD'
+  );
+  // 试听时长（30s）拒绝学习
+  assert.equal(
+    runLearner([
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.0, durationSec: 30 },
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.8, durationSec: 30 }
+    ]),
+    null
+  );
+  // 进度停滞拒绝学习
+  assert.equal(
+    runLearner([
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.0, durationSec: 200 },
+      { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.1, durationSec: 200 }
+    ]),
+    null
+  );
+  // 绑定代际变更拒绝学习
+  assert.equal(
+    runLearner(
+      [
+        { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.0, durationSec: 200 },
+        { sound: sameSound, url: 'https://ws.stream.qqmusic.qq.com/M800.mp3', trackId: 101, trackSource: 'netease', playing: true, positionSec: 1.8, durationSec: 200 }
+      ],
+      { getCurrentQqBindingGeneration: () => 6 }
+    ),
+    null
+  );
 });

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
 import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
+import { qqBoundMidSessionCache } from '@/services/qqBoundMidCache';
 import {
   isAndroid,
   nativeSecureGetSecret,
@@ -144,6 +145,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
       boundAt: Date.now()
     };
     qqBindGeneration.value += 1;
+    qqBoundMidSessionCache.clear();
     playbackSourceCoordinator.bumpQqBindingContext();
     persistProfiles();
   };
@@ -155,6 +157,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     }
     qqProfile.value = null;
     qqBindGeneration.value += 1;
+    qqBoundMidSessionCache.clear();
     playbackSourceCoordinator.bumpQqBindingContext();
     persistProfiles();
   };

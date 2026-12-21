@@ -107,6 +107,8 @@ export interface ResolvedCandidateAudio {
   verified?: boolean;
   fromOfficial?: boolean;
   fallbackFrom?: string;
+  /** 仅内存态使用的 QQ songmid（用于真实起播门控后学习，绝不进入 verifiedCache 或普通来源偏好） */
+  qqMid?: string;
 }
 
 export interface SourceProviderDescriptor {

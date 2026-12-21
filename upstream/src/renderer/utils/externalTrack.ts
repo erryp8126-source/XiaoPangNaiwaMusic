@@ -11,6 +11,52 @@ export interface ExternalTrackMeta {
 
 const VALID_PROVIDERS = new Set<string>(['joox', 'migu', 'qq', 'generic']);
 const EXTERNAL_ID_RE = /^ext_(joox|migu|qq|generic)_([A-Za-z0-9_-]{1,160})$/;
+const QQ_SONG_MID_RE = /^[A-Za-z0-9]{6,32}$/;
+
+/**
+ * 校验 QQ 音乐 songmid：6-32 位字母数字，且至少包含一个 ASCII 字母，
+ * 避免把纯数字网易云 ID、目录序号或哈希字符串误当成 QQ songmid。
+ */
+export function isValidQqSongMid(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return QQ_SONG_MID_RE.test(trimmed) && /[A-Za-z]/.test(trimmed);
+}
+
+/**
+ * 仅从明确的 QQ 音乐外部曲目来源提取可验证的精确 songmid：
+ * - 拒绝非 QQ 曲目（netease/local/bilibili/migu/joox/generic 等）
+ * - 同时存在 id 编码 mid 与 externalTrack.trackId 时必须一致，冲突即返回 null
+ * - 绝不读取其他平台 ID、albumMid 或 lyricId 充当 songmid
+ */
+export function extractVerifiedQqMidFromTrack(track: any): string | null {
+  if (!track || typeof track !== 'object') return null;
+  if (track.isPodcast || track.bvid) return null;
+  const source = typeof track.source === 'string' ? track.source.trim().toLowerCase() : '';
+  if (source === 'netease' || source === 'local' || source === 'bilibili') return null;
+  if (source && source !== 'external' && source !== 'qq') return null;
+
+  const decoded = decodeExternalTrackId(track.id);
+  if (decoded && decoded.provider !== 'qq') return null;
+
+  const extProviderRaw =
+    typeof track.externalTrack?.provider === 'string'
+      ? track.externalTrack.provider.trim().toLowerCase()
+      : '';
+  if (extProviderRaw && extProviderRaw !== 'qq') return null;
+
+  if (decoded?.provider !== 'qq' && extProviderRaw !== 'qq') return null;
+
+  const decodedMid = decoded?.provider === 'qq' ? String(decoded.rawId || '').trim() : '';
+  const extTrackId =
+    extProviderRaw === 'qq' && typeof track.externalTrack?.trackId === 'string'
+      ? track.externalTrack.trackId.trim()
+      : '';
+
+  if (decodedMid && extTrackId && decodedMid !== extTrackId) return null;
+  const candidate = decodedMid || extTrackId;
+  return isValidQqSongMid(candidate) ? candidate : null;
+}
 
 function upgradeCoverUrlHttps(rawUrl: string | undefined | null): string {
   const trimmed = String(rawUrl || '').trim();

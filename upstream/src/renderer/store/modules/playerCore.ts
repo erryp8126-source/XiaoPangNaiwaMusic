@@ -23,6 +23,11 @@ import {
   VERIFIED_PLAYBACK_URL_TTL_MS
 } from '@/services/playbackSourceCoordinator';
 import { preloadService } from '@/services/preloadService';
+import {
+  createQqBoundMidLearner,
+  qqBoundMidSessionCache,
+  type QqBoundMidLearnerHandle
+} from '@/services/qqBoundMidCache';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import {
   buildTrackPreferenceIdentity,
@@ -42,7 +47,13 @@ import {
   isExternalAudioOutputConnected
 } from '@/utils/androidBridge';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
-import { decodeExternalTrackId, isExternalSong, isExternalTrackId } from '@/utils/externalTrack';
+import {
+  decodeExternalTrackId,
+  extractVerifiedQqMidFromTrack,
+  isExternalSong,
+  isExternalTrackId,
+  isValidQqSongMid
+} from '@/utils/externalTrack';
 import {
   getEffectiveLaunchAutoPlayMode,
   isAutoplayBlockedError,
@@ -139,9 +150,12 @@ export const usePlayerCoreStore = defineStore(
     let scrobbleTimer: number | null = null;
     let seedLaunchPromise: Promise<boolean> | null = null;
     let activeSourceLearner: TrackSourceLearnerHandle | null = null;
+    let activeQqMidLearner: QqBoundMidLearnerHandle | null = null;
     const disposeSourceLearner = () => {
       activeSourceLearner?.dispose();
       activeSourceLearner = null;
+      activeQqMidLearner?.dispose();
+      activeQqMidLearner = null;
     };
 
     // 监听 Web / Safari PWA 自动播放策略拦截事件：静默停在待播态，绝不弹出报错提示
@@ -517,8 +531,10 @@ export const usePlayerCoreStore = defineStore(
         lastObservedQqState.cookie !== cleanQqCookie
       ) {
         lastObservedQqState = { bound: effectiveQqBound, cookie: cleanQqCookie };
+        qqBoundMidSessionCache.clear();
         playbackSourceCoordinator.bumpQqBindingContext();
       }
+      qqBoundMidSessionCache.syncGeneration(playbackSourceCoordinator.getQqBindingGeneration());
       const authGen = playbackSourceCoordinator.getAuthContextGeneration();
       const qqGen = playbackSourceCoordinator.getQqBindingGeneration();
       return {
@@ -636,6 +652,8 @@ export const usePlayerCoreStore = defineStore(
       }
 
       let ctxForUnblock: { authTag: string; qqTag: string; cacheEpoch: number } | null = null;
+      let exactQqMid: string | null = null;
+      let qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
       if (unblockEnabled) {
         if (configuredSources.includes('lxMusic')) {
           fallbackProviders.push({
@@ -677,12 +695,22 @@ export const usePlayerCoreStore = defineStore(
         }
         const ctx = syncPlaybackContextGenerations(qqBoundAtStart, qqCookieAtStart);
         ctxForUnblock = ctx;
-        const qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
+        qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
+        exactQqMid = extractVerifiedQqMidFromTrack(originalMusic);
+        const crossPlatformIdentityForQq =
+          !exactQqMid && !songCustomConfig && !useCustomApi && unblockEnabled
+            ? buildTrackPreferenceIdentity(originalMusic)
+            : null;
+        const learnedQqMid =
+          !exactQqMid && crossPlatformIdentityForQq
+            ? qqBoundMidSessionCache.get(crossPlatformIdentityForQq, qqGenAtStart)
+            : null;
+        const qqMidToUse = exactQqMid || learnedQqMid || undefined;
 
-        if (qqBoundAtStart && qqCookieAtStart && originalMusic.name) {
+        if (qqBoundAtStart && qqCookieAtStart && (originalMusic.name || exactQqMid)) {
           fallbackProviders.push({
             key: 'qq-bound',
-            resolve: async ({ signal }) => {
+            resolve: async ({ signal, timeoutMs }) => {
               const stillSameQq = () =>
                 !signal.aborted &&
                 Boolean(acctStoreRef?.isQqBound) &&
@@ -695,13 +723,20 @@ export const usePlayerCoreStore = defineStore(
                 : Array.isArray((originalMusic as any)?.song?.artists)
                   ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
                   : '';
-              const qqRes = await resolveQqBoundUnblockUrl({
-                name: String(originalMusic.name),
-                artist: artistStr,
-                dt: expectedDurationMs,
-                cookie: qqCookieAtStart
-              });
+              const qqRes = await resolveQqBoundUnblockUrl(
+                {
+                  name: String(originalMusic.name || ''),
+                  artist: artistStr,
+                  dt: expectedDurationMs,
+                  ...(qqMidToUse ? { mid: qqMidToUse } : {}),
+                  cookie: qqCookieAtStart
+                },
+                { signal, timeoutMs }
+              );
               if (!stillSameQq()) return null;
+              if (qqRes?.data?.authExpired || qqRes?.data?.code === 401) {
+                return null;
+              }
               const qData = qqRes?.data?.data;
               if (!qData?.url) return null;
               return {
@@ -709,7 +744,8 @@ export const usePlayerCoreStore = defineStore(
                 source: 'qq-bound',
                 strategy: 'qq-bound',
                 platform: 'qq-bound',
-                br: qData.br
+                br: qData.br,
+                ...(isValidQqSongMid(qData.mid) ? { qqMid: String(qData.mid).trim() } : {})
               };
             }
           });
@@ -775,6 +811,8 @@ export const usePlayerCoreStore = defineStore(
         preserveSourceOrder,
         trackPrefIdentity,
         preferredFallbackKey,
+        exactQqMid,
+        qqGenAtStart,
         getOfficialFailureEvidence: () => officialFailureEvidence
       };
     };
@@ -1197,6 +1235,8 @@ export const usePlayerCoreStore = defineStore(
             preserveSourceOrder,
             trackPrefIdentity,
             preferredFallbackKey,
+            exactQqMid,
+            qqGenAtStart,
             getOfficialFailureEvidence
           } = await buildSources(originalMusic, settingsStore, currentQuality);
           if (!playbackRequestManager.isRequestValid(requestId)) return 'cancelled';
@@ -1461,6 +1501,58 @@ export const usePlayerCoreStore = defineStore(
                   }
                 });
               }
+            }
+
+            // 仅对跨平台非 QQ 曲目在真实双采样推进起播后，按绑定代际仅内存学习 QQ mid；绝不写入 ordinary 来源偏好或 localStorage
+            if (
+              coordResult.winnerProviderKey === 'qq-bound' &&
+              !exactQqMid &&
+              trackPrefIdentity &&
+              isValidQqSongMid(coordResult.winner?.qqMid) &&
+              coordResult.winner?.url
+            ) {
+              const startSound = audioService.getCurrentSound();
+              const startUrl = coordResult.winner.url;
+              const qqGenAtWin = qqGenAtStart;
+              const learnedMidCandidate = coordResult.winner.qqMid.trim();
+              activeQqMidLearner?.dispose();
+              activeQqMidLearner = createQqBoundMidLearner(qqBoundMidSessionCache, {
+                identity: trackPrefIdentity,
+                qqMid: learnedMidCandidate,
+                qqBindingGeneration: qqGenAtWin,
+                targetTrackId: originalMusic.id,
+                targetTrackSource: originalMusic.source,
+                expectedDurationMs,
+                startUrl,
+                isStillCurrent: () =>
+                  playbackRequestManager.isRequestValid(requestId) &&
+                  String(playMusic.value?.id ?? '') === String(originalMusic.id),
+                hasPlayIntent: () => Boolean(userPlayIntent.value && play.value),
+                isStillQqBound: () =>
+                  Boolean(lastObservedQqState?.bound && lastObservedQqState?.cookie),
+                getCurrentQqBindingGeneration: () =>
+                  playbackSourceCoordinator.getQqBindingGeneration(),
+                sample: () => {
+                  const curSound = audioService.getCurrentSound();
+                  const curTrack = audioService.getCurrentTrack();
+                  if (!curSound || !startSound || curSound !== startSound) return null;
+                  const measuredDur =
+                    typeof (curSound as any).measuredDuration === 'function'
+                      ? Number((curSound as any).measuredDuration())
+                      : Number(typeof curSound.duration === 'function' ? curSound.duration() : 0);
+                  const pos = Number(typeof curSound.seek === 'function' ? curSound.seek() : 0);
+                  return {
+                    sound: curSound,
+                    url: playMusicUrl.value,
+                    trackId: curTrack?.id,
+                    trackSource: curTrack?.source,
+                    playing: audioService.isActuallyPlaying(),
+                    positionSec: pos,
+                    durationSec: measuredDur,
+                    freeTrialInfo: coordResult.winner?.freeTrialInfo
+                  };
+                }
+              });
             }
 
             scheduleNext(requestId, resumePosition !== undefined);

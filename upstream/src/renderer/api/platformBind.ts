@@ -135,20 +135,37 @@ export function fetchQqPlaylistDetail(tid: string, cookie: string) {
   );
 }
 
-export function resolveQqBoundUnblockUrl(params: {
-  name: string;
-  artist?: string;
-  dt?: number;
-  cookie: string;
-}) {
+export function resolveQqBoundUnblockUrl(
+  params: {
+    name: string;
+    artist?: string;
+    dt?: number;
+    mid?: string;
+    cookie: string;
+  },
+  options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
+) {
+  const safeTimeout =
+    typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(1000, Math.min(10000, Math.round(options.timeoutMs)))
+      : 10000;
   return request.post(
     '/bind/qq/unblock',
     {
       name: params.name,
       artist: params.artist || '',
       dt: params.dt ? String(params.dt) : '0',
+      ...(params.mid ? { mid: params.mid } : {}),
       cookie: params.cookie
     },
-    { params: { ...NO_AUTH_GUARD_PARAMS }, noRetry: true, timeout: 10000 } as any
+    {
+      params: { ...NO_AUTH_GUARD_PARAMS },
+      noRetry: true,
+      timeout: safeTimeout,
+      ...(options?.signal ? { signal: options.signal } : {})
+    } as any
   );
 }

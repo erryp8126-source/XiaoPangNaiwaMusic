@@ -21,6 +21,7 @@ import { parseFromGDMusic } from './gdmusic';
 import { LxMusicStrategy } from './lxMusicStrategy';
 import { parseFromCustomApi } from './parseFromCustomApi';
 import { resolveQqBoundUnblockUrl } from './platformBind';
+import { extractVerifiedQqMidFromTrack } from '@/utils/externalTrack';
 
 const { saveData, getData, deleteData } = musicDB;
 
@@ -588,10 +589,12 @@ class BoundQqMusicStrategy implements MusicSourceStrategy {
         : Array.isArray((data as any)?.song?.artists)
           ? (data as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
           : '';
+      const qqMid = extractVerifiedQqMidFromTrack(data);
       const resp = await resolveQqBoundUnblockUrl({
         name: String(data.name),
         artist,
         dt: Number((data as any)?.dt || (data as any)?.duration || 0),
+        ...(qqMid ? { mid: qqMid } : {}),
         cookie
       });
       const resolvedUrl = resp?.data?.data?.url;

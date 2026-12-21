@@ -13958,6 +13958,96 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       assert.equal(playerCore.playMusicUrl.value, "https://m7.music.126.net/fg.mp3");
       assert.equal(bgSignalAborted, true, "Foreground click must abort in-flight background prefetch");
       assert.equal(await bgPrepPromise, false);
+
+      // (f) R43: Exact QQ mid passed when GD unavailable; NetEase ID never passed as mid;
+      //     signal/timeoutMs forwarded; authExpired (401) lets independent source win without auto-unbinding.
+      const extMod = await import(
+        pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/externalTrack.ts")).href
+      );
+      const qqMid = "0039MnYb0qxYhV";
+      const qqExtId = extMod.encodeExternalTrackId("qq", qqMid);
+      const capturedQqCalls = [];
+      const fallbackSeenCookies = [];
+      globalThis.__pcSpecEnv.getMusicUrl = async () => ({ data: { data: [{ url: null }] } });
+      globalThis.__pcSpecEnv.probeAudio = async () => true;
+      globalThis.__pcSpecEnv.qqAccount = { isQqBound: true, cookie: "uin=o12345678; qm_keyst=SECRET_R43_QQ" };
+      globalThis.__pcSpecEnv.resolveFallback = async (srcKey, _id, data) => {
+        fallbackSeenCookies.push(JSON.stringify(data || {}));
+        if (srcKey === "pyncmd" || srcKey === "gdmusic") {
+          throw Object.assign(new Error("GD unavailable"), { code: "ECONNREFUSED" });
+        }
+        return null;
+      };
+      globalThis.__pcSpecEnv.resolveQqBound = async (params, opts) => {
+        capturedQqCalls.push({ params, hasSignal: Boolean(opts?.signal), timeoutMs: opts?.timeoutMs });
+        return {
+          data: {
+            code: 200,
+            data: { url: "https://ws.stream.qqmusic.qq.com/M800exact.mp3", br: 320000, mid: qqMid }
+          }
+        };
+      };
+      const qqExtOutcome = await playerCore.handlePlayMusicWithOutcome(
+        {
+          id: qqExtId,
+          name: "独立测试曲",
+          source: "external",
+          dt: 210000,
+          ar: [{ name: "合成歌手" }],
+          externalTrack: { provider: "qq", trackId: qqMid }
+        },
+        true
+      );
+      assert.equal(qqExtOutcome, "playing");
+      assert.equal(capturedQqCalls.length, 1);
+      assert.equal(capturedQqCalls[0].params.mid, qqMid);
+      assert.equal(capturedQqCalls[0].hasSignal, true);
+      assert.equal(typeof capturedQqCalls[0].timeoutMs, "number");
+      assert.equal(fallbackSeenCookies.some((s) => s.includes("SECRET_R43_QQ")), false);
+
+      // Non-QQ NetEase track must NOT send NetEase ID as mid; 401 authExpired lets migu win without auto-unbinding
+      capturedQqCalls.length = 0;
+      globalThis.__pcSpecEnv.resolveQqBound = async (params, opts) => {
+        capturedQqCalls.push({ params, hasSignal: Boolean(opts?.signal), timeoutMs: opts?.timeoutMs });
+        return { data: { code: 401, authExpired: true, data: null } };
+      };
+      globalThis.__pcSpecEnv.resolveFallback = async (srcKey) => {
+        if (srcKey === "migu") {
+          return { url: "https://freetyst.nf.migu.cn/fallback.mp3", source: "migu", platform: "migu", br: 320000, time: 210000 };
+        }
+        return null;
+      };
+      const ncmFallbackRes = await playerCore.handlePlayMusicWithOutcome(
+        { id: 3467083068, name: "非QQ回退曲", source: "netease", dt: 210000, ar: [{ name: "合成歌手" }] },
+        true
+      );
+      assert.equal(ncmFallbackRes, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://freetyst.nf.migu.cn/fallback.mp3");
+      assert.equal(capturedQqCalls.length, 1);
+      assert.equal(capturedQqCalls[0].params.mid, undefined, "NetEase ID must never be sent as QQ mid");
+      assert.equal(globalThis.__pcSpecEnv.qqAccount.isQqBound, true, "401 must not auto-unbind QQ account");
+
+      // Coordinator abort / cancel must abort the signal passed to resolveQqBoundUnblockUrl
+      let qqSignalAborted = false;
+      globalThis.__pcSpecEnv.resolveFallback = async () => null;
+      globalThis.__pcSpecEnv.resolveQqBound = async (_params, opts) => {
+        await new Promise((resolve) => {
+          opts?.signal?.addEventListener("abort", () => {
+            qqSignalAborted = true;
+            resolve(null);
+          }, { once: true });
+          setTimeout(() => resolve(null), 500);
+        });
+        return { data: { code: 200, data: { url: "https://ws.stream.qqmusic.qq.com/late.mp3", br: 320000 } } };
+      };
+      const cancelPromise = playerCore.handlePlayMusicWithOutcome(
+        { id: 999111, name: "取消测试", source: "netease", dt: 210000, ar: [{ name: "合成歌手" }] },
+        true
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      await playerCore.handlePause();
+      assert.equal(await cancelPromise, "cancelled");
+      assert.equal(qqSignalAborted, true, "Pause/cancel must abort in-flight qq-bound request signal");
     } finally {
       mockLs.removeItem("token");
       delete globalThis.__pcSpecEnv.qqAccount;
