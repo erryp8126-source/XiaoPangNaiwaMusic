@@ -390,6 +390,7 @@ export async function resolveSingleUnblockSource(
     skipProbe?: boolean;
     forceRefresh?: boolean;
     timeoutMs?: number;
+    allowHardRejectExtension?: boolean;
   } = {}
 ): Promise<ResolvedCandidateAudio | null> {
   if (options.signal?.aborted) return null;
@@ -400,7 +401,8 @@ export async function resolveSingleUnblockSource(
         ...baseParams,
         sources: sourceKey,
         ...(options.skipProbe ? { skipProbe: '1' } : {}),
-        ...(options.forceRefresh ? { refresh: '1' } : {})
+        ...(options.forceRefresh ? { refresh: '1' } : {}),
+        ...(sourceKey === 'kuwo' && options.allowHardRejectExtension ? { kuwoAutoExtend: '1' } : {})
       },
       signal: options.signal,
       timeout: options.timeoutMs ?? (options.skipProbe ? 4500 : 6200)

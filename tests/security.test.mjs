@@ -13574,7 +13574,7 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
          setData: {
            musicQuality: 'higher',
            enableMusicUnblock: true,
-           enabledMusicSources: ['pyncmd', 'gdmusic', 'migu'],
+           enabledMusicSources: globalThis.__pcSpecEnv?.enabledMusicSources || ['pyncmd', 'gdmusic', 'migu'],
          },
        });
        export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
@@ -14048,6 +14048,28 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       assert.equal(globalThis.__pcSpecEnv.qqAccount.isQqBound, true, "HTTP 401 from QQ unblock must never auto-unbind QQ account");
       if (prevNcmToken === null) mockLs.removeItem("token");
       else mockLs.setItem("token", prevNcmToken);
+
+      // R44: playerCore passes allowHardRejectExtension ONLY for foreground auto-select (not external/manual preserveSourceOrder)
+      const extFlagsSeen = [];
+      globalThis.__pcSpecEnv.enabledMusicSources = ["pyncmd", "gdmusic", "migu", "kuwo"];
+      globalThis.__pcSpecEnv.resolveQqBound = async () => ({ data: { code: 404, data: null } });
+      globalThis.__pcSpecEnv.resolveFallback = async (srcKey, _id, _data, opts) => {
+        if (srcKey === "kuwo") extFlagsSeen.push(Boolean(opts?.allowHardRejectExtension));
+        return null;
+      };
+      try {
+        await playerCore.handlePlayMusicWithOutcome(
+          { id: 3467083070, name: "前台自动选源", source: "netease", dt: 210000, ar: [{ name: "合成歌手" }] },
+          true
+        );
+        await playerCore.handlePlayMusicWithOutcome(
+          { id: qqExtId, name: "外部保序曲", source: "external", dt: 210000, ar: [{ name: "合成歌手" }], externalTrack: { provider: "qq", trackId: qqMid } },
+          true
+        );
+      } finally {
+        delete globalThis.__pcSpecEnv.enabledMusicSources;
+      }
+      assert.deepEqual(extFlagsSeen, [true, false], "allowHardRejectExtension must be enabled only for foreground auto-selected playback");
 
       // Coordinator abort / cancel must abort the signal passed to resolveQqBoundUnblockUrl
       let qqSignalAborted = false;

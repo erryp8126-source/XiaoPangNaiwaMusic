@@ -1291,6 +1291,7 @@ export const usePlayerCoreStore = defineStore(
             },
             preserveSourceOrder,
             preferredFallbackKey,
+            allowHardRejectExtension: !preserveSourceOrder && !isOfflineNow(),
             onProviderFailure:
               trackPrefIdentity && !preserveSourceOrder && !useCustomApi
                 ? (failedKey) => {

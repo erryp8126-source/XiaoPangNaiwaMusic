@@ -2361,3 +2361,72 @@ test('R43 QQ 精确 mid 提取校验严格隔离来源与冲突，仅内存会�
     null
   );
 });
+
+test('R44 酷我精准补试标识仅限前台自动选源首轮透传，手动保序/强刷重试/后台预取默认关闭', async () => {
+  const seen = [];
+  const makeProviders = (label) => [
+    {
+      key: 'kuwo',
+      resolve: async (ctx) => {
+        seen.push({ label, forceRefresh: Boolean(ctx.forceRefresh), ext: Boolean(ctx.allowHardRejectExtension) });
+        return null;
+      }
+    }
+  ];
+
+  // 1) 前台自动选源首轮开启
+  const c1 = new PlaybackSourceCoordinator();
+  await c1.playWithVerificationAndFallback({
+    cacheKey: 'r44-auto',
+    allowHardRejectExtension: true,
+    preserveSourceOrder: false,
+    fallbackProviders: makeProviders('auto'),
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  assert.deepEqual(seen.filter((x) => x.label === 'auto'), [
+    { label: 'auto', forceRefresh: false, ext: true }
+  ]);
+
+  // 2) 手动指定保序关闭
+  await c1.playWithVerificationAndFallback({
+    cacheKey: 'r44-manual',
+    allowHardRejectExtension: true,
+    preserveSourceOrder: true,
+    fallbackProviders: makeProviders('manual'),
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  assert.deepEqual(seen.filter((x) => x.label === 'manual'), [
+    { label: 'manual', forceRefresh: false, ext: false }
+  ]);
+
+  // 3) 强刷重试（forceRefresh=true）关闭
+  await c1.playWithVerificationAndFallback({
+    cacheKey: 'r44-refresh',
+    allowHardRejectExtension: true,
+    forceRefresh: true,
+    preserveSourceOrder: false,
+    fallbackProviders: makeProviders('refresh'),
+    probeUrl: async () => false,
+    startPlayer: async () => {}
+  });
+  assert.deepEqual(seen.filter((x) => x.label === 'refresh'), [
+    { label: 'refresh', forceRefresh: true, ext: false }
+  ]);
+
+  // 4) 后台低优先级预取（prepareNext）关闭
+  const c2 = new PlaybackSourceCoordinator({ nowFn: () => 1_700_000_000_000 });
+  await c2.prepareNext({
+    cacheKey: 'r44-prefetch',
+    expectedDurationMs: 200_000,
+    officialProvider: null,
+    fallbackProviders: makeProviders('prefetch'),
+    signal: new AbortController().signal,
+    valid: () => true,
+    probe: async () => false
+  });
+  for (const row of seen.filter((x) => x.label === 'prefetch')) {
+    assert.equal(row.ext, false);
+  }
+});

@@ -73,6 +73,9 @@ class EmbeddedHttpServer(
         internal fun createPlatformAuthProxy(unblockEngine: MusicUnblockEngine): PlatformAuthProxy =
             PlatformAuthProxy.createForProduction(unblockEngine)
 
+        internal fun parseKuwoAutoExtend(params: Map<String, String>): Boolean =
+            params["kuwoAutoExtend"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
@@ -335,6 +338,7 @@ class EmbeddedHttpServer(
 
         val skipProbe = params["skipProbe"].let { it == "1" || it.equals("true", ignoreCase = true) }
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
+        val allowHardRejectExtension = parseKuwoAutoExtend(params)
 
         val timeoutSeen = AtomicBoolean()
         val originalSource = resolveUnblockOriginalSource(params)
@@ -347,7 +351,8 @@ class EmbeddedHttpServer(
             skipProbe = skipProbe,
             forceRefresh = forceRefresh,
             timeoutSeen = timeoutSeen,
-            originalSource = originalSource
+            originalSource = originalSource,
+            allowHardRejectExtension = allowHardRejectExtension
         )
         return if (result != null) {
             val json = gson.toJson(

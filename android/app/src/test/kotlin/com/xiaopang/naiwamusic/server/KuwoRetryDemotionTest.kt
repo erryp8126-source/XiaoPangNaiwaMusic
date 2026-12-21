@@ -531,4 +531,321 @@ class KuwoRetryDemotionTest {
         assertNotNull(mgRes)
         assertEquals(listOf("C1", "C2", "C3"), mgProbed.toList())
     }
+
+    @Test
+    fun r44OptInExtensionRecoversStrictRank4InSameRoundWithoutResearchOrDuplicateRids() {
+        val now = AtomicLong(40_000_000L)
+        val searchCount = AtomicInteger(0)
+        val probedRids = CopyOnWriteArrayList<String>()
+        val items = listOf(
+            kuwoItem("701", "月光奏鸣曲", "Noble Music Project", 316),
+            kuwoItem("702", "月光奏鸣曲", "Noble Music Project", 316),
+            kuwoItem("703", "月光奏鸣曲", "Noble Music Project", 316),
+            kuwoItem("704", "月光奏鸣曲", "Noble Music Project", 316),
+            kuwoItem("705", "月光奏鸣曲", "Noble Music Project", 316)
+        )
+        val engine = makeEngine(
+            nowMs = now,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> {
+                        searchCount.incrementAndGet()
+                        jsonResp(req, 200, kuwoSearchJson(items))
+                    }
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        probedRids.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req ->
+                if (req.url.toString().contains("kw_704.mp3")) audioResp(req, 13_631_488L)
+                else audioResp(req, 181_521L)
+            }
+        )
+
+        // Default opt-out stops strictly at 3 probes
+        assertNull(engine.unblock("1442253642", "月光奏鸣曲", "Noble Music Project", listOf("kuwo"), 316_160L))
+        assertEquals(listOf("701", "702", "703"), probedRids.toList())
+        assertEquals(0, engine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(0L, engine.getKuwoHardRejectExtensionCount())
+
+        // Opt-in round 1 recovers strict rank #4 in the same request with ZERO re-search
+        probedRids.clear()
+        searchCount.set(0)
+        val winner = engine.unblock(
+            "1442253642", "月光奏鸣曲", "Noble Music Project", listOf("kuwo"), 316_160L,
+            allowHardRejectExtension = true
+        )
+        assertNotNull(winner)
+        assertEquals("https://cdn.example.org/kw_704.mp3", winner!!.url)
+        assertEquals(1, searchCount.get())
+        assertEquals(listOf("701", "702", "703", "704"), probedRids.toList())
+        assertEquals(1, engine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(1L, engine.getKuwoHardRejectExtensionCount())
+    }
+
+    @Test
+    fun r44ExtensionSkipsNonStrictVariantsAndCapsTotalProbesAtFiveWithoutStackingWithForceRefresh() {
+        // Non-strict rank 4-8 candidates MUST NOT be probed
+        val badTail = listOf(
+            kuwoItem("804", "Fairytale Of New York (Live)", "The Pogues", 275),
+            kuwoItem("805", "Fairytale Of New York (伴奏)", "The Pogues", 275),
+            kuwoItem("806", "Fairytale Of New York", "", 275),
+            kuwoItem("807", "Fairytale Of New York", "Different Band", 275),
+            kuwoItem("808", "Fairytale Of New York", "The Pogues", 305)
+        )
+        val badItems = listOf(
+            kuwoItem("801", "Fairytale Of New York", "The Pogues", 275),
+            kuwoItem("802", "Fairytale Of New York", "The Pogues", 275),
+            kuwoItem("803", "Fairytale Of New York", "The Pogues", 275)
+        ) + badTail
+        val badProbed = CopyOnWriteArrayList<String>()
+        val badEngine = makeEngine(
+            nowMs = AtomicLong(41_000_000L),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(badItems))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        badProbed.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req ->
+                if (req.url.toString().contains("kw_804.mp3")) audioResp(req, 13_631_488L)
+                else audioResp(req, 181_521L)
+            }
+        )
+        assertNull(
+            badEngine.unblock(
+                "21924988", "Fairytale Of New York", "The Pogues", listOf("kuwo"), 275_896L,
+                allowHardRejectExtension = true
+            )
+        )
+        assertEquals(listOf("801", "802", "803"), badProbed.toList())
+        assertEquals(0, badEngine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(0L, badEngine.getKuwoHardRejectExtensionCount())
+
+        // All 8 strict candidates + duplicate RID -> hard cap strictly 5 unique probes (3 + 2), 1 search, no stacking with forceRefresh
+        val searchCount = AtomicInteger(0)
+        val capProbed = CopyOnWriteArrayList<String>()
+        val allStrictItems = listOf(
+            kuwoItem("901", "星河", "歌手乙", 240),
+            kuwoItem("901", "星河", "歌手乙", 240),
+            kuwoItem("902", "星河", "歌手乙", 240),
+            kuwoItem("903", "星河", "歌手乙", 240),
+            kuwoItem("904", "星河", "歌手乙", 240),
+            kuwoItem("904", "星河", "歌手乙", 240),
+            kuwoItem("905", "星河", "歌手乙", 240),
+            kuwoItem("906", "星河", "歌手乙", 240)
+        )
+        val capEngine = makeEngine(
+            nowMs = AtomicLong(42_000_000L),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> {
+                        searchCount.incrementAndGet()
+                        jsonResp(req, 200, kuwoSearchJson(allStrictItems))
+                    }
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        capProbed.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req -> audioResp(req, 181_521L) }
+        )
+        assertNull(
+            capEngine.unblock(
+                "9000", "星河", "歌手乙", listOf("kuwo"), 240_000L,
+                allowHardRejectExtension = true
+            )
+        )
+        assertEquals(1, searchCount.get())
+        assertEquals(listOf("901", "902", "903", "904", "905"), capProbed.toList())
+        assertEquals(capProbed.size, capProbed.toSet().size)
+        assertEquals(2, capEngine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(2L, capEngine.getKuwoHardRejectExtensionCount())
+
+        // Subsequent forceRefresh=true with allowHardRejectExtension=true must NOT stack beyond 3 probes
+        capProbed.clear()
+        searchCount.set(0)
+        assertNull(
+            capEngine.unblock(
+                "9000", "星河", "歌手乙", listOf("kuwo"), 240_000L,
+                forceRefresh = true,
+                allowHardRejectExtension = true
+            )
+        )
+        assertEquals(1, searchCount.get())
+        assertEquals(3, capProbed.size)
+        assertEquals(0, capEngine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(2L, capEngine.getKuwoHardRejectExtensionCount())
+    }
+
+    @Test
+    fun r44ExtensionStopsOnTransientErrorsLowDeadlineCancelAndStage1Success() {
+        val items = listOf(
+            kuwoItem("951", "测试曲", "歌手甲", 240),
+            kuwoItem("952", "测试曲", "歌手甲", 240),
+            kuwoItem("953", "测试曲", "歌手甲", 240),
+            kuwoItem("954", "测试曲", "歌手甲", 240),
+            kuwoItem("955", "测试曲", "歌手甲", 240)
+        )
+
+        // 1. Transient errors / 429 / 403 / empty-url in stage 1 disable extension completely
+        for (mode in listOf("timeout", "network", "429", "403", "empty_only")) {
+            val probed = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(43_000_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid") ?: ""
+                            probed.add(rid)
+                            if (rid == "952") {
+                                when (mode) {
+                                    "timeout" -> throw SocketTimeoutException("fake timeout")
+                                    "network" -> throw ConnectException("fake connect fail")
+                                    "429" -> jsonResp(req, 429, "{}")
+                                    "403" -> jsonResp(req, 403, "{}")
+                                    else -> jsonResp(req, 200, """{"url":""}""")
+                                }
+                            } else {
+                                jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                            }
+                        }
+                        else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                    }
+                },
+                probeExecutor = { req ->
+                    if (req.url.toString().contains("kw_954.mp3")) audioResp(req, 13_631_488L)
+                    else audioResp(req, 181_521L)
+                }
+            )
+            assertNull("mode=$mode", engine.unblock("9500", "测试曲", "歌手甲", listOf("kuwo"), 240_000L, allowHardRejectExtension = true))
+            assertTrue("mode=$mode probed=$probed", probed.size <= 3 && !probed.contains("954"))
+            assertEquals("mode=$mode", 0, engine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        }
+
+        // 2. Remaining deadline below MIN_KUWO_EXTENSION_BUDGET_MS skips rank 4; partial deadline stops after rank 4 before rank 5
+        val budgetNow = AtomicLong(44_000_000L)
+        val budgetProbed = CopyOnWriteArrayList<String>()
+        val budgetEngine = makeEngine(
+            nowMs = budgetNow,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        budgetProbed.add(rid)
+                        if (rid == "953") {
+                            budgetNow.addAndGet(MusicUnblockEngine.TOTAL_UNBLOCK_TIMEOUT_MS - MusicUnblockEngine.MIN_KUWO_EXTENSION_BUDGET_MS + 50L)
+                        }
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req -> audioResp(req, 181_521L) }
+        )
+        assertNull(budgetEngine.unblock("9501", "测试曲", "歌手甲", listOf("kuwo"), 240_000L, allowHardRejectExtension = true))
+        assertEquals(listOf("951", "952", "953"), budgetProbed.toList())
+        assertEquals(0L, budgetEngine.getKuwoHardRejectExtensionCount())
+
+        // Partial budget: enough for rank 4, exhausted before rank 5
+        val partialNow = AtomicLong(45_000_000L)
+        val partialProbed = CopyOnWriteArrayList<String>()
+        val partialEngine = makeEngine(
+            nowMs = partialNow,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        partialProbed.add(rid)
+                        if (rid == "954") {
+                            partialNow.addAndGet(MusicUnblockEngine.TOTAL_UNBLOCK_TIMEOUT_MS - MusicUnblockEngine.MIN_KUWO_EXTENSION_BUDGET_MS + 50L)
+                        }
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req -> audioResp(req, 181_521L) }
+        )
+        assertNull(partialEngine.unblock("9502", "测试曲", "歌手甲", listOf("kuwo"), 240_000L, allowHardRejectExtension = true))
+        assertEquals(listOf("951", "952", "953", "954"), partialProbed.toList())
+        assertEquals(1L, partialEngine.getKuwoHardRejectExtensionCount())
+
+        // 3. External cancel after rank 3 prevents extension
+        val cancelled = AtomicBoolean(false)
+        val cancelProbed = CopyOnWriteArrayList<String>()
+        val cancelEngine = makeEngine(
+            nowMs = AtomicLong(46_000_000L),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        cancelProbed.add(rid)
+                        if (rid == "953") cancelled.set(true)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req -> audioResp(req, 181_521L) }
+        )
+        assertNull(
+            cancelEngine.unblock(
+                "9503", "测试曲", "歌手甲", listOf("kuwo"), 240_000L,
+                isCancelled = { cancelled.get() },
+                allowHardRejectExtension = true
+            )
+        )
+        assertEquals(listOf("951", "952", "953"), cancelProbed.toList())
+        assertEquals(0L, cancelEngine.getKuwoHardRejectExtensionCount())
+
+        // 4. Stage-1 success at rank 2 never triggers extension
+        val winProbed = CopyOnWriteArrayList<String>()
+        val winEngine = makeEngine(
+            nowMs = AtomicLong(47_000_000L),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        winProbed.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req ->
+                if (req.url.toString().contains("kw_952.mp3")) audioResp(req, 13_631_488L)
+                else audioResp(req, 181_521L)
+            }
+        )
+        assertNotNull(winEngine.unblock("9504", "测试曲", "歌手甲", listOf("kuwo"), 240_000L, allowHardRejectExtension = true))
+        assertEquals(listOf("951", "952"), winProbed.toList())
+        assertEquals(0, winEngine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.hardRejectExtensionProbes)
+        assertEquals(0L, winEngine.getKuwoHardRejectExtensionCount())
+    }
 }

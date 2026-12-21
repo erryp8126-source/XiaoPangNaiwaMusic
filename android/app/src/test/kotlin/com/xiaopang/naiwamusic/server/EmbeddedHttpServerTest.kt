@@ -49,4 +49,13 @@ class EmbeddedHttpServerTest {
         val proxy = EmbeddedHttpServer.createPlatformAuthProxy(engine)
         assertTrue(proxy.hasMediaProbeChecker())
     }
+
+    @Test
+    fun parseKuwoAutoExtendIsStrictOptIn() {
+        assertTrue(EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "1")))
+        assertTrue(EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "TRUE")))
+        assertTrue(!EmbeddedHttpServer.parseKuwoAutoExtend(emptyMap()))
+        assertTrue(!EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "0")))
+        assertTrue(!EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "false")))
+    }
 }

@@ -119,6 +119,7 @@ export interface SourceProviderDescriptor {
     skipProbe: boolean;
     forceRefresh?: boolean;
     timeoutMs?: number;
+    allowHardRejectExtension?: boolean;
   }) => Promise<ResolvedCandidateAudio | null>;
 }
 
@@ -171,6 +172,7 @@ export interface PlayWithCoordinatorOptions {
   preferredFallbackKey?: string | null;
   onProviderFailure?: (providerKey: string) => void;
   forceRefresh?: boolean;
+  allowHardRejectExtension?: boolean;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
   fallbackProviders: SourceProviderDescriptor[];
@@ -1210,7 +1212,7 @@ export class PlaybackSourceCoordinator {
                 const retryProvider: SourceProviderDescriptor = {
                   key: `${provider.key}#verified`,
                   isOfficial: false,
-                  resolve: ctx => provider.resolve({ ...ctx, skipProbe: false, forceRefresh: true })
+                  resolve: ctx => provider.resolve({ ...ctx, skipProbe: false, forceRefresh: true, allowHardRejectExtension: false })
                 };
                 (retryProvider as any).__forceServerProbe = true;
                 fallbackList.push(retryProvider);
@@ -1226,10 +1228,21 @@ export class PlaybackSourceCoordinator {
                   rotations++;
                   workerCtrl.abort();
                 }, timeoutMs) : undefined;
+                const allowHardRejectExtension = Boolean(
+                  opts.allowHardRejectExtension &&
+                  !retry &&
+                  !forceRefresh &&
+                  !opts.preserveSourceOrder &&
+                  !(provider as any).__forceServerProbe
+                );
                 let rawCand;
                 try {
                   rawCand = await provider.resolve({
-                    signal: workerCtrl.signal, skipProbe: useSkipProbe, forceRefresh, timeoutMs
+                    signal: workerCtrl.signal,
+                    skipProbe: useSkipProbe,
+                    forceRefresh,
+                    timeoutMs,
+                    ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {})
                   });
                 } catch (error) {
                   if (
