@@ -3443,3 +3443,304 @@ test('R50 严格防误切换守卫：同 URL/未验证/桌面无原生严判/手
     }
   }
 });
+
+test('R51 真实生产 NativeHowl + AudioService + Coordinator：接管取消不悬置、零误停、隔离迟到事件并保护操作锁归属', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 80_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const nativeHowlSrc = await readFile(
+    new URL('../src/renderer/utils/bridge/nativeHowl.ts', import.meta.url),
+    'utf8'
+  );
+  const nativeHowlJs = stripTypeScriptTypes(
+    nativeHowlSrc.replace("import { isAndroid } from './core';", 'const isAndroid = () => true;')
+  );
+  const { NativeHowl, getActiveNativeHowl } = await import(
+    'data:text/javascript;base64,' + Buffer.from(nativeHowlJs).toString('base64')
+  );
+
+  const audioSvcSrc = await readFile(
+    new URL('../src/renderer/services/audioService.ts', import.meta.url),
+    'utf8'
+  );
+  const sliceStart = audioSvcSrc.indexOf('export const isPlaybackCancelledError');
+  const sliceEnd = audioSvcSrc.indexOf('export const audioService = new AudioService();');
+  const audioSvcJs = stripTypeScriptTypes(
+    audioSvcSrc.slice(sliceStart, sliceEnd).replace('export const isPlaybackCancelledError', 'const isPlaybackCancelledError')
+  );
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const makeHarness = () => {
+    const loads = [];
+    const stops = [];
+    const pauses = [];
+    const storageData = new Map();
+    const fakeLocalStorage = {
+      getItem: (k) => (storageData.has(k) ? storageData.get(k) : null),
+      setItem: (k, v) => storageData.set(k, String(v)),
+      removeItem: (k) => storageData.delete(k)
+    };
+    let nativeState = { instanceId: 0, playing: false, position: 0 };
+    const fakeWindow = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      AlgerAndroid: {
+        audioLoad: (json) => {
+          const parsed = JSON.parse(json);
+          loads.push(parsed);
+          nativeState = { instanceId: parsed.instanceId, playing: false, position: 0 };
+        },
+        audioStop: () => {
+          stops.push(Date.now());
+        },
+        audioPause: () => {
+          pauses.push(Date.now());
+        },
+        audioPlay: () => {
+          nativeState.playing = true;
+        },
+        audioSeek: () => {},
+        audioSetVolume: () => {},
+        audioSetRate: () => {},
+        audioGetState: () => JSON.stringify(nativeState),
+        eqSetEnabled: () => {},
+        eqSetBandGain: () => {}
+      }
+    };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWindow });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: fakeLocalStorage });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });
+
+    const factory = new Function(
+      'Howl',
+      'Howler',
+      'isElectron',
+      'isAndroid',
+      'NativeHowl',
+      'onAndroidEvent',
+      'getNativeCapabilities',
+      'syncNativeAudioEnhancement',
+      'isAutoplayBlockedError',
+      'isTruncatedAudioDuration',
+      'isOfflineQuietError',
+      'notifyPlaybackBufferingRetry',
+      'showBottomToast',
+      'createDesktopAudioGuard',
+      'prepareDesktopAudio',
+      'acknowledgeNativeFavoriteAction',
+      'consumePendingNativeFavoriteActions',
+      'isLocalFavoriteSupportedSong',
+      'syncNativeMediaFavoriteState',
+      audioSvcJs + '\nreturn { svc: new AudioService(), isPlaybackCancelledError };'
+    );
+
+    const { svc, isPlaybackCancelledError } = factory(
+      class FakeHowl {},
+      { ctx: null },
+      false,
+      () => true,
+      NativeHowl,
+      () => {},
+      () => ({ supportsEq: false }),
+      () => {},
+      () => false,
+      () => false,
+      () => false,
+      () => {},
+      () => {},
+      () => null,
+      () => {},
+      () => true,
+      () => [],
+      () => true,
+      () => {}
+    );
+
+    const svcEvents = [];
+    for (const evt of ['url_expired', 'loaderror', 'playerror', 'pause', 'play', 'load', 'end']) {
+      svc.on(evt, (payload) => svcEvents.push({ evt, payload }));
+    }
+
+    return {
+      svc,
+      isPlaybackCancelledError,
+      loads,
+      stops,
+      pauses,
+      svcEvents,
+      setNativeState: (s) => {
+        nativeState = { ...nativeState, ...s };
+      }
+    };
+  };
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  try {
+    // 1) 端到端 R50 接管：首发 NativeHowl 永不回调 load/loaderror，取消后原 play() Promise 立即收尾、零 audioStop、迟到事件完全隔离
+    {
+      const h = makeHarness();
+      const pc = new PlaybackSourceCoordinator();
+      const failures = [];
+      let play1Outcome = 'pending';
+      let sound1 = null;
+      let sound2 = null;
+      const track = { id: 27682855, source: 'netease', name: 'Clair de lune', dt: 331720 };
+
+      const job = pc.playWithVerificationAndFallback({
+        cacheKey: 'r51-e2e-takeover',
+        budgetMs: 8000,
+        expectedDurationMs: 331720,
+        onProviderFailure: (k) => failures.push(k),
+        canReplacePendingStart: (url) => {
+          const s = getActiveNativeHowl();
+          if (!s || s.state() !== 'loading') return false;
+          const st = JSON.parse(globalThis.window.AlgerAndroid.audioGetState());
+          return st.instanceId === s.instanceId && st.playing === false && st.position === 0 && url.includes('kuwo');
+        },
+        fallbackProviders: [
+          { key: 'kuwo', resolve: async () => ({ url: 'https://kuwo.example/a.mp3', source: 'kuwo', time: 331720 }) },
+          { key: 'migu', resolve: async () => ({ url: 'https://migu.example/b.mp3', source: 'migu', time: 331720 }) }
+        ],
+        probeUrl: async () => true,
+        startPlayer: async (cand, pos, signal) => {
+          const p = h.svc.play(cand.url, track, true, pos, undefined, signal);
+          if (cand.url.includes('kuwo')) {
+            // 此时原生刚创建 instanceId 1，保存句柄用于后续注入迟到/交错事件
+            sound1 = h.svc.getCurrentSound();
+            p.then(
+              () => { play1Outcome = 'resolved'; },
+              (err) => { play1Outcome = h.isPlaybackCancelledError(err) ? 'cancelled' : `err:${err.message}`; }
+            );
+            await p;
+            return;
+          }
+          sound2 = h.svc.getCurrentSound();
+          // 模拟原生为新实例回传 loaded + play（先注入旧实例迟到事件，检验顺序交错不干扰新实例）
+          sound1.handleNativeEvent({ type: 'loaderror', instanceId: sound1.instanceId, error: 'late old err' });
+          sound1.handleNativeEvent({ type: 'loaded', instanceId: sound1.instanceId, duration: 331.72 });
+          sound2.handleNativeEvent({ type: 'loaderror', instanceId: sound1.instanceId, error: 'stale id on active' });
+          sound2.handleNativeEvent({ type: 'play', instanceId: sound1.instanceId });
+          sound2.handleNativeEvent({ type: 'loaded', instanceId: sound2.instanceId, duration: 331.72 });
+          sound2.handleNativeEvent({ type: 'play', instanceId: sound2.instanceId });
+          h.setNativeState({ instanceId: sound2.instanceId, playing: true, position: 0.3 });
+          await p;
+        }
+      });
+
+      await flush();
+      assert.equal(h.loads.length, 1);
+      assert.equal(play1Outcome, 'pending');
+
+      t.mock.timers.tick(2500);
+      await flush();
+
+      const res = await job;
+      assert.equal(play1Outcome, 'cancelled', '旧首发原生 play() 在无 load/loaderror 回调下必须收尾为取消');
+      assert.equal(res.outcome, 'playing');
+      assert.equal(res.winnerProviderKey, 'migu');
+      assert.equal(pc.getPendingStartTakeoverCount(), 1);
+      assert.equal(h.stops.length, 0, '同曲接管取消不得向共享播放器发送无实例参数的 audioStop');
+      assert.deepEqual(failures, []);
+      assert.equal(h.svcEvents.filter((e) => e.evt === 'url_expired').length, 0);
+      assert.equal(h.svcEvents.filter((e) => e.evt === 'loaderror').length, 0);
+      assert.equal(h.svcEvents.filter((e) => e.evt === 'playerror').length, 0);
+      assert.equal(h.svcEvents.filter((e) => e.evt === 'pause').length, 0);
+      assert.equal(getActiveNativeHowl(), sound2);
+      assert.equal(sound2.playing(), true);
+
+      // 播放就绪后注入旧实例迟到事件及迟到 abort，不得暂停/停止正在播放的新声音
+      sound2.handleNativeEvent({ type: 'pause', instanceId: sound1.instanceId });
+      sound2.handleNativeEvent({ type: 'playerror', instanceId: sound1.instanceId, error: 'late' });
+      assert.equal(sound2.playing(), true);
+      assert.equal(h.stops.length, 0);
+      assert.equal(h.pauses.length, 0);
+    }
+
+    // 2) 抢先取消 & 成功后取消：不发 audioLoad，也不停掉已成功播放的声音
+    {
+      const h = makeHarness();
+      const track = { id: 101, source: 'netease', name: 'PreAbort', dt: 180000 };
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await assert.rejects(
+        h.svc.play('https://a.example/pre.mp3', track, true, 0, undefined, preAborted.signal),
+        (err) => h.isPlaybackCancelledError(err)
+      );
+      assert.equal(h.loads.length, 0);
+      assert.equal(h.stops.length, 0);
+
+      const postAbort = new AbortController();
+      const pOk = h.svc.play('https://a.example/ok.mp3', track, true, 0, undefined, postAbort.signal);
+      const sOk = h.svc.getCurrentSound();
+      sOk.handleNativeEvent({ type: 'loaded', instanceId: sOk.instanceId, duration: 180 });
+      sOk.handleNativeEvent({ type: 'play', instanceId: sOk.instanceId });
+      await pOk;
+      postAbort.abort();
+      await flush();
+      assert.equal(sOk.playing(), true);
+      assert.equal(h.stops.length, 0);
+      assert.equal(h.pauses.length, 0);
+    }
+
+    // 3) 连续切歌（1->2->3）+ 新锁所有权保护 + 显式暂停/停止保留既有语义
+    {
+      const h = makeHarness();
+      const mkTrack = (id) => ({ id, source: 'netease', name: `T${id}`, dt: 180000 });
+      const results = [];
+
+      const p1 = h.svc.play('https://a.example/1.mp3', mkTrack(1), true, 0).then(
+        () => results.push('1:ok'),
+        (e) => results.push(h.isPlaybackCancelledError(e) ? '1:cancel' : '1:err')
+      );
+      assert.equal(h.svc.hasOperationLock(), true);
+
+      const p2 = h.svc.play('https://a.example/2.mp3', mkTrack(2), true, 0).then(
+        () => results.push('2:ok'),
+        (e) => results.push(h.isPlaybackCancelledError(e) ? '2:cancel' : '2:err')
+      );
+      await p1;
+      // 第 1 首 finally 执行完毕后，不得误释放第 2 首持有的操作锁
+      assert.equal(h.svc.hasOperationLock(), true);
+
+      const p3 = h.svc.play('https://a.example/3.mp3', mkTrack(3), true, 0);
+      const s3 = h.svc.getCurrentSound();
+      await p2;
+      assert.equal(h.svc.hasOperationLock(), true);
+      assert.equal(h.stops.length, 0);
+
+      s3.handleNativeEvent({ type: 'loaded', instanceId: s3.instanceId, duration: 180 });
+      s3.handleNativeEvent({ type: 'play', instanceId: s3.instanceId });
+      await p3;
+      await flush();
+      assert.equal(h.svc.hasOperationLock(), false);
+      assert.deepEqual(results, ['1:cancel', '2:cancel']);
+
+      // 显式暂停发 audioPause；显式停止会取消待加载请求并发 audioStop
+      h.svc.pause();
+      assert.equal(h.pauses.length, 1);
+
+      const p4 = h.svc.play('https://a.example/4.mp3', mkTrack(4), true, 0).then(
+        () => '4:ok',
+        (e) => (h.isPlaybackCancelledError(e) ? '4:cancel' : '4:err')
+      );
+      h.svc.stop();
+      assert.equal(await p4, '4:cancel');
+      // 既有显式 stop() 语义依次调用 currentSound.stop() 与 unload()，在 active 时各发一次 audioStop（2 次）
+      assert.equal(h.stops.length, 2);
+      assert.equal(h.svc.hasOperationLock(), false);
+    }
+  } finally {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else delete globalThis.window;
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
+  }
+});

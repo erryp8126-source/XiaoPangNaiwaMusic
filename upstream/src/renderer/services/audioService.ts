@@ -91,6 +91,7 @@ class AudioService {
   private favoriteDrainPending = false;
   private playGeneration = 0;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingNativeLoadCancel: (() => void) | null = null;
 
   constructor() {
     if (isAndroid()) {
@@ -554,11 +555,28 @@ class AudioService {
 
     // 设置超时自动释放锁
     this.operationLockTimer = setTimeout(() => {
+      if (this.operationLockId !== lockId) return;
       console.warn('操作锁超时自动释放');
       this.releaseOperationLock();
     }, this.operationLockTimeout);
 
     return true;
+  }
+
+  public hasOperationLock(): boolean {
+    return this.operationLock;
+  }
+
+  private releaseOwnedOperationLock(generation: number, lockId: string): void {
+    if (generation === this.playGeneration && this.operationLockId === lockId) {
+      this.releaseOperationLock();
+    }
+  }
+
+  private cancelPendingNativeLoad(): void {
+    const cancel = this.pendingNativeLoadCancel;
+    this.pendingNativeLoadCancel = null;
+    cancel?.();
   }
 
   // 释放操作锁
@@ -625,8 +643,12 @@ class AudioService {
     track: SongResult,
     isPlay: boolean = true,
     seekTime: number = 0,
-    existingSound?: Howl
+    existingSound?: Howl,
+    sourceSignal?: AbortSignal
   ): Promise<Howl> {
+    if (isAndroid() && sourceSignal?.aborted) {
+      return Promise.reject(createPlaybackCancelledError());
+    }
     // 如果没有提供新的 URL 和 track，且当前有音频实例，则继续播放当前音频
     if (this.currentSound && !url && !track) {
       if (this.seekLock && this.seekDebounceTimer) {
@@ -654,14 +676,17 @@ class AudioService {
       return Promise.reject(new Error('缺少必要参数: url和track'));
     }
 
+    const lockId = this.operationLockId;
     this.clearPendingRetryTimer();
     const generation = ++this.playGeneration;
 
     // Android 原生 Media3 ExoPlayer 后台播放路径
     if (isAndroid()) {
-      return this.playNativeAndroid(url, track, isPlay, seekTime, generation).finally(() => {
-        this.releaseOperationLock();
-      });
+      return this.playNativeAndroid(url, track, isPlay, seekTime, generation, sourceSignal).finally(
+        () => {
+          this.releaseOwnedOperationLock(generation, lockId);
+        }
+      );
     }
 
     // 检查是否是同一首歌曲的无缝切换（Hot-Swap）
@@ -1134,24 +1159,47 @@ class AudioService {
     track: SongResult,
     isPlay: boolean,
     seekTime: number,
-    generation: number
+    generation: number,
+    sourceSignal?: AbortSignal
   ): Promise<Howl> {
     return new Promise<Howl>((resolve, reject) => {
+      let settled = false;
+      let nativeSound: NativeHowl | null = null;
+      let cancelPending: (() => void) | null = null;
+      const onAbort = () => {
+        cancelPending?.();
+      };
+      const cleanupPending = () => {
+        sourceSignal?.removeEventListener('abort', onAbort);
+        if (cancelPending && this.pendingNativeLoadCancel === cancelPending) {
+          this.pendingNativeLoadCancel = null;
+        }
+      };
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        cleanupPending();
+        resolve(nativeSound as unknown as Howl);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupPending();
+        reject(err);
+      };
+
       try {
-        if (generation !== this.playGeneration) {
-          reject(createPlaybackCancelledError());
+        if (generation !== this.playGeneration || sourceSignal?.aborted) {
+          finishReject(createPlaybackCancelledError());
           return;
         }
 
+        // 先让上一条仍悬置的原生装载 Promise 以取消态收尾，不向共享播放器发送全局 audioStop。
+        this.cancelPendingNativeLoad();
+
         if (this.currentSound) {
           try {
-            this.currentSound.off('play');
-            this.currentSound.off('pause');
-            this.currentSound.off('end');
-            this.currentSound.off('seek');
-            this.currentSound.off('loaderror');
-            this.currentSound.off('playerror');
-            this.currentSound.off('buffering');
+            this.currentSound.off();
           } catch {
             // ignore
           }
@@ -1176,7 +1224,7 @@ class AudioService {
           }
         }
 
-        const nativeSound = new NativeHowl({
+        nativeSound = new NativeHowl({
           src: [url],
           track,
           autoplay: isPlay,
@@ -1188,22 +1236,28 @@ class AudioService {
 
         this.currentSound = nativeSound as unknown as Howl;
 
-        let settled = false;
-        const finishResolve = () => {
+        cancelPending = () => {
           if (settled) return;
-          settled = true;
-          resolve(nativeSound as unknown as Howl);
+          // 只解绑事件并结束 Promise，禁止调用 stop/unload，以免误发无实例参数的全局 audioStop。
+          try {
+            nativeSound?.off();
+          } catch {
+            // ignore
+          }
+          finishReject(createPlaybackCancelledError());
         };
-        const finishReject = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        };
+        this.pendingNativeLoadCancel = cancelPending;
+        sourceSignal?.addEventListener('abort', onAbort, { once: true });
 
         this.bindNativeSoundEvents(nativeSound, track, finishReject, generation);
 
         nativeSound.once('load', () => {
-          if (generation !== this.playGeneration || (this.currentSound as any) !== nativeSound) {
+          if (
+            settled ||
+            sourceSignal?.aborted ||
+            generation !== this.playGeneration ||
+            (this.currentSound as any) !== nativeSound
+          ) {
             finishReject(createPlaybackCancelledError());
             return;
           }
@@ -1216,7 +1270,7 @@ class AudioService {
         nativeSound.activateAndLoad(isPlay);
       } catch (e: any) {
         this.emit('buffering', false);
-        reject(e instanceof Error ? e : new Error(String(e)));
+        finishReject(e instanceof Error ? e : new Error(String(e)));
       }
     });
   }
@@ -1227,43 +1281,43 @@ class AudioService {
     onErrorReject?: (err: Error) => void,
     generation?: number
   ): void {
+    const isActive = () =>
+      (this.currentSound as any) === nativeSound &&
+      (generation === undefined || generation === this.playGeneration);
+
     nativeSound.on('recovering', () => {
-      if ((this.currentSound as any) === nativeSound) this.emit('recovering', track);
+      if (isActive()) this.emit('recovering', track);
     });
     nativeSound.on('buffering', (_id: any, buffering: boolean) => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('buffering', Boolean(buffering));
       }
     });
 
     nativeSound.on('loaderror', (_id: any, error: any) => {
-      if (generation !== undefined && generation !== this.playGeneration) {
+      if (!isActive()) {
         onErrorReject?.(createPlaybackCancelledError());
         return;
       }
-      if ((this.currentSound as any) === nativeSound) {
-        this.emit('buffering', false);
-        this.emit('loaderror', { track, error });
-        this.emit('url_expired', track);
-      }
+      this.emit('buffering', false);
+      this.emit('loaderror', { track, error });
+      this.emit('url_expired', track);
       onErrorReject?.(new Error(typeof error === 'string' ? error : '音频加载失败'));
     });
 
     nativeSound.on('playerror', (_id: any, error: any) => {
-      if (generation !== undefined && generation !== this.playGeneration) {
+      if (!isActive()) {
         onErrorReject?.(createPlaybackCancelledError());
         return;
       }
-      if ((this.currentSound as any) === nativeSound) {
-        this.emit('buffering', false);
-        this.emit('playerror', { track, error });
-        this.emit('url_expired', track);
-      }
+      this.emit('buffering', false);
+      this.emit('playerror', { track, error });
+      this.emit('url_expired', track);
       onErrorReject?.(new Error(typeof error === 'string' ? error : '音频播放失败'));
     });
 
     nativeSound.on('recovery-failed', (_id: number, reason: string, wasLoaded: boolean) => {
-      if ((this.currentSound as any) !== nativeSound) return;
+      if (!isActive()) return;
       this.emit('buffering', false);
       this.emit('recovery-failed', reason);
       this.emit('pause');
@@ -1272,33 +1326,33 @@ class AudioService {
     });
 
     nativeSound.on('play', () => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('buffering', false);
         this.emit('play');
       }
     });
 
     nativeSound.on('pause', () => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('buffering', false);
         this.emit('pause');
       }
     });
 
     nativeSound.on('end', () => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('buffering', false);
         this.emit('end');
       }
     });
 
     nativeSound.on('seek', () => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('seek');
       }
     });
     nativeSound.on('seek-ready', (_id: number, position: number, target: number) => {
-      if ((this.currentSound as any) === nativeSound) {
+      if (isActive()) {
         this.emit('seek-ready', position, target);
       }
     });
@@ -1318,17 +1372,12 @@ class AudioService {
     track: SongResult
   ): Howl {
     this.clearPendingRetryTimer();
+    this.cancelPendingNativeLoad();
     ++this.playGeneration;
 
     if (this.currentSound) {
       try {
-        this.currentSound.off('play');
-        this.currentSound.off('pause');
-        this.currentSound.off('end');
-        this.currentSound.off('seek');
-        this.currentSound.off('loaderror');
-        this.currentSound.off('playerror');
-        this.currentSound.off('buffering');
+        this.currentSound.off();
       } catch {
         // ignore
       }
@@ -1374,6 +1423,7 @@ class AudioService {
 
   stop() {
     this.clearPendingRetryTimer();
+    this.cancelPendingNativeLoad();
     ++this.playGeneration;
     // 强制重置操作锁并继续执行
     this.forceResetOperationLock();

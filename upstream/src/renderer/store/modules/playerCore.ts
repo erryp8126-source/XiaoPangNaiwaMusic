@@ -1986,13 +1986,21 @@ export const usePlayerCoreStore = defineStore(
           playMusic.value,
           shouldPlay,
           initialPosition || 0,
-          sound
+          sound,
+          isAndroid() ? sourceSignal : undefined
         );
 
         // 播放后再次验证请求
         if (sourceSignal?.aborted || (requestId && !playbackRequestManager.isRequestValid(requestId))) {
           console.log(`[playAudio] 播放后请求已失效: ${requestId}`);
-          if (newSound === audioService.getCurrentSound()) {
+          if (isAndroid()) {
+            // 原生共享播放器不能因迟到的取消调用无实例参数的 audioStop。
+            try {
+              newSound.off();
+            } catch {
+              // ignore
+            }
+          } else if (newSound === audioService.getCurrentSound()) {
             newSound.stop();
             newSound.unload();
           }

@@ -17,10 +17,12 @@ function isRestrictedAudioPreview(
 
 function isCancelError(error: unknown): boolean {
   if (error == null) return false;
-  const err = error as { code?: unknown; name?: unknown };
+  const err = error as { code?: unknown; name?: unknown; isCancelled?: unknown };
   const name = typeof err.name === 'string' ? err.name : '';
   const code = typeof err.code === 'string' ? err.code : '';
   return (
+    Boolean(err.isCancelled) ||
+    name === 'PlaybackCancelledError' ||
     name === 'AbortError' ||
     name === 'CanceledError' ||
     code === 'ERR_CANCELED' ||
