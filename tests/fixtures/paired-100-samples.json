@@ -1,0 +1,1510 @@
+{
+  "schemaVersion": 1,
+  "name": "paired-100-samples",
+  "description": "百首公开唯一网易云曲目成对对照夹具（r47-nogd 与 r48-default 完全同一顺序与分母，默认随机点播 pick 模式；不含任何 URL、Cookie、账号或设备标识）。历史结果不可自动视作本轮通过。",
+  "historicalResultsDoNotAutoPass": true,
+  "defaultMode": "pick",
+  "pairedBatches": [
+    "r47-nogd",
+    "r48-default"
+  ],
+  "sources": [
+    "r22/r23-100-samples.json",
+    "r25/qa25-desensitized.log (PICK expectedDurationMs)",
+    "tests/fixtures/historical-playback-failures.json"
+  ],
+  "samples": [
+    {
+      "id": 1442253642,
+      "source": "netease",
+      "r23Seq": 82,
+      "name": "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2",
+      "artist": "Noble Music Project",
+      "expectedDurationMs": 316160,
+      "mode": "pick",
+      "sourceRounds": [
+        "R24"
+      ],
+      "faultCategory": "timeout",
+      "group": "r42_priority_3"
+    },
+    {
+      "id": 21924988,
+      "source": "netease",
+      "r23Seq": 87,
+      "name": "Fairytale Of New York",
+      "artist": "The Pogues",
+      "expectedDurationMs": 275896,
+      "mode": "pick",
+      "sourceRounds": [
+        "R24"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "r42_priority_3"
+    },
+    {
+      "id": 560780790,
+      "source": "netease",
+      "r23Seq": 89,
+      "name": "Canon in D",
+      "artist": "Johann Pachelbel",
+      "expectedDurationMs": 245000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R24"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "r42_priority_3"
+    },
+    {
+      "id": 1394617453,
+      "source": "netease",
+      "r23Seq": 23,
+      "name": "肖邦: 夜曲",
+      "artist": "Noble Music Project",
+      "expectedDurationMs": 248438,
+      "mode": "pick",
+      "sourceRounds": [
+        "R25"
+      ],
+      "faultCategory": "timeout",
+      "group": "r42_hist8"
+    },
+    {
+      "id": 3383947322,
+      "source": "netease",
+      "r23Seq": 53,
+      "name": "ぱわーオブらぶ",
+      "artist": "FRUITS ZIPPER",
+      "expectedDurationMs": 241853,
+      "mode": "pick",
+      "sourceRounds": [
+        "R25"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "r42_hist8"
+    },
+    {
+      "id": 3445505050,
+      "source": "netease",
+      "r23Seq": 68,
+      "name": "IGNITE",
+      "artist": "JO1",
+      "expectedDurationMs": 209999,
+      "mode": "pick",
+      "sourceRounds": [
+        "R25"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "r42_hist8"
+    },
+    {
+      "id": 3467083068,
+      "source": "netease",
+      "r23Seq": 91,
+      "name": "该怎么写我",
+      "artist": "程响",
+      "expectedDurationMs": 229328,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R24",
+        "R25"
+      ],
+      "faultCategory": "timeout",
+      "group": "r42_hist8"
+    },
+    {
+      "id": 2717089390,
+      "source": "netease",
+      "r23Seq": 88,
+      "name": "とてと",
+      "artist": "パペットスンスン",
+      "expectedDurationMs": 163481,
+      "mode": "pick",
+      "sourceRounds": [
+        "R12",
+        "R23",
+        "R24"
+      ],
+      "faultCategory": "timeout",
+      "group": "r42_hist8"
+    },
+    {
+      "id": 2096364214,
+      "source": "netease",
+      "r23Seq": 14,
+      "name": "Rockin' Around The Christmas Tree",
+      "artist": "Brenda Lee",
+      "expectedDurationMs": 123506,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "r42_control2"
+    },
+    {
+      "id": 3400868815,
+      "source": "netease",
+      "r23Seq": 22,
+      "name": "Great Expectation",
+      "artist": "SIENNA SPIRO",
+      "expectedDurationMs": 173975,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "r42_control2"
+    },
+    {
+      "id": 2163210456,
+      "source": "netease",
+      "r23Seq": 1,
+      "name": "两 难",
+      "artist": "加木",
+      "expectedDurationMs": 170000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "historical18_other"
+    },
+    {
+      "id": 3452898433,
+      "source": "netease",
+      "r23Seq": 4,
+      "name": "君ロス",
+      "artist": "乃木坂46",
+      "expectedDurationMs": 315663,
+      "mode": "pick",
+      "sourceRounds": [
+        "R25"
+      ],
+      "faultCategory": "insufficient_evidence",
+      "group": "historical18_other"
+    },
+    {
+      "id": 561408611,
+      "source": "netease",
+      "r23Seq": 26,
+      "name": "Rockin' Around the Christmas Tree",
+      "artist": "Brenda Lee",
+      "expectedDurationMs": 123759,
+      "mode": "pick",
+      "sourceRounds": [
+        "R12"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "historical18_other"
+    },
+    {
+      "id": 27682855,
+      "source": "netease",
+      "r23Seq": 27,
+      "name": "Suite bergamasque, L.75 - 3. Clair de lune",
+      "artist": "Pascal Rogé",
+      "expectedDurationMs": 331720,
+      "mode": "pick",
+      "sourceRounds": [
+        "R12"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "historical18_other"
+    },
+    {
+      "id": 547223724,
+      "source": "netease",
+      "r23Seq": 45,
+      "name": "Jingle Bell Rock",
+      "artist": "Bobby Helms",
+      "expectedDurationMs": 130973,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "version_mismatch",
+      "group": "historical18_other"
+    },
+    {
+      "id": 29753938,
+      "source": "netease",
+      "r23Seq": 56,
+      "name": "Santa Tell Me",
+      "artist": "Ariana Grande",
+      "expectedDurationMs": 204093,
+      "mode": "pick",
+      "sourceRounds": [
+        "R12",
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "version_mismatch",
+      "group": "historical18_other"
+    },
+    {
+      "id": 287398,
+      "source": "netease",
+      "r23Seq": 62,
+      "name": "我不难过",
+      "artist": "孙燕姿",
+      "expectedDurationMs": 320400,
+      "mode": "pick",
+      "sourceRounds": [
+        "R12"
+      ],
+      "faultCategory": "playback_failed",
+      "group": "historical18_other"
+    },
+    {
+      "id": 1334270252,
+      "source": "netease",
+      "r23Seq": 90,
+      "name": "谢谢一辈子",
+      "artist": "成龙",
+      "expectedDurationMs": 292905,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23"
+      ],
+      "faultCategory": "timeout",
+      "group": "historical18_other"
+    },
+    {
+      "id": 3473080684,
+      "source": "netease",
+      "r23Seq": 2,
+      "name": "Love Story",
+      "artist": "Ghost (王琳凯)",
+      "expectedDurationMs": 192691,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2652594677,
+      "source": "netease",
+      "r23Seq": 3,
+      "name": "All I Want for Christmas Is You",
+      "artist": "Mariah Carey",
+      "expectedDurationMs": 241400,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2729390570,
+      "source": "netease",
+      "r23Seq": 5,
+      "name": "伞",
+      "artist": "江辰",
+      "expectedDurationMs": 209017,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3473437908,
+      "source": "netease",
+      "r23Seq": 6,
+      "name": "Stranger Than Heaven",
+      "artist": "Snoop Dogg",
+      "expectedDurationMs": 231000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 34880061,
+      "source": "netease",
+      "r23Seq": 7,
+      "name": "Last Christmas",
+      "artist": "Wham!",
+      "expectedDurationMs": 269000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1480560252,
+      "source": "netease",
+      "r23Seq": 8,
+      "name": "舒伯特摇篮曲",
+      "artist": "舒伯特摇篮曲",
+      "expectedDurationMs": 140712,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3468308985,
+      "source": "netease",
+      "r23Seq": 9,
+      "name": "过渡期",
+      "artist": "Top Barry",
+      "expectedDurationMs": 263225,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3471696511,
+      "source": "netease",
+      "r23Seq": 10,
+      "name": "冷眼与嘲笑",
+      "artist": "08king",
+      "expectedDurationMs": 170526,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3396891269,
+      "source": "netease",
+      "r23Seq": 11,
+      "name": "My Body Isn't Ready",
+      "artist": "sombr",
+      "expectedDurationMs": 217380,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1060914,
+      "source": "netease",
+      "r23Seq": 12,
+      "name": "Nocturne No. 2 in E Flat Major, Op. 9, No. 2",
+      "artist": "Arthur Rubinstein",
+      "expectedDurationMs": 266693,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3469842631,
+      "source": "netease",
+      "r23Seq": 13,
+      "name": "幻恋",
+      "artist": "极品贵女彐",
+      "expectedDurationMs": 110769,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1501606,
+      "source": "netease",
+      "r23Seq": 15,
+      "name": "Cello Suite No. 1 in G Major, BWV 1007:I. Prélude",
+      "artist": "Janos Starker",
+      "expectedDurationMs": 161007,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3465201773,
+      "source": "netease",
+      "r23Seq": 16,
+      "name": "心动一半",
+      "artist": "Gareth.T",
+      "expectedDurationMs": 233374,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472148206,
+      "source": "netease",
+      "r23Seq": 17,
+      "name": "差点忘记",
+      "artist": "卡力老虎",
+      "expectedDurationMs": 152727,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3469007228,
+      "source": "netease",
+      "r23Seq": 18,
+      "name": "Babydoll",
+      "artist": "Jamie Miller",
+      "expectedDurationMs": 178822,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 18001009,
+      "source": "netease",
+      "r23Seq": 19,
+      "name": "Goldberg Variations, BWV 988:Aria",
+      "artist": "Glenn Gould",
+      "expectedDurationMs": 185040,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472071529,
+      "source": "netease",
+      "r23Seq": 20,
+      "name": "尘埃",
+      "artist": "王菲",
+      "expectedDurationMs": 281476,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3471658866,
+      "source": "netease",
+      "r23Seq": 21,
+      "name": "rax",
+      "artist": "AThree",
+      "expectedDurationMs": 204751,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3469221917,
+      "source": "netease",
+      "r23Seq": 24,
+      "name": "10000小时",
+      "artist": "TizzyT",
+      "expectedDurationMs": 246146,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3471761649,
+      "source": "netease",
+      "r23Seq": 25,
+      "name": "茉莉 Jasmine",
+      "artist": "范晓萱",
+      "expectedDurationMs": 260339,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3463691189,
+      "source": "netease",
+      "r23Seq": 28,
+      "name": "Pale Moonlight",
+      "artist": "宋骏宇",
+      "expectedDurationMs": 136793,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3470373848,
+      "source": "netease",
+      "r23Seq": 29,
+      "name": "未拨来电",
+      "artist": "游客j6jsy",
+      "expectedDurationMs": 178651,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3449064757,
+      "source": "netease",
+      "r23Seq": 30,
+      "name": "Housewife",
+      "artist": "Tate McRae",
+      "expectedDurationMs": 208810,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1060910,
+      "source": "netease",
+      "r23Seq": 31,
+      "name": "Nocturne No. 1 in B Flat Minor, Op. 9, No. 1",
+      "artist": "Arthur Rubinstein",
+      "expectedDurationMs": 327973,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3473219224,
+      "source": "netease",
+      "r23Seq": 32,
+      "name": "极速恋爱",
+      "artist": "Vicky宣宣",
+      "expectedDurationMs": 164328,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1301152,
+      "source": "netease",
+      "r23Seq": 33,
+      "name": "Step into Christmas",
+      "artist": "Elton John",
+      "expectedDurationMs": 269000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1482916319,
+      "source": "netease",
+      "r23Seq": 34,
+      "name": "巴赫G弦上的咏叹调",
+      "artist": "巴赫G弦上的咏叹调",
+      "expectedDurationMs": 288000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3464770835,
+      "source": "netease",
+      "r23Seq": 35,
+      "name": "白日梦醒",
+      "artist": "周太初",
+      "expectedDurationMs": 211552,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3462903358,
+      "source": "netease",
+      "r23Seq": 36,
+      "name": "成全",
+      "artist": "江辰",
+      "expectedDurationMs": 220753,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3470785156,
+      "source": "netease",
+      "r23Seq": 37,
+      "name": "反派",
+      "artist": "江辰",
+      "expectedDurationMs": 184346,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3416345399,
+      "source": "netease",
+      "r23Seq": 38,
+      "name": "Stop The Wedding!",
+      "artist": "Ashe",
+      "expectedDurationMs": 198840,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 478507889,
+      "source": "netease",
+      "r23Seq": 39,
+      "name": "卡农（经典钢琴版）",
+      "artist": "dylanf",
+      "expectedDurationMs": 300751,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3469027121,
+      "source": "netease",
+      "r23Seq": 40,
+      "name": "我不难过",
+      "artist": "李荣浩",
+      "expectedDurationMs": 298106,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472907400,
+      "source": "netease",
+      "r23Seq": 41,
+      "name": "失控",
+      "artist": "井迪",
+      "expectedDurationMs": 255000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3455125024,
+      "source": "netease",
+      "r23Seq": 42,
+      "name": "Rock & Roll Pretty",
+      "artist": "ME:I",
+      "expectedDurationMs": 170000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1851652156,
+      "source": "netease",
+      "r23Seq": 43,
+      "name": "忘不掉的你",
+      "artist": "h3R3",
+      "expectedDurationMs": 172173,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2158619559,
+      "source": "netease",
+      "r23Seq": 44,
+      "name": "敷衍",
+      "artist": "TC",
+      "expectedDurationMs": 188285,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3467622232,
+      "source": "netease",
+      "r23Seq": 46,
+      "name": "Echoes (Single ver.)",
+      "artist": "FANTASTICS from EXILE TRIBE",
+      "expectedDurationMs": 227033,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3463348970,
+      "source": "netease",
+      "r23Seq": 47,
+      "name": "25°C",
+      "artist": "万妮达Vinida Weng",
+      "expectedDurationMs": 186901,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472155643,
+      "source": "netease",
+      "r23Seq": 48,
+      "name": "Jessica Alba",
+      "artist": "CashTrippy",
+      "expectedDurationMs": 162947,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3416316588,
+      "source": "netease",
+      "r23Seq": 49,
+      "name": "SODA SODA",
+      "artist": "TWS",
+      "expectedDurationMs": 192000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1973665667,
+      "source": "netease",
+      "r23Seq": 50,
+      "name": "海屿你",
+      "artist": "马也_Crabbit",
+      "expectedDurationMs": 295940,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1365898499,
+      "source": "netease",
+      "r23Seq": 51,
+      "name": "失眠飞行",
+      "artist": "接个吻，开一枪",
+      "expectedDurationMs": 207157,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3313837506,
+      "source": "netease",
+      "r23Seq": 52,
+      "name": "It's the Most Wonderful Time of the Year",
+      "artist": "Andy Williams",
+      "expectedDurationMs": 161387,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1918576268,
+      "source": "netease",
+      "r23Seq": 54,
+      "name": "红",
+      "artist": "罗言",
+      "expectedDurationMs": 161585,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3470428157,
+      "source": "netease",
+      "r23Seq": 55,
+      "name": "落单恋人",
+      "artist": "冰城之子Moyu",
+      "expectedDurationMs": 130487,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3399777345,
+      "source": "netease",
+      "r23Seq": 57,
+      "name": "サマーゴー！！",
+      "artist": "MORE STAR",
+      "expectedDurationMs": 213281,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2041026502,
+      "source": "netease",
+      "r23Seq": 58,
+      "name": "愿与愁",
+      "artist": "林俊杰",
+      "expectedDurationMs": 231586,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3470407102,
+      "source": "netease",
+      "r23Seq": 59,
+      "name": "归兮归兮（恨天地）",
+      "artist": "倪浩毅",
+      "expectedDurationMs": 170981,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 27876478,
+      "source": "netease",
+      "r23Seq": 60,
+      "name": "Underneath the Tree",
+      "artist": "Kelly Clarkson",
+      "expectedDurationMs": 229691,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3462157464,
+      "source": "netease",
+      "r23Seq": 61,
+      "name": "総天然色",
+      "artist": "L'Arc〜en〜Ciel",
+      "expectedDurationMs": 241711,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 108134,
+      "source": "netease",
+      "r23Seq": 63,
+      "name": "学不会",
+      "artist": "林俊杰",
+      "expectedDurationMs": 229500,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1302063958,
+      "source": "netease",
+      "r23Seq": 64,
+      "name": "Sleigh Ride",
+      "artist": "The Ronettes",
+      "expectedDurationMs": 183973,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3464458281,
+      "source": "netease",
+      "r23Seq": 65,
+      "name": "0時のジュリエット",
+      "artist": "青春CYBER",
+      "expectedDurationMs": 228181,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2741144144,
+      "source": "netease",
+      "r23Seq": 66,
+      "name": "99",
+      "artist": "TizzyT",
+      "expectedDurationMs": 282188,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 22211511,
+      "source": "netease",
+      "r23Seq": 67,
+      "name": "The Christmas Song (Merry Christmas To You)",
+      "artist": "Nat King Cole",
+      "expectedDurationMs": 190973,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 167691,
+      "source": "netease",
+      "r23Seq": 69,
+      "name": "天龙八部之宿敌",
+      "artist": "许嵩",
+      "expectedDurationMs": 263340,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3674909517,
+      "source": "netease",
+      "r23Seq": 70,
+      "name": "滚滚红尘 (live)",
+      "artist": "毛不易",
+      "expectedDurationMs": 249578,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3468334981,
+      "source": "netease",
+      "r23Seq": 71,
+      "name": "Bedroom Reprised pt.2",
+      "artist": "deca joins",
+      "expectedDurationMs": 186664,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1914209,
+      "source": "netease",
+      "r23Seq": 72,
+      "name": "Feliz Navidad",
+      "artist": "José Feliciano",
+      "expectedDurationMs": 186000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3434648424,
+      "source": "netease",
+      "r23Seq": 73,
+      "name": "冬服に着替えたら",
+      "artist": "STU48",
+      "expectedDurationMs": 287742,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 27511298,
+      "source": "netease",
+      "r23Seq": 74,
+      "name": "莫扎特：土耳其进行曲",
+      "artist": "群星",
+      "expectedDurationMs": 196986,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2600493765,
+      "source": "netease",
+      "r23Seq": 75,
+      "name": "恋人",
+      "artist": "李荣浩",
+      "expectedDurationMs": 275912,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3469151660,
+      "source": "netease",
+      "r23Seq": 76,
+      "name": "好不容易 (live)",
+      "artist": "毛不易",
+      "expectedDurationMs": 285851,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 108493,
+      "source": "netease",
+      "r23Seq": 77,
+      "name": "我还想她",
+      "artist": "林俊杰",
+      "expectedDurationMs": 247507,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472127581,
+      "source": "netease",
+      "r23Seq": 78,
+      "name": "魂断蓝桥",
+      "artist": "XMASwu(吴骜)",
+      "expectedDurationMs": 138750,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 479364633,
+      "source": "netease",
+      "r23Seq": 79,
+      "name": "Let It Snow! Let It Snow! Let It Snow!",
+      "artist": "Dean Martin",
+      "expectedDurationMs": 116266,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 2756269770,
+      "source": "netease",
+      "r23Seq": 80,
+      "name": "Run Away With Me",
+      "artist": "Carly Rae Jepsen",
+      "expectedDurationMs": 251327,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3398362045,
+      "source": "netease",
+      "r23Seq": 81,
+      "name": "Yes! 東京",
+      "artist": "EBiDAN (恵比寿学園男子部)",
+      "expectedDurationMs": 220466,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3382908505,
+      "source": "netease",
+      "r23Seq": 83,
+      "name": "玻璃",
+      "artist": "Gareth.T",
+      "expectedDurationMs": 185040,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3471656696,
+      "source": "netease",
+      "r23Seq": 84,
+      "name": "bigger than love",
+      "artist": "AThree",
+      "expectedDurationMs": 222400,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3472290320,
+      "source": "netease",
+      "r23Seq": 85,
+      "name": "Fallen angel（堕落天使）",
+      "artist": "Seto",
+      "expectedDurationMs": 188485,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3245134,
+      "source": "netease",
+      "r23Seq": 86,
+      "name": "Christmas (Baby Please Come Home)",
+      "artist": "Darlene Love",
+      "expectedDurationMs": 171598,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1381723556,
+      "source": "netease",
+      "r23Seq": 92,
+      "name": "Call your name 〈Gv〉",
+      "artist": "澤野弘之",
+      "expectedDurationMs": 259720,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3471360843,
+      "source": "netease",
+      "r23Seq": 93,
+      "name": "残翼飞向明天 (Let Wings Rise)",
+      "artist": "战双帕弥什",
+      "expectedDurationMs": 191881,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 22966033,
+      "source": "netease",
+      "r23Seq": 94,
+      "name": "It's Beginning To Look A Lot Like Christmas",
+      "artist": "Michael Bublé",
+      "expectedDurationMs": 208000,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3430383789,
+      "source": "netease",
+      "r23Seq": 95,
+      "name": "ため息未来",
+      "artist": "SKE48",
+      "expectedDurationMs": 218666,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1482129315,
+      "source": "netease",
+      "r23Seq": 96,
+      "name": "舒伯特小夜曲",
+      "artist": "舒伯特小夜曲",
+      "expectedDurationMs": 249500,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 1456890009,
+      "source": "netease",
+      "r23Seq": 97,
+      "name": "罗生门（Follow）",
+      "artist": "梨冻紧",
+      "expectedDurationMs": 243754,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3468913157,
+      "source": "netease",
+      "r23Seq": 98,
+      "name": "把烦恼带走",
+      "artist": "ZT",
+      "expectedDurationMs": 166933,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3473301332,
+      "source": "netease",
+      "r23Seq": 99,
+      "name": "Ash 灰烬（《白银之城》灰姑娘印象曲）",
+      "artist": "黄龄",
+      "expectedDurationMs": 209743,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    },
+    {
+      "id": 3468656405,
+      "source": "netease",
+      "r23Seq": 100,
+      "name": "肉麻说明书",
+      "artist": "马頔",
+      "expectedDurationMs": 291132,
+      "mode": "pick",
+      "sourceRounds": [
+        "R23",
+        "R25"
+      ],
+      "faultCategory": "control",
+      "group": "cohort100_rest"
+    }
+  ]
+}

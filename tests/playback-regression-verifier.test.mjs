@@ -247,3 +247,71 @@ test('structured evidence input, secret/URL redaction, and CLI export/verify wor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R46 paired 100-track fixture enforces uniqueness, durations, 18-track overlap, fixed order, pick mode, and full denominator', () => {
+  const pairedPath = join(REPO_ROOT, 'tests', 'fixtures', 'paired-100-samples.json');
+  const paired = JSON.parse(readFileSync(pairedPath, 'utf8'));
+  const hist18 = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
+
+  const check = validateFixture(paired);
+  assert.equal(check.valid, true, check.errors.join('; '));
+  assert.equal(paired.historicalResultsDoNotAutoPass, true);
+  assert.equal(paired.defaultMode, 'pick');
+  assert.deepEqual(paired.pairedBatches, ['r47-nogd', 'r48-default']);
+  assert.equal(paired.samples.length, 100);
+
+  const ids = new Set(paired.samples.map((s) => s.id));
+  const seqs = new Set(paired.samples.map((s) => s.r23Seq));
+  assert.equal(ids.size, 100);
+  assert.equal(seqs.size, 100);
+  for (let i = 1; i <= 100; i++) {
+    assert.ok(seqs.has(i), `Missing r23Seq=${i}`);
+  }
+  for (const s of paired.samples) {
+    assert.equal(typeof s.name, 'string');
+    assert.ok(s.name.trim().length > 0);
+    assert.equal(typeof s.artist, 'string');
+    assert.ok(s.artist.trim().length > 0);
+    assert.ok(Number.isInteger(s.expectedDurationMs) && s.expectedDurationMs > 0, `Invalid dt for ${s.id}`);
+    assert.equal(s.mode, 'pick');
+  }
+
+  // Exact 18/18 overlap with unchanged historical-playback-failures.json
+  assert.equal(hist18.samples.length, 18);
+  for (const h of hist18.samples) {
+    assert.ok(ids.has(h.id), `Missing historical track id=${h.id}`);
+  }
+
+  // Priority order: #82, #87, #89 -> remaining R42 8-track failure group -> 2 controls
+  assert.deepEqual(
+    paired.samples.slice(0, 10).map((s) => s.r23Seq),
+    [82, 87, 89, 23, 53, 68, 91, 88, 14, 22]
+  );
+
+  // Export for r47-nogd keeps identical 100-track pick sequence
+  const exported = exportApkPlaybackInput(paired, { batchId: 'r47-nogd' });
+  assert.equal(exported.sampleCount, 100);
+  assert.equal(exported.batchId, 'r47-nogd');
+  assert.ok(exported.items.every((item) => item.mode === 'pick'));
+
+  // Missing tracks still count toward the full 100-track denominator (never shrink denominator)
+  const s1 = paired.samples[0];
+  const s2 = paired.samples[1];
+  const partialLog = [
+    'QA46 1000 BATCH_START r47-nogd',
+    `QA46 1100 PICK 1 ${s1.id} pick ${s1.expectedDurationMs}`,
+    `QA46 1500 STORE ${s1.id} ok`,
+    `QA46 1800 AUDIO ${s1.id} 1700 ${s1.expectedDurationMs}`,
+    `QA46 4400 RESULT 1 ${s1.id} pick progress 3300 ${(s1.expectedDurationMs / 1000).toFixed(3)} 2.100 cat=unblock,plat=kuwo`,
+    `QA46 5000 PICK 2 ${s2.id} pick ${s2.expectedDurationMs}`,
+    `QA46 5400 STORE ${s2.id} ok`,
+    `QA46 5700 AUDIO ${s2.id} 5600 ${s2.expectedDurationMs}`,
+    `QA46 8300 RESULT 2 ${s2.id} pick progress 3300 ${(s2.expectedDurationMs / 1000).toFixed(3)} 2.000 cat=unblock,plat=migu`,
+    'QA46 8400 SAMPLES 100 2'
+  ].join('\n');
+  const report = verifyRegressionBatch({ fixture: paired, logText: partialLog, batchId: 'r47-nogd' });
+  assert.equal(report.ok, true);
+  assert.equal(report.summary.total, 100);
+  assert.equal(report.summary.confirmed, 2);
+  assert.equal(report.summary.missing, 98);
+});
