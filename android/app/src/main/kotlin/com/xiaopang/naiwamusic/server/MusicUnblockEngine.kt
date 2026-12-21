@@ -124,7 +124,8 @@ class MusicUnblockEngine internal constructor(
         songId: String,
         winnerSource: String?,
         fromCache: Boolean,
-        outcomes: Map<String, SourceAttemptRecord>
+        outcomes: Map<String, SourceAttemptRecord>,
+        onRequestDiagnostics: ((RequestDiagnostics) -> Unit)? = null
     ) {
         val safeSongId = songId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
         val snapshot = LinkedHashMap<String, SourceAttemptRecord>(outcomes.size)
@@ -148,6 +149,7 @@ class MusicUnblockEngine internal constructor(
             recentDiagnostics.addLast(diag)
         }
         sourceOutcomeObserver?.let { obs -> runCatching { obs.invoke(diag) } }
+        onRequestDiagnostics?.let { cb -> runCatching { cb.invoke(diag) } }
     }
 
     fun getRecentRequestDiagnostics(): List<RequestDiagnostics> =
@@ -1618,7 +1620,8 @@ class MusicUnblockEngine internal constructor(
         timeoutSeen: AtomicBoolean = AtomicBoolean(),
         rejectedUrl: String? = null,
         originalSource: String? = null,
-        allowHardRejectExtension: Boolean = false
+        allowHardRejectExtension: Boolean = false,
+        onRequestDiagnostics: ((RequestDiagnostics) -> Unit)? = null
     ): UnblockResult? {
         val keyword = "$songName $artists".trim()
         if (keyword.isBlank() && songId.isBlank()) return null
@@ -1659,7 +1662,7 @@ class MusicUnblockEngine internal constructor(
             getCachedVerifiedResult(cacheKey)?.let { cached ->
                 winnerSourceForDiag = cached.platform
                 fromCacheForDiag = true
-                recordRequestDiagnostics(songId, winnerSourceForDiag, true, emptyMap())
+                recordRequestDiagnostics(songId, winnerSourceForDiag, true, emptyMap(), onRequestDiagnostics)
                 safeLogD("Unblock cache hit [$songId] via ${cached.platform}")
                 return cached
             }
@@ -1733,7 +1736,7 @@ class MusicUnblockEngine internal constructor(
             }
             return null
         } finally {
-            recordRequestDiagnostics(songId, winnerSourceForDiag, fromCacheForDiag, requestOutcomes)
+            recordRequestDiagnostics(songId, winnerSourceForDiag, fromCacheForDiag, requestOutcomes, onRequestDiagnostics)
         }
     }
 
