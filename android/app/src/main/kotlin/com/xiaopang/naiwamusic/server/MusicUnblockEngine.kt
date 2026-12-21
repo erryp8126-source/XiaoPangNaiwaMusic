@@ -451,6 +451,22 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
                 candidateDurationMs > 0L &&
                 abs(candidateDurationMs - expectedDurationMs) > KUWO_PRIMARY_MAX_DURATION_DIFF_MS
+        internal const val MIGU_STRICT_DURATION_MIN_EXPECTED_MS = 90_000L
+        internal const val MIGU_MAX_DURATION_DIFF_MS = 10_000L
+
+        internal fun isMiguKnownDurationMismatch(
+            expectedDurationMs: Long,
+            resolvedDurationMs: Long,
+            searchDurationMs: Long
+        ): Boolean {
+            if (expectedDurationMs < MIGU_STRICT_DURATION_MIN_EXPECTED_MS) return false
+            val effectiveDurMs = when {
+                resolvedDurationMs > 0L -> resolvedDurationMs
+                searchDurationMs > 0L -> searchDurationMs
+                else -> 0L
+            }
+            return effectiveDurMs > 0L && abs(effectiveDurMs - expectedDurationMs) > MIGU_MAX_DURATION_DIFF_MS
+        }
         internal const val MIN_CANDIDATE_PASS_SCORE = 35
         internal const val REJECT_CANDIDATE_SCORE = Int.MIN_VALUE
         internal const val MAX_PROXY_RESPONSE_BYTES = 6 * 1024 * 1024 // 6 MB 上限，防恶意流触发 OOM
@@ -2633,7 +2649,8 @@ class MusicUnblockEngine internal constructor(
         lookupDeadlineMs: Long = Long.MAX_VALUE,
         timeoutOverride: AtomicBoolean? = null,
         observedOutcomes: MutableList<SourceOutcomeCategory>? = null,
-        resolvedDurationOut: AtomicLong? = null
+        resolvedDurationOut: AtomicLong? = null,
+        searchDurationMs: Long = 0L
     ): UnblockResult? {
         val valid = MiguTrackId.parse(trackId.copyrightId, trackId.contentId) ?: run {
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
@@ -2659,9 +2676,15 @@ class MusicUnblockEngine internal constructor(
             } else {
                 val resArr = uRoot.getAsJsonArray("resource")
                 val resObj = resArr?.takeIf { it.size() > 0 }?.get(0)?.takeIf { it.isJsonObject }?.asJsonObject
-                if (resObj != null) {
-                    val resDur = parseDurationFromJson(resObj, "duration", "length", "songTime", "timeLength", "playTime")
-                    if (resDur > 0L) resolvedDurationOut?.set(resDur)
+                val resDur = if (resObj != null) {
+                    parseDurationFromJson(resObj, "duration", "length", "songTime", "timeLength", "playTime")
+                } else {
+                    0L
+                }
+                if (resDur > 0L) resolvedDurationOut?.set(resDur)
+                if (isMiguKnownDurationMismatch(expectedDurationMs, resDur, searchDurationMs)) {
+                    observedOutcomes?.add(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
+                    return null
                 }
                 val formats = resObj
                     ?.let { it.getAsJsonArray("newRateFormats") ?: it.getAsJsonArray("rateFormats") }
@@ -2722,22 +2745,31 @@ class MusicUnblockEngine internal constructor(
             if (remembered != null) {
                 val directDeadlineMs = clockMs() + ID_MAP_TOTAL_BUDGET_MS
                 val directTimeoutSeen = AtomicBoolean(false)
+                val directResolvedDur = AtomicLong(0L)
                 val directRes = resolveMiguById(
                     trackId = remembered,
                     expectedDurationMs = expectedDurationMs,
                     rejectedUrl = rejectedUrl,
                     fastIdBudget = true,
                     lookupDeadlineMs = directDeadlineMs,
-                    timeoutOverride = directTimeoutSeen
+                    timeoutOverride = directTimeoutSeen,
+                    resolvedDurationOut = directResolvedDur
                 )
-                if (directRes != null) {
+                val directDurationMismatch = isMiguKnownDurationMismatch(
+                    expectedDurationMs,
+                    directResolvedDur.get(),
+                    0L
+                )
+                if (directRes != null && !directDurationMismatch) {
                     if (isCurrentWorkerCancelled()) throw InterruptedException()
                     recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.ID_MAP_HIT)
                     return directRes
                 }
                 if (isCurrentWorkerCancelled()) throw InterruptedException()
                 val timedOutOrBudgetExhausted = directTimeoutSeen.get() || clockMs() >= directDeadlineMs
-                if (!timedOutOrBudgetExhausted && idStore.evict(identity, TargetPlatform.MIGU, clearGen)) {
+                if ((!timedOutOrBudgetExhausted || directDurationMismatch) &&
+                    idStore.evict(identity, TargetPlatform.MIGU, clearGen)
+                ) {
                     recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.EVICTED)
                 }
                 recordIdMappingEvent(TargetPlatform.MIGU.key, IdMappingHitType.ID_MAP_FALLBACK)
@@ -2849,20 +2881,25 @@ class MusicUnblockEngine internal constructor(
             }
             if (!probedMiguKeys.add("${trackId.copyrightId}|${trackId.contentId}")) continue
             probed++
+            val searchDurMs = parseMiguTrackCandidate(obj).durationMs
             val resolvedDur = AtomicLong(0L)
             val res = resolveMiguById(
                 trackId = trackId,
                 expectedDurationMs = expectedDurationMs,
                 rejectedUrl = rejectedUrl,
                 observedOutcomes = observed,
-                resolvedDurationOut = resolvedDur
+                resolvedDurationOut = resolvedDur,
+                searchDurationMs = searchDurMs
             ) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
-            val knownDurMs = resolvedDur.get().takeIf { it > 0L } ?: parseMiguTrackCandidate(obj).durationMs
+            val resolvedDurMs = resolvedDur.get()
+            val knownDurMs = resolvedDurMs.takeIf { it > 0L } ?: searchDurMs
             val isOver10sMismatch = expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS &&
                 knownDurMs > 0L && abs(knownDurMs - expectedDurationMs) > 10_000L
-            if (fromSecondarySearch && isOver10sMismatch) {
-                // 二搜结果经资源详情确认时长偏差 >10s：直接拒绝，禁止进入 deferredMismatch
+            if (isMiguKnownDurationMismatch(expectedDurationMs, resolvedDurMs, searchDurMs) ||
+                (fromSecondarySearch && isOver10sMismatch)
+            ) {
+                // 已知时长偏差 >10s（主搜 >=90s 或二搜 >30s）：直接拒绝，禁止进入 deferredMismatch 或待记忆
                 observed.add(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
                 continue
             }
