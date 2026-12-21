@@ -16,6 +16,7 @@ import {
   waitForPlaybackNetwork,
   watchRemotePlayback,
   playbackSourceCoordinator,
+  shouldEnableAndroidAutoGdYield,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
   type SourceProviderDescriptor,
@@ -786,10 +787,22 @@ export const usePlayerCoreStore = defineStore(
         }
 
         for (const srcKey of effectiveUnblockSources) {
+          const gdAutoYield = shouldEnableAndroidAutoGdYield({
+            isAndroid: isAndroid(),
+            sourceKey: srcKey,
+            effectiveSources: effectiveUnblockSources,
+            hasSongCustomConfig: Boolean(songCustomConfig),
+            isExternalTrack: isExtTrack,
+            useCustomApi,
+            unblockEnabled
+          });
           fallbackProviders.push({
             key: srcKey,
             resolve: options =>
-              resolveSingleUnblockSource(originalMusic.id, originalMusic, srcKey, options)
+              resolveSingleUnblockSource(originalMusic.id, originalMusic, srcKey, {
+                ...options,
+                ...(gdAutoYield ? { gdAutoYield: true } : {})
+              })
           });
         }
       }

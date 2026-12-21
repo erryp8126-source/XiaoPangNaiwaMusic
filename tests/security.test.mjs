@@ -15717,3 +15717,87 @@ test("native cold start retries once without a transient timeout banner, respect
     }
   }
 });
+
+test("R62 Android auto multi-source GD yield scope & neutral skip protect preferences and yield slots", async () => {
+  const { PlaybackSourceCoordinator, shouldEnableAndroidAutoGdYield } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  // 1. Scope strictly limited to Android auto multi-source with at least one independent fallback
+  assert.equal(
+    shouldEnableAndroidAutoGdYield({
+      isAndroid: true,
+      sourceKey: "pyncmd",
+      effectiveSources: ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"],
+      hasSongCustomConfig: false,
+      isExternalTrack: false,
+      useCustomApi: false,
+      unblockEnabled: true
+    }),
+    true
+  );
+  assert.equal(
+    shouldEnableAndroidAutoGdYield({
+      isAndroid: true,
+      sourceKey: "gdmusic",
+      effectiveSources: ["gdmusic", "kuwo"],
+      hasSongCustomConfig: false,
+      isExternalTrack: false,
+      useCustomApi: false,
+      unblockEnabled: true
+    }),
+    true
+  );
+  for (const denied of [
+    { isAndroid: false, sourceKey: "pyncmd", effectiveSources: ["pyncmd", "kuwo"], hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true },
+    { isAndroid: true, sourceKey: "pyncmd", effectiveSources: ["pyncmd", "gdmusic"], hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true },
+    { isAndroid: true, sourceKey: "pyncmd", effectiveSources: ["pyncmd", "kuwo"], hasSongCustomConfig: true, isExternalTrack: false, useCustomApi: false, unblockEnabled: true },
+    { isAndroid: true, sourceKey: "gdmusic", effectiveSources: ["gdmusic", "migu"], hasSongCustomConfig: false, isExternalTrack: true, useCustomApi: false, unblockEnabled: true },
+    { isAndroid: true, sourceKey: "pyncmd", effectiveSources: ["pyncmd", "kuwo"], hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: true, unblockEnabled: true },
+    { isAndroid: true, sourceKey: "pyncmd", effectiveSources: ["pyncmd", "kuwo"], hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: false },
+    { isAndroid: true, sourceKey: "kuwo", effectiveSources: ["pyncmd", "kuwo"], hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true }
+  ]) {
+    assert.equal(shouldEnableAndroidAutoGdYield(denied), false);
+  }
+
+  // 2. Neutral skip (cooled_skipped) yields slot immediately to independent source without calling onProviderFailure
+  const failedKeys = [];
+  const coordinator = new PlaybackSourceCoordinator();
+  const result = await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r62-neutral-skip",
+    expectedDurationMs: 200_000,
+    preserveSourceOrder: true,
+    onProviderFailure: (key) => failedKeys.push(key),
+    fallbackProviders: [
+      {
+        key: "pyncmd",
+        resolve: async ({ markNeutralSkip }) => {
+          markNeutralSkip?.();
+          return null;
+        }
+      },
+      {
+        key: "gdmusic",
+        resolve: async () => {
+          return null;
+        }
+      },
+      {
+        key: "kuwo",
+        resolve: async () => ({
+          url: "https://cdn.example.org/kw_recovered.mp3",
+          source: "kuwo",
+          verified: true
+        })
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.equal(result.outcome, "playing");
+  assert.equal(result.winnerProviderKey, "kuwo");
+  assert.deepEqual(failedKeys, ["gdmusic"], "Neutral skipped pyncmd must not trigger onProviderFailure while genuine failure gdmusic still does");
+});

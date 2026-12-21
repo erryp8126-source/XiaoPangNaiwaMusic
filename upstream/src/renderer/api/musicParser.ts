@@ -391,6 +391,8 @@ export async function resolveSingleUnblockSource(
     forceRefresh?: boolean;
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
+    gdAutoYield?: boolean;
+    markNeutralSkip?: () => void;
   } = {}
 ): Promise<ResolvedCandidateAudio | null> {
   if (options.signal?.aborted) return null;
@@ -402,11 +404,18 @@ export async function resolveSingleUnblockSource(
         sources: sourceKey,
         ...(options.skipProbe ? { skipProbe: '1' } : {}),
         ...(options.forceRefresh ? { refresh: '1' } : {}),
-        ...(sourceKey === 'kuwo' && options.allowHardRejectExtension ? { kuwoAutoExtend: '1' } : {})
+        ...(sourceKey === 'kuwo' && options.allowHardRejectExtension ? { kuwoAutoExtend: '1' } : {}),
+        ...(options.gdAutoYield && (sourceKey === 'pyncmd' || sourceKey === 'gdmusic')
+          ? { gdAutoYield: '1' }
+          : {})
       },
       signal: options.signal,
       timeout: options.timeoutMs ?? (options.skipProbe ? 4500 : 6200)
     });
+    if (resp?.data?.reason === 'cooled_skipped' && !options.signal?.aborted) {
+      options.markNeutralSkip?.();
+      return null;
+    }
     if (resp?.data?.reason === 'timeout' && !options.signal?.aborted) {
       throw new Error('Playback source timeout');
     }

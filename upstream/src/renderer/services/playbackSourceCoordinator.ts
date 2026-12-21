@@ -118,6 +118,30 @@ export interface ResolvedCandidateAudio {
   qqMid?: string;
 }
 
+export function shouldEnableAndroidAutoGdYield(params: {
+  isAndroid: boolean;
+  sourceKey: string;
+  effectiveSources: string[];
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  unblockEnabled: boolean;
+}): boolean {
+  if (
+    !params.isAndroid ||
+    params.hasSongCustomConfig ||
+    params.isExternalTrack ||
+    params.useCustomApi ||
+    !params.unblockEnabled
+  ) {
+    return false;
+  }
+  if (params.sourceKey !== 'pyncmd' && params.sourceKey !== 'gdmusic') {
+    return false;
+  }
+  return params.effectiveSources.some((s) => s === 'migu' || s === 'kugou' || s === 'kuwo');
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -127,6 +151,7 @@ export interface SourceProviderDescriptor {
     forceRefresh?: boolean;
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
+    markNeutralSkip?: () => void;
   }) => Promise<ResolvedCandidateAudio | null>;
 }
 
@@ -1353,6 +1378,7 @@ export class PlaybackSourceCoordinator {
               let cancelledByError = false;
               let serviceError = false;
               let candidate: ResolvedCandidateAudio | undefined;
+              let neutralSkipped = false;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
               const enqueueServerVerifiedRetry = () => {
                 if (!useSkipProbe || provider.isOfficial || retriedServerProbeKeys.has(provider.key)) {
@@ -1398,6 +1424,9 @@ export class PlaybackSourceCoordinator {
                     skipProbe: useSkipProbe,
                     forceRefresh,
                     timeoutMs,
+                    markNeutralSkip: () => {
+                      neutralSkipped = true;
+                    },
                     ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {})
                   });
                 } catch (error) {
@@ -1598,6 +1627,7 @@ export class PlaybackSourceCoordinator {
                   !settled &&
                   !masterAbort.signal.aborted &&
                   !cancelledByError &&
+                  !neutralSkipped &&
                   !replacedByPendingStandby &&
                   (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
                   (!workerCtrl.signal.aborted || optimisticFailed)
