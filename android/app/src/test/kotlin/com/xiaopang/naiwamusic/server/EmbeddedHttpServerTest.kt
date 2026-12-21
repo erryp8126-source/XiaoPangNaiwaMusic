@@ -58,4 +58,13 @@ class EmbeddedHttpServerTest {
         assertTrue(!EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "0")))
         assertTrue(!EmbeddedHttpServer.parseKuwoAutoExtend(mapOf("kuwoAutoExtend" to "false")))
     }
+
+    @Test
+    fun parseAutoMultiSourceGdYieldIsStrictOptIn() {
+        assertTrue(EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "1")))
+        assertTrue(EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "TRUE")))
+        assertTrue(!EmbeddedHttpServer.parseAutoMultiSourceGdYield(emptyMap()))
+        assertTrue(!EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "0")))
+        assertTrue(!EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "false")))
+    }
 }

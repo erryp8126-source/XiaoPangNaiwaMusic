@@ -76,6 +76,9 @@ class EmbeddedHttpServer(
         internal fun parseKuwoAutoExtend(params: Map<String, String>): Boolean =
             params["kuwoAutoExtend"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
+        internal fun parseAutoMultiSourceGdYield(params: Map<String, String>): Boolean =
+            params["gdAutoYield"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
@@ -339,6 +342,8 @@ class EmbeddedHttpServer(
         val skipProbe = params["skipProbe"].let { it == "1" || it.equals("true", ignoreCase = true) }
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
         val allowHardRejectExtension = parseKuwoAutoExtend(params)
+        val yieldCooledSharedGd = parseAutoMultiSourceGdYield(params)
+        var cooledSkipped = false
 
         val timeoutSeen = AtomicBoolean()
         val originalSource = resolveUnblockOriginalSource(params)
@@ -352,7 +357,15 @@ class EmbeddedHttpServer(
             forceRefresh = forceRefresh,
             timeoutSeen = timeoutSeen,
             originalSource = originalSource,
-            allowHardRejectExtension = allowHardRejectExtension
+            allowHardRejectExtension = allowHardRejectExtension,
+            yieldCooledSharedGd = yieldCooledSharedGd,
+            onRequestDiagnostics = { diag ->
+                cooledSkipped = diag.winnerSource == null &&
+                    diag.outcomes.isNotEmpty() &&
+                    diag.outcomes.values.all {
+                        it.category == MusicUnblockEngine.Companion.SourceOutcomeCategory.COOLED_SKIPPED
+                    }
+            }
         )
         return if (result != null) {
             val json = gson.toJson(
@@ -375,6 +388,8 @@ class EmbeddedHttpServer(
         } else {
             val json = if (timeoutSeen.get()) {
                 gson.toJson(mapOf("code" to 504, "reason" to "timeout", "message" to "音源响应超时"))
+            } else if (cooledSkipped) {
+                gson.toJson(mapOf("code" to 404, "reason" to "cooled_skipped", "message" to "共享音源冷却跳过"))
             } else {
                 gson.toJson(mapOf("code" to 404, "message" to "未能解析到可用音源"))
             }
