@@ -441,6 +441,16 @@ class MusicUnblockEngine internal constructor(
         private const val MAX_MP3_ID3_SKIP_BYTES = 262_144L
         private const val MP3_HEADER_SLICE_BYTES = 2048L
         internal const val SHORT_TRACK_DURATION_THRESHOLD_MS = 30_000L
+        internal const val KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS = 90_000L
+        internal const val KUWO_PRIMARY_MAX_DURATION_DIFF_MS = 10_000L
+
+        internal fun isKuwoPrimaryDurationMismatch(
+            expectedDurationMs: Long,
+            candidateDurationMs: Long
+        ): Boolean =
+            expectedDurationMs >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
+                candidateDurationMs > 0L &&
+                abs(candidateDurationMs - expectedDurationMs) > KUWO_PRIMARY_MAX_DURATION_DIFF_MS
         internal const val MIN_CANDIDATE_PASS_SCORE = 35
         internal const val REJECT_CANDIDATE_SCORE = Int.MIN_VALUE
         internal const val MAX_PROXY_RESPONSE_BYTES = 6 * 1024 * 1024 // 6 MB 上限，防恶意流触发 OOM
@@ -2277,8 +2287,18 @@ class MusicUnblockEngine internal constructor(
         round1Items.mapNotNullTo(seenKeys) { kuwoItemKey(it).takeIf { k -> k.isNotEmpty() } }
         val round1Ranked = if (round1Items.isNotEmpty()) {
             val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::extractKuwoCandidate)
-            mergeWorkerRejections(res.rejectionCounts, round1Items.size)
-            res.ranked
+            val round1Rejections = LinkedHashMap(res.rejectionCounts)
+            val filteredRanked = ArrayList<ScoredCandidate<JsonObject>>(res.ranked.size)
+            for (cand in res.ranked) {
+                if (isKuwoPrimaryDurationMismatch(expectedDurationMs, extractKuwoCandidate(cand.item).durationMs)) {
+                    round1Rejections[CandidateRejectionReason.DURATION_MISMATCH] =
+                        (round1Rejections[CandidateRejectionReason.DURATION_MISMATCH] ?: 0) + 1
+                } else {
+                    filteredRanked.add(cand)
+                }
+            }
+            mergeWorkerRejections(round1Rejections, round1Items.size)
+            filteredRanked
         } else {
             emptyList()
         }

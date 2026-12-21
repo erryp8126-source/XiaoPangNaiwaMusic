@@ -1,0 +1,441 @@
+package com.xiaopang.naiwamusic.server
+
+import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.SourceOutcomeCategory
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLDecoder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class KuwoPrimaryDurationConsistencyTest {
+
+    private fun jsonResp(req: Request, code: Int, body: String): Response =
+        Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message(if (code in 200..299) "OK" else "ERR")
+            .body(body.toResponseBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+    private fun validAudioResp(req: Request): Response =
+        Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(206)
+            .message("Partial Content")
+            .header("Content-Type", "audio/mpeg")
+            .header("Content-Range", "bytes 0-1/13631488")
+            .body(byteArrayOf(0x49, 0x44).toResponseBody("audio/mpeg".toMediaType()))
+            .build()
+
+    private fun kuwoItem(
+        rid: String,
+        name: String,
+        artist: String,
+        duration: String? = null
+    ): String {
+        val durField = if (duration != null) ""","DURATION":"$duration"""" else ""
+        return """{"MUSICRID":"MUSIC_$rid","SONGNAME":"$name","ARTIST":"$artist"$durField}"""
+    }
+
+    private fun kuwoSearchJson(items: List<String>): String =
+        """{"abslist":[${items.joinToString(",")}]}"""
+
+    private fun queryParam(req: Request, name: String): String {
+        val raw = req.url.queryParameter(name) ?: return ""
+        return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    }
+
+    private fun makeEngine(
+        store: CrossPlatformTrackIdStore? = null,
+        clockMs: () -> Long = { 1_700_000_000_000L },
+        textHttpExecutor: (Request) -> Response,
+        probeExecutor: ((Request) -> Response)? = { req -> validAudioResp(req) }
+    ): MusicUnblockEngine {
+        val engine = MusicUnblockEngine(
+            clockMs = clockMs,
+            customProbeExecutor = probeExecutor
+        )
+        if (store != null) {
+            engine.setCrossPlatformTrackIdStore(store)
+        }
+        engine.configureSourceDiagnosticsTesting(
+            textHttpExecutor = textHttpExecutor,
+            gdRetryDelayMs = 0L
+        )
+        return engine
+    }
+
+    @Test
+    fun track63ShapeSkipsPlayable209sLiveMedleyDoesNotPenalizeKuwoAndLetsPyncmdWin() {
+        val probedRids = CopyOnWriteArrayList<String>()
+        val store = CrossPlatformTrackIdStore(storageFile = null)
+        val kuwoItems = listOf(
+            kuwoItem("1120909", "学不会", "林俊杰", "229"),
+            kuwoItem("246854639", "学不会 (纯音乐)", "林俊杰", "205"),
+            kuwoItem("346780587", "学不会 (26秒什么-涛1.2X版片段)", "林俊杰", "26"),
+            kuwoItem("529979096", "学不会 (DJ LayE版)", "林俊杰", "189"),
+            kuwoItem("388268931", "修炼爱情+学不会 (2013百变大咖秀第四季现场)", "林俊杰", "131"),
+            kuwoItem("162182470", "We Together+学不会 (Live)", "林俊杰", "209"),
+            kuwoItem("513863949", "学不会 (消音伴奏)", "林俊杰", "139"),
+            kuwoItem("331732479", "Energy Drink + 学不会 (16秒片段)", "Virtual Riot", "16")
+        )
+
+        val kuwoOnly = makeEngine(
+            store = store,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(kuwoItems))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        probedRids.add(rid)
+                        if (rid == "162182470") {
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/wrong_209.mp3"}""")
+                        } else {
+                            jsonResp(req, 200, """{"url":""}""")
+                        }
+                    }
+                    url.contains("www.kuwo.cn/api/v1/www/music/playUrl") ->
+                        jsonResp(req, 200, """{"data":{"url":""}}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        val res = kuwoOnly.unblock(
+            songId = "108134",
+            songName = "学不会",
+            artists = "林俊杰",
+            enabledSources = listOf("kuwo"),
+            expectedDurationMs = 229_500L,
+            originalSource = "netease"
+        )
+        assertNull(res)
+        assertEquals(listOf("1120909"), probedRids.toList())
+        assertFalse("Must never probe 209s Live medley", probedRids.contains("162182470"))
+        assertEquals(0, store.pendingCount())
+        val kuwoDiag = kuwoOnly.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!
+        assertEquals(1, kuwoDiag.rejectionReasons["duration_mismatch"])
+        assertEquals(1, kuwoDiag.rejectionReasons["artist_mismatch"])
+        assertEquals(5, kuwoDiag.rejectionReasons["version_mismatch"])
+        assertFalse(kuwoDiag.penalizedHealth)
+
+        // Race with slower pyncmd: accurate pyncmd wins instead of being cancelled by 209s Kuwo
+        val raceEngine = makeEngine(
+            store = CrossPlatformTrackIdStore(storageFile = null),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(kuwoItems))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        if (rid == "162182470") {
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/wrong_209.mp3"}""")
+                        } else {
+                            jsonResp(req, 200, """{"url":""}""")
+                        }
+                    }
+                    url.contains("www.kuwo.cn/api/v1/www/music/playUrl") ->
+                        jsonResp(req, 200, """{"data":{"url":""}}""")
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        Thread.sleep(80L)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/pyncmd_229.mp3","br":320}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        val raceWinner = raceEngine.unblock(
+            songId = "108134",
+            songName = "学不会",
+            artists = "林俊杰",
+            enabledSources = listOf("kuwo", "pyncmd"),
+            expectedDurationMs = 229_500L,
+            originalSource = "netease"
+        )
+        assertNotNull(raceWinner)
+        assertEquals("pyncmd", raceWinner!!.platform)
+        assertTrue(raceWinner.url.endsWith("pyncmd_229.mp3"))
+    }
+
+    @Test
+    fun playableOver10sMismatchArrivingFirstIsSkippedForAccurateRound1Match() {
+        val probedRids = CopyOnWriteArrayList<String>()
+        val store = CrossPlatformTrackIdStore(storageFile = null)
+        val items = listOf(
+            kuwoItem("201", "学不会", "林俊杰", "209"),
+            kuwoItem("202", "学不会", "林俊杰", "229")
+        )
+        val engine = makeEngine(
+            store = store,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        probedRids.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        val res = engine.unblock(
+            songId = "108134",
+            songName = "学不会",
+            artists = "林俊杰",
+            enabledSources = listOf("kuwo"),
+            expectedDurationMs = 229_500L,
+            originalSource = "netease"
+        )
+        assertNotNull(res)
+        assertEquals("https://cdn.example.org/kw_202.mp3", res!!.url)
+        assertEquals(listOf("202"), probedRids.toList())
+        assertEquals(1, engine.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!.rejectionReasons["duration_mismatch"])
+        assertEquals(1, store.pendingCount())
+        val identity = TrackIdentity.from("netease", "108134", "学不会", "林俊杰", 229_500L)!!
+        assertNull(
+            store.confirmPendingCandidate(
+                "https://cdn.example.org/kw_201.mp3",
+                identity,
+                229_500L,
+                229_500L,
+                store.currentGeneration()
+            )
+        )
+        assertEquals(
+            TargetPlatform.KUWO,
+            store.confirmPendingCandidate(
+                "https://cdn.example.org/kw_202.mp3",
+                identity,
+                229_500L,
+                229_500L,
+                store.currentGeneration()
+            )
+        )
+    }
+
+    @Test
+    fun allRound1MismatchesTriggerStrictSecondaryWithDedupProbeCapAndNoCooldown() {
+        // Case A1: Secondary recovers accurate RID while deduping Round 1 mismatch and rejecting secondary mismatch
+        val queriesA = CopyOnWriteArrayList<Pair<String, String>>()
+        val probedA = CopyOnWriteArrayList<String>()
+        val engineA = makeEngine(
+            store = CrossPlatformTrackIdStore(storageFile = null),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> {
+                        val q = queryParam(req, "all") to queryParam(req, "rn")
+                        queriesA.add(q)
+                        if (queriesA.size == 1) {
+                            jsonResp(req, 200, kuwoSearchJson(listOf(kuwoItem("301", "学不会", "林俊杰", "209"))))
+                        } else {
+                            jsonResp(
+                                req, 200,
+                                kuwoSearchJson(
+                                    listOf(
+                                        kuwoItem("301", "学不会", "林俊杰", "209"),
+                                        kuwoItem("303", "学不会", "林俊杰", "209"),
+                                        kuwoItem("302", "学不会", "林俊杰", "229")
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        probedA.add(rid)
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        val resA = engineA.unblock("108134", "學不會 (Bonus)", "林俊傑", listOf("kuwo"), 229_500L, originalSource = "netease")
+        assertNotNull(resA)
+        assertEquals("https://cdn.example.org/kw_302.mp3", resA!!.url)
+        assertEquals(2, queriesA.size)
+        assertEquals("20", queriesA[1].second)
+        assertEquals(listOf("302"), probedA.toList())
+        val diagA = engineA.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!
+        assertTrue(diagA.secondarySearchAttempted)
+        assertEquals(2, diagA.rejectionReasons["duration_mismatch"])
+
+        // Case A2: Secondary respects MAX_PROBING_CANDIDATES = 3
+        val probedCap = CopyOnWriteArrayList<String>()
+        val queriesCap = AtomicInteger(0)
+        val engineCap = makeEngine(
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> {
+                        if (queriesCap.incrementAndGet() == 1) {
+                            jsonResp(req, 200, kuwoSearchJson(listOf(kuwoItem("401", "学不会", "林俊杰", "209"))))
+                        } else {
+                            jsonResp(
+                                req, 200,
+                                kuwoSearchJson(
+                                    listOf(
+                                        kuwoItem("401", "学不会", "林俊杰", "209"),
+                                        kuwoItem("402", "学不会", "林俊杰", "209"),
+                                        kuwoItem("403", "学不会", "林俊杰", "229"),
+                                        kuwoItem("404", "学不会", "林俊杰", "229"),
+                                        kuwoItem("405", "学不会", "林俊杰", "229"),
+                                        kuwoItem("406", "学不会", "林俊杰", "229")
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    url.contains("antiserver.kuwo.cn") -> {
+                        probedCap.add(req.url.queryParameter("rid") ?: "")
+                        jsonResp(req, 200, """{"url":""}""")
+                    }
+                    url.contains("www.kuwo.cn/api/v1/www/music/playUrl") ->
+                        jsonResp(req, 200, """{"data":{"url":""}}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(engineCap.unblock("108134", "學不會 (Bonus)", "林俊傑", listOf("kuwo"), 229_500L))
+        assertEquals(listOf("403", "404", "405"), probedCap.toList())
+
+        // Case B: No secondary available -> CANDIDATES_FILTERED, no global cooldown after 3 repeats, migu wins when raced
+        val now = AtomicLong(1_700_000_000_000L)
+        val engineB = makeEngine(
+            clockMs = now::get,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> {
+                        val q = queryParam(req, "all")
+                        if (q.contains("好歌")) {
+                            jsonResp(req, 200, kuwoSearchJson(listOf(kuwoItem("502", "好歌", "歌手", "220"))))
+                        } else {
+                            jsonResp(req, 200, kuwoSearchJson(listOf(kuwoItem("501", "学不会", "林俊杰", "209"))))
+                        }
+                    }
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid") ?: ""
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_$rid.mp3"}""")
+                    }
+                    url.contains("pd.musicapp.migu.cn") ->
+                        jsonResp(req, 200, """{"songResultData":{"result":[{"name":"学不会","singers":[{"name":"林俊杰"}],"duration":229,"copyrightId":"6001","contentId":"6002"}]}}""")
+                    url.contains("c.musicapp.migu.cn") ->
+                        jsonResp(req, 200, """{"resource":[{"duration":"03:49","newRateFormats":[{"androidUrl":"https://freetyst.nf.migu.cn/ok229.mp3"}]}]}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        repeat(3) {
+            assertNull(engineB.unblock("108134", "学不会", "林俊杰", listOf("kuwo"), 229_500L))
+            val d = engineB.getLastRequestDiagnostics()!!.outcomes["kuwo"]!!
+            assertEquals(SourceOutcomeCategory.CANDIDATES_FILTERED, d.category)
+            assertFalse(d.penalizedHealth)
+            assertEquals(1, d.rejectionReasons["duration_mismatch"])
+            now.addAndGet(1_000L)
+        }
+        val afterThree = engineB.unblock("999", "好歌", "歌手", listOf("kuwo"), 220_000L)
+        assertNotNull("Kuwo must not be cooled down by duration_mismatch", afterThree)
+        assertEquals("https://cdn.example.org/kw_502.mp3", afterThree!!.url)
+
+        val fallbackToMigu = engineB.unblock("108134", "学不会", "林俊杰", listOf("kuwo", "migu"), 229_500L)
+        assertNotNull(fallbackToMigu)
+        assertEquals("migu", fallbackToMigu!!.platform)
+    }
+
+    @Test
+    fun boundariesMissingDurationShortTracksAndUnknownExpectedPreserveOriginalBehavior() {
+        // Pure helper boundaries
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(229_000L, 219_000L))
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(229_000L, 239_000L))
+        assertTrue(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(229_000L, 218_999L))
+        assertTrue(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(90_000L, 101_000L))
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(89_999L, 78_000L))
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(229_500L, 0L))
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(0L, 209_000L))
+        assertFalse(MusicUnblockEngine.isKuwoPrimaryDurationMismatch(20_000L, 35_000L))
+
+        fun runRound1(expectedMs: Long, candDur: String?): MusicUnblockEngine.UnblockResult? {
+            val engine = makeEngine(
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") ->
+                            jsonResp(req, 200, kuwoSearchJson(listOf(kuwoItem("601", "边界测试", "测试歌手", candDur))))
+                        url.contains("antiserver.kuwo.cn") ->
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_601.mp3"}""")
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                }
+            )
+            return engine.unblock("777", "边界测试", "测试歌手", listOf("kuwo"), expectedMs)
+        }
+
+        // Exact 10s diff (219s / 239s vs 229s) accepted; 10.5s diff (219s vs 229.5s) rejected
+        assertNotNull(runRound1(229_000L, "219"))
+        assertNotNull(runRound1(229_000L, "239"))
+        assertNull(runRound1(229_500L, "219"))
+
+        // 90s threshold: 90s vs 101s rejected; 89.999s vs 78s (ratio 13.3% <= 20%) accepted
+        assertNull(runRound1(90_000L, "101"))
+        assertNotNull(runRound1(89_999L, "78"))
+
+        // Missing or zero candidate duration preserved
+        assertNotNull(runRound1(229_500L, null))
+        assertNotNull(runRound1(229_500L, "0"))
+
+        // Short track (<90s / <30s) and unknown expected (0) preserved
+        assertNotNull(runRound1(20_000L, "35"))
+        assertNotNull(runRound1(0L, "209"))
+    }
+
+    @Test
+    fun trackIdStoreRejects20416msAndSeparatesDurationBucketsWhileGlobalRankingIsUnchanged() {
+        val store = CrossPlatformTrackIdStore(storageFile = null)
+        val idWithDuration = TrackIdentity.from("netease", "108134", "学不会", "林俊杰", 229_500L)!!
+        val idZeroDuration = TrackIdentity.from("netease", "108134", "学不会", "林俊杰", 0L)!!
+        assertNotEquals(idZeroDuration.storageKey, idWithDuration.storageKey)
+
+        store.recordPendingCandidate(
+            url = "https://cdn.example.org/live_209.mp3",
+            identity = idWithDuration,
+            targetId = KuwoTrackId("162182470"),
+            expectedDurationMs = 229_500L,
+            expectedGeneration = store.currentGeneration()
+        )
+        assertNull(
+            store.confirmPendingCandidate(
+                url = "https://cdn.example.org/live_209.mp3",
+                identity = idWithDuration,
+                actualDurationMs = 209_084L,
+                expectedDurationMs = 229_500L,
+                expectedGeneration = store.currentGeneration()
+            )
+        )
+        assertEquals(0, store.persistedCount())
+
+        // Global (non-Kuwo) rankCandidates retains diff>10s && ratio<=20% scoring behavior
+        val liveMedley = MusicUnblockEngine.TrackCandidate("We Together+学不会 (Live)", "林俊杰", 209_000L)
+        val globalRanked = MusicUnblockEngine.rankCandidates(
+            listOf(liveMedley), "学不会", "林俊杰", 229_500L
+        ) { it }
+        assertEquals(1, globalRanked.size)
+        assertEquals(45, globalRanked[0].score)
+    }
+}
