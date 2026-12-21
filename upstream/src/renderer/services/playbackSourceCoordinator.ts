@@ -69,6 +69,10 @@ export const TOTAL_PLAYBACK_BUDGET_MS = 8000;
 // 原生播放要等解码器就绪才完成。只给已选中的音频留出缓冲时间，找源本身仍限时 8 秒。
 export const NATIVE_STARTUP_WINDOW_MS = 10_000;
 export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
+const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
+const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
+const BUDGET_STALL_RECORD_MS = 2500;
+const BUDGET_STALL_GLOBAL_FAULT_MS = 4000;
 
 export const NO_AVAILABLE_SOURCE_MESSAGE = '这首歌暂无可用音源';
 export const IMPORT_LOCAL_FILE_LABEL = '导入本地文件';
@@ -689,7 +693,13 @@ export class PlaybackSourceCoordinator {
       return this.playAttempt(opts);
     }
     this.coldStartPending = false;
-    const attemptState = { delivered: new Set<string>(), officialResolveTimedOut: false };
+    const attemptState = {
+      delivered: new Set<string>(),
+      officialResolveTimedOut: false,
+      timedOutKeys: new Set<string>(),
+      timedOutServices: new Set<string>(),
+      rotatedKeys: new Set<string>()
+    };
     const first = await this.playAttempt({
       ...opts,
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? this.searchBudget() : undefined),
@@ -717,7 +727,13 @@ export class PlaybackSourceCoordinator {
 
   private async playAttempt(
     opts: PlayWithCoordinatorOptions,
-    attemptState = { delivered: new Set<string>(), officialResolveTimedOut: false },
+    attemptState = {
+      delivered: new Set<string>(),
+      officialResolveTimedOut: false,
+      timedOutKeys: new Set<string>(),
+      timedOutServices: new Set<string>(),
+      rotatedKeys: new Set<string>()
+    },
     retry = false
   ): Promise<PlayWithCoordinatorResult> {
     const { delivered } = attemptState;
@@ -959,11 +975,26 @@ export class PlaybackSourceCoordinator {
         const priority = (key: string) => {
           if (this.cooling(key)) return -2;
           if (retry && delivered.has(key)) return 2;
-          if (retry && delivered.size === 0 && key === opts.fallbackProviders[0]?.key) return 1;
           const score = this.sourceScore(key);
           const norm = key.replace(/#verified$/, '').toLowerCase();
-          if (preferredKey && norm === preferredKey && score >= 0 && !pinned.has(key)) {
+          const timedOutInFirst = retry && attemptState.timedOutKeys.has(key);
+          const serviceTimedOutInFirst = retry && attemptState.timedOutServices.has(this.service(key));
+          if (preferredKey && norm === preferredKey && score >= 0 && !pinned.has(key) && !timedOutInFirst) {
             return 1.5 + score * 0.25;
+          }
+          if (timedOutInFirst) {
+            return -1 + Math.min(0, score);
+          }
+          if (serviceTimedOutInFirst) {
+            return -0.5 + Math.min(0, score);
+          }
+          if (
+            retry &&
+            delivered.size === 0 &&
+            key === opts.fallbackProviders[0]?.key &&
+            score >= 0
+          ) {
+            return 1;
           }
           return score;
         };
@@ -999,6 +1030,9 @@ export class PlaybackSourceCoordinator {
         let settled = false;
         let nextIdx = 0;
         let patientAssigned = false;
+        let patientActive = false;
+        let patientService: string | null = null;
+        let independentShortGraceUsed = false;
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -1007,6 +1041,10 @@ export class PlaybackSourceCoordinator {
         let switchingInProgress = false;
         const retriedServerProbeKeys = new Set<string>();
         const sourceStarts = new Map<ResolvedCandidateAudio, { key: string; at: number }>();
+        const resolvingWorkers = new Map<
+          AbortController,
+          { key: string; service: string; at: number; isOfficial: boolean }
+        >();
         let requestTimedOut = false;
 
         const activeWorkerControllers = new Set<AbortController>();
@@ -1110,6 +1148,22 @@ export class PlaybackSourceCoordinator {
         const finishAllFailed = () => {
           if (settled) return;
           settled = true;
+          if (budgetTimedOut && !externallyCancelled) {
+            const now = this.nowFn();
+            for (const info of resolvingWorkers.values()) {
+              const elapsed = now - info.at;
+              if (elapsed < BUDGET_STALL_RECORD_MS) continue;
+              attemptState.timedOutKeys.add(info.key);
+              attemptState.timedOutServices.add(info.service);
+              if (info.isOfficial && !retry) {
+                attemptState.officialResolveTimedOut = true;
+              }
+              if (!info.isOfficial && elapsed >= BUDGET_STALL_GLOBAL_FAULT_MS) {
+                this.observe(info.key, false, elapsed);
+                this.recordService(info.key, false);
+              }
+            }
+          }
           if (requestTimedOut && !masterAbort.signal.aborted) budgetTimedOut = true;
           abortOtherWorkers();
           resolveRace(makeTerminalResult());
@@ -1158,7 +1212,14 @@ export class PlaybackSourceCoordinator {
           }
         };
 
-        const running = new Set<string>();
+        const runningCounts = new Map<string, number>();
+        const isServiceRunning = (svc: string) => (runningCounts.get(svc) ?? 0) > 0;
+        const incRunning = (svc: string) => runningCounts.set(svc, (runningCounts.get(svc) ?? 0) + 1);
+        const decRunning = (svc: string) => {
+          const next = (runningCounts.get(svc) ?? 0) - 1;
+          if (next <= 0) runningCounts.delete(svc);
+          else runningCounts.set(svc, next);
+        };
         const pumpWorkers = () => {
           if (settled || masterAbort.signal.aborted) return;
 
@@ -1170,15 +1231,24 @@ export class PlaybackSourceCoordinator {
             nextIdx < fallbackList.length
           ) {
             // Keep both slots independent whenever there is another eligible service.
-            if (!opts.preserveSourceOrder && running.has('gdstudio') &&
+            if (!opts.preserveSourceOrder && isServiceRunning('gdstudio') &&
                 this.service(fallbackList[nextIdx]!.key) === 'gdstudio') {
               const other = fallbackList.findIndex((p, i) => i > nextIdx &&
                 !['gdstudio', 'custom', 'lxMusic', 'qq-bound'].includes(this.service(p.key)));
               if (other > nextIdx) fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
             }
+            if (
+              !opts.preserveSourceOrder &&
+              retry &&
+              isServiceRunning('gdstudio') &&
+              this.service(fallbackList[nextIdx]!.key) === 'gdstudio'
+            ) {
+              // 重试阶段不双压同一个 GD 服务；等待当前在途 GD 请求结束后再顺延下一个。
+              break;
+            }
             const provider = fallbackList[nextIdx++]!;
             const service = this.service(provider.key);
-            running.add(service);
+            incRunning(service);
             const workerCtrl = new AbortController();
             activeWorkerControllers.add(workerCtrl);
             inFlight++;
@@ -1192,12 +1262,34 @@ export class PlaybackSourceCoordinator {
               // Keep one full-length fallback request while the other slot rotates.
               // Never shorten a manual choice, a retry, or the only remaining source.
               const patient = !provider.isOfficial && !patientAssigned;
-              if (patient) patientAssigned = true;
+              if (patient) {
+                patientAssigned = true;
+                patientActive = true;
+                patientService = service;
+              }
               const rotate = !patient && !retry && !opts.preserveSourceOrder &&
                 !optimisticClaimed && nextIdx < fallbackList.length &&
                 !['custom', 'lxMusic', 'qq-bound'].includes(key) && !provider.key.endsWith('#verified');
               const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
-              const timeoutMs = rotate ? Math.min(fullTimeout, budgetMs >= 12000 ? 4000 : 2500) : fullTimeout;
+              const baseRotateMs = budgetMs >= 12000 ? 4000 : 2500;
+              const remainingBudgetMs = Math.max(0, startedAt + budgetMs - at);
+              const grantIndependentShortGrace =
+                rotate &&
+                !provider.isOfficial &&
+                !independentShortGraceUsed &&
+                patientActive &&
+                patientService === 'gdstudio' &&
+                service !== 'gdstudio' &&
+                baseRotateMs < 3200 &&
+                remainingBudgetMs >=
+                  baseRotateMs + INDEPENDENT_SHORT_SLOT_GRACE_MS + MIN_REMAINING_BUDGET_AFTER_GRACE_MS;
+              if (grantIndependentShortGrace) {
+                independentShortGraceUsed = true;
+              }
+              const rotateTimeoutMs = grantIndependentShortGrace
+                ? baseRotateMs + INDEPENDENT_SHORT_SLOT_GRACE_MS
+                : baseRotateMs;
+              const timeoutMs = rotate ? Math.min(fullTimeout, rotateTimeoutMs) : fullTimeout;
               let rotated = false;
               let resolveTimedOut = false;
               let cancelledByError = false;
@@ -1236,6 +1328,12 @@ export class PlaybackSourceCoordinator {
                   !(provider as any).__forceServerProbe
                 );
                 let rawCand;
+                resolvingWorkers.set(workerCtrl, {
+                  key,
+                  service,
+                  at,
+                  isOfficial: Boolean(provider.isOfficial)
+                });
                 try {
                   rawCand = await provider.resolve({
                     signal: workerCtrl.signal,
@@ -1259,6 +1357,7 @@ export class PlaybackSourceCoordinator {
                   }
                   throw error;
                 } finally {
+                  resolvingWorkers.delete(workerCtrl);
                   clearTimeout(timer);
                 }
 
@@ -1419,21 +1518,34 @@ export class PlaybackSourceCoordinator {
                   !masterAbort.signal.aborted &&
                   (resolveTimedOut || isServiceFaultError(error));
               } finally {
+                if (patient) {
+                  patientActive = false;
+                }
                 if (
                   !settled &&
                   !masterAbort.signal.aborted &&
                   !cancelledByError &&
                   (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
-                  (!workerCtrl.signal.aborted || optimisticFailed || rotated)
+                  (!workerCtrl.signal.aborted || optimisticFailed)
                 ) {
                   opts.onProviderFailure?.(key);
                 }
-                running.delete(service);
-                if (!settled && !masterAbort.signal.aborted && !cancelledByError && (serviceError || rotated)) {
-                  this.observe(key, false, this.nowFn() - at);
-                  this.recordService(key, false);
-                  if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
-                    opts.onPhase?.('switching');
+                decRunning(service);
+                if (!settled && !masterAbort.signal.aborted && !cancelledByError) {
+                  if (rotated) {
+                    // 纯短槽轮换只记录本曲轮换标记，不计全局故障或服务冷却。
+                    attemptState.rotatedKeys.add(key);
+                    if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
+                      opts.onPhase?.('switching');
+                    }
+                  } else if (serviceError) {
+                    attemptState.timedOutKeys.add(key);
+                    attemptState.timedOutServices.add(service);
+                    this.observe(key, false, this.nowFn() - at);
+                    this.recordService(key, false);
+                    if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
+                      opts.onPhase?.('switching');
+                    }
                   }
                 }
                 activeWorkerControllers.delete(workerCtrl);

@@ -2430,3 +2430,720 @@ test('R44 酷我精准补试标识仅限前台自动选源首轮透传，手动�
     assert.equal(row.ext, false);
   }
 });
+
+test('R49 假时钟复现 R48 #27：GD 占长槽时首个独立平台获得 700ms 有界余量并在首轮校验起播，不跳过探测或试听拦截', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1797826646875 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // 1) 正例：official +1825ms 返回 null；pyncmd 占长槽挂起；kuwo 2572ms 返回合法 URL -> 首轮直接起播，无轮换、无重试
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    const receivedTimeouts = {};
+    const probeCalls = [];
+    let startCalledWith = null;
+
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-27-repro',
+      budgetMs: 10000,
+      expectedDurationMs: 331720,
+      officialProvider: {
+        key: 'official',
+        isOfficial: true,
+        resolve: ({ timeoutMs }) => {
+          started.push('official');
+          receivedTimeouts.official = timeoutMs;
+          return new Promise((resolve) => setTimeout(() => resolve(null), 1825));
+        }
+      },
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal, timeoutMs }) => {
+            started.push('pyncmd');
+            receivedTimeouts.pyncmd = timeoutMs;
+            return new Promise((resolve) => {
+              signal.addEventListener('abort', () => resolve(null), { once: true });
+            });
+          }
+        },
+        {
+          key: 'gdmusic',
+          resolve: ({ timeoutMs }) => {
+            started.push('gdmusic');
+            receivedTimeouts.gdmusic = timeoutMs;
+            return Promise.resolve(null);
+          }
+        },
+        {
+          key: 'kuwo',
+          resolve: ({ signal, timeoutMs }) => {
+            started.push('kuwo');
+            receivedTimeouts.kuwo = timeoutMs;
+            return new Promise((resolve) => {
+              const id = setTimeout(() => {
+                resolve({
+                  url: 'https://kuwo.example/clair-de-lune.mp3',
+                  source: 'kuwo',
+                  platform: 'kuwo',
+                  time: 335699
+                });
+              }, 2572);
+              signal.addEventListener('abort', () => {
+                clearTimeout(id);
+                resolve(null);
+              }, { once: true });
+            });
+          }
+        },
+        {
+          key: 'kugou',
+          resolve: async ({ timeoutMs }) => {
+            started.push('kugou');
+            receivedTimeouts.kugou = timeoutMs;
+            return null;
+          }
+        },
+        {
+          key: 'migu',
+          resolve: async ({ timeoutMs }) => {
+            started.push('migu');
+            receivedTimeouts.migu = timeoutMs;
+            return null;
+          }
+        }
+      ],
+      probeUrl: async (url) => {
+        probeCalls.push(url);
+        return true;
+      },
+      startPlayer: async (cand) => {
+        startCalledWith = cand.source;
+      }
+    });
+
+    await flushMicrotasks();
+    assert.deepEqual(started, ['official', 'pyncmd']);
+    t.mock.timers.tick(1825);
+    await flushMicrotasks();
+    assert.deepEqual(started, ['official', 'pyncmd', 'kuwo']);
+    assert.equal(receivedTimeouts.kuwo, 3200);
+
+    // 超过旧 2500ms 阈值仍不得提前轮换到 kugou
+    t.mock.timers.tick(2500);
+    await flushMicrotasks();
+    assert.deepEqual(started, ['official', 'pyncmd', 'kuwo']);
+
+    // 第 2572ms（总计 4397ms）酷我返回并经探测校验起播
+    t.mock.timers.tick(72);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(startCalledWith, 'kuwo');
+    assert.deepEqual(probeCalls, ['https://kuwo.example/clair-de-lune.mp3']);
+    assert.deepEqual(started, ['official', 'pyncmd', 'kuwo']);
+    assert.deepEqual(pc.recentTimings(), [{
+      outcome: 'playing',
+      firstStartMs: 4397,
+      elapsedMs: 4397,
+      rotations: 0,
+      retry: false,
+      fromCache: false
+    }]);
+  }
+
+  // 2) 不跳过试听拦截或探测校验：有界余量命中的独立源若返回试听短片或 probe=false，必须继续拒绝并切源
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const events = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-no-skip-validation',
+      budgetMs: 10000,
+      expectedDurationMs: 240000,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve(null), { once: true });
+          })
+        },
+        {
+          key: 'kuwo',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            const id = setTimeout(() => {
+              events.push('kuwo-returned-trial');
+              resolve({
+                url: 'https://kuwo.example/trial.mp3',
+                source: 'kuwo',
+                platform: 'kuwo',
+                time: 45000
+              });
+            }, 2572);
+            signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+          })
+        },
+        {
+          key: 'kugou',
+          resolve: async () => {
+            events.push('kugou-resolved');
+            return {
+              url: 'https://kugou.example/full.mp3',
+              source: 'kugou',
+              platform: 'kugou',
+              time: 240000
+            };
+          }
+        }
+      ],
+      probeUrl: async (url) => {
+        events.push(`probe:${url}`);
+        return url.includes('kugou');
+      },
+      startPlayer: async (cand) => {
+        events.push(`play:${cand.source}`);
+      }
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(2572);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+    assert.equal(events.includes('kuwo-returned-trial'), true);
+    assert.equal(events.includes('play:kuwo'), false);
+    assert.equal(events.includes('play:kugou'), true);
+  }
+});
+
+test('R49 硬慢源仍轮换且余量仅限单次短槽，显式无源立即释放，取消清理全部任务与计时器', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 20_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // A) kuwo 硬慢超过 3200ms -> 3200ms 轮换至 kugou；kugou 仅拿 2500ms，不复用余量
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const timeouts = {};
+    const events = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-hard-slow',
+      budgetMs: 10000,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            events.push('start-pyncmd');
+            signal.addEventListener('abort', () => resolve(null), { once: true });
+          })
+        },
+        {
+          key: 'kuwo',
+          resolve: ({ signal, timeoutMs }) => new Promise((resolve) => {
+            events.push('start-kuwo');
+            timeouts.kuwo = timeoutMs;
+            signal.addEventListener('abort', () => {
+              events.push('abort-kuwo');
+              resolve(null);
+            }, { once: true });
+          })
+        },
+        {
+          key: 'kugou',
+          resolve: ({ signal, timeoutMs }) => new Promise((resolve) => {
+            events.push('start-kugou');
+            timeouts.kugou = timeoutMs;
+            const id = setTimeout(() => resolve({
+              url: 'https://kugou.example/ok.mp3',
+              source: 'kugou',
+              platform: 'kugou',
+              time: 200000
+            }), 50);
+            signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+          })
+        },
+        {
+          key: 'migu',
+          resolve: async () => null
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+
+    await flushMicrotasks();
+    assert.equal(timeouts.kuwo, 3200);
+    t.mock.timers.tick(3199);
+    await flushMicrotasks();
+    assert.equal(events.includes('start-kugou'), false);
+
+    t.mock.timers.tick(1);
+    await flushMicrotasks();
+    assert.equal(events.includes('abort-kuwo'), true);
+    assert.equal(events.includes('start-kugou'), true);
+    assert.equal(timeouts.kugou, 2500);
+
+    t.mock.timers.tick(50);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(pc.recentTimings()[0].rotations, 1);
+  }
+
+  // B) 获余量的 kuwo 若在 300ms 明确返回 null，立刻释放并发位启动 kugou，不空等 3200ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const starts = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-null-release',
+      budgetMs: 10000,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve(null), { once: true });
+          })
+        },
+        {
+          key: 'kuwo',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            starts.push('kuwo');
+            const id = setTimeout(() => resolve(null), 300);
+            signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+          })
+        },
+        {
+          key: 'kugou',
+          resolve: async () => {
+            starts.push('kugou');
+            return { url: 'https://kugou.example/fast.mp3', source: 'kugou', platform: 'kugou', time: 200000 };
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(300);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+    assert.equal(res.elapsedMs, 300);
+    assert.deepEqual(starts, ['kuwo', 'kugou']);
+  }
+
+  // C) 2700ms 外部取消 -> 立即中止 pyncmd 与 kuwo，不触发 kugou 或额外计时器
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    const events = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-cancel-grace',
+      budgetMs: 10000,
+      externalSignal: ac.signal,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            events.push('start-pyncmd');
+            signal.addEventListener('abort', () => { events.push('abort-pyncmd'); resolve(null); }, { once: true });
+          })
+        },
+        {
+          key: 'kuwo',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            events.push('start-kuwo');
+            signal.addEventListener('abort', () => { events.push('abort-kuwo'); resolve(null); }, { once: true });
+          })
+        },
+        {
+          key: 'kugou',
+          resolve: async () => {
+            events.push('start-kugou');
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => assert.fail('cancelled must not start player')
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(2700);
+    ac.abort();
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'cancelled');
+    assert.equal(events.includes('abort-pyncmd'), true);
+    assert.equal(events.includes('abort-kuwo'), true);
+    assert.equal(events.includes('start-kugou'), false);
+    assert.equal(pc.recentTimings()[0].rotations, 0);
+  }
+});
+
+test('R49 不全局延长 2500ms：非 GD 长槽、剩余预算不足、慢网 12s、手动保序与偏好优先级均保持原约束', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 30_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // 1) 非 GD 长槽（migu 占长槽）-> kuwo 短槽保持 2500ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const timeouts = {};
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-nongd-patient',
+      budgetMs: 10000,
+      fallbackProviders: [
+        { key: 'migu', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+        { key: 'kuwo', resolve: ({ signal, timeoutMs }) => { timeouts.kuwo = timeoutMs; return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })); } },
+        { key: 'kugou', resolve: async () => ({ url: 'https://kugou.example/ok.mp3', source: 'kugou', time: 200000 }) }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    assert.equal(timeouts.kuwo, 2500);
+    t.mock.timers.tick(2500);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+  }
+
+  // 2) 剩余预算不足（official 耗去 5000ms，仅剩 5000ms < 5700ms）-> kuwo 短槽保持 2500ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const timeouts = {};
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-tight-budget',
+      budgetMs: 10000,
+      officialProvider: {
+        key: 'official',
+        isOfficial: true,
+        resolve: () => new Promise((r) => setTimeout(() => r(null), 5000))
+      },
+      fallbackProviders: [
+        { key: 'pyncmd', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+        { key: 'kuwo', resolve: ({ signal, timeoutMs }) => { timeouts.kuwo = timeoutMs; return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })); } },
+        { key: 'kugou', resolve: async () => ({ url: 'https://kugou.example/ok.mp3', source: 'kugou', time: 200000 }) }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(5000);
+    await flushMicrotasks();
+    assert.equal(timeouts.kuwo, 2500);
+    t.mock.timers.tick(2500);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+  }
+
+  // 3) 慢网 12s 预算 -> baseRotateMs=4000ms，不得再叠 700ms 成 4700ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const timeouts = {};
+    const ac = new AbortController();
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-slownet-12s',
+      budgetMs: 12000,
+      externalSignal: ac.signal,
+      fallbackProviders: [
+        { key: 'pyncmd', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+        { key: 'kuwo', resolve: ({ signal, timeoutMs }) => { timeouts.kuwo = timeoutMs; return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })); } },
+        { key: 'kugou', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    assert.equal(timeouts.kuwo, 4000);
+    ac.abort();
+    await flushMicrotasks();
+    assert.equal((await job).outcome, 'cancelled');
+  }
+
+  // 4) 手动保序与首选记忆优先级不变
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const manualOrder = [];
+    const ac = new AbortController();
+    const manualJob = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-manual-order',
+      budgetMs: 10000,
+      preserveSourceOrder: true,
+      preferredFallbackKey: 'migu',
+      externalSignal: ac.signal,
+      fallbackProviders: [
+        { key: 'pyncmd', resolve: ({ signal }) => { manualOrder.push('pyncmd'); return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })); } },
+        { key: 'kuwo', resolve: ({ signal }) => { manualOrder.push('kuwo'); return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })); } },
+        { key: 'migu', resolve: async () => { manualOrder.push('migu'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    assert.deepEqual(manualOrder, ['pyncmd', 'kuwo']);
+    t.mock.timers.tick(5000);
+    await flushMicrotasks();
+    assert.deepEqual(manualOrder, ['pyncmd', 'kuwo']);
+    ac.abort();
+    await flushMicrotasks();
+    assert.equal((await manualJob).outcome, 'cancelled');
+
+    const prefOrder = [];
+    const prefJob = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-preferred-order',
+      budgetMs: 10000,
+      preferredFallbackKey: 'migu',
+      fallbackProviders: [
+        { key: 'pyncmd', resolve: async () => { prefOrder.push('pyncmd'); return null; } },
+        { key: 'migu', resolve: async () => { prefOrder.push('migu'); return { url: 'https://migu.example/ok.mp3', source: 'migu', time: 200000 }; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    assert.equal((await prefJob).winnerProviderKey, 'migu');
+    assert.equal(prefOrder[0], 'migu');
+  }
+});
+
+test('R49 超时重试 delivered 为空时不再置顶已超时 GD、避免同服务双压，且纯轮换不污染全局健康', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 40_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  // A) 首轮 pyncmd 挂起触发预算超时且 delivered 为空 -> 重试优先启动独立源 kuwo/kugou，不再把 pyncmd/gdmusic 置顶
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const round1 = [];
+    const round2 = [];
+    let attempt = 0;
+    const make = (key, fn) => ({
+      key,
+      resolve: (ctx) => {
+        const list = attempt === 0 ? round1 : round2;
+        list.push(key);
+        return fn(ctx);
+      }
+    });
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-retry-deprioritize-gd',
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      fallbackProviders: [
+        make('pyncmd', ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true }))),
+        make('gdmusic', () => Promise.resolve(null)),
+        make('kuwo', () => {
+          if (attempt === 0) return Promise.resolve(null);
+          return Promise.resolve({ url: 'https://kuwo.example/retry-ok.mp3', source: 'kuwo', time: 200000 });
+        }),
+        make('kugou', ({ signal }) => {
+          if (attempt === 0) return Promise.resolve(null);
+          return new Promise((r) => {
+            const id = setTimeout(() => r(null), 100);
+            signal.addEventListener('abort', () => { clearTimeout(id); r(null); }, { once: true });
+          });
+        })
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+
+    await flushMicrotasks();
+    t.mock.timers.tick(8000);
+    attempt = 1;
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.deepEqual(round2.slice(0, 2), ['kuwo', 'kugou']);
+    assert.equal(round2.includes('pyncmd'), false);
+    assert.equal(round2.includes('gdmusic'), false);
+  }
+
+  // B) 重试只剩同一 GD 服务（pyncmd + gdmusic，pyncmd 首轮超时）-> gdmusic 先跑，同服务最大并发严格为 1
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let inGd = 0;
+    let maxGdInRetry = 0;
+    const round2Starts = [];
+    let inRetry = false;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-retry-no-double-gd',
+      budgetMs: 8000,
+      canRetryTimeout: () => true,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => {
+            if (inRetry) {
+              round2Starts.push('pyncmd');
+              inGd++;
+              maxGdInRetry = Math.max(maxGdInRetry, inGd);
+              return Promise.resolve(null).finally(() => { inGd--; });
+            }
+            return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true }));
+          }
+        },
+        {
+          key: 'gdmusic',
+          resolve: ({ signal }) => {
+            if (!inRetry) return Promise.resolve(null);
+            round2Starts.push('gdmusic');
+            inGd++;
+            maxGdInRetry = Math.max(maxGdInRetry, inGd);
+            return new Promise((r) => {
+              const id = setTimeout(() => {
+                inGd--;
+                r({ url: 'https://gd.example/ok.mp3', source: 'gdmusic', time: 200000 });
+              }, 200);
+              signal.addEventListener('abort', () => { clearTimeout(id); inGd--; r(null); }, { once: true });
+            });
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(8000);
+    inRetry = true;
+    await flushMicrotasks();
+    assert.deepEqual(round2Starts, ['gdmusic']);
+    assert.equal(maxGdInRetry, 1);
+    t.mock.timers.tick(200);
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'gdmusic');
+    assert.equal(maxGdInRetry, 1);
+  }
+
+  // C) 重试有可验证先验（健康 preferredFallbackKey）且首轮 pyncmd 超时 -> 重试先跑 migu
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const round2Starts = [];
+    let attempt = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-retry-prior',
+      budgetMs: 8000,
+      preferredFallbackKey: 'migu',
+      canRetryTimeout: () => true,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: ({ signal }) => {
+            if (attempt === 1) round2Starts.push('pyncmd');
+            return new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true }));
+          }
+        },
+        {
+          key: 'migu',
+          resolve: () => {
+            if (attempt === 0) return Promise.resolve(null);
+            round2Starts.push('migu');
+            return Promise.resolve({ url: 'https://migu.example/ok.mp3', source: 'migu', time: 200000 });
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flushMicrotasks();
+    t.mock.timers.tick(8000);
+    attempt = 1;
+    await flushMicrotasks();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(round2Starts[0], 'migu');
+  }
+
+  // D) 纯短槽轮换（连续 3 次被 2500ms 轮换而非真实超时/故障）不得触发 gdstudio 冷却或降低 kuwo 全局偏好
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const failureCallbacks = [];
+    for (let i = 0; i < 3; i++) {
+      const job = pc.playWithVerificationAndFallback({
+        cacheKey: `r49-pure-rot-gd-${i}`,
+        budgetMs: 10000,
+        onProviderFailure: (k) => failureCallbacks.push(k),
+        fallbackProviders: [
+          { key: 'migu', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+          { key: 'pyncmd', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+          { key: 'kugou', resolve: async () => ({ url: 'https://kugou.example/ok.mp3', source: 'kugou', time: 200000 }) }
+        ],
+        probeUrl: async () => true,
+        startPlayer: async () => {}
+      });
+      await flushMicrotasks();
+      t.mock.timers.tick(2500);
+      await flushMicrotasks();
+      assert.equal((await job).winnerProviderKey, 'kugou');
+    }
+    assert.deepEqual(failureCallbacks, []);
+    const orderAfterRot = [];
+    const checkGd = await pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-gd-not-cooled',
+      preferredFallbackKey: 'pyncmd',
+      fallbackProviders: [
+        { key: 'migu', resolve: async () => { orderAfterRot.push('migu'); return null; } },
+        { key: 'pyncmd', resolve: async () => { orderAfterRot.push('pyncmd'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    assert.equal(checkGd.outcome, 'no-source');
+    assert.equal(orderAfterRot[0], 'pyncmd');
+
+    const kuwoRotFailures = [];
+    for (let i = 0; i < 3; i++) {
+      const job = pc.playWithVerificationAndFallback({
+        cacheKey: `r49-pure-rot-kuwo-${i}`,
+        budgetMs: 10000,
+        onProviderFailure: (k) => kuwoRotFailures.push(k),
+        fallbackProviders: [
+          { key: 'migu', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+          { key: 'kuwo', resolve: ({ signal }) => new Promise((r) => signal.addEventListener('abort', () => r(null), { once: true })) },
+          { key: 'kugou', resolve: async () => ({ url: 'https://kugou.example/ok.mp3', source: 'kugou', time: 200000 }) }
+        ],
+        probeUrl: async () => true,
+        startPlayer: async () => {}
+      });
+      await flushMicrotasks();
+      t.mock.timers.tick(2500);
+      await flushMicrotasks();
+      assert.equal((await job).winnerProviderKey, 'kugou');
+    }
+    assert.deepEqual(kuwoRotFailures, []);
+    const kuwoOrder = [];
+    await pc.playWithVerificationAndFallback({
+      cacheKey: 'r49-kuwo-not-demoted',
+      preferredFallbackKey: 'kuwo',
+      fallbackProviders: [
+        { key: 'migu', resolve: async () => { kuwoOrder.push('migu'); return null; } },
+        { key: 'kuwo', resolve: async () => { kuwoOrder.push('kuwo'); return null; } }
+      ],
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    assert.equal(kuwoOrder[0], 'kuwo');
+  }
+});
