@@ -332,4 +332,191 @@ class BackgroundPrefetchFailureCacheTest {
         assertEquals(0, cache.getStats().activeTrackEntries)
         assertTrue(calls.get() >= 1)
     }
+
+    @Test
+    fun normalQueueSpeculativePrequeueStopsAfterDefinitiveFailureWithoutSkippingToTrackCAndKeepsRealPlayUnrestricted() {
+        kotlinx.coroutines.runBlocking {
+            val now = AtomicLong(6_000_000L)
+            val cache = BackgroundPrefetchFailureCache(ttlMs = 180_000L, clockMs = { now.get() })
+            val remoteCalls = mutableMapOf<String, Int>()
+            val queue = listOf("A", "65800", "C")
+            val sources = listOf("kuwo")
+            val engine = MusicUnblockEngine(
+                clockMs = { now.get() },
+                customProbeExecutor = { req -> audioResp(req, 4_200_000L) }
+            )
+            engine.configureSourceDiagnosticsTesting(
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") && url.contains("%E7%A9%BA%E6%AD%8C") ->
+                            jsonResp(req, 200, """{"abslist":[]}""")
+                        url.contains("search.kuwo.cn") ->
+                            jsonResp(req, 200, """{"abslist":[{"MUSICRID":"MUSIC_999","SONGNAME":"Playable","ARTIST":"Singer","DURATION":"200"}]}""")
+                        url.contains("antiserver.kuwo.cn") && url.contains("rid=999") ->
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/c_playable.mp3"}""")
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                },
+                gdRetryDelayMs = 0L
+            )
+
+            suspend fun runPrequeue() = MusicPlaybackService.selectNormalQueueSpeculativePrequeue(
+                queue = queue,
+                currentIndex = 0,
+                currentSongId = "A",
+                maxAttempts = 3,
+                itemId = { it },
+                isCancelled = { false },
+                resolveItem = { songId ->
+                    MusicPlaybackService.resolveMultiSourceWithPrefetchStopLoss(
+                        cache = cache,
+                        speculativePrefetch = true,
+                        songId = songId,
+                        songName = if (songId == "65800") "空歌" else "Playable",
+                        artists = "Singer",
+                        itemSource = "netease",
+                        quality = "higher",
+                        accountFingerprint = "guest",
+                        configuredSources = sources,
+                        expectedDurationMs = 200_000L,
+                        fallbackExistingHttpUrl = null,
+                        isOnline = { true },
+                        isSourceCooled = { false },
+                        stillSameContext = { true },
+                        runUnblock = { enabled, onDiag ->
+                            remoteCalls[songId] = (remoteCalls[songId] ?: 0) + 1
+                            engine.unblock(
+                                songId,
+                                if (songId == "65800") "空歌" else "Playable",
+                                "Singer",
+                                enabled,
+                                200_000L,
+                                onRequestDiagnostics = onDiag
+                            )?.url
+                        }
+                    )
+                }
+            )
+
+            // Trigger 1 (un-suppressed real attempt): 65800 fails definitively (recordedCount=1), then playable C is picked once
+            val firstPick = runPrequeue()
+            assertNotNull(firstPick)
+            assertEquals("C", firstPick!!.item)
+            assertEquals(1, remoteCalls["65800"])
+            assertEquals(1, remoteCalls["C"])
+            assertEquals(1L, cache.getStats().recordedCount)
+
+            // Triggers 2..11 (R37-A repeat pattern, even though C is playable): ZERO extra remote calls to 65800 AND NEVER skips past 65800 to C!
+            repeat(10) {
+                assertNull(runPrequeue())
+            }
+            assertEquals(1, remoteCalls["65800"])
+            assertEquals(1, remoteCalls["C"])
+            assertEquals(10L, cache.getStats().suppressedCount)
+
+            // Real track transition / manual play (speculativePrefetch = false) MUST still attempt 65800
+            val realAttempt = MusicPlaybackService.resolveMultiSourceWithPrefetchStopLoss(
+                cache = cache,
+                speculativePrefetch = false,
+                songId = "65800",
+                songName = "空歌",
+                artists = "Singer",
+                itemSource = "netease",
+                quality = "higher",
+                accountFingerprint = "guest",
+                configuredSources = sources,
+                expectedDurationMs = 200_000L,
+                fallbackExistingHttpUrl = null,
+                isOnline = { true },
+                isSourceCooled = { false },
+                stillSameContext = { true },
+                runUnblock = { enabled, onDiag ->
+                    remoteCalls["65800"] = (remoteCalls["65800"] ?: 0) + 1
+                    engine.unblock("65800", "空歌", "Singer", enabled, 200_000L, onRequestDiagnostics = onDiag)?.url
+                }
+            )
+            assertFalse(realAttempt.suppressedByFailureHint)
+            assertEquals(2, remoteCalls["65800"])
+
+            // Existing valid HTTP URL is preserved even when multi-source hint exists
+            val withExistingHttp = MusicPlaybackService.resolveMultiSourceWithPrefetchStopLoss(
+                cache = cache,
+                speculativePrefetch = true,
+                songId = "65800",
+                songName = "空歌",
+                artists = "Singer",
+                itemSource = "netease",
+                quality = "higher",
+                accountFingerprint = "guest",
+                configuredSources = sources,
+                expectedDurationMs = 200_000L,
+                fallbackExistingHttpUrl = "https://example.org/already-valid.mp3",
+                isOnline = { true },
+                isSourceCooled = { false },
+                stillSameContext = { true },
+                runUnblock = { _, _ ->
+                    remoteCalls["65800"] = (remoteCalls["65800"] ?: 0) + 1
+                    null
+                }
+            )
+            assertEquals("https://example.org/already-valid.mp3", withExistingHttp.url)
+            assertFalse(withExistingHttp.suppressedByFailureHint)
+            assertEquals(2, remoteCalls["65800"])
+        }
+    }
+
+    @Test
+    fun concurrentContextChangeBlocksStaleSpeculativeWriteBackAndTransientAllowsNextTrackCheck() {
+        val now = AtomicLong(7_000_000L)
+        val cache = BackgroundPrefetchFailureCache(clockMs = { now.get() })
+        val sources = listOf("kuwo")
+        var currentCtx = "acct_1"
+
+        // Slow preload started under acct_1, finishes after switching to acct_2 -> blocked by epoch & stillSameContext
+        val res = MusicPlaybackService.resolveMultiSourceWithPrefetchStopLoss(
+            cache = cache,
+            speculativePrefetch = true,
+            songId = "5555",
+            songName = "竞态曲",
+            artists = "歌手",
+            itemSource = "netease",
+            quality = "higher",
+            accountFingerprint = currentCtx,
+            configuredSources = sources,
+            expectedDurationMs = 200_000L,
+            fallbackExistingHttpUrl = null,
+            isOnline = { true },
+            isSourceCooled = { false },
+            stillSameContext = { currentCtx == "acct_1" },
+            runUnblock = { _, onDiag ->
+                currentCtx = "acct_2"
+                cache.clear()
+                onDiag(diag("5555", null, mapOf("kuwo" to SourceOutcomeCategory.SEARCH_EMPTY)))
+                null
+            }
+        )
+        assertNull(res.url)
+        assertFalse(res.suppressedByFailureHint)
+        assertEquals(0, cache.getStats().activeTrackEntries)
+
+        // When item is NOT suppressed (e.g. transient timeout failure), selectNormalQueueSpeculativePrequeue keeps original behavior
+        kotlinx.coroutines.runBlocking {
+            val picked = MusicPlaybackService.selectNormalQueueSpeculativePrequeue(
+                queue = listOf("A", "B", "C"),
+                currentIndex = 0,
+                currentSongId = "A",
+                maxAttempts = 3,
+                itemId = { it },
+                isCancelled = { false },
+                resolveItem = { id ->
+                    if (id == "B") MusicPlaybackService.Companion.SpeculativePrefetchResolution(url = null, suppressedByFailureHint = false)
+                    else MusicPlaybackService.Companion.SpeculativePrefetchResolution(url = "https://example.org/c.mp3")
+                }
+            )
+            assertNotNull(picked)
+            assertEquals("C", picked!!.item)
+            assertEquals(2, picked.index)
+        }
+    }
 }
