@@ -42,4 +42,11 @@ class EmbeddedHttpServerTest {
         val decoded = EmbeddedHttpServer.readUtf8BodyBytes(java.io.ByteArrayInputStream(bytes), bytes.size)
         assertEquals(json, decoded)
     }
+
+    @Test
+    fun createPlatformAuthProxyWiresProductionMediaProbe() {
+        val engine = MusicUnblockEngine()
+        val proxy = EmbeddedHttpServer.createPlatformAuthProxy(engine)
+        assertTrue(proxy.hasMediaProbeChecker())
+    }
 }

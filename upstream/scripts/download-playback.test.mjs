@@ -2258,6 +2258,15 @@ test('R43 QQ 精确 mid 提取校验严格隔离来源与冲突，仅内存会�
     }),
     null
   );
+  // 大小写敏感：仅大小写不同的 QQ mid 冲突也必须拒绝
+  assert.equal(
+    extractVerifiedQqMidFromTrack({
+      id: validQqId,
+      source: 'external',
+      externalTrack: { provider: 'qq', trackId: '0039mnyb0qxyhv' }
+    }),
+    null
+  );
   assert.equal(
     extractVerifiedQqMidFromTrack({
       id: encodeExternalTrackId('qq', '1234567890'),

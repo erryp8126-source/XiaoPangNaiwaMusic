@@ -14027,6 +14027,28 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       assert.equal(capturedQqCalls[0].params.mid, undefined, "NetEase ID must never be sent as QQ mid");
       assert.equal(globalThis.__pcSpecEnv.qqAccount.isQqBound, true, "401 must not auto-unbind QQ account");
 
+      // R44: Axios HTTP 401 rejection from /bind/qq/unblock must preserve NetEase main-account token and QQ binding, letting migu win
+      const prevNcmToken = mockLs.getItem("token");
+      mockLs.setItem("token", "NCM_MAIN_TOKEN_R44_KEEP");
+      capturedQqCalls.length = 0;
+      globalThis.__pcSpecEnv.resolveQqBound = async (params, opts) => {
+        capturedQqCalls.push({ params, hasSignal: Boolean(opts?.signal), timeoutMs: opts?.timeoutMs });
+        const err = new Error("Request failed with status code 401");
+        err.response = { status: 401, data: { code: 401, authExpired: true } };
+        throw err;
+      };
+      const http401Outcome = await playerCore.handlePlayMusicWithOutcome(
+        { id: 3467083069, name: "401主账号保护曲", source: "netease", dt: 210000, ar: [{ name: "合成歌手" }] },
+        true
+      );
+      assert.equal(http401Outcome, "playing");
+      assert.equal(playerCore.playMusicUrl.value, "https://freetyst.nf.migu.cn/fallback.mp3");
+      assert.equal(capturedQqCalls.length, 1);
+      assert.equal(mockLs.getItem("token"), "NCM_MAIN_TOKEN_R44_KEEP", "HTTP 401 from QQ unblock must never clear NetEase main token");
+      assert.equal(globalThis.__pcSpecEnv.qqAccount.isQqBound, true, "HTTP 401 from QQ unblock must never auto-unbind QQ account");
+      if (prevNcmToken === null) mockLs.removeItem("token");
+      else mockLs.setItem("token", prevNcmToken);
+
       // Coordinator abort / cancel must abort the signal passed to resolveQqBoundUnblockUrl
       let qqSignalAborted = false;
       globalThis.__pcSpecEnv.resolveFallback = async () => null;

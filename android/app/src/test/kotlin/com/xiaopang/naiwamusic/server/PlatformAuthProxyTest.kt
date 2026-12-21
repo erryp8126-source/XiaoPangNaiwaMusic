@@ -404,4 +404,164 @@ class PlatformAuthProxyTest {
             Thread.interrupted()
         }
     }
+
+    @Test
+    fun productionFactoryWiresStrictProbeWithoutCookieRejectsShortAudioCapsBudgetAndEnforcesCaseSensitiveMid() {
+        val fakeCookie = "uin=o12345678; qm_keyst=fake_key_prod"
+        val probeCookies = mutableListOf<String?>()
+        val probeUrls = mutableListOf<String>()
+        var now = 1_000_000L
+        var searchCalls = 0
+        val vkeyCalls = mutableListOf<String>()
+        val qqPostCookies = mutableListOf<String?>()
+
+        val engine = MusicUnblockEngine(
+            clockMs = { now },
+            customProbeExecutor = { req ->
+                probeCookies.add(req.header("Cookie"))
+                val url = req.url.toString()
+                probeUrls.add(url)
+                when {
+                    url.contains("short_trial") -> okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Type", "audio/mpeg")
+                        .header("Content-Range", "bytes 0-1/181521")
+                        .body(okhttp3.ResponseBody.create(null, byteArrayOf(0x49, 0x44)))
+                        .build()
+                    url.contains("html_fake") -> okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .body(okhttp3.ResponseBody.create(null, "<html>error</html>".toByteArray(Charsets.UTF_8)))
+                        .build()
+                    else -> okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Type", "audio/mpeg")
+                        .header("Content-Range", "bytes 0-1/4200000")
+                        .body(okhttp3.ResponseBody.create(null, byteArrayOf(0x49, 0x44)))
+                        .build()
+                }
+            }
+        )
+
+        val proxy = PlatformAuthProxy.createForProduction(
+            unblockEngine = engine,
+            qqPostExecutor = { _, body, headers ->
+                qqPostCookies.add(headers["Cookie"])
+                when (extractMethod(body)) {
+                    "CgiGetVkey" -> {
+                        val reqMid = extractRequestedMid(body)
+                        vkeyCalls.add(reqMid)
+                        when (reqMid) {
+                            "001ExactShortA" -> vkeyOkJson(reqMid, "M800short_trial.mp3?vkey=1")
+                            "002SearchHtmlB" -> vkeyOkJson(reqMid, "M800html_fake.mp3?vkey=2")
+                            else -> vkeyOkJson(reqMid, "M800full_valid.mp3?vkey=3")
+                        }
+                    }
+                    "DoSearchForQQMusicDesktop" -> {
+                        searchCalls++
+                        """{"code":0,"req_0":{"code":0,"data":{"body":{"song":{"list":[
+                            {"mid":"002SearchHtmlB","name":"晴空","singer":[{"name":"甲歌手"}],"interval":210},
+                            {"mid":"003SearchGoodC","name":"晴空","singer":[{"name":"甲歌手"}],"interval":210}
+                        ]}}}}}"""
+                    }
+                    else -> "{}"
+                }
+            },
+            clockMs = { now }
+        )
+        assertTrue(proxy.hasMediaProbeChecker())
+
+        // 1. Short trial audio + HTML response rejected via real MusicUnblockEngine probe, advances to candidate #3 with ZERO Cookie on probe
+        val (status, json) = parseBody(
+            proxy.handle(
+                "/bind/qq/unblock",
+                mapOf(
+                    "mid" to "001ExactShortA",
+                    "name" to "晴空",
+                    "artist" to "甲歌手",
+                    "dt" to "210000",
+                    "cookie" to fakeCookie
+                )
+            )
+        )
+        assertEquals(200, status)
+        assertEquals(1, searchCalls)
+        assertEquals(listOf("001ExactShortA", "002SearchHtmlB", "003SearchGoodC"), vkeyCalls)
+        assertEquals(3, probeUrls.size)
+        assertTrue(probeCookies.all { it == null })
+        assertTrue(qqPostCookies.all { !it.isNullOrBlank() && it.contains("qm_keyst=") })
+        val winnerData = json.getAsJsonObject("data")
+        assertEquals("003SearchGoodC", winnerData.get("mid").asString)
+        assertTrue(winnerData.get("verified").asBoolean)
+
+        // Single-use 3s bridge cache avoids duplicate Range probing immediately after QQ production check
+        val winnerUrl = winnerData.get("url").asString
+        assertTrue(
+            engine.checkPlaybackProbe(winnerUrl, 210_000L, 320_000, java.util.concurrent.atomic.AtomicBoolean())
+        )
+        assertEquals("bridge cache must reuse immediate check once", 3, probeUrls.size)
+
+        // 2. Case-sensitive songmid check: lowercase echo for mixed-case mid MUST be rejected
+        val caseProxy = PlatformAuthProxy.createForProduction(
+            unblockEngine = engine,
+            qqPostExecutor = { _, body, _ ->
+                if (extractMethod(body) == "CgiGetVkey") {
+                    vkeyOkJson("0039MnYb0qxYhV", "M800full_valid.mp3?vkey=9", echoedMid = "0039mnyb0qxyhv")
+                } else {
+                    "{}"
+                }
+            },
+            clockMs = { now }
+        )
+        val probeCountBeforeCase = probeUrls.size
+        val (caseStatus, _) = caseProxy.handle(
+            "/bind/qq/unblock",
+            mapOf("mid" to "0039MnYb0qxYhV", "allowSearchFallback" to "false", "cookie" to fakeCookie)
+        )
+        assertEquals(404, caseStatus)
+        assertEquals(probeCountBeforeCase, probeUrls.size)
+
+        // 3. Total deadline budget cap stops search/subsequent vkey attempts after MAX_QQ_UNBLOCK_TOTAL_MS
+        var budgetNow = 2_000_000L
+        var budgetSearchCalls = 0
+        var budgetVkeyCalls = 0
+        val budgetProxy = PlatformAuthProxy.createForProduction(
+            unblockEngine = engine,
+            qqPostExecutor = { _, body, _ ->
+                if (extractMethod(body) == "DoSearchForQQMusicDesktop") {
+                    budgetSearchCalls++
+                    """{"code":0,"req_0":{"code":0,"data":{"body":{"song":{"list":[
+                        {"mid":"002SearchGoodB","name":"晴空","singer":[{"name":"甲歌手"}],"interval":210}
+                    ]}}}}}"""
+                } else {
+                    budgetVkeyCalls++
+                    budgetNow += PlatformAuthProxy.MAX_QQ_UNBLOCK_TOTAL_MS + 10L
+                    vkeyOkJson(extractRequestedMid(body), "M800full_valid.mp3?vkey=1")
+                }
+            },
+            clockMs = { budgetNow }
+        )
+        val (budgetStatus, _) = budgetProxy.handle(
+            "/bind/qq/unblock",
+            mapOf(
+                "mid" to "001ExactSlowAA",
+                "name" to "晴空",
+                "artist" to "甲歌手",
+                "dt" to "210000",
+                "cookie" to fakeCookie
+            )
+        )
+        assertEquals(404, budgetStatus)
+        assertEquals(1, budgetVkeyCalls)
+        assertEquals(0, budgetSearchCalls)
+    }
 }

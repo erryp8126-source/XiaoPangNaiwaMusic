@@ -1481,6 +1481,24 @@ class MusicUnblockEngine internal constructor(
             strictProbeEndpoint = true, timeoutSeen = timeoutSeen)
     }
 
+    internal fun checkStrictAudioUrlWithBridgeCache(
+        url: String, expectedDurationMs: Long, bitrateBps: Int
+    ): Boolean {
+        if (SafeHttpGuard.validateStrictProbeUrlSyntax(url) == null) return false
+        val key = ProbeKey(url, expectedDurationMs, bitrateBps)
+        synchronized(recentStrictProbes) { recentStrictProbes.remove(key) }
+        val ok = checkAudioUrlReachable(url, expectedDurationMs, bitrateBps, strictProbeEndpoint = true)
+        if (ok && !Thread.currentThread().isInterrupted && !isCurrentWorkerCancelled()) {
+            synchronized(recentStrictProbes) {
+                val now = clockMs()
+                recentStrictProbes.entries.removeAll { now - it.value !in 0L until 3_000L }
+                if (recentStrictProbes.size >= 8) recentStrictProbes.remove(recentStrictProbes.keys.first())
+                recentStrictProbes[key] = now
+            }
+        }
+        return ok
+    }
+
     private data class KuwoDemotionEntry(
         val rids: Set<String>,
         val expiresAtMs: Long

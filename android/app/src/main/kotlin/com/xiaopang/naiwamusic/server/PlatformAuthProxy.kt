@@ -22,11 +22,36 @@ import java.util.concurrent.TimeUnit
  */
 class PlatformAuthProxy internal constructor(
     private val qqPostExecutor: ((url: String, jsonBody: String, headers: Map<String, String>) -> String)? = null,
-    private val mediaProbeChecker: ((url: String, expectedDurationMs: Long, bitrateBps: Int) -> Boolean)? = null
+    private val mediaProbeChecker: ((url: String, expectedDurationMs: Long, bitrateBps: Int) -> Boolean)? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
-    constructor() : this(null, null)
+    constructor() : this(null, null, { System.currentTimeMillis() })
+
+    internal fun hasMediaProbeChecker(): Boolean = mediaProbeChecker != null
 
     companion object {
+        internal const val MAX_QQ_UNBLOCK_TOTAL_MS = 6_000L
+        private const val MIN_QQ_UNBLOCK_TOTAL_MS = 1_000L
+
+        fun createForProduction(unblockEngine: MusicUnblockEngine): PlatformAuthProxy =
+            createForProduction(unblockEngine, null, { System.currentTimeMillis() })
+
+        internal fun createForProduction(
+            unblockEngine: MusicUnblockEngine,
+            qqPostExecutor: ((url: String, jsonBody: String, headers: Map<String, String>) -> String)? = null,
+            clockMs: () -> Long = { System.currentTimeMillis() }
+        ): PlatformAuthProxy = PlatformAuthProxy(
+            qqPostExecutor = qqPostExecutor,
+            mediaProbeChecker = { url, expectedDurationMs, bitrateBps ->
+                unblockEngine.checkStrictAudioUrlWithBridgeCache(
+                    url = url,
+                    expectedDurationMs = expectedDurationMs,
+                    bitrateBps = bitrateBps
+                )
+            },
+            clockMs = clockMs
+        )
+
         private const val BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val BILIBILI_REFERER = "https://www.bilibili.com/"
@@ -1016,6 +1041,12 @@ class PlatformAuthProxy internal constructor(
             return 404 to gson.toJson(mapOf("code" to 404, "message" to "缺少歌曲名或有效 QQ 曲目 ID"))
         }
 
+        val requestedTimeoutMs = params["timeoutMs"]?.toLongOrNull()
+        val totalBudgetMs = (requestedTimeoutMs ?: MAX_QQ_UNBLOCK_TOTAL_MS)
+            .coerceIn(MIN_QQ_UNBLOCK_TOTAL_MS, MAX_QQ_UNBLOCK_TOTAL_MS)
+        val deadlineMs = clockMs() + totalBudgetMs
+        fun isBudgetExhausted(): Boolean = clockMs() >= deadlineMs
+
         fun authExpiredResponse(): Pair<Int, String> =
             401 to gson.toJson(
                 mapOf("code" to 401, "authExpired" to true, "message" to "QQ 音乐登录状态已失效")
@@ -1023,6 +1054,7 @@ class PlatformAuthProxy internal constructor(
 
         fun requestQqVkey(mid: String): QqVkeyOutcome {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            if (isBudgetExhausted()) return QqVkeyOutcome()
             val vkeyPayload = gson.toJson(
                 mapOf(
                     "comm" to mapOf("uin" to (uid.toLongOrNull() ?: 0L), "format" to "json", "ct" to 24, "cv" to 0),
@@ -1069,7 +1101,7 @@ class PlatformAuthProxy internal constructor(
                 return QqVkeyOutcome()
             }
             val echoedMid = infoObj.get("songmid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-            if (echoedMid.isNotEmpty() && !echoedMid.equals(mid, ignoreCase = true)) {
+            if (echoedMid.isNotEmpty() && echoedMid != mid) {
                 return QqVkeyOutcome()
             }
             val purl = infoObj.get("purl")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
@@ -1090,8 +1122,11 @@ class PlatformAuthProxy internal constructor(
                 ?: return QqVkeyOutcome()
             val br = inferQqBitrateFromPurl(purl)
             val probe = mediaProbeChecker
-            if (probe != null && !probe.invoke(safeUrl, expectedDurationMs, br)) {
-                return QqVkeyOutcome()
+            if (probe != null) {
+                if (isBudgetExhausted()) return QqVkeyOutcome()
+                if (!probe.invoke(safeUrl, expectedDurationMs, br)) {
+                    return QqVkeyOutcome()
+                }
             }
             return QqVkeyOutcome(url = safeUrl, br = br)
         }
@@ -1108,7 +1143,8 @@ class PlatformAuthProxy internal constructor(
                         "platform" to "qq-bound",
                         "gain" to 0,
                         "mid" to matchedMid,
-                        "matchedBy" to matchedBy
+                        "matchedBy" to matchedBy,
+                        "verified" to (mediaProbeChecker != null)
                     )
                 )
             )
@@ -1128,7 +1164,7 @@ class PlatformAuthProxy internal constructor(
         }
 
         // 2. 原始 mid 不可用或未提供有效 mid 时，按受限同录音严格匹配回退搜索，总取链次数 <= 3
-        if (allowSearchFallback && songName.isNotEmpty() && vkeyAttempts < MAX_QQ_VKEY_ATTEMPTS) {
+        if (allowSearchFallback && songName.isNotEmpty() && vkeyAttempts < MAX_QQ_VKEY_ATTEMPTS && !isBudgetExhausted()) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             val keyword = "$songName $artist".trim()
             val searchPayload = gson.toJson(
@@ -1172,7 +1208,7 @@ class PlatformAuthProxy internal constructor(
                 strictSameRecording = true
             )
             for (candidate in rankedCandidates) {
-                if (vkeyAttempts >= MAX_QQ_VKEY_ATTEMPTS) break
+                if (vkeyAttempts >= MAX_QQ_VKEY_ATTEMPTS || isBudgetExhausted()) break
                 val candMid = candidate.get("mid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
                 if (!isValidQqSongMid(candMid) || !attemptedMids.add(candMid)) continue
                 vkeyAttempts++

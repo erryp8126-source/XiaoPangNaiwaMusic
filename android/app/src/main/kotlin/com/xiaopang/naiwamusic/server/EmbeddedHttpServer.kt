@@ -70,6 +70,9 @@ class EmbeddedHttpServer(
 
         internal fun extractRawLocalPath(params: Map<String, String>): String? = params["path"]
 
+        internal fun createPlatformAuthProxy(unblockEngine: MusicUnblockEngine): PlatformAuthProxy =
+            PlatformAuthProxy.createForProduction(unblockEngine)
+
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
@@ -91,7 +94,7 @@ class EmbeddedHttpServer(
     }
 
     private val gson = Gson()
-    private val platformAuthProxy = PlatformAuthProxy()
+    private val platformAuthProxy = createPlatformAuthProxy(unblockEngine)
     private val externalPlaylistParser = ExternalPlaylistParser(ncmClient)
 
     override fun serve(session: IHTTPSession): Response {

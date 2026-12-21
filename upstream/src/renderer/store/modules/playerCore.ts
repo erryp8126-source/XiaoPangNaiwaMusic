@@ -723,16 +723,28 @@ export const usePlayerCoreStore = defineStore(
                 : Array.isArray((originalMusic as any)?.song?.artists)
                   ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
                   : '';
-              const qqRes = await resolveQqBoundUnblockUrl(
-                {
-                  name: String(originalMusic.name || ''),
-                  artist: artistStr,
-                  dt: expectedDurationMs,
-                  ...(qqMidToUse ? { mid: qqMidToUse } : {}),
-                  cookie: qqCookieAtStart
-                },
-                { signal, timeoutMs }
-              );
+              let qqRes: any;
+              try {
+                qqRes = await resolveQqBoundUnblockUrl(
+                  {
+                    name: String(originalMusic.name || ''),
+                    artist: artistStr,
+                    dt: expectedDurationMs,
+                    ...(qqMidToUse ? { mid: qqMidToUse } : {}),
+                    cookie: qqCookieAtStart
+                  },
+                  { signal, timeoutMs }
+                );
+              } catch (err: any) {
+                if (
+                  err?.response?.status === 401 ||
+                  err?.response?.data?.authExpired ||
+                  err?.response?.data?.code === 401
+                ) {
+                  return null;
+                }
+                throw err;
+              }
               if (!stillSameQq()) return null;
               if (qqRes?.data?.authExpired || qqRes?.data?.code === 401) {
                 return null;
