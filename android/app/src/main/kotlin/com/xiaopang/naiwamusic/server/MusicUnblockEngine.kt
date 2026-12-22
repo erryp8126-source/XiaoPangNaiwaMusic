@@ -426,8 +426,8 @@ class MusicUnblockEngine internal constructor(
             if (identity.originalSource != "netease") return null
             val normTitle = normalizeTrackText(songName)
             val normArtists = TrackIdentity.normalizeArtistsForKey(artists)
-            val durationBucket = TrackIdentity.durationBucket(expectedDurationMs.coerceAtLeast(0L))
-            return "netease|$cleanId|$normTitle|$normArtists|$durationBucket|$normPlatform"
+            if (normTitle.isEmpty() || normArtists.isEmpty() || expectedDurationMs <= 0L) return null
+            return "netease|$cleanId|$normTitle|$normArtists|$expectedDurationMs|$normPlatform"
         }
 
         internal fun buildVerifiedCacheKey(
@@ -1704,7 +1704,8 @@ class MusicUnblockEngine internal constructor(
 
     private data class PrefetchHandoffEntry(
         val result: UnblockResult,
-        val expiresAtMs: Long
+        val createdAtMs: Long,
+        val createdMonoNs: Long
     )
 
     private val prefetchHandoffLock = Any()
@@ -1715,6 +1716,14 @@ class MusicUnblockEngine internal constructor(
         0.75f,
         true
     )
+
+    private fun isPrefetchHandoffAlive(entry: PrefetchHandoffEntry, nowMs: Long, nowMonoNs: Long): Boolean {
+        val wallAgeMs = nowMs - entry.createdAtMs
+        if (wallAgeMs < 0L || wallAgeMs >= PREFETCH_HANDOFF_TTL_MS) return false
+        val monoAgeNs = nowMonoNs - entry.createdMonoNs
+        if (monoAgeNs < 0L || monoAgeNs >= TimeUnit.MILLISECONDS.toNanos(PREFETCH_HANDOFF_TTL_MS)) return false
+        return true
+    }
 
     internal fun currentPrefetchHandoffEpoch(): Long = prefetchHandoffEpoch.get()
 
@@ -1746,12 +1755,13 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = result.platform
         ) ?: return false
-        val now = clockMs()
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             if (prefetchHandoffEpoch.get() != expectedEpoch || isCancelled?.invoke() == true) return false
             val it = speculativePrefetchHandoff.entries.iterator()
             while (it.hasNext()) {
-                if (now >= it.next().value.expiresAtMs) it.remove()
+                if (!isPrefetchHandoffAlive(it.next().value, nowMs, nowMonoNs)) it.remove()
             }
             while (speculativePrefetchHandoff.size >= PREFETCH_HANDOFF_MAX_ENTRIES) {
                 val eldestKey = speculativePrefetchHandoff.keys.firstOrNull() ?: break
@@ -1759,7 +1769,8 @@ class MusicUnblockEngine internal constructor(
             }
             speculativePrefetchHandoff[key] = PrefetchHandoffEntry(
                 result = result.copy(verified = true, fromCache = false),
-                expiresAtMs = now + PREFETCH_HANDOFF_TTL_MS
+                createdAtMs = nowMs,
+                createdMonoNs = nowMonoNs
             )
             return true
         }
@@ -1774,6 +1785,7 @@ class MusicUnblockEngine internal constructor(
         candidates: List<String>,
         rejectedUrl: String?
     ) {
+        if (rejectedUrl.isNullOrBlank() && candidates.none { it in PREFETCH_HANDOFF_PLATFORMS }) return
         synchronized(prefetchHandoffLock) {
             if (!rejectedUrl.isNullOrBlank()) {
                 val it = speculativePrefetchHandoff.entries.iterator()
@@ -1791,6 +1803,7 @@ class MusicUnblockEngine internal constructor(
                     platform = src
                 )?.let { speculativePrefetchHandoff.remove(it) }
             }
+            prefetchHandoffEpoch.incrementAndGet()
         }
     }
 
@@ -1810,10 +1823,11 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = platform
         ) ?: return null
-        val now = clockMs()
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             val entry = speculativePrefetchHandoff.remove(key) ?: return null
-            if (now >= entry.expiresAtMs) return null
+            if (!isPrefetchHandoffAlive(entry, nowMs, nowMonoNs)) return null
             prefetchHandoffHits.incrementAndGet()
             return entry.result.copy(fromCache = true, verified = true)
         }
@@ -2049,6 +2063,8 @@ class MusicUnblockEngine internal constructor(
 
         if (allCandidates.isEmpty()) return null
 
+        val effectiveHandoffEpoch =
+            if (!skipProbe && !forceRefresh && rejectedUrl.isNullOrBlank()) speculativePrefetchHandoffEpoch else null
         val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
         val isSingleSharedGdAutoMode = yieldCooledSharedGd &&
             allCandidates.size == 1 &&
@@ -2086,9 +2102,9 @@ class MusicUnblockEngine internal constructor(
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
                     if (!skipProbe) {
                         putCachedVerifiedResult(cacheKey, racedWinner)
-                        if (speculativePrefetchHandoffEpoch != null) {
+                        if (effectiveHandoffEpoch != null) {
                             recordSpeculativePrefetchHandoffIfEpochMatches(
-                                expectedEpoch = speculativePrefetchHandoffEpoch,
+                                expectedEpoch = effectiveHandoffEpoch,
                                 originalSource = originalSource,
                                 songId = songId,
                                 songName = songName,
@@ -2147,9 +2163,9 @@ class MusicUnblockEngine internal constructor(
                         probeSucceeded = true
                         if (!skipProbe) {
                             putCachedVerifiedResult(cacheKey, fallbackWinner)
-                            if (speculativePrefetchHandoffEpoch != null) {
+                            if (effectiveHandoffEpoch != null) {
                                 recordSpeculativePrefetchHandoffIfEpochMatches(
-                                    expectedEpoch = speculativePrefetchHandoffEpoch,
+                                    expectedEpoch = effectiveHandoffEpoch,
                                     originalSource = originalSource,
                                     songId = songId,
                                     songName = songName,

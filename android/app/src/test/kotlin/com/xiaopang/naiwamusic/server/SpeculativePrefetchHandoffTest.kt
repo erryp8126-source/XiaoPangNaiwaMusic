@@ -206,6 +206,8 @@ class SpeculativePrefetchHandoffTest {
 
         // Non-eligible platform (pyncmd) must NOT populate handoff
         mode.set(1)
+        engine.healthTracker.recordSuccess("gd-transport")
+        engine.healthTracker.recordSuccess("pyncmd")
         assertNotNull(seedMigu(id = "1004"))
         val beforePyncmd = runnerCalls.get()
         engine.unblock("1004", "歌名", "歌手", listOf("pyncmd"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
@@ -356,5 +358,250 @@ class SpeculativePrefetchHandoffTest {
         assertNotNull(newestRes)
         assertTrue("Newest entry must remain cached", newestRes!!.fromCache)
         assertEquals(beforeNewest, runnerCalls.get())
+    }
+
+    @Test
+    fun inFlightPrefetchCannotWriteBackAfterForceRefreshOrRejectedUrlWhileUnrelatedEntrySurvives() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val runnerCalls = AtomicInteger(0)
+        val blockSongId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val entered = java.util.concurrent.atomic.AtomicReference(CountDownLatch(1))
+        val release = java.util.concurrent.atomic.AtomicReference(CountDownLatch(1))
+
+        val engine = makeEngine(now::get) { src ->
+            val n = runnerCalls.incrementAndGet()
+            if (src == "migu") {
+                val targetBlock = blockSongId.get()
+                if (targetBlock != null && blockSongId.compareAndSet(targetBlock, null)) {
+                    entered.get().countDown()
+                    release.get().await(5, TimeUnit.SECONDS)
+                }
+                MusicUnblockEngine.UnblockResult("https://cdn.example.org/r67_${n}.mp3", 320_000, 9_000_000L, "migu")
+            } else {
+                null
+            }
+        }
+
+        // 1. Seed unrelated song 4000 that must survive targeted forceRefresh / rejectedUrl
+        val unrelated = engine.unblock(
+            songId = "4000",
+            songName = "无关曲",
+            artists = "歌手",
+            enabledSources = defaultMultiSources,
+            expectedDurationMs = 200_000L,
+            skipProbe = false,
+            speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+        )
+        assertNotNull(unrelated)
+
+        // 2. Late prefetch on 4001 racing against forceRefresh on 4001
+        val latchIn1 = CountDownLatch(1)
+        val latchRel1 = CountDownLatch(1)
+        entered.set(latchIn1)
+        release.set(latchRel1)
+        blockSongId.set("4001")
+        val oldEpoch1 = engine.currentPrefetchHandoffEpoch()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val latePrefetch1 = pool.submit<MusicUnblockEngine.UnblockResult?> {
+                engine.unblock(
+                    songId = "4001",
+                    songName = "强刷竞态",
+                    artists = "歌手",
+                    enabledSources = defaultMultiSources,
+                    expectedDurationMs = 200_000L,
+                    skipProbe = false,
+                    speculativePrefetchHandoffEpoch = oldEpoch1
+                )
+            }
+            assertTrue(latchIn1.await(3, TimeUnit.SECONDS))
+
+            // Force refresh (even mis-passing oldEpoch1 must NOT seed handoff and MUST bump epoch)
+            val forced = engine.unblock(
+                songId = "4001",
+                songName = "强刷竞态",
+                artists = "歌手",
+                enabledSources = listOf("migu"),
+                expectedDurationMs = 200_000L,
+                skipProbe = false,
+                forceRefresh = true,
+                speculativePrefetchHandoffEpoch = oldEpoch1
+            )
+            assertNotNull(forced)
+            assertTrue(engine.currentPrefetchHandoffEpoch() > oldEpoch1)
+
+            // Let old prefetch complete late -> must NOT write back
+            latchRel1.countDown()
+            assertNotNull(latePrefetch1.get(5, TimeUnit.SECONDS))
+
+            val beforeCheck4001 = runnerCalls.get()
+            val miss4001 = engine.unblock("4001", "强刷竞态", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+            assertNotNull(miss4001)
+            assertFalse("Late prefetch before forceRefresh must not write back", miss4001!!.fromCache)
+            assertTrue(runnerCalls.get() > beforeCheck4001)
+
+            // Unrelated 4000 MUST still be reusable!
+            val before4000 = runnerCalls.get()
+            val hit4000 = engine.unblock("4000", "无关曲", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+            assertNotNull(hit4000)
+            assertTrue("Unrelated pre-stored handoff entry must remain usable", hit4000!!.fromCache)
+            assertEquals(before4000, runnerCalls.get())
+
+            // Fresh prefetch AFTER forceRefresh captures new epoch and DOES hit
+            val fresh4001 = engine.unblock(
+                songId = "4001",
+                songName = "强刷竞态新",
+                artists = "歌手",
+                enabledSources = defaultMultiSources,
+                expectedDurationMs = 200_000L,
+                skipProbe = false,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+            )
+            assertNotNull(fresh4001)
+            val beforeFreshHit = runnerCalls.get()
+            val hitFresh4001 = engine.unblock("4001", "强刷竞态新", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+            assertNotNull(hitFresh4001)
+            assertTrue(hitFresh4001!!.fromCache)
+            assertEquals(beforeFreshHit, runnerCalls.get())
+
+            // 3. Late prefetch on 4002 racing against rejectedUrl (even mis-passing epoch)
+            val latchIn2 = CountDownLatch(1)
+            val latchRel2 = CountDownLatch(1)
+            entered.set(latchIn2)
+            release.set(latchRel2)
+            blockSongId.set("4002")
+            val oldEpoch2 = engine.currentPrefetchHandoffEpoch()
+            val latePrefetch2 = pool.submit<MusicUnblockEngine.UnblockResult?> {
+                engine.unblock(
+                    songId = "4002",
+                    songName = "拒绝竞态",
+                    artists = "歌手",
+                    enabledSources = defaultMultiSources,
+                    expectedDurationMs = 200_000L,
+                    skipProbe = false,
+                    speculativePrefetchHandoffEpoch = oldEpoch2
+                )
+            }
+            assertTrue(latchIn2.await(3, TimeUnit.SECONDS))
+
+            val rejectedRes = engine.unblock(
+                songId = "4002",
+                songName = "拒绝竞态",
+                artists = "歌手",
+                enabledSources = listOf("migu"),
+                expectedDurationMs = 200_000L,
+                skipProbe = false,
+                rejectedUrl = "https://cdn.example.org/bad.mp3",
+                speculativePrefetchHandoffEpoch = oldEpoch2
+            )
+            assertNotNull(rejectedRes)
+            assertTrue(engine.currentPrefetchHandoffEpoch() > oldEpoch2)
+
+            latchRel2.countDown()
+            assertNotNull(latePrefetch2.get(5, TimeUnit.SECONDS))
+
+            val beforeCheck4002 = runnerCalls.get()
+            val miss4002 = engine.unblock("4002", "拒绝竞态", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+            assertNotNull(miss4002)
+            assertFalse("Late prefetch before rejectedUrl must not write back", miss4002!!.fromCache)
+            assertTrue(runnerCalls.get() > beforeCheck4002)
+
+            // Fresh prefetch after rejectedUrl works normally
+            val fresh4002 = engine.unblock(
+                songId = "4002",
+                songName = "拒绝竞态新",
+                artists = "歌手",
+                enabledSources = defaultMultiSources,
+                expectedDurationMs = 200_000L,
+                skipProbe = false,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+            )
+            assertNotNull(fresh4002)
+            val beforeFresh4002 = runnerCalls.get()
+            val hitFresh4002 = engine.unblock("4002", "拒绝竞态新", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+            assertNotNull(hitFresh4002)
+            assertTrue(hitFresh4002!!.fromCache)
+            assertEquals(beforeFresh4002, runnerCalls.get())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun exactDurationNonEmptyMetadataAndClockRollbackAreEnforced() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val runnerCalls = AtomicInteger(0)
+        val engine = makeEngine(now::get) { src ->
+            val n = runnerCalls.incrementAndGet()
+            if (src == "migu") {
+                MusicUnblockEngine.UnblockResult("https://cdn.example.org/b_$n.mp3", 320_000, 9_000_000L, "migu")
+            } else {
+                null
+            }
+        }
+
+        // 1. Same 2s durationBucket (89_500ms vs 90_000ms both -> bucket 45) MUST NOT hit!
+        assertEquals(
+            TrackIdentity.durationBucket(89_500L),
+            TrackIdentity.durationBucket(90_000L)
+        )
+        assertNotNull(
+            engine.unblock(
+                songId = "4010",
+                songName = "边界曲",
+                artists = "歌手",
+                enabledSources = defaultMultiSources,
+                expectedDurationMs = 89_500L,
+                skipProbe = false,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+            )
+        )
+        val before90k = runnerCalls.get()
+        val miss90k = engine.unblock("4010", "边界曲", "歌手", listOf("migu"), 90_000L, skipProbe = true, allowPrefetchHandoff = true)
+        assertNotNull(miss90k)
+        assertFalse("Different raw durationMs in same 2s bucket must not reuse", miss90k!!.fromCache)
+        assertTrue(runnerCalls.get() > before90k)
+
+        // 2. Non-positive duration, blank title, blank artists, placeholder artist must NOT seed or hit
+        assertNull(MusicUnblockEngine.buildPrefetchHandoffKey("netease", "4012", "曲名", "歌手", 0L, "migu"))
+        assertNull(MusicUnblockEngine.buildPrefetchHandoffKey("netease", "4012", "曲名", "歌手", -1L, "migu"))
+        assertNull(MusicUnblockEngine.buildPrefetchHandoffKey("netease", "4012", "   ", "歌手", 200_000L, "migu"))
+        assertNull(MusicUnblockEngine.buildPrefetchHandoffKey("netease", "4012", "曲名", "", 200_000L, "migu"))
+        assertNull(MusicUnblockEngine.buildPrefetchHandoffKey("netease", "4012", "曲名", "未知歌手", 200_000L, "migu"))
+        assertNotNull(
+            engine.unblock(
+                songId = "4012",
+                songName = "无时长曲",
+                artists = "未知歌手",
+                enabledSources = defaultMultiSources,
+                expectedDurationMs = 0L,
+                skipProbe = false,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+            )
+        )
+        val beforeMetaMiss = runnerCalls.get()
+        val metaMiss = engine.unblock("4012", "无时长曲", "未知歌手", listOf("migu"), 0L, skipProbe = true, allowPrefetchHandoff = true)
+        assertNotNull(metaMiss)
+        assertFalse(metaMiss!!.fromCache)
+        assertTrue(runnerCalls.get() > beforeMetaMiss)
+
+        // 3. Wall-clock rollback must invalidate handoff immediately (never stay alive > 10s)
+        assertNotNull(
+            engine.unblock(
+                songId = "4011",
+                songName = "回拨曲",
+                artists = "歌手",
+                enabledSources = defaultMultiSources,
+                expectedDurationMs = 200_000L,
+                skipProbe = false,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+            )
+        )
+        now.addAndGet(-5_000L)
+        val beforeRollback = runnerCalls.get()
+        val missRollback = engine.unblock("4011", "回拨曲", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+        assertNotNull(missRollback)
+        assertFalse("Clock rollback must reject handoff immediately", missRollback!!.fromCache)
+        assertTrue(runnerCalls.get() > beforeRollback)
     }
 }

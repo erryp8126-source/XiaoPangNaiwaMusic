@@ -3338,16 +3338,21 @@ class MusicPlaybackService : MediaSessionService() {
         } else null
         if (cancelCheck?.invoke() == true) return SpeculativePrefetchResolution()
 
+        val engine = NaiwaApp.instance.unblockEngine
+        val isSpeculative = speculativePrefetch && !ignoreCaches && rejectedUrl == null
         val snapshotQuality = nativeMusicQuality
         val snapshotCookie = nativeUserCookie
         val snapshotAccount = accountCacheFingerprint(snapshotCookie)
         val snapshotSources = nativeUnblockSources.toList()
         val snapshotEpoch = resolvedUrlCache.currentEpoch()
+        val handoffEpoch = if (isSpeculative) engine.currentPrefetchHandoffEpoch() else null
         val itemSource = item.source.ifBlank { "netease" }
         fun stillSameContext(): Boolean =
             cancelCheck?.invoke() != true &&
                 nativeMusicQuality == snapshotQuality &&
                 accountCacheFingerprint(nativeUserCookie) == snapshotAccount &&
+                resolvedUrlCache.currentEpoch() == snapshotEpoch &&
+                (handoffEpoch == null || engine.currentPrefetchHandoffEpoch() == handoffEpoch) &&
                 (!speculativePrefetch || nativeUnblockSources == snapshotSources)
 
         // 2. 优先命中内存 URL 缓存（15 分钟 TTL）或完整本地音频缓存（零探测秒切）
@@ -3381,9 +3386,6 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             // 回退内置多平台解锁引擎（仅普通队列推测性预取启用短 TTL 确定失败止损）
-            val engine = NaiwaApp.instance.unblockEngine
-            val isSpeculative = speculativePrefetch && !ignoreCaches && rejectedUrl == null
-            val handoffEpoch = if (isSpeculative) engine.currentPrefetchHandoffEpoch() else null
             val outcome = resolveMultiSourceWithPrefetchStopLoss(
                 cache = backgroundPrefetchFailureCache,
                 speculativePrefetch = isSpeculative,
