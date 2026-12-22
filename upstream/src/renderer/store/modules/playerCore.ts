@@ -17,6 +17,7 @@ import {
   watchRemotePlayback,
   playbackSourceCoordinator,
   shouldEnableAndroidAutoGdYield,
+  shouldEnableAndroidAutoPrefetchReuse,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
   type SourceProviderDescriptor,
@@ -796,12 +797,26 @@ export const usePlayerCoreStore = defineStore(
             useCustomApi,
             unblockEnabled
           });
+          const autoPrefetchReuseEligible = shouldEnableAndroidAutoPrefetchReuse({
+            isAndroid: isAndroid(),
+            sourceKey: srcKey,
+            hasSongCustomConfig: Boolean(songCustomConfig),
+            isExternalTrack: isExtTrack,
+            useCustomApi,
+            unblockEnabled,
+            isNumericNetease
+          });
           fallbackProviders.push({
             key: srcKey,
             resolve: options =>
               resolveSingleUnblockSource(originalMusic.id, originalMusic, srcKey, {
                 ...options,
-                ...(gdAutoYield ? { gdAutoYield: true } : {})
+                ...(gdAutoYield ? { gdAutoYield: true } : {}),
+                ...(autoPrefetchReuseEligible &&
+                options.allowAutoPrefetchReuse &&
+                !options.forceRefresh
+                  ? { autoPrefetchReuse: true }
+                  : {})
               })
           });
         }

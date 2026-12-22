@@ -142,6 +142,28 @@ export function shouldEnableAndroidAutoGdYield(params: {
   return params.effectiveSources.some((s) => s === 'migu' || s === 'kugou' || s === 'kuwo');
 }
 
+export function shouldEnableAndroidAutoPrefetchReuse(params: {
+  isAndroid: boolean;
+  sourceKey: string;
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  unblockEnabled: boolean;
+  isNumericNetease: boolean;
+}): boolean {
+  if (
+    !params.isAndroid ||
+    params.hasSongCustomConfig ||
+    params.isExternalTrack ||
+    params.useCustomApi ||
+    !params.unblockEnabled ||
+    !params.isNumericNetease
+  ) {
+    return false;
+  }
+  return params.sourceKey === 'migu' || params.sourceKey === 'kuwo';
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -151,6 +173,7 @@ export interface SourceProviderDescriptor {
     forceRefresh?: boolean;
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
+    allowAutoPrefetchReuse?: boolean;
     markNeutralSkip?: () => void;
   }) => Promise<ResolvedCandidateAudio | null>;
 }
@@ -1388,7 +1411,14 @@ export class PlaybackSourceCoordinator {
                 const retryProvider: SourceProviderDescriptor = {
                   key: `${provider.key}#verified`,
                   isOfficial: false,
-                  resolve: ctx => provider.resolve({ ...ctx, skipProbe: false, forceRefresh: true, allowHardRejectExtension: false })
+                  resolve: ctx =>
+                    provider.resolve({
+                      ...ctx,
+                      skipProbe: false,
+                      forceRefresh: true,
+                      allowHardRejectExtension: false,
+                      allowAutoPrefetchReuse: false
+                    })
                 };
                 (retryProvider as any).__forceServerProbe = true;
                 fallbackList.push(retryProvider);
@@ -1411,6 +1441,12 @@ export class PlaybackSourceCoordinator {
                   !opts.preserveSourceOrder &&
                   !(provider as any).__forceServerProbe
                 );
+                const allowAutoPrefetchReuse = Boolean(
+                  !retry &&
+                  !forceRefresh &&
+                  !opts.preserveSourceOrder &&
+                  !(provider as any).__forceServerProbe
+                );
                 let rawCand;
                 resolvingWorkers.set(workerCtrl, {
                   key,
@@ -1427,6 +1463,7 @@ export class PlaybackSourceCoordinator {
                     markNeutralSkip: () => {
                       neutralSkipped = true;
                     },
+                    ...(allowAutoPrefetchReuse ? { allowAutoPrefetchReuse: true } : {}),
                     ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {})
                   });
                 } catch (error) {

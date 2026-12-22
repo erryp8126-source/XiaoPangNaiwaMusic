@@ -15801,3 +15801,107 @@ test("R62 Android auto multi-source GD yield scope & neutral skip protect prefer
   assert.equal(result.winnerProviderKey, "kuwo");
   assert.deepEqual(failedKeys, ["gdmusic"], "Neutral skipped pyncmd must not trigger onProviderFailure while genuine failure gdmusic still does");
 });
+
+test("R66 Android auto prefetch handoff opt-in scope excludes manual/external/custom/retry/forceRefresh", async () => {
+  const { PlaybackSourceCoordinator, shouldEnableAndroidAutoPrefetchReuse } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  // 1. Positive strictly limited to Android numeric Netease migu/kuwo automatic mode
+  for (const src of ["migu", "kuwo"]) {
+    assert.equal(
+      shouldEnableAndroidAutoPrefetchReuse({
+        isAndroid: true,
+        sourceKey: src,
+        hasSongCustomConfig: false,
+        isExternalTrack: false,
+        useCustomApi: false,
+        unblockEnabled: true,
+        isNumericNetease: true
+      }),
+      true
+    );
+  }
+  for (const denied of [
+    { isAndroid: false, sourceKey: "migu", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "pyncmd", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "gdmusic", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "kugou", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "migu", hasSongCustomConfig: true, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "kuwo", hasSongCustomConfig: false, isExternalTrack: true, useCustomApi: false, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "migu", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: true, unblockEnabled: true, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "migu", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: false, isNumericNetease: true },
+    { isAndroid: true, sourceKey: "migu", hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, unblockEnabled: true, isNumericNetease: false }
+  ]) {
+    assert.equal(shouldEnableAndroidAutoPrefetchReuse(denied), false);
+  }
+
+  // 2. Coordinator passes allowAutoPrefetchReuse=true only on first automatic attempt, never on forceRefresh/preserveSourceOrder/#verified retry
+  const observedAuto = [];
+  const coordinator = new PlaybackSourceCoordinator();
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r66-auto-first-vs-retry",
+    expectedDurationMs: 200_000,
+    fallbackProviders: [
+      {
+        key: "migu",
+        resolve: async ({ skipProbe, forceRefresh, allowAutoPrefetchReuse }) => {
+          observedAuto.push({ skipProbe, forceRefresh: Boolean(forceRefresh), allow: Boolean(allowAutoPrefetchReuse) });
+          return {
+            url: "https://cdn.example.org/r66_fail_probe.mp3",
+            source: "migu",
+            verified: false
+          };
+        }
+      }
+    ],
+    probeUrl: async () => false,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.equal(observedAuto.length, 2, "Expected initial skipProbe attempt + #verified retry");
+  assert.deepEqual(observedAuto[0], { skipProbe: true, forceRefresh: false, allow: true });
+  assert.deepEqual(observedAuto[1], { skipProbe: false, forceRefresh: true, allow: false });
+
+  const observedForced = [];
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r66-force-refresh",
+    expectedDurationMs: 200_000,
+    forceRefresh: true,
+    fallbackProviders: [
+      {
+        key: "kuwo",
+        resolve: async ({ allowAutoPrefetchReuse }) => {
+          observedForced.push(Boolean(allowAutoPrefetchReuse));
+          return null;
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.deepEqual(observedForced, [false]);
+
+  const observedManual = [];
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r66-manual-order",
+    expectedDurationMs: 200_000,
+    preserveSourceOrder: true,
+    fallbackProviders: [
+      {
+        key: "migu",
+        resolve: async ({ allowAutoPrefetchReuse }) => {
+          observedManual.push(Boolean(allowAutoPrefetchReuse));
+          return null;
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.deepEqual(observedManual, [false]);
+});

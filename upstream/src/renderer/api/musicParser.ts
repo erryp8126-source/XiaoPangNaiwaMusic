@@ -392,6 +392,7 @@ export async function resolveSingleUnblockSource(
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
     gdAutoYield?: boolean;
+    autoPrefetchReuse?: boolean;
     markNeutralSkip?: () => void;
   } = {}
 ): Promise<ResolvedCandidateAudio | null> {
@@ -407,6 +408,11 @@ export async function resolveSingleUnblockSource(
         ...(sourceKey === 'kuwo' && options.allowHardRejectExtension ? { kuwoAutoExtend: '1' } : {}),
         ...(options.gdAutoYield && (sourceKey === 'pyncmd' || sourceKey === 'gdmusic')
           ? { gdAutoYield: '1' }
+          : {}),
+        ...(options.autoPrefetchReuse &&
+        !options.forceRefresh &&
+        (sourceKey === 'migu' || sourceKey === 'kuwo')
+          ? { autoPrefetchReuse: '1' }
           : {})
       },
       signal: options.signal,
