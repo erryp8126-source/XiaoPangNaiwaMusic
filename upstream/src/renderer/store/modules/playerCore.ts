@@ -94,6 +94,8 @@ const isOfflineNow = (): boolean => {
   }
 };
 
+let preloadEnvCleanup: (() => void) | null = null;
+
 export type PlayMusicOutcome = 'playing' | 'cancelled' | 'failed' | 'autoplay-blocked';
 
 /**
@@ -864,6 +866,27 @@ export const usePlayerCoreStore = defineStore(
     let stopStreamWatch: (() => void) | undefined;
     let preparation: AbortController | undefined;
     let preparedId: SongResult['id'] | undefined;
+    let cachedSettingsStore: ReturnType<typeof import('./settings').useSettingsStore> | null = null;
+    let lastScheduledRequestId: string | null = null;
+    const isNativePreloadActive = () =>
+      Boolean(typeof window !== 'undefined' && window.AlgerAndroid?.audioTryPreparedNext);
+    const readNavigatorConnection = () => {
+      try {
+        if (typeof navigator === 'undefined') return undefined;
+        return (navigator as Navigator & {
+          connection?: {
+            saveData?: boolean;
+            effectiveType?: string;
+            rtt?: number;
+            downlink?: number;
+            addEventListener?: (type: string, listener: () => void) => void;
+            removeEventListener?: (type: string, listener: () => void) => void;
+          };
+        }).connection;
+      } catch {
+        return undefined;
+      }
+    };
     const cancelPreparation = (keepId?: SongResult['id']) => {
       preparation?.abort();
       preparation = undefined;
@@ -871,10 +894,14 @@ export const usePlayerCoreStore = defineStore(
       preparedId = undefined;
     };
 
-    const canPrepare = () => userPlayIntent.value && !isBuffering.value && !isOfflineNow() &&
-      playbackSourceCoordinator.canPrepareNext((navigator as Navigator & {
-        connection?: { saveData?: boolean; effectiveType?: string; rtt?: number }
-      }).connection);
+    const canPrepare = (powerSavingOverride?: boolean) =>
+      userPlayIntent.value &&
+      !isBuffering.value &&
+      !isOfflineNow() &&
+      !isNativePreloadActive() &&
+      playbackSourceCoordinator.canPrepareNext(readNavigatorConnection(), {
+        powerSavingMode: powerSavingOverride ?? Boolean(cachedSettingsStore?.setData?.powerSavingMode)
+      });
 
     const prepareNextSong = async (
       song: SongResult,
@@ -888,11 +915,14 @@ export const usePlayerCoreStore = defineStore(
       if (!controller || controller.signal.aborted) return false;
       const { signal } = controller;
       const startEpoch = playbackSourceCoordinator.getCacheEpoch();
+      const settings = (await import('./settings')).useSettingsStore();
+      cachedSettingsStore = settings;
       const valid = () =>
         !signal.aborted &&
         stillNext() &&
-        canPrepare() &&
+        canPrepare(Boolean(settings.setData?.powerSavingMode)) &&
         playbackSourceCoordinator.getCacheEpoch() === startEpoch;
+      if (!valid()) return false;
       let url = song.playMusicUrl;
       if (urlOnly) {
         // Second-track prefetch only resolves & caches an official URL for uncached NetEase numeric tracks.
@@ -901,7 +931,6 @@ export const usePlayerCoreStore = defineStore(
             songSource !== 'netease' ||
             /^(local_|dl_|ext_)/.test(String(song.id)) ||
             !/^\d+$/.test(String(song.id))) return false;
-        const settings = (await import('./settings')).useSettingsStore();
         const quality = settings.setData.musicQuality || 'higher';
         if (!valid() || (isAndroid() && (isAndroidAudioCached(song.id, quality) ||
             window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return false;
@@ -913,7 +942,6 @@ export const usePlayerCoreStore = defineStore(
       }
       if (!url || (song.expiredAt && song.expiredAt <= Date.now() && !url.startsWith('local://'))) {
         if (song.source === 'local' || /^(local_|dl_)/.test(String(song.id))) return false;
-        const settings = (await import('./settings')).useSettingsStore();
         const quality = settings.setData.musicQuality || 'higher';
         if (!valid() || (isAndroid() && (isAndroidAudioCached(song.id, quality) ||
             window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return false;
@@ -945,7 +973,8 @@ export const usePlayerCoreStore = defineStore(
     };
 
     const scheduleNext = (requestId: string, resumedFromStall: boolean) => {
-      if (!userPlayIntent.value || window.AlgerAndroid?.audioTryPreparedNext) return;
+      if (!userPlayIntent.value || isNativePreloadActive()) return;
+      lastScheduledRequestId = requestId;
       if (isElectron && /^https?:/i.test(playMusicUrl.value) && !playMusic.value.isPodcast) {
         const sound = audioService.getCurrentSound();
         const media = (sound as any)?._sounds?.[0]?._node as HTMLMediaElement | undefined;
@@ -978,8 +1007,14 @@ export const usePlayerCoreStore = defineStore(
             return;
           }
           if (controller.signal.aborted || !canPrepare()) return;
-          const { usePlaylistStore } = await import('./playlist');
-          if (controller.signal.aborted || !playbackRequestManager.isRequestValid(requestId)) return;
+          const [{ usePlaylistStore }, { useSettingsStore }] = await Promise.all([
+            import('./playlist'),
+            import('./settings')
+          ]);
+          cachedSettingsStore = useSettingsStore();
+          if (controller.signal.aborted ||
+              !playbackRequestManager.isRequestValid(requestId) ||
+              !canPrepare(Boolean(cachedSettingsStore.setData?.powerSavingMode))) return;
           const store = usePlaylistStore();
           const idx = store.playList.findIndex(item =>
             item.id === playMusic.value.id && item.source === playMusic.value.source);
@@ -990,6 +1025,50 @@ export const usePlayerCoreStore = defineStore(
       controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     };
 
+    const refreshPreloadEnvironment = (): boolean => {
+      if (!canPrepare()) {
+        cancelPreparation();
+        return false;
+      }
+      if (
+        userPlayIntent.value &&
+        isPlay.value &&
+        !isBuffering.value &&
+        !preparation &&
+        preparedId == null &&
+        !isNativePreloadActive() &&
+        playMusic.value?.id &&
+        lastScheduledRequestId &&
+        playbackRequestManager.isRequestValid(lastScheduledRequestId)
+      ) {
+        scheduleNext(lastScheduledRequestId, false);
+        return true;
+      }
+      return false;
+    };
+
+    try {
+      preloadEnvCleanup?.();
+      const conn = readNavigatorConnection();
+      const onEnvChange = () => { refreshPreloadEnvironment(); };
+      const cleanups: Array<() => void> = [];
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', onEnvChange);
+        window.addEventListener('offline', onEnvChange);
+        cleanups.push(() => {
+          window.removeEventListener('online', onEnvChange);
+          window.removeEventListener('offline', onEnvChange);
+        });
+      }
+      if (conn && typeof conn.addEventListener === 'function') {
+        conn.addEventListener('change', onEnvChange);
+        cleanups.push(() => conn.removeEventListener?.('change', onEnvChange));
+      }
+      preloadEnvCleanup = cleanups.length
+        ? () => { cleanups.forEach((fn) => { try { fn(); } catch {} }); }
+        : null;
+    } catch { /* Environment listeners are best-effort. */ }
+
     const handlePlayMusicWithOutcome = async (
       music: SongResult,
       shouldPlay: boolean = true,
@@ -997,6 +1076,7 @@ export const usePlayerCoreStore = defineStore(
     ): Promise<PlayMusicOutcome> => {
       disposeSourceLearner();
       stopStreamWatch?.();
+      lastScheduledRequestId = null;
       cancelPreparation(music.id);
       // 如果是新歌曲，重置已尝试的音源和重试计数
       if (music.id !== playMusic.value.id) {
@@ -2123,6 +2203,7 @@ export const usePlayerCoreStore = defineStore(
     const handlePause = async () => {
       disposeSourceLearner();
       stopStreamWatch?.();
+      lastScheduledRequestId = null;
       cancelPreparation();
       userPlayIntent.value = false;
       setIsPlay(false);
@@ -2600,6 +2681,8 @@ export const usePlayerCoreStore = defineStore(
       handlePlayMusic,
       handlePlayMusicWithOutcome,
       prepareNextSong,
+      cancelPreparation,
+      refreshPreloadEnvironment,
       playAudio,
       handlePause,
       checkPlaybackState,

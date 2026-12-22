@@ -13571,10 +13571,13 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
       `export const useOfflineAvailabilityStore = () => ({ isOffline: false, markCached() {} });
        export const usePlayHistoryStore = () => ({ addMusic() {}, addPodcast() {} });
        export const useSettingsStore = () => ({
-         setData: {
-           musicQuality: 'higher',
-           enableMusicUnblock: true,
-           enabledMusicSources: globalThis.__pcSpecEnv?.enabledMusicSources || ['pyncmd', 'gdmusic', 'migu'],
+         get setData() {
+           return {
+             musicQuality: 'higher',
+             enableMusicUnblock: true,
+             enabledMusicSources: globalThis.__pcSpecEnv?.enabledMusicSources || ['pyncmd', 'gdmusic', 'migu'],
+             powerSavingMode: Boolean(globalThis.__pcSpecEnv?.powerSavingMode),
+           };
          },
        });
        export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
@@ -16940,4 +16943,280 @@ test("R81 cross-platform recording ranking: trusted duration, complete artist se
     rankIds([pool[6], pool[2], pool[5], pool[0], pool[7], pool[4], pool[1], pool[3]], "稻香", "周杰伦", exp3, "魔杰座"),
     expectedOrder
   );
+});
+
+test("R82: frontend prewarm respects power saving, slow downlink, backoff, native preload, and recovery", async () => {
+  const { registerHooks } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+
+  const coordMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  let nowMs = 1_000_000;
+  const coord = new coordMod.PlaybackSourceCoordinator({ nowFn: () => nowMs });
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 8, saveData: false }, { powerSavingMode: false }), true);
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 0 }), true, "unknown downlink=0 is not slow");
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40 }), true, "missing downlink is not slow");
+  assert.equal(coord.canPrepareNext({ saveData: true, effectiveType: "4g", rtt: 40, downlink: 10 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "slow-2g", rtt: 40, downlink: 10 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "2g", rtt: 40, downlink: 10 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "3g", rtt: 40, downlink: 10 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 400, downlink: 10 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 0.3 }), false);
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 10 }, { powerSavingMode: true }), false);
+  // Coordinator slow backoff blocks prepareNext until window elapses
+  coord.slowUntil = nowMs + 60_000;
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 10 }), false);
+  nowMs += 60_001;
+  assert.equal(coord.canPrepareNext({ effectiveType: "4g", rtt: 40, downlink: 10 }), true);
+
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const ext of ["", ".ts", ".js", "/index.ts"]) {
+      const candidate = base + ext;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+  const r82Modules = new Map([
+    [
+      "virtual:r82-vue",
+      `export const ref = (v) => ({ value: v });
+       export const reactive = (o) => o;
+       export const computed = (fn) => {
+         const getter = typeof fn === 'function' ? fn : fn.get;
+         return { get value() { return getter(); } };
+       };
+       export const watch = () => () => {};
+       export const nextTick = async () => {};`,
+    ],
+    [
+      "virtual:r82-pinia",
+      `const instances = new Map();
+       export const defineStore = (id, setup) => () => {
+         if (!instances.has(id)) instances.set(id, setup());
+         return instances.get(id);
+       };
+       export const storeToRefs = (s) => s;`,
+    ],
+    ["virtual:r82-lodash", `export const cloneDeep = (v) => structuredClone(v);`],
+    ["virtual:r82-i18n", `export default { global: { t: (k) => k } };`],
+    [
+      "virtual:r82-api-music",
+      `export const getBilibiliAudioUrl = async () => null;
+       export const getMusicDetail = async () => ({ data: { songs: [] } });
+       export const getMusicUrl = async (...args) => globalThis.__r82Env.getMusicUrl(...args);
+       export const getParsingMusicUrl = async () => ({ data: { code: 404 } });`,
+    ],
+    ["virtual:r82-platform-bind", `export const resolveQqBoundUnblockUrl = async () => ({ data: { data: null } });`],
+    [
+      "virtual:r82-parser",
+      `export const probeAudioUrlViaBackend = async () => true;
+       export const resolveSingleUnblockSource = async () => null;`,
+    ],
+    [
+      "virtual:r82-hooks",
+      `export const useLyrics = () => ({ loadLrc: async () => ({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false }) });
+       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m, playMusicUrl: '' }) });`,
+    ],
+    [
+      "virtual:r82-audio",
+      `export const isPlaybackCancelledError = () => false;
+       export const audioService = {
+         on() {}, off() {},
+         play: async () => ({ stop() {}, unload() {}, seek: () => 0 }),
+         stop() {}, pause() {},
+         getCurrentSound: () => null, getCurrentTrack: () => null,
+         setPlaybackRate() {}, setVolume() {},
+         isActuallyPlaying: () => false, forceResetOperationLock() {},
+         getAudioOutputDevices: async () => [], setAudioOutputDevice: async () => true,
+       };`,
+    ],
+    [
+      "virtual:r82-req",
+      `let curId = null;
+       const ctrls = new Map();
+       export const playbackRequestManager = {
+         createRequest() { curId = 'r82_' + Math.random().toString(36).slice(2); ctrls.set(curId, new AbortController()); return curId; },
+         activateRequest: (id) => id === curId,
+         completeRequest() {}, failRequest() {},
+         cancelRequest(id) { ctrls.get(id)?.abort(); if (curId === id) curId = null; },
+         cancelAllRequests() { for (const c of ctrls.values()) c.abort(); curId = null; },
+         isRequestValid: (id) => id === curId,
+         getAbortSignal: (id) => ctrls.get(id)?.signal,
+       };`,
+    ],
+    ["virtual:r82-preload", `export const preloadService = { consume: () => undefined, cancel() {}, load: async () => ({ unload() {} }) };`],
+    ["virtual:r82-song-cfg", `export const SongSourceConfigManager = { clearTriedSources() {}, getConfig: () => null, setConfig() {} };`],
+    ["virtual:r82-utils", `export const isElectron = false; export const getImgUrl = (u) => u || '';`],
+    ["virtual:r82-linear", `export const getImageLinearBackground = async () => ({ backgroundColor: '#111', primaryColor: '#fff' });`],
+    ["virtual:r82-toast", `export const showFloatingToast = () => {}; export const showBottomToast = () => {};`],
+    [
+      "virtual:r82-stores",
+      `export const useOfflineAvailabilityStore = () => ({ get isOffline() { return Boolean(globalThis.__r82Env?.offline); }, markCached() {} });
+       export const usePlayHistoryStore = () => ({ addMusic() {}, addPodcast() {} });
+       export const useSettingsStore = () => ({
+         get setData() {
+           return {
+             musicQuality: 'higher',
+             enableMusicUnblock: true,
+             enabledMusicSources: ['pyncmd', 'gdmusic'],
+             powerSavingMode: Boolean(globalThis.__r82Env?.powerSavingMode),
+           };
+         },
+       });
+       export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
+       export const usePlatformAccountsStore = () => ({ isQqBound: false, getQqCookie: () => '' });
+       export const usePlaylistStore = () => ({ playList: [], preloadNextSongs() {}, updateSong() {} });`,
+    ],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (r82Modules.has(specifier)) return { url: specifier, shortCircuit: true };
+      if (context.parentURL?.includes("r82_spec") || context.parentURL?.includes("/upstream/src/renderer/") || specifier.includes("r82_spec")) {
+        if (specifier === "vue") return { url: "virtual:r82-vue", shortCircuit: true };
+        if (specifier === "pinia") return { url: "virtual:r82-pinia", shortCircuit: true };
+        if (specifier === "lodash") return { url: "virtual:r82-lodash", shortCircuit: true };
+        if (specifier === "@/../i18n/renderer") return { url: "virtual:r82-i18n", shortCircuit: true };
+        if (specifier === "@/api/music") return { url: "virtual:r82-api-music", shortCircuit: true };
+        if (specifier === "@/api/platformBind") return { url: "virtual:r82-platform-bind", shortCircuit: true };
+        if (specifier === "@/api/musicParser") return { url: "virtual:r82-parser", shortCircuit: true };
+        if (specifier === "@/hooks/usePlayerHooks") return { url: "virtual:r82-hooks", shortCircuit: true };
+        if (specifier === "@/services/audioService") return { url: "virtual:r82-audio", shortCircuit: true };
+        if (specifier === "@/services/playbackRequestManager") return { url: "virtual:r82-req", shortCircuit: true };
+        if (specifier === "@/services/preloadService") return { url: "virtual:r82-preload", shortCircuit: true };
+        if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:r82-song-cfg", shortCircuit: true };
+        if (specifier === "@/utils") return { url: "virtual:r82-utils", shortCircuit: true };
+        if (specifier === "@/utils/linearColor") return { url: "virtual:r82-linear", shortCircuit: true };
+        if (specifier === "@/utils/shortcutToast") return { url: "virtual:r82-toast", shortCircuit: true };
+        if (["./offlineAvailability", "./playHistory", "./settings", "./cloudSync", "./platformAccounts", "./playlist"].includes(specifier)) {
+          return { url: "virtual:r82-stores", shortCircuit: true };
+        }
+        if (specifier.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+          if (target) return { url: `${target}?r82_spec=1`, shortCircuit: true };
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const cleanParent = context.parentURL.split("?")[0];
+          const parentDir = path.dirname(fileURLToPath(cleanParent));
+          const target = resolveTsPath(path.resolve(parentDir, specifier));
+          if (target) return { url: `${target}?r82_spec=1`, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (r82Modules.has(url)) return { format: "module", source: r82Modules.get(url), shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevEnv = globalThis.__r82Env;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let urlCalls = 0;
+  try {
+    const lsMap = new Map();
+    const mockLs = {
+      getItem: (k) => lsMap.get(k) ?? null,
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+      clear: () => lsMap.clear(),
+    };
+    globalThis.localStorage = mockLs;
+    globalThis.document = {
+      title: "",
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const winListeners = new Map();
+    const connState = { saveData: false, effectiveType: "4g", rtt: 50, downlink: 8 };
+    globalThis.window = {
+      location: { protocol: "https:", hostname: "xiaopang.music.example" },
+      localStorage: mockLs,
+      AlgerAndroid: {},
+      addEventListener: (t, fn) => winListeners.set(t, fn),
+      removeEventListener: (t) => winListeners.delete(t),
+      dispatchEvent: () => true,
+      setTimeout: (...args) => setTimeout(...args),
+      clearTimeout: (...args) => clearTimeout(...args),
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: { userAgent: "Mozilla/5.0", onLine: true, connection: { ...connState, addEventListener() {}, removeEventListener() {} } },
+    });
+    const setConn = (patch) => {
+      Object.assign(globalThis.navigator.connection, patch);
+    };
+    globalThis.__r82Env = {
+      offline: false,
+      powerSavingMode: false,
+      getMusicUrl: async (id) => {
+        urlCalls += 1;
+        return { data: { data: [{ url: `https://m7.music.126.net/${id}.mp3`, time: 210000 }] } };
+      },
+    };
+    const coreMod = await import(
+      `${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts")).href}?r82_spec=1`
+    );
+    const core = coreMod.usePlayerCoreStore();
+    assert.equal(
+      await core.handlePlayMusicWithOutcome({ id: 92001, name: "当前", source: "netease", dt: 210000, ar: [{ name: "歌手" }] }, true),
+      "playing"
+    );
+    core.isBuffering.value = false;
+    const baseCalls = urlCalls;
+    const nextSong = { id: 92002, name: "下一首", source: "netease", dt: 210000, ar: [{ name: "歌手" }] };
+
+    // 1. Power-saving mode blocks prewarm
+    globalThis.__r82Env.powerSavingMode = true;
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls);
+    globalThis.__r82Env.powerSavingMode = false;
+
+    // 2. Explicit slow downlink blocks prewarm
+    setConn({ downlink: 0.3 });
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls);
+
+    // 3. saveData blocks prewarm
+    setConn({ downlink: 8, saveData: true });
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls);
+
+    // 4. Native Android gapless preload prevents duplicate frontend prewarm
+    setConn({ saveData: false, downlink: 8 });
+    globalThis.window.AlgerAndroid = { audioTryPreparedNext: () => true };
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls);
+    globalThis.window.AlgerAndroid = {};
+
+    // 5. Offline blocks prewarm, recovery via refreshPreloadEnvironment re-enables it
+    globalThis.__r82Env.offline = true;
+    assert.equal(core.refreshPreloadEnvironment(), false);
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls);
+
+    globalThis.__r82Env.offline = false;
+    core.isPlay.value = true;
+    assert.equal(core.refreshPreloadEnvironment(), true);
+    assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), true);
+    assert.equal(urlCalls, baseCalls + 1);
+    core.cancelPreparation();
+  } finally {
+    hook.deregister();
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+    else globalThis.navigator = prevNavigator;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.__r82Env = prevEnv;
+  }
 });

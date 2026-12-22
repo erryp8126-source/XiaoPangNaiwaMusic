@@ -608,8 +608,17 @@ export class PlaybackSourceCoordinator {
   }
 
   // Background work must not compete with the current stream or take over its controller.
-  public canPrepareNext(connection?: { saveData?: boolean; rtt?: number; effectiveType?: string }): boolean {
-    return this.nowFn() >= this.slowUntil && !connection?.saveData &&
+  public canPrepareNext(
+    connection?: { saveData?: boolean; rtt?: number; effectiveType?: string; downlink?: number },
+    options?: { powerSavingMode?: boolean }
+  ): boolean {
+    if (options?.powerSavingMode) return false;
+    const slowDownlink =
+      typeof connection?.downlink === 'number' &&
+      Number.isFinite(connection.downlink) &&
+      connection.downlink > 0 &&
+      connection.downlink < 0.5;
+    return this.nowFn() >= this.slowUntil && !connection?.saveData && !slowDownlink &&
       (connection?.rtt ?? 0) < 400 && !['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '');
   }
 
