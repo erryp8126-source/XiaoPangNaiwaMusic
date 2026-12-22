@@ -4336,3 +4336,474 @@ test('R98 排除场景不授 4300ms 窗口、保留试听/探测校验、快速�
     }
   }
 });
+
+test('R101 Android 自动首轮仅剩唯一轮转 migu/kuwo 时最多延长 450ms（不拉长超时、不改 recentTimings 结构）', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 900_000 });
+  const {
+    PlaybackSourceCoordinator,
+    SOLE_ROTATING_TAIL_EXTENSION_MS
+  } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  assert.equal(SOLE_ROTATING_TAIL_EXTENSION_MS, 450);
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const http429 = () => {
+    const err = new Error('Request failed with status code 429');
+    err.response = { status: 429 };
+    return err;
+  };
+  const makeProvider = (key, planFn, log, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal, forceRefresh, timeoutMs, markNeutralSkip }) =>
+      new Promise((resolve, reject) => {
+        const entry = {
+          key,
+          forceRefresh: Boolean(forceRefresh),
+          timeoutMs,
+          aborted: false,
+          transportTimedOut: false,
+          result: 'pending'
+        };
+        log.push(entry);
+        const spec = planFn(entry);
+        let done = false;
+        let tmoId;
+        const delayId = setTimeout(() => {
+          if (done || signal.aborted) return;
+          done = true;
+          clearTimeout(tmoId);
+          if (spec.neutral) markNeutralSkip?.();
+          entry.result = spec.error ? 'error' : spec.candidate ? 'ok' : 'null';
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+          tmoId = setTimeout(() => {
+            if (done || signal.aborted) return;
+            done = true;
+            clearTimeout(delayId);
+            entry.transportTimedOut = true;
+            entry.result = 'transport_timeout';
+            const err = new Error(`timeout of ${timeoutMs}ms exceeded`);
+            err.code = 'ECONNABORTED';
+            reject(err);
+          }, timeoutMs);
+        }
+        signal.addEventListener(
+          'abort',
+          () => {
+            if (done) return;
+            done = true;
+            clearTimeout(delayId);
+            clearTimeout(tmoId);
+            entry.aborted = true;
+            entry.result = 'aborted';
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 25000) => {
+    let settled = false;
+    job.finally(() => {
+      settled = true;
+    });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R101 test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) 1381723556 foreground timeline: migu 2560ms (2452ms native + transport overhead) wins round 1 without retry
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r101-1381723556',
+      expectedDurationMs: 259720,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => true,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider('migu', () => ({
+          delayMs: 2560,
+          candidate: { url: 'https://migu.example/1381723556.mp3', source: 'migu', platform: 'migu', time: 259720 }
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, '1381723556');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 1);
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 1);
+    const miguCalls = log.filter((c) => c.key === 'migu');
+    assert.equal(miguCalls.length, 1);
+    assert.equal(miguCalls[0].timeoutMs, 2950);
+    assert.equal(miguCalls[0].result, 'ok');
+    assert.equal(log.find((c) => c.key === 'kuwo').timeoutMs, 3200);
+    const timings = pc.recentTimings();
+    assert.equal(timings.length, 1);
+    assert.deepEqual(Object.keys(timings[0]).sort(), [
+      'elapsedMs',
+      'firstStartMs',
+      'fromCache',
+      'outcome',
+      'retry',
+      'rotations'
+    ]);
+    assert.equal(timings[0].retry, false);
+    assert.equal(timings[0].rotations, 0);
+  }
+
+  // 2) Symmetric kuwo sole rotating tail win
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r101-kuwo-sym',
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: http429() }), log),
+        makeProvider('migu', () => ({ delayMs: 1100 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1000, error: http429() }), log),
+        makeProvider('kuwo', () => ({
+          delayMs: 2620,
+          candidate: { url: 'https://kuwo.example/sym.mp3', source: 'kuwo', platform: 'kuwo', time: 220000 }
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 500 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'kuwo-sym');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 1);
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 1);
+    assert.equal(log.find((c) => c.key === 'kuwo').timeoutMs, 2950);
+  }
+
+  // 3) True hang past 2500 + 450 = 2950ms still times out and triggers retry when enabled
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r101-true-hang-retry',
+      expectedDurationMs: 259720,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => true,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider('migu', (entry) => ({
+          delayMs: entry.forceRefresh ? 300 : 5000,
+          candidate: entry.forceRefresh
+            ? { url: 'https://migu.example/retry-ok.mp3', source: 'migu', platform: 'migu', time: 259720 }
+            : null
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'true-hang-retry');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(pc.recentTimings().at(-1).retry, true);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 1);
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 0);
+    const miguCalls = log.filter((c) => c.key === 'migu');
+    assert.equal(miguCalls.length, 2);
+    assert.equal(miguCalls[0].timeoutMs, 2950);
+    assert.equal(miguCalls[1].forceRefresh, true);
+  }
+
+  // 4) Non-sole (parallel in-flight OR queued source waiting) still rotates promptly at 2500ms
+  for (const scenario of [
+    { name: 'parallel_inflight', extraQueue: false, kugouMs: 1800 },
+    { name: 'queued_waiting', extraQueue: true, kugouMs: 1500 }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const providers = [
+      makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+      makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+      makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+      makeProvider('migu', () => ({
+        delayMs: 2560,
+        candidate: { url: 'https://migu.example/non-sole.mp3', source: 'migu', platform: 'migu', time: 259720 }
+      }), log),
+      makeProvider('kugou', () => ({ delayMs: scenario.kugouMs }), log)
+    ];
+    if (scenario.extraQueue) {
+      providers.push(makeProvider('qq', () => ({ delayMs: 200 }), log));
+    }
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r101-${scenario.name}`,
+      expectedDurationMs: 259720,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => false,
+      fallbackProviders: providers,
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, scenario.name);
+    assert.equal(res.outcome, 'timeout', scenario.name);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 0, scenario.name);
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 0, scenario.name);
+    assert.equal(log.find((c) => c.key === 'migu').aborted, true, scenario.name);
+    assert.equal(pc.recentTimings().at(-1).rotations, 1, scenario.name);
+  }
+});
+
+test('R101 切歌取消清理尾延定时器，排除非 Android/R49/R98/弱网/强刷/手动/固定源/预算不足并保留验证门槛', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 950_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const http429 = () => {
+    const err = new Error('Request failed with status code 429');
+    err.response = { status: 429 };
+    return err;
+  };
+  const makeProvider = (key, planFn, log, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal, forceRefresh, timeoutMs, markNeutralSkip }) =>
+      new Promise((resolve, reject) => {
+        const entry = {
+          key,
+          forceRefresh: Boolean(forceRefresh),
+          timeoutMs,
+          aborted: false,
+          result: 'pending'
+        };
+        log.push(entry);
+        const spec = planFn(entry);
+        let done = false;
+        const delayId = setTimeout(() => {
+          if (done || signal.aborted) return;
+          done = true;
+          if (spec.neutral) markNeutralSkip?.();
+          entry.result = spec.error ? 'error' : spec.candidate ? 'ok' : 'null';
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener(
+          'abort',
+          () => {
+            if (done) return;
+            done = true;
+            clearTimeout(delayId);
+            entry.aborted = true;
+            entry.result = 'aborted';
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 25000) => {
+    let settled = false;
+    job.finally(() => {
+      settled = true;
+    });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R101 excl test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) Track switch / pause during 450ms tail extension cancels immediately and never starts player
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const ac = new AbortController();
+    const started = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r101-cancel-tail',
+      expectedDurationMs: 259720,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      externalSignal: ac.signal,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider('migu', () => ({
+          delayMs: 2700,
+          candidate: { url: 'https://migu.example/late.mp3', source: 'migu', platform: 'migu', time: 259720 }
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    await flush();
+    // Advance to t=3760ms (36ms inside migu's 450ms tail extension after 1224 + 2500 = 3724)
+    for (let elapsed = 0; elapsed < 3760; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 1);
+    ac.abort();
+    const res = await advanceToDone(job, 'cancel-tail');
+    assert.equal(res.outcome, 'cancelled');
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 0);
+    assert.equal(log.find((c) => c.key === 'migu').aborted, true);
+    t.mock.timers.tick(5000);
+    await flush();
+    assert.deepEqual(started, []);
+  }
+
+  // 2) Exclusions: non-Android default, forceRefresh, preserveSourceOrder, weak-net 12000, tight budget 5500
+  for (const tc of [
+    { name: 'non_android_default', opts: { budgetMs: 8000 }, expectTmo: 2500 },
+    { name: 'opt_in_false', opts: { allowSoleRotatingTailExtension: false, budgetMs: 8000 }, expectTmo: 2500 },
+    { name: 'force_refresh', opts: { allowSoleRotatingTailExtension: true, budgetMs: 8000, forceRefresh: true }, expectTmo: 2500 },
+    { name: 'preserve_source_order', opts: { allowSoleRotatingTailExtension: true, budgetMs: 8000, preserveSourceOrder: true }, expectTmo: 6500 },
+    { name: 'weak_net_12000', opts: { allowSoleRotatingTailExtension: true, budgetMs: 12000 }, expectTmo: 4000 },
+    { name: 'tight_budget_5500', opts: { allowSoleRotatingTailExtension: true, budgetMs: 5500 }, expectTmo: 2500 }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r101-excl-${tc.name}`,
+      expectedDurationMs: 259720,
+      canRetryTimeout: () => false,
+      ...tc.opts,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider('migu', () => ({ delayMs: 2560 }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, tc.name);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 0, tc.name);
+    assert.equal(log.find((c) => c.key === 'migu').timeoutMs, tc.expectTmo, tc.name);
+  }
+
+  // 3) R98 post-neutral-GD 4300ms window does NOT stack R101 tail extension
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r101-no-stack-r98',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 90, neutral: true }), log),
+        makeProvider('kuwo', () => ({ delayMs: 300 }), log),
+        makeProvider('migu', () => ({ delayMs: 2600 }), log),
+        makeProvider('kugou', () => ({ delayMs: 300 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, 'no-stack-r98');
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 1);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 0);
+    assert.equal(log.find((c) => c.key === 'migu').timeoutMs, 4300);
+  }
+
+  // 4) Non-eligible keys (custom, lxMusic, qq-bound) and official never get R101 tail extension
+  for (const pinnedKey of ['custom', 'lxMusic', 'qq-bound']) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r101-pinned-${pinnedKey}`,
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider(pinnedKey, () => ({ delayMs: 2560 }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, `pinned-${pinnedKey}`);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 0, pinnedKey);
+    assert.equal(log.find((c) => c.key === pinnedKey).timeoutMs, 6500, pinnedKey);
+  }
+
+  // 5) Trial audio URL & probe failure on tail-extended response stay strictly rejected (#verified retry gets no extension)
+  for (const badCase of [
+    {
+      name: 'trial_url',
+      url: 'https://kwcdn.example/audition/1381723556.mp3',
+      probeOk: true
+    },
+    {
+      name: 'probe_fail',
+      url: 'https://migu.example/bad-probe.mp3',
+      probeOk: false
+    }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r101-reject-${badCase.name}`,
+      expectedDurationMs: 259720,
+      budgetMs: 8000,
+      allowSoleRotatingTailExtension: true,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 580, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1224 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 1776, error: http429() }), log),
+        makeProvider('migu', (entry) => ({
+          delayMs: entry.forceRefresh ? 200 : 2560,
+          candidate: entry.forceRefresh
+            ? null
+            : { url: badCase.url, source: 'migu', platform: 'migu', time: 259720 }
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 653 }), log)
+      ],
+      probeUrl: async () => badCase.probeOk,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, badCase.name);
+    assert.equal(res.outcome, 'no-source', badCase.name);
+    assert.equal(pc.getSoleRotatingTailExtensionCount(), 1, badCase.name);
+    assert.equal(pc.getSoleRotatingTailExtensionWinCount(), 0, badCase.name);
+    const miguCalls = log.filter((c) => c.key === 'migu');
+    assert.equal(miguCalls.length, 2, badCase.name);
+    assert.equal(miguCalls[1].forceRefresh, true, badCase.name);
+  }
+});

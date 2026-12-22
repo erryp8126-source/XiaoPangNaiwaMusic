@@ -74,7 +74,9 @@ export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
 const PENDING_START_TAKEOVER_DELAY_MS = 2500;
 const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
+export const SOLE_ROTATING_TAIL_EXTENSION_MS = 450;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
+const MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS = 1500;
 const BUDGET_STALL_RECORD_MS = 2500;
 const BUDGET_STALL_GLOBAL_FAULT_MS = 4000;
 const EARLY_OFFICIAL_RETRY_MIN_BUDGET_MS = 12_000;
@@ -296,6 +298,28 @@ export function shouldEnableAndroidPostNeutralGdWindow(params: {
   );
 }
 
+export function shouldEnableAndroidSoleRotatingTailExtension(params: {
+  isAndroid: boolean;
+  preserveSourceOrder: boolean;
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  unblockEnabled: boolean;
+  isOffline: boolean;
+  forceRefresh: boolean;
+}): boolean {
+  return Boolean(
+    params.isAndroid &&
+    !params.preserveSourceOrder &&
+    !params.hasSongCustomConfig &&
+    !params.isExternalTrack &&
+    !params.useCustomApi &&
+    params.unblockEnabled &&
+    !params.isOffline &&
+    !params.forceRefresh
+  );
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -364,6 +388,7 @@ export interface PlayWithCoordinatorOptions {
   allowHardRejectExtension?: boolean;
   allowEarlyOfficialRetry?: boolean;
   allowPostNeutralGdWindow?: boolean;
+  allowSoleRotatingTailExtension?: boolean;
   officialTimeoutRetryDowngradeQuality?: string | null;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -665,6 +690,8 @@ export class PlaybackSourceCoordinator {
   private pendingStartTakeovers = 0;
   private postNeutralGdWindowGrants = 0;
   private postNeutralGdWindowWins = 0;
+  private soleRotatingTailExtensions = 0;
+  private soleRotatingTailExtensionWins = 0;
 
   // Read-only counters for QA/diagnostics (no URLs, track IDs, or user data).
   public getPendingStartTakeoverCount(): number {
@@ -677,6 +704,14 @@ export class PlaybackSourceCoordinator {
 
   public getPostNeutralGdWindowWinCount(): number {
     return this.postNeutralGdWindowWins;
+  }
+
+  public getSoleRotatingTailExtensionCount(): number {
+    return this.soleRotatingTailExtensions;
+  }
+
+  public getSoleRotatingTailExtensionWinCount(): number {
+    return this.soleRotatingTailExtensionWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
@@ -1260,6 +1295,7 @@ export class PlaybackSourceCoordinator {
         let independentShortGraceUsed = false;
         let patientNeutralSkippedGd = false;
         let postNeutralGdWindowUsed = false;
+        let soleRotatingTailExtensionUsed = false;
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -1271,7 +1307,7 @@ export class PlaybackSourceCoordinator {
         const retriedServerProbeKeys = new Set<string>();
         const sourceStarts = new Map<
           ResolvedCandidateAudio,
-          { key: string; at: number; postNeutralWindow?: boolean }
+          { key: string; at: number; postNeutralWindow?: boolean; soleRotatingTailExtended?: boolean }
         >();
         const resolvingWorkers = new Map<
           AbortController,
@@ -1389,6 +1425,9 @@ export class PlaybackSourceCoordinator {
           if (source) {
             if (source.postNeutralWindow) {
               this.postNeutralGdWindowWins += 1;
+            }
+            if (source.soleRotatingTailExtended) {
+              this.soleRotatingTailExtensionWins += 1;
             }
             this.observe(source.key, true, this.nowFn() - source.at);
             this.recordService(source.key, true);
@@ -1655,6 +1694,24 @@ export class PlaybackSourceCoordinator {
                 : isEarlyOfficialRetry
                   ? Math.max(1, Math.min(fullTimeout, remainingBudgetMs))
                   : fullTimeout;
+              const canUseSoleRotatingTailExtension =
+                Boolean(opts.allowSoleRotatingTailExtension) &&
+                rotate &&
+                !forceRefresh &&
+                !provider.isOfficial &&
+                !grantIndependentShortGrace &&
+                !grantPostNeutralGdWindow &&
+                !soleRotatingTailExtensionUsed &&
+                !(provider as any).__forceServerProbe &&
+                (key === 'migu' || key === 'kuwo') &&
+                baseRotateMs < 3200 &&
+                remainingBudgetMs >=
+                  timeoutMs + SOLE_ROTATING_TAIL_EXTENSION_MS + MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS;
+              const resolveTimeoutMs = canUseSoleRotatingTailExtension
+                ? Math.min(fullTimeout, timeoutMs + SOLE_ROTATING_TAIL_EXTENSION_MS)
+                : timeoutMs;
+              let soleRotatingTailExtended = false;
+              let tailTimer: ReturnType<typeof setTimeout> | undefined;
               let rotated = false;
               let replacedByPendingStandby = false;
               let resolveTimedOut = false;
@@ -1683,16 +1740,58 @@ export class PlaybackSourceCoordinator {
                 (retryProvider as any).__forceServerProbe = true;
                 fallbackList.push(retryProvider);
               };
+              const abortForRotation = () => {
+                if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
+                rotated = requestTimedOut = true;
+                if (!retry && !isEarlyOfficialRetry && provider.isOfficial) {
+                  attemptState.officialResolveTimedOut = true;
+                }
+                rotations++;
+                workerCtrl.abort();
+              };
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const clearRotateTimers = () => {
+                if (timer !== undefined) {
+                  clearTimeout(timer);
+                  timer = undefined;
+                }
+                if (tailTimer !== undefined) {
+                  clearTimeout(tailTimer);
+                  tailTimer = undefined;
+                }
+              };
+              workerCtrl.signal.addEventListener('abort', clearRotateTimers, { once: true });
               try {
                 // Release the slot only after the cancelled resolver has actually stopped.
-                const timer = rotate && timeoutMs < fullTimeout ? setTimeout(() => {
+                timer = rotate && timeoutMs < fullTimeout ? setTimeout(() => {
+                  timer = undefined;
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
-                  rotated = requestTimedOut = true;
-                  if (!retry && !isEarlyOfficialRetry && provider.isOfficial) {
-                    attemptState.officialResolveTimedOut = true;
+                  const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+                  if (
+                    canUseSoleRotatingTailExtension &&
+                    !soleRotatingTailExtensionUsed &&
+                    nextIdx >= fallbackList.length &&
+                    inFlight === 1 &&
+                    resolvingWorkers.size === 1 &&
+                    resolvingWorkers.has(workerCtrl) &&
+                    !optimisticClaimed &&
+                    !optimisticVerifiedAndFinishing &&
+                    standbyVerifiedQueue.length === 0 &&
+                    !switchingInProgress &&
+                    !canScheduleEarlyOfficialRetry() &&
+                    liveRemainingBudgetMs >=
+                      SOLE_ROTATING_TAIL_EXTENSION_MS + MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS
+                  ) {
+                    soleRotatingTailExtensionUsed = true;
+                    soleRotatingTailExtended = true;
+                    this.soleRotatingTailExtensions += 1;
+                    tailTimer = setTimeout(() => {
+                      tailTimer = undefined;
+                      abortForRotation();
+                    }, SOLE_ROTATING_TAIL_EXTENSION_MS);
+                    return;
                   }
-                  rotations++;
-                  workerCtrl.abort();
+                  abortForRotation();
                 }, timeoutMs) : undefined;
                 const allowHardRejectExtension = Boolean(
                   opts.allowHardRejectExtension &&
@@ -1727,7 +1826,7 @@ export class PlaybackSourceCoordinator {
                     signal: workerCtrl.signal,
                     skipProbe: useSkipProbe,
                     forceRefresh: forceRefresh || isEarlyOfficialRetry,
-                    timeoutMs,
+                    timeoutMs: resolveTimeoutMs,
                     markNeutralSkip: () => {
                       neutralSkipped = true;
                     },
@@ -1753,7 +1852,8 @@ export class PlaybackSourceCoordinator {
                   throw error;
                 } finally {
                   resolvingWorkers.delete(workerCtrl);
-                  clearTimeout(timer);
+                  workerCtrl.signal.removeEventListener('abort', clearRotateTimers);
+                  clearRotateTimers();
                 }
 
                 if (
@@ -1795,7 +1895,12 @@ export class PlaybackSourceCoordinator {
                 };
                 candidate = cand;
                 delivered.add(key);
-                sourceStarts.set(cand, { key, at, postNeutralWindow: grantPostNeutralGdWindow });
+                sourceStarts.set(cand, {
+                  key,
+                  at,
+                  postNeutralWindow: grantPostNeutralGdWindow,
+                  soleRotatingTailExtended
+                });
                 const canSkipOfficialProbe = Boolean(cand.fromOfficial && this.isOfficialSourceStable());
 
                 // Official stable fast-path inside max-2 race: skip Range verification completely

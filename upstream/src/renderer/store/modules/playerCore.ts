@@ -21,6 +21,7 @@ import {
   shouldEnableAndroidAutoPrefetchReuse,
   shouldEnableAndroidEarlyOfficialRetry,
   shouldEnableAndroidPostNeutralGdWindow,
+  shouldEnableAndroidSoleRotatingTailExtension,
   shouldEnableAndroidWeakNetOfficialRetryDowngrade,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
@@ -1520,6 +1521,16 @@ export const usePlayerCoreStore = defineStore(
               isOffline: isOfflineNow()
             }),
             allowPostNeutralGdWindow: shouldEnableAndroidPostNeutralGdWindow({
+              isAndroid: isAndroid(),
+              preserveSourceOrder,
+              hasSongCustomConfig,
+              isExternalTrack: isExtTrack,
+              useCustomApi,
+              unblockEnabled,
+              isOffline: isOfflineNow(),
+              forceRefresh: effectiveForceRefresh
+            }),
+            allowSoleRotatingTailExtension: shouldEnableAndroidSoleRotatingTailExtension({
               isAndroid: isAndroid(),
               preserveSourceOrder,
               hasSongCustomConfig,

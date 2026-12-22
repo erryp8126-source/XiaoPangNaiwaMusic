@@ -19435,3 +19435,49 @@ test("R98 Android post-neutral-GD independent window gate scopes strictly to aut
     /allowPostNeutralGdWindow:\s*shouldEnableAndroidPostNeutralGdWindow\(\{[\s\S]{0,360}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
   );
 });
+
+test("R101 Android sole rotating tail extension gate scopes strictly to auto first round", async () => {
+  const {
+    shouldEnableAndroidSoleRotatingTailExtension,
+    SOLE_ROTATING_TAIL_EXTENSION_MS
+  } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  assert.ok(SOLE_ROTATING_TAIL_EXTENSION_MS >= 350 && SOLE_ROTATING_TAIL_EXTENSION_MS <= 500);
+
+  const eligible = {
+    isAndroid: true,
+    preserveSourceOrder: false,
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    unblockEnabled: true,
+    isOffline: false,
+    forceRefresh: false
+  };
+  assert.equal(shouldEnableAndroidSoleRotatingTailExtension(eligible), true);
+
+  for (const denied of [
+    { ...eligible, isAndroid: false },
+    { ...eligible, preserveSourceOrder: true },
+    { ...eligible, hasSongCustomConfig: true },
+    { ...eligible, isExternalTrack: true },
+    { ...eligible, useCustomApi: true },
+    { ...eligible, unblockEnabled: false },
+    { ...eligible, isOffline: true },
+    { ...eligible, forceRefresh: true }
+  ]) {
+    assert.equal(shouldEnableAndroidSoleRotatingTailExtension(denied), false);
+  }
+
+  const playerCoreSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts"),
+    "utf-8"
+  );
+  assert.match(
+    playerCoreSrc,
+    /allowSoleRotatingTailExtension:\s*shouldEnableAndroidSoleRotatingTailExtension\(\{[\s\S]{0,360}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
+  );
+});
