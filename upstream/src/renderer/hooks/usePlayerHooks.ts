@@ -12,8 +12,14 @@ import { getImgUrl, isElectron } from '@/utils';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import { decodeExternalTrackId, isExternalSong, isExternalTrackId } from '@/utils/externalTrack';
 import { getImageLinearBackground } from '@/utils/linearColor';
+import {
+  alignLyricTranslations,
+  type LyricCandidateInput,
+  selectBestLyric
+} from '@/utils/lyricQuality';
 import { notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
+import { parseTtmlLyrics } from '@/utils/ttmlParser';
 import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
 const isOfflineNow = (): boolean => {
@@ -475,70 +481,42 @@ export const loadLrc = async (id: string | number, songData?: SongResult): Promi
     }
 
     const data = lyricData ?? {};
-    const { lyrics, times } = parseLyrics(data?.yrc?.lyric || data?.lrc?.lyric);
-
-    // 检查是否有逐字歌词
-    let hasWordByWord = false;
-    for (const lyric of lyrics) {
-      if (lyric.hasWordByWord) {
-        hasWordByWord = true;
-        break;
-      }
+    const songDurationMs = Number(
+      songData?.dt || songData?.duration || songData?.song?.duration || 0
+    );
+    const candidates: LyricCandidateInput[] = [];
+    const rawTtml =
+      typeof data?.ttml === 'string'
+        ? data.ttml
+        : typeof data?.ttml?.lyric === 'string'
+          ? data.ttml.lyric
+          : '';
+    if (rawTtml) {
+      candidates.push({ format: 'ttml', raw: rawTtml });
+    }
+    if (data?.yrc?.lyric) {
+      candidates.push({ format: 'yrc', raw: data.yrc.lyric });
+    }
+    if (data?.lrc?.lyric) {
+      candidates.push({ format: 'lrc', raw: data.lrc.lyric });
     }
 
-    if (data.tlyric && data.tlyric.lyric) {
-      const { lyrics: tLyrics } = parseLyrics(data.tlyric.lyric);
-
-      // 按索引顺序一一对应翻译歌词
-      if (tLyrics.length === lyrics.length) {
-        // 数量相同，直接按索引对应
-        lyrics.forEach((item, index) => {
-          item.trText = item.text && tLyrics[index] ? tLyrics[index].text : '';
-        });
-      } else {
-        // 数量不同，构建时间戳映射并尝试匹配
-        const tLyricMap = new Map<number, string>();
-        tLyrics.forEach((lyric) => {
-          if (lyric.text && lyric.startTime !== undefined) {
-            const timeInSeconds = lyric.startTime / 1000;
-            tLyricMap.set(timeInSeconds, lyric.text);
-          }
-        });
-
-        // 为每句歌词查找最接近的翻译
-        lyrics.forEach((item, index) => {
-          if (!item.text) {
-            item.trText = '';
-            return;
-          }
-
-          const currentTime = times[index];
-          let closestTime = -1;
-          let minDiff = 2.0; // 最大允许差异2秒
-
-          // 查找最接近的时间戳
-          for (const [tTime] of tLyricMap.entries()) {
-            const diff = Math.abs(tTime - currentTime);
-            if (diff < minDiff) {
-              minDiff = diff;
-              closestTime = tTime;
-            }
-          }
-
-          item.trText = closestTime !== -1 ? tLyricMap.get(closestTime) || '' : '';
-        });
-      }
-    } else {
-      // 没有翻译歌词，清空 trText
-      lyrics.forEach((item) => {
-        item.trText = '';
-      });
-    }
+    const existingLyric =
+      songData?.lyric && typeof songData.lyric === 'object' ? songData.lyric : undefined;
+    const selected = selectBestLyric(candidates, {
+      songDurationMs,
+      existingLyric
+    });
+    const alignedLyrics = alignLyricTranslations(
+      selected.lyric.lrcArray,
+      selected.lyric.lrcTimeArray,
+      data?.tlyric?.lyric
+    );
 
     return {
-      lrcTimeArray: times,
-      lrcArray: lyrics,
-      hasWordByWord
+      lrcTimeArray: selected.lyric.lrcTimeArray,
+      lrcArray: alignedLyrics,
+      hasWordByWord: Boolean(selected.lyric.hasWordByWord)
     };
   } catch (err) {
     console.error('Error loading lyrics:', err);
@@ -554,7 +532,7 @@ export const loadLrc = async (id: string | number, songData?: SongResult): Promi
  * useLyrics hook（兼容旧代码）
  */
 export const useLyrics = () => {
-  return { loadLrc, parseLyrics };
+  return { loadLrc, parseLyrics, parseTtmlLyrics, selectBestLyric, alignLyricTranslations };
 };
 
 /**
