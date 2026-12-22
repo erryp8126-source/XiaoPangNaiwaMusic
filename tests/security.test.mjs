@@ -16766,3 +16766,178 @@ test("R77 Android pending native load cancellation: targeted bridge call, idempo
     else delete globalThis.localStorage;
   }
 });
+
+test("R81 cross-platform recording ranking: trusted duration, complete artist set, version/artist protection, album tie-break, and transitivity", async () => {
+  const musicApiMod = await import(
+    pathToFileURL(path.join(repoRoot, "netlify/functions/music-api.mts")).href
+  );
+  const rankIds = (items, targetTitle, targetArtists, expectedDurationMs, targetAlbum = "") =>
+    musicApiMod
+      .rankCandidates(
+        items,
+        (c) => ({ title: c.title, artists: c.artists, durationMs: c.durationMs, album: c.album }),
+        { targetTitle, targetArtists, expectedDurationMs, targetAlbum }
+      )
+      .map((r) => r.item.id);
+
+  // 1. Old Netlify behavior scored bare_6817 (135) > bracket_83 (125) because 15s was a single tier.
+  // New behavior promotes <=5000ms (trusted tier 3) above 6817ms (tier 2).
+  const exp = 204_093;
+  const bare6817 = { id: "bare_6817", title: "星晴", artists: "周杰伦", durationMs: exp - 6_817 };
+  const bracket83 = { id: "bracket_83", title: "星晴 (Remaster)", artists: "周杰伦", durationMs: exp - 83 };
+  assert.ok(
+    musicApiMod.scoreCandidateMatch({
+      targetTitle: "星晴", targetArtists: "周杰伦", expectedDurationMs: exp,
+      candidateTitle: bare6817.title, candidateArtists: bare6817.artists, candidateDurationMs: bare6817.durationMs,
+    }) >
+      musicApiMod.scoreCandidateMatch({
+        targetTitle: "星晴", targetArtists: "周杰伦", expectedDurationMs: exp,
+        candidateTitle: bracket83.title, candidateArtists: bracket83.artists, candidateDurationMs: bracket83.durationMs,
+      })
+  );
+  assert.deepEqual(rankIds([bare6817, bracket83], "星晴", "周杰伦", exp), ["bracket_83", "bare_6817"]);
+
+  // Solo fallback with 6817ms deviation remains playable
+  assert.deepEqual(rankIds([bare6817], "星晴", "周杰伦", exp), ["bare_6817"]);
+
+  // 2. Complete artist set beats partial duet and extra guest; alias keeps exact tier 3
+  const expDuet = 232_000;
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "partial", title: "珊瑚海", artists: "周杰伦", durationMs: expDuet - 200 },
+        { id: "complete", title: "珊瑚海", artists: "周杰伦 / 梁心颐", durationMs: expDuet - 1_500 },
+      ],
+      "珊瑚海", "周杰伦 / 梁心颐", expDuet
+    ),
+    ["complete", "partial"]
+  );
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "guest", title: "晴天", artists: "周杰伦 / 嘉宾甲", durationMs: expDuet - 100 },
+        { id: "solo", title: "晴天", artists: "周杰伦", durationMs: expDuet - 1_000 },
+      ],
+      "晴天", "周杰伦", expDuet
+    ),
+    ["solo", "guest"]
+  );
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "alias_guest", title: "给我一个理由忘记", artists: "A-Lin / 嘉宾乙", durationMs: 285_000 },
+        { id: "alias_exact", title: "给我一个理由忘记", artists: "A-Lin", durationMs: 285_000 },
+      ],
+      "给我一个理由忘记", "A-Lin", 285_000
+    ),
+    ["alias_exact", "alias_guest"]
+  );
+  // Note: Netlify/iOS scoreCandidateMatch intentionally stays unchanged (no bracket-alias parsing in scoreCandidateMatch yet);
+  // verify when targetArtists carries bracket alias and candidate matches primary artist, exact wins cleanly.
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "primary_guest", title: "给我一个理由忘记", artists: "黄丽玲 / 嘉宾乙", durationMs: 285_000 },
+        { id: "primary_exact", title: "给我一个理由忘记", artists: "黄丽玲", durationMs: 285_000 },
+      ],
+      "给我一个理由忘记", "黄丽玲(A-Lin)", 285_000
+    ),
+    ["primary_exact", "primary_guest"]
+  );
+
+  // 3. Protects against wrong artist, unknown/missing artist, weak title, and undesired Live/Remix/Cover/Accomp
+  const exp2 = 229_500;
+  const protectedPool = [
+    { id: "live_exact", title: "推开世界的门 (Live)", artists: "杨乃文", durationMs: exp2 },
+    { id: "remix_exact", title: "推开世界的门 (Remix)", artists: "杨乃文", durationMs: exp2 },
+    { id: "cover_exact", title: "推开世界的门 (翻唱)", artists: "杨乃文", durationMs: exp2 },
+    { id: "accomp_exact", title: "推开世界的门 (伴奏)", artists: "杨乃文", durationMs: exp2 },
+    { id: "wrong_artist", title: "推开世界的门", artists: "陌生歌手", durationMs: exp2 },
+    { id: "unknown_artist", title: "推开世界的门", artists: "未知歌手", durationMs: exp2 },
+    { id: "missing_artist", title: "推开世界的门", artists: "", durationMs: exp2 },
+    { id: "weak_title", title: "推开世界的门前奏版精选", artists: "杨乃文", durationMs: exp2 },
+  ];
+  // Note: Netlify/iOS scoreCandidateMatch rejects "未知歌手" (-65 => score 30 < 35), whereas missing artist "" scores 95 (still behind reliable studio).
+  // Use 8 items max because rankCandidates slices to MAX_SEARCH_CANDIDATES=8.
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "live_exact", title: "推开世界的门 (Live)", artists: "杨乃文", durationMs: exp2 },
+        { id: "remix_exact", title: "推开世界的门 (Remix)", artists: "杨乃文", durationMs: exp2 },
+        { id: "cover_exact", title: "推开世界的门 (翻唱)", artists: "杨乃文", durationMs: exp2 },
+        { id: "wrong_artist", title: "推开世界的门", artists: "陌生歌手", durationMs: exp2 },
+        { id: "unknown_artist", title: "推开世界的门", artists: "未知歌手", durationMs: exp2 },
+        { id: "missing_artist", title: "推开世界的门", artists: "", durationMs: exp2 },
+        { id: "studio_unknown", title: "推开世界的门", artists: "杨乃文", durationMs: 0 },
+        { id: "studio_6817", title: "推开世界的门", artists: "杨乃文", durationMs: exp2 - 6_817 },
+      ],
+      "推开世界的门", "杨乃文", exp2
+    ),
+    ["studio_6817", "studio_unknown", "missing_artist", "live_exact"]
+  );
+  // Also verify accompaniment is hard-rejected independently
+  assert.deepEqual(rankIds([protectedPool[3]], "推开世界的门", "杨乃文", exp2), []);
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "studio", title: "推开世界的门", artists: "杨乃文", durationMs: exp2 },
+        { id: "live", title: "推开世界的门 (Live)", artists: "杨乃文", durationMs: exp2 - 1_500 },
+      ],
+      "推开世界的门 (Live)", "杨乃文", exp2
+    ),
+    ["live", "studio"]
+  );
+
+  // 4. Unknown duration, short track, album tie-break, and permutation invariance (MAX_SEARCH_CANDIDATES=8)
+  const exp3 = 210_000;
+  assert.deepEqual(
+    rankIds(
+      [
+        { id: "unknown", title: "稻香", artists: "周杰伦", durationMs: 0 },
+        { id: "ratio20", title: "稻香", artists: "周杰伦", durationMs: exp3 - 20_000 },
+        { id: "tolerated", title: "稻香", artists: "周杰伦", durationMs: exp3 - 8_000 },
+        { id: "trusted", title: "稻香", artists: "周杰伦", durationMs: exp3 - 2_000 },
+      ],
+      "稻香", "周杰伦", exp3
+    ),
+    ["trusted", "tolerated", "ratio20", "unknown"]
+  );
+  const shortA = { id: "short_a", title: "Intro", artists: "周杰伦", durationMs: 18_000 };
+  const shortB = { id: "short_b", title: "Intro", artists: "周杰伦", durationMs: 24_000 };
+  assert.deepEqual(rankIds([shortA, shortB], "Intro", "周杰伦", 20_000), ["short_a", "short_b"]);
+  assert.deepEqual(rankIds([shortA, shortB], "Intro", "周杰伦", 0), ["short_a", "short_b"]);
+
+  const otherAlb = { id: "other_alb", title: "稻香", artists: "周杰伦", durationMs: exp3 - 1_000, album: "合辑精选" };
+  const matchAlb = { id: "match_alb", title: "稻香", artists: "周杰伦", durationMs: exp3 - 2_000, album: "魔杰座" };
+  assert.deepEqual(rankIds([otherAlb, matchAlb], "稻香", "周杰伦", exp3, "魔杰座"), ["match_alb", "other_alb"]);
+  assert.deepEqual(rankIds([otherAlb, matchAlb], "稻香", "周杰伦", exp3, ""), ["other_alb", "match_alb"]);
+
+  const pool = [
+    { id: "p_trusted_exact_alb", title: "稻香", artists: "周杰伦", durationMs: exp3 - 400, album: "魔杰座" },
+    { id: "p_trusted_exact_noalb", title: "稻香", artists: "周杰伦", durationMs: exp3 - 500, album: "合辑" },
+    { id: "p_trusted_guest", title: "稻香", artists: "周杰伦 / 嘉宾", durationMs: exp3 - 200 },
+    { id: "p_tolerated", title: "稻香", artists: "周杰伦", durationMs: exp3 - 7_000 },
+    { id: "p_unknown", title: "稻香", artists: "周杰伦", durationMs: 0 },
+    { id: "p_weak_title", title: "稻香特别加长版", artists: "周杰伦", durationMs: exp3 },
+    { id: "p_missing_artist", title: "稻香", artists: "", durationMs: exp3 },
+    { id: "p_live", title: "稻香 (Live)", artists: "周杰伦", durationMs: exp3 },
+  ];
+  // Note: Netlify/iOS scoreCandidateMatch gives substring title+artist=107 > blank-artist exact title=95,
+  // so p_weak_title (tier 1 artist, score 107) outranks p_missing_artist (tier 0 artist, score 95).
+  const expectedOrder = [
+    "p_trusted_exact_alb",
+    "p_trusted_exact_noalb",
+    "p_trusted_guest",
+    "p_tolerated",
+    "p_unknown",
+    "p_weak_title",
+    "p_missing_artist",
+    "p_live",
+  ];
+  assert.deepEqual(rankIds(pool, "稻香", "周杰伦", exp3, "魔杰座"), expectedOrder);
+  assert.deepEqual(rankIds([...pool].reverse(), "稻香", "周杰伦", exp3, "魔杰座"), expectedOrder);
+  assert.deepEqual(
+    rankIds([pool[6], pool[2], pool[5], pool[0], pool[7], pool[4], pool[1], pool[3]], "稻香", "周杰伦", exp3, "魔杰座"),
+    expectedOrder
+  );
+});

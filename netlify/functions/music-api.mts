@@ -1295,8 +1295,21 @@ export async function checkAudioUrlReachable(
 
 export const MIN_CANDIDATE_PASS_SCORE = 35;
 export const REJECT_CANDIDATE_SCORE = -1_000_000;
+export const TRUSTED_DURATION_DIFF_MS = 5_000;
+export const TOLERATED_DURATION_DIFF_MS = 10_000;
 const MAX_SEARCH_CANDIDATES = 8;
 const MAX_PROBING_CANDIDATES = 3;
+const UNKNOWN_ARTIST_PLACEHOLDERS = new Set([
+  "未知歌手",
+  "未知",
+  "unknown",
+  "unknownartist",
+  "variousartists",
+  "群星",
+  "va",
+  "none",
+  "null",
+]);
 
 const LIVE_VERSION_REGEX = /(?<![a-z])live(?![a-z])|现场/i;
 const SEVERE_VERSION_PATTERNS = [
@@ -1487,27 +1500,181 @@ export function scoreCandidateMatch(params: {
   return score;
 }
 
+function extractArtistTokenSetsJs(artists: string): { primary: string[]; aliases: string[] } {
+  const norm = normalizeTrackText(artists);
+  if (!norm) return { primary: [], aliases: [] };
+  const primary = splitArtistTokens(norm.replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " "));
+  const fallbackPrimary = primary.length > 0 ? primary : splitArtistTokens(norm);
+  const aliases: string[] = [];
+  const aliasMatches = norm.match(/\(([^)]*)\)|\[([^\]]*)\]|\{([^}]*)\}/g) || [];
+  for (const grp of aliasMatches) {
+    const inner = grp.slice(1, -1).trim();
+    if (!inner || LIVE_VERSION_REGEX.test(inner) || SEVERE_VERSION_PATTERNS.some((p) => p.test(inner))) {
+      continue;
+    }
+    for (const tok of splitArtistTokens(inner)) {
+      if (!fallbackPrimary.includes(tok) && !aliases.includes(tok)) aliases.push(tok);
+    }
+  }
+  return { primary: fallbackPrimary, aliases };
+}
+
+function artistTokensMatchJs(t: string, c: string): boolean {
+  return c === t || (Math.min(c.length, t.length) >= 2 && (c.includes(t) || t.includes(c)));
+}
+
+function normalizeAlbumForCompare(raw: string): string {
+  const norm = normalizeTrackText(raw);
+  if (!norm) return "";
+  return compactTrackText(stripBracketSuffixes(norm)) || compactTrackText(norm);
+}
+
+function albumsMatch(targetAlbum: string, candidateAlbum: string): boolean {
+  const t = normalizeAlbumForCompare(targetAlbum);
+  const c = normalizeAlbumForCompare(candidateAlbum);
+  if (t.length < 2 || c.length < 2) return false;
+  if (t === "unknown" || t === "unknownalbum" || c === "unknown" || c === "unknownalbum") return false;
+  return t === c || c.includes(t) || t.includes(c);
+}
+
+function evaluateCandidateRankingSignals(params: {
+  targetTitle: string;
+  targetArtists: string;
+  expectedDurationMs: number;
+  targetAlbum: string;
+  candidateTitle: string;
+  candidateArtists: string;
+  candidateDurationMs: number;
+  candidateAlbum: string;
+}): {
+  hasVersionPenalty: boolean;
+  coreAndArtistReliable: boolean;
+  durationTrustTier: number;
+  artistMatchTier: number;
+  albumMatched: boolean;
+  durationDiffMs: number;
+} {
+  const targetRawNorm = normalizeTrackText(params.targetTitle);
+  const candRawNorm = normalizeTrackText(params.candidateTitle);
+  const targetCoreStr = stripBracketSuffixes(targetRawNorm);
+  const candCoreStr = stripBracketSuffixes(candRawNorm);
+  const targetRawCompact = compactTrackText(targetRawNorm);
+  const candRawCompact = compactTrackText(candRawNorm);
+  const targetCore = compactTrackText(targetCoreStr) || targetRawCompact;
+  const candCore = compactTrackText(candCoreStr) || candRawCompact;
+
+  const titleCoreReliable =
+    !targetCore || candCore === targetCore || (Boolean(candRawCompact) && candRawCompact === targetRawCompact);
+
+  const targetSet = extractArtistTokenSetsJs(params.targetArtists);
+  const candSet = extractArtistTokenSetsJs(params.candidateArtists);
+  const hasTargetArtist = targetSet.primary.length > 0 || targetSet.aliases.length > 0;
+  const candAll = Array.from(new Set([...candSet.primary, ...candSet.aliases]));
+  const candWhole = compactTrackText(normalizeTrackText(params.candidateArtists));
+  const candEffectivePool = UNKNOWN_ARTIST_PLACEHOLDERS.has(candWhole)
+    ? []
+    : candAll.filter((tok) => !UNKNOWN_ARTIST_PLACEHOLDERS.has(tok));
+  const candEffectivePrimary =
+    candEffectivePool.length === 0
+      ? []
+      : candSet.primary.filter((tok) => !UNKNOWN_ARTIST_PLACEHOLDERS.has(tok));
+  const effectivePrimaryPool = candEffectivePrimary.length > 0 ? candEffectivePrimary : candEffectivePool;
+
+  let artistReliable = true;
+  let artistMatchTier = 0;
+  if (hasTargetArtist) {
+    if (candEffectivePool.length === 0) {
+      artistReliable = false;
+      artistMatchTier = 0;
+    } else {
+      const pMatched = targetSet.primary.filter((t) => candEffectivePool.some((c) => artistTokensMatchJs(t, c))).length;
+      const aMatched = targetSet.aliases.filter((t) => candEffectivePool.some((c) => artistTokensMatchJs(t, c))).length;
+      const anyMatched = pMatched > 0 || aMatched > 0;
+      const allTargetMatched =
+        (targetSet.primary.length > 0 && pMatched === targetSet.primary.length) ||
+        (targetSet.aliases.length > 0 && aMatched === targetSet.aliases.length);
+      const targetAll = Array.from(new Set([...targetSet.primary, ...targetSet.aliases]));
+      const hasExtra = effectivePrimaryPool.some((c) => !targetAll.some((t) => artistTokensMatchJs(t, c)));
+      artistReliable = anyMatched;
+      artistMatchTier = allTargetMatched && !hasExtra ? 3 : allTargetMatched ? 2 : anyMatched ? 1 : 0;
+    }
+  }
+
+  const candLive = LIVE_VERSION_REGEX.test(candRawNorm);
+  const targetLive = LIVE_VERSION_REGEX.test(targetRawNorm);
+  const hasUndesiredVersion = SEVERE_VERSION_PATTERNS.some(
+    (pat) => pat.test(candRawNorm) && !pat.test(targetRawNorm)
+  );
+  const hasMissingRequestedVersion = SEVERE_VERSION_PATTERNS.some(
+    (pat) => pat.test(targetRawNorm) && !pat.test(candRawNorm)
+  );
+  const hasVersionPenalty =
+    (candLive && !targetLive) || (targetLive && !candLive) || hasUndesiredVersion || hasMissingRequestedVersion;
+
+  let durationTrustTier = 0;
+  let durationDiffMs = Number.MAX_SAFE_INTEGER;
+  if (params.expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && params.candidateDurationMs > 0) {
+    durationDiffMs = Math.abs(params.candidateDurationMs - params.expectedDurationMs);
+    const ratio = durationDiffMs / params.expectedDurationMs;
+    if (durationDiffMs <= TRUSTED_DURATION_DIFF_MS && ratio <= 0.2) durationTrustTier = 3;
+    else if (durationDiffMs <= TOLERATED_DURATION_DIFF_MS && ratio <= 0.2) durationTrustTier = 2;
+    else if (ratio <= 0.2) durationTrustTier = 1;
+    else durationTrustTier = -1;
+  }
+
+  return {
+    hasVersionPenalty,
+    coreAndArtistReliable: titleCoreReliable && artistReliable,
+    durationTrustTier,
+    artistMatchTier,
+    albumMatched: albumsMatch(params.targetAlbum, params.candidateAlbum),
+    durationDiffMs,
+  };
+}
+
 export function rankCandidates<T>(
   items: T[],
-  extractor: (item: T) => { title: string; artists: string; durationMs?: number },
-  target: { targetTitle: string; targetArtists: string; expectedDurationMs?: number }
+  extractor: (item: T) => { title: string; artists: string; durationMs?: number; album?: string },
+  target: { targetTitle: string; targetArtists: string; expectedDurationMs?: number; targetAlbum?: string }
 ): Array<{ item: T; score: number }> {
+  const expectedDurationMs = target.expectedDurationMs ?? 0;
+  const targetAlbum = target.targetAlbum ?? "";
   return items
     .slice(0, MAX_SEARCH_CANDIDATES)
     .map((item, idx) => {
       const info = extractor(item);
+      const durationMs = info.durationMs ?? 0;
       const score = scoreCandidateMatch({
         targetTitle: target.targetTitle,
         targetArtists: target.targetArtists,
-        expectedDurationMs: target.expectedDurationMs ?? 0,
+        expectedDurationMs,
         candidateTitle: info.title,
         candidateArtists: info.artists,
-        candidateDurationMs: info.durationMs ?? 0,
+        candidateDurationMs: durationMs,
       });
-      return { item, score, idx };
+      const sig = evaluateCandidateRankingSignals({
+        targetTitle: target.targetTitle,
+        targetArtists: target.targetArtists,
+        expectedDurationMs,
+        targetAlbum,
+        candidateTitle: info.title,
+        candidateArtists: info.artists,
+        candidateDurationMs: durationMs,
+        candidateAlbum: info.album ?? "",
+      });
+      return { item, score, idx, ...sig };
     })
     .filter((entry) => entry.score >= MIN_CANDIDATE_PASS_SCORE)
-    .sort((a, b) => (a.score !== b.score ? b.score - a.score : a.idx - b.idx))
+    .sort((a, b) => {
+      if (a.hasVersionPenalty !== b.hasVersionPenalty) return a.hasVersionPenalty ? 1 : -1;
+      if (a.coreAndArtistReliable !== b.coreAndArtistReliable) return a.coreAndArtistReliable ? -1 : 1;
+      if (a.durationTrustTier !== b.durationTrustTier) return b.durationTrustTier - a.durationTrustTier;
+      if (a.artistMatchTier !== b.artistMatchTier) return b.artistMatchTier - a.artistMatchTier;
+      if (a.albumMatched !== b.albumMatched) return a.albumMatched ? -1 : 1;
+      if (a.score !== b.score) return b.score - a.score;
+      if (a.durationDiffMs !== b.durationDiffMs) return a.durationDiffMs - b.durationDiffMs;
+      return a.idx - b.idx;
+    })
     .map(({ item, score }) => ({ item, score }));
 }
 
