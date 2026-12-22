@@ -402,12 +402,40 @@ class MusicUnblockEngine internal constructor(
         }
 
         internal const val PREFETCH_HANDOFF_TTL_MS = 10_000L
+        internal const val EXHAUSTED_PYNCMD_HANDOFF_TTL_MS = 8_000L
+        internal const val EXHAUSTED_PYNCMD_HANDOFF_MAX_ENTRIES = 16
         internal const val TRUSTED_DURATION_DIFF_MS = 5_000L
         internal const val TOLERATED_DURATION_DIFF_MS = 10_000L
         internal const val PREFETCH_HANDOFF_MAX_ENTRIES = 16
         internal const val FOREGROUND_IN_FLIGHT_TTL_MS = 10_000L
         internal const val FOREGROUND_IN_FLIGHT_MAX_ENTRIES = 32
         private val PREFETCH_HANDOFF_PLATFORMS = setOf("migu", "kuwo")
+
+        internal fun buildExhaustedPyncmdHandoffKey(
+            originalSource: String?,
+            songId: String,
+            songName: String,
+            artists: String,
+            expectedDurationMs: Long,
+            platform: String
+        ): String? {
+            val cleanId = songId.trim()
+            if (cleanId.isEmpty() || !cleanId.all { it.isDigit() }) return null
+            val normPlatform = SourceHealthTracker.normalizeSourceKey(platform)
+            if (normPlatform != "pyncmd") return null
+            val identity = TrackIdentity.from(
+                originalSource = originalSource,
+                songId = cleanId,
+                songName = songName,
+                artists = artists,
+                expectedDurationMs = expectedDurationMs
+            ) ?: return null
+            if (identity.originalSource != "netease") return null
+            val normTitle = normalizeTrackText(songName)
+            val normArtists = TrackIdentity.normalizeArtistsForKey(artists)
+            if (normTitle.isEmpty() || normArtists.isEmpty() || expectedDurationMs <= 0L) return null
+            return "netease|$cleanId|$normTitle|$normArtists|$expectedDurationMs|pyncmd"
+        }
 
         internal fun buildPrefetchHandoffKey(
             originalSource: String?,
@@ -1800,10 +1828,17 @@ class MusicUnblockEngine internal constructor(
     private val prefetchHandoffLock = Any()
     private val prefetchHandoffEpoch = AtomicLong(0L)
     private val prefetchHandoffHits = AtomicLong(0L)
+    private val exhaustedPyncmdHandoffPublishes = AtomicLong(0L)
+    private val exhaustedPyncmdHandoffHits = AtomicLong(0L)
     private val foregroundInFlightSeq = AtomicLong(0L)
     private val prefetchForegroundYields = AtomicLong(0L)
     private val speculativePrefetchHandoff = LinkedHashMap<String, PrefetchHandoffEntry>(
         PREFETCH_HANDOFF_MAX_ENTRIES + 4,
+        0.75f,
+        true
+    )
+    private val exhaustedPyncmdPrefetchHandoff = LinkedHashMap<String, PrefetchHandoffEntry>(
+        EXHAUSTED_PYNCMD_HANDOFF_MAX_ENTRIES + 4,
         0.75f,
         true
     )
@@ -1812,6 +1847,14 @@ class MusicUnblockEngine internal constructor(
         0.75f,
         false
     )
+
+    private fun isExhaustedPyncmdHandoffAlive(entry: PrefetchHandoffEntry, nowMs: Long, nowMonoNs: Long): Boolean {
+        val wallAgeMs = nowMs - entry.createdAtMs
+        if (wallAgeMs < 0L || wallAgeMs >= EXHAUSTED_PYNCMD_HANDOFF_TTL_MS) return false
+        val monoAgeNs = nowMonoNs - entry.createdMonoNs
+        if (monoAgeNs < 0L || monoAgeNs >= TimeUnit.MILLISECONDS.toNanos(EXHAUSTED_PYNCMD_HANDOFF_TTL_MS)) return false
+        return true
+    }
 
     private fun isPrefetchHandoffAlive(entry: PrefetchHandoffEntry, nowMs: Long, nowMonoNs: Long): Boolean {
         val wallAgeMs = nowMs - entry.createdAtMs
@@ -1833,6 +1876,10 @@ class MusicUnblockEngine internal constructor(
 
     internal fun getPrefetchHandoffHitCount(): Long = prefetchHandoffHits.get()
 
+    internal fun getExhaustedPyncmdHandoffPublishCount(): Long = exhaustedPyncmdHandoffPublishes.get()
+
+    internal fun getExhaustedPyncmdHandoffHitCount(): Long = exhaustedPyncmdHandoffHits.get()
+
     internal fun getPrefetchForegroundYieldCount(): Long = prefetchForegroundYields.get()
 
     internal fun activeForegroundInFlightCount(): Int =
@@ -1842,7 +1889,23 @@ class MusicUnblockEngine internal constructor(
         synchronized(prefetchHandoffLock) {
             prefetchHandoffEpoch.incrementAndGet()
             speculativePrefetchHandoff.clear()
+            exhaustedPyncmdPrefetchHandoff.clear()
             foregroundInFlight.clear()
+        }
+    }
+
+    internal fun invalidateExhaustedPyncmdHandoffForSong(songId: String) {
+        val cleanId = songId.trim()
+        if (cleanId.isEmpty()) return
+        val prefix = "netease|$cleanId|"
+        synchronized(prefetchHandoffLock) {
+            val it = exhaustedPyncmdPrefetchHandoff.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().key.startsWith(prefix)) {
+                    it.remove()
+                }
+            }
+            prefetchHandoffEpoch.incrementAndGet()
         }
     }
 
@@ -1941,6 +2004,50 @@ class MusicUnblockEngine internal constructor(
         }
     }
 
+    private fun recordExhaustedPyncmdPrefetchIfEpochMatches(
+        expectedEpoch: Long,
+        originalSource: String?,
+        songId: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        enabledCandidates: List<String>,
+        result: UnblockResult,
+        isCancelled: (() -> Boolean)?
+    ): Boolean {
+        if (!result.verified || result.fromCache || !result.url.startsWith("http")) return false
+        if (SourceHealthTracker.normalizeSourceKey(result.platform) != "pyncmd") return false
+        if ("pyncmd" !in enabledCandidates) return false
+        val key = buildExhaustedPyncmdHandoffKey(
+            originalSource = originalSource,
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            expectedDurationMs = expectedDurationMs,
+            platform = result.platform
+        ) ?: return false
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
+        synchronized(prefetchHandoffLock) {
+            if (prefetchHandoffEpoch.get() != expectedEpoch || isCancelled?.invoke() == true) return false
+            val it = exhaustedPyncmdPrefetchHandoff.entries.iterator()
+            while (it.hasNext()) {
+                if (!isExhaustedPyncmdHandoffAlive(it.next().value, nowMs, nowMonoNs)) it.remove()
+            }
+            while (exhaustedPyncmdPrefetchHandoff.size >= EXHAUSTED_PYNCMD_HANDOFF_MAX_ENTRIES) {
+                val eldestKey = exhaustedPyncmdPrefetchHandoff.keys.firstOrNull() ?: break
+                exhaustedPyncmdPrefetchHandoff.remove(eldestKey)
+            }
+            exhaustedPyncmdPrefetchHandoff[key] = PrefetchHandoffEntry(
+                result = result.copy(verified = true, fromCache = false),
+                createdAtMs = nowMs,
+                createdMonoNs = nowMonoNs
+            )
+            exhaustedPyncmdHandoffPublishes.incrementAndGet()
+            return true
+        }
+    }
+
     private fun invalidateSpeculativePrefetchHandoffForRequest(
         originalSource: String?,
         songId: String,
@@ -1950,12 +2057,16 @@ class MusicUnblockEngine internal constructor(
         candidates: List<String>,
         rejectedUrl: String?
     ) {
-        if (rejectedUrl.isNullOrBlank() && candidates.none { it in PREFETCH_HANDOFF_PLATFORMS }) return
+        if (rejectedUrl.isNullOrBlank() && candidates.none { it in PREFETCH_HANDOFF_PLATFORMS || it == "pyncmd" }) return
         synchronized(prefetchHandoffLock) {
             if (!rejectedUrl.isNullOrBlank()) {
                 val it = speculativePrefetchHandoff.entries.iterator()
                 while (it.hasNext()) {
                     if (it.next().value.result.url == rejectedUrl) it.remove()
+                }
+                val pyIt = exhaustedPyncmdPrefetchHandoff.entries.iterator()
+                while (pyIt.hasNext()) {
+                    if (pyIt.next().value.result.url == rejectedUrl) pyIt.remove()
                 }
             }
             val candidateKeys = HashSet<String>()
@@ -1971,6 +2082,18 @@ class MusicUnblockEngine internal constructor(
                     speculativePrefetchHandoff.remove(it)
                     candidateKeys.add(it)
                 }
+                if (src == "pyncmd") {
+                    buildExhaustedPyncmdHandoffKey(
+                        originalSource = originalSource,
+                        songId = songId,
+                        songName = songName,
+                        artists = artists,
+                        expectedDurationMs = expectedDurationMs,
+                        platform = src
+                    )?.let {
+                        exhaustedPyncmdPrefetchHandoff.remove(it)
+                    }
+                }
             }
             if (candidateKeys.isNotEmpty()) {
                 val inFlightIt = foregroundInFlight.entries.iterator()
@@ -1981,6 +2104,35 @@ class MusicUnblockEngine internal constructor(
                 }
             }
             prefetchHandoffEpoch.incrementAndGet()
+        }
+    }
+
+    fun consumeExhaustedPyncmdPrefetchHandoff(
+        originalSource: String?,
+        songId: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        platform: String = "pyncmd",
+        isCancelled: (() -> Boolean)? = null
+    ): UnblockResult? {
+        if (isCancelled?.invoke() == true) return null
+        val key = buildExhaustedPyncmdHandoffKey(
+            originalSource = originalSource,
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            expectedDurationMs = expectedDurationMs,
+            platform = platform
+        ) ?: return null
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
+        synchronized(prefetchHandoffLock) {
+            val entry = exhaustedPyncmdPrefetchHandoff.remove(key) ?: return null
+            if (isCancelled?.invoke() == true) return null
+            if (!isExhaustedPyncmdHandoffAlive(entry, nowMs, nowMonoNs)) return null
+            exhaustedPyncmdHandoffHits.incrementAndGet()
+            return entry.result.copy(fromCache = true, verified = true)
         }
     }
 
@@ -2329,6 +2481,17 @@ class MusicUnblockEngine internal constructor(
                                 result = racedWinner,
                                 isCancelled = isCancelled
                             )
+                            recordExhaustedPyncmdPrefetchIfEpochMatches(
+                                expectedEpoch = effectiveHandoffEpoch,
+                                originalSource = originalSource,
+                                songId = songId,
+                                songName = songName,
+                                artists = artists,
+                                expectedDurationMs = expectedDurationMs,
+                                enabledCandidates = allCandidates,
+                                result = racedWinner,
+                                isCancelled = isCancelled
+                            )
                         }
                     }
                     winnerSourceForDiag = racedWinner.platform
@@ -2388,6 +2551,17 @@ class MusicUnblockEngine internal constructor(
                                     songName = songName,
                                     artists = artists,
                                     expectedDurationMs = expectedDurationMs,
+                                    result = fallbackWinner,
+                                    isCancelled = isCancelled
+                                )
+                                recordExhaustedPyncmdPrefetchIfEpochMatches(
+                                    expectedEpoch = effectiveHandoffEpoch,
+                                    originalSource = originalSource,
+                                    songId = songId,
+                                    songName = songName,
+                                    artists = artists,
+                                    expectedDurationMs = expectedDurationMs,
+                                    enabledCandidates = allCandidates,
                                     result = fallbackWinner,
                                     isCancelled = isCancelled
                                 )

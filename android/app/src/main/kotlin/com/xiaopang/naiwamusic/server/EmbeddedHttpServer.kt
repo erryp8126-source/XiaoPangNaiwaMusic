@@ -82,6 +82,73 @@ class EmbeddedHttpServer(
         internal fun parseAutoPrefetchHandoff(params: Map<String, String>): Boolean =
             params["autoPrefetchReuse"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
+        internal fun parseExhaustedPrefetchCacheOnly(params: Map<String, String>): Boolean =
+            params["exhaustedPrefetchCacheOnly"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
+        internal fun resolveExhaustedPrefetchCacheOnlyJson(
+            unblockEngine: MusicUnblockEngine,
+            params: Map<String, String>,
+            gson: Gson = Gson()
+        ): String {
+            val songId = params["id"]?.trim().orEmpty()
+            val externalSource = params["externalSource"]?.trim()?.lowercase().orEmpty()
+            val externalId = params["externalId"]?.trim().orEmpty()
+            val songName = params["name"].orEmpty()
+            val artists = params["artist"].orEmpty()
+            val durationMs = params["dt"]?.toLongOrNull() ?: params["duration"]?.toLongOrNull() ?: 0L
+            val sources = params["sources"]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
+            val isNumericSongId = songId.isNotEmpty() && songId.all { it.isDigit() }
+            val originalSource = resolveUnblockOriginalSource(params)
+            val eligible = !forceRefresh &&
+                externalSource.isEmpty() &&
+                externalId.isEmpty() &&
+                sources.size == 1 &&
+                MusicUnblockEngine.Companion.SourceHealthTracker.normalizeSourceKey(sources[0]) == "pyncmd" &&
+                isNumericSongId &&
+                songName.isNotBlank() &&
+                artists.isNotBlank() &&
+                durationMs > 0L
+            val hit = if (eligible) {
+                unblockEngine.consumeExhaustedPyncmdPrefetchHandoff(
+                    originalSource = originalSource,
+                    songId = songId,
+                    songName = songName,
+                    artists = artists,
+                    expectedDurationMs = durationMs,
+                    platform = "pyncmd"
+                )
+            } else {
+                null
+            }
+            return if (hit != null) {
+                gson.toJson(
+                    mapOf(
+                        "code" to 200,
+                        "message" to "success",
+                        "data" to mapOf(
+                            "url" to hit.url,
+                            "br" to hit.br,
+                            "size" to hit.size,
+                            "platform" to hit.platform,
+                            "source" to hit.platform,
+                            "verified" to true,
+                            "fromCache" to true,
+                            "gain" to 0
+                        )
+                    )
+                )
+            } else {
+                gson.toJson(
+                    mapOf(
+                        "code" to 404,
+                        "reason" to "prefetch_cache_miss",
+                        "message" to "无可用已验证预取缓存"
+                    )
+                )
+            }
+        }
+
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
@@ -300,8 +367,16 @@ class EmbeddedHttpServer(
         return resp
     }
 
+    private fun handleExhaustedPrefetchCacheOnly(params: Map<String, String>): Response {
+        val json = resolveExhaustedPrefetchCacheOnlyJson(unblockEngine, params, gson)
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+    }
+
     private fun handleMusicUnblock(session: IHTTPSession): Response {
         val params = collectParams(session)
+        if (parseExhaustedPrefetchCacheOnly(params)) {
+            return handleExhaustedPrefetchCacheOnly(params)
+        }
         var songId = params["id"] ?: ""
         val externalSource = params["externalSource"]?.trim()?.lowercase().orEmpty()
         val externalId = params["externalId"]?.trim()?.take(160).orEmpty()

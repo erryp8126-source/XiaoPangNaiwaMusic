@@ -77,4 +77,76 @@ class EmbeddedHttpServerTest {
         assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("autoPrefetchReuse" to "false")))
         assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("gdAutoYield" to "1")))
     }
+
+    @Test
+    fun parseExhaustedPrefetchCacheOnlyIsStrictOptIn() {
+        assertTrue(EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "1")))
+        assertTrue(EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "TRUE")))
+        assertTrue(!EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(emptyMap()))
+        assertTrue(!EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "0")))
+        assertTrue(!EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "false")))
+        assertTrue(!EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("autoPrefetchReuse" to "1")))
+    }
+
+    @Test
+    fun resolveExhaustedPrefetchCacheOnlyJsonHitsOnceAndNeverCallsUpstreamOnMissOrIneligible() {
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val engine = MusicUnblockEngine(customSourceRunner = { src ->
+            calls.incrementAndGet()
+            if (src == "pyncmd") {
+                MusicUnblockEngine.UnblockResult("https://cdn.example.org/py_http.mp3", 320_000, 8_000_000L, "pyncmd")
+            } else {
+                null
+            }
+        })
+        val seeded = engine.unblock(
+            songId = "108134",
+            songName = "测试歌",
+            artists = "甲 / 乙",
+            enabledSources = listOf("pyncmd", "migu"),
+            expectedDurationMs = 229_500L,
+            skipProbe = false,
+            originalSource = "netease",
+            speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+        )
+        assertTrue(seeded != null && seeded.verified)
+        val callsAfterSeed = calls.get()
+
+        val baseParams = mapOf(
+            "id" to "108134",
+            "name" to "测试歌",
+            "artist" to "甲 乙",
+            "dt" to "229500",
+            "sources" to "pyncmd",
+            "exhaustedPrefetchCacheOnly" to "1"
+        )
+        // Ineligible callers miss cleanly without touching runner or consuming entry
+        for (bad in listOf(
+            baseParams + ("refresh" to "1"),
+            baseParams + ("sources" to "migu"),
+            baseParams + ("sources" to "pyncmd,migu"),
+            baseParams + ("externalSource" to "joox"),
+            baseParams - "dt",
+            baseParams - "artist"
+        )) {
+            val json = EmbeddedHttpServer.resolveExhaustedPrefetchCacheOnlyJson(engine, bad)
+            assertTrue(json, json.contains("\"code\":404"))
+            assertTrue(json, json.contains("\"prefetch_cache_miss\""))
+            assertEquals(callsAfterSeed, calls.get())
+        }
+
+        // Valid request hits once
+        val hitJson = EmbeddedHttpServer.resolveExhaustedPrefetchCacheOnlyJson(engine, baseParams)
+        assertTrue(hitJson, hitJson.contains("\"code\":200"))
+        assertTrue(hitJson, hitJson.contains("\"verified\":true"))
+        assertTrue(hitJson, hitJson.contains("\"fromCache\":true"))
+        assertTrue(hitJson, hitJson.contains("\"platform\":\"pyncmd\""))
+        assertEquals(callsAfterSeed, calls.get())
+
+        // Second request misses cleanly with zero upstream calls
+        val missJson = EmbeddedHttpServer.resolveExhaustedPrefetchCacheOnlyJson(engine, baseParams)
+        assertTrue(missJson, missJson.contains("\"code\":404"))
+        assertTrue(missJson, missJson.contains("\"prefetch_cache_miss\""))
+        assertEquals(callsAfterSeed, calls.get())
+    }
 }

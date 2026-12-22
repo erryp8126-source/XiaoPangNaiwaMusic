@@ -637,4 +637,208 @@ class SpeculativePrefetchHandoffTest {
         assertFalse("Clock rollback must reject handoff immediately", missRollback!!.fromCache)
         assertTrue(runnerCalls.get() > beforeRollback)
     }
+
+    @Test
+    fun r102IsolatedExhaustedPyncmdHandoffMatches108134AndStaysInvisibleToR66() {
+        val now = AtomicLong(1_797_952_996_130L)
+        val runnerCalls = AtomicInteger(0)
+        val engine = makeEngine(now::get) { src ->
+            val n = runnerCalls.incrementAndGet()
+            if (src == "pyncmd") {
+                MusicUnblockEngine.UnblockResult(
+                    url = "https://cdn.example.org/pyncmd_108134_$n.mp3",
+                    br = 320_000,
+                    size = 9_100_000L,
+                    platform = "pyncmd"
+                )
+            } else {
+                null
+            }
+        }
+
+        // 1. Speculative prefetch (+600ms) verifies pyncmd (skipProbe=false, netease, artists " / ")
+        now.addAndGet(600L)
+        val epoch = engine.currentPrefetchHandoffEpoch()
+        val prefetchRes = engine.unblock(
+            songId = "108134",
+            songName = "测试曲目",
+            artists = "歌手甲 / 歌手乙",
+            enabledSources = defaultMultiSources,
+            expectedDurationMs = 229_500L,
+            skipProbe = false,
+            originalSource = "netease",
+            speculativePrefetchHandoffEpoch = epoch
+        )
+        assertNotNull(prefetchRes)
+        assertTrue(prefetchRes!!.verified)
+        assertFalse(prefetchRes.fromCache)
+        assertEquals("pyncmd", prefetchRes.platform)
+        assertEquals(1L, engine.getExhaustedPyncmdHandoffPublishCount())
+        val callsAfterPrefetch = runnerCalls.get()
+
+        // 2. R66 allowPrefetchHandoff=true MUST NOT consume pyncmd (R66 remains migu/kuwo only)
+        val r66Attempt = engine.unblock(
+            songId = "108134",
+            songName = "测试曲目",
+            artists = "歌手甲 歌手乙",
+            enabledSources = listOf("pyncmd"),
+            expectedDurationMs = 229_500L,
+            skipProbe = true,
+            allowPrefetchHandoff = true
+        )
+        assertNotNull(r66Attempt)
+        assertFalse("R66 must never consume pyncmd", r66Attempt!!.fromCache)
+        assertEquals(0L, engine.getPrefetchHandoffHitCount())
+        assertTrue(runnerCalls.get() > callsAfterPrefetch)
+
+        // 3. Exhausted local-only lookup at +3844ms consumes it ONCE with zero extra source calls
+        val callsBeforeConsume = runnerCalls.get()
+        now.addAndGet(3_244L)
+        val hit = engine.consumeExhaustedPyncmdPrefetchHandoff(
+            originalSource = null,
+            songId = "108134",
+            songName = "测试曲目",
+            artists = "歌手甲 歌手乙",
+            expectedDurationMs = 229_500L,
+            platform = "pyncmd"
+        )
+        assertNotNull(hit)
+        assertEquals(prefetchRes.url, hit!!.url)
+        assertEquals("pyncmd", hit.platform)
+        assertTrue(hit.verified)
+        assertTrue(hit.fromCache)
+        assertEquals(callsBeforeConsume, runnerCalls.get())
+        assertEquals(1L, engine.getExhaustedPyncmdHandoffHitCount())
+
+        // 4. One-shot: 2nd consume MUST return null and execute zero network calls
+        val second = engine.consumeExhaustedPyncmdPrefetchHandoff(
+            originalSource = "netease",
+            songId = "108134",
+            songName = "测试曲目",
+            artists = "歌手甲 歌手乙",
+            expectedDurationMs = 229_500L,
+            platform = "pyncmd"
+        )
+        assertNull(second)
+        assertEquals(callsBeforeConsume, runnerCalls.get())
+        assertEquals(1L, engine.getExhaustedPyncmdHandoffHitCount())
+    }
+
+    @Test
+    fun r102ExhaustedPyncmdEnforcesStrictMatchingDualClockTtlBoundsAndInvalidation() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val runnerCalls = AtomicInteger(0)
+        val engine = makeEngine(now::get) { src ->
+            val n = runnerCalls.incrementAndGet()
+            if (src == "pyncmd") {
+                MusicUnblockEngine.UnblockResult("https://cdn.example.org/py_$n.mp3", 320_000, 8_000_000L, "pyncmd")
+            } else {
+                null
+            }
+        }
+
+        fun seed(
+            id: String = "2001",
+            name: String = "曲名",
+            artists: String = "歌手",
+            dt: Long = 200_000L,
+            origin: String = "netease",
+            skipProbe: Boolean = false,
+            sources: List<String> = defaultMultiSources,
+            epoch: Long = engine.currentPrefetchHandoffEpoch(),
+            cancelled: () -> Boolean = { false }
+        ): MusicUnblockEngine.UnblockResult? = engine.unblock(
+            songId = id,
+            songName = name,
+            artists = artists,
+            enabledSources = sources,
+            expectedDurationMs = dt,
+            skipProbe = skipProbe,
+            originalSource = origin,
+            speculativePrefetchHandoffEpoch = epoch,
+            isCancelled = cancelled
+        )
+
+        // Key rejects non-numeric, wrong platform, external origin, dt<=0, blank title/artist
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("netease", "ext_qq_abc", "曲名", "歌手", 200_000L, "pyncmd"))
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("netease", "2001", "曲名", "歌手", 200_000L, "migu"))
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("external", "2001", "曲名", "歌手", 200_000L, "pyncmd"))
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("netease", "2001", "曲名", "歌手", 0L, "pyncmd"))
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("netease", "2001", " ", "歌手", 200_000L, "pyncmd"))
+        assertNull(MusicUnblockEngine.buildExhaustedPyncmdHandoffKey("netease", "2001", "曲名", "", 200_000L, "pyncmd"))
+
+        // skipProbe=true, pyncmd not enabled, cancelled prefetch never publish
+        assertNotNull(seed(id = "2002", skipProbe = true))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2002", "曲名", "歌手", 200_000L))
+        assertEquals(0L, engine.getExhaustedPyncmdHandoffPublishCount())
+
+        // fromCache=true hit from 15-min verifiedUrlCache MUST NOT publish
+        val fresh = seed(id = "2003")
+        assertNotNull(fresh)
+        assertFalse(fresh!!.fromCache)
+        assertEquals(1L, engine.getExhaustedPyncmdHandoffPublishCount())
+        // Consume first, then trigger a 15-min cache hit -> must NOT re-publish
+        assertNotNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2003", "曲名", "歌手", 200_000L))
+        val cachedHit = seed(id = "2003")
+        assertNotNull(cachedHit)
+        assertTrue(cachedHit!!.fromCache)
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2003", "曲名", "歌手", 200_000L))
+        assertEquals(1L, engine.getExhaustedPyncmdHandoffPublishCount())
+
+        // Strict matching checks (wrong songId/title/artist/exact dt/platform/origin leave entry untouched)
+        assertNotNull(seed(id = "2004"))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2005", "曲名", "歌手", 200_000L))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "别的曲", "歌手", 200_000L))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "曲名", "别的歌手", 200_000L))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "曲名", "歌手", 200_001L))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "曲名", "歌手", 200_000L, "kuwo"))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("external", "2004", "曲名", "歌手", 200_000L))
+        // Cancelled consumer returns null
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "曲名", "歌手", 200_000L, isCancelled = { true }))
+        // TTL expiry (>= 8000ms) discards entry
+        now.addAndGet(MusicUnblockEngine.EXHAUSTED_PYNCMD_HANDOFF_TTL_MS)
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2004", "曲名", "歌手", 200_000L))
+
+        // Wall-clock rollback invalidates entry immediately
+        assertNotNull(seed(id = "2006"))
+        now.addAndGet(-1_000L)
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2006", "曲名", "歌手", 200_000L))
+
+        // clearVerifiedCache, invalidateSpeculativePrefetchHandoff, invalidateExhaustedPyncmdHandoffForSong, forceRefresh, rejectedUrl
+        assertNotNull(seed(id = "2007"))
+        engine.clearVerifiedCache()
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2007", "曲名", "歌手", 200_000L))
+
+        assertNotNull(seed(id = "2008"))
+        engine.invalidateSpeculativePrefetchHandoff()
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2008", "曲名", "歌手", 200_000L))
+
+        assertNotNull(seed(id = "2009"))
+        engine.invalidateExhaustedPyncmdHandoffForSong("2009")
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2009", "曲名", "歌手", 200_000L))
+
+        assertNotNull(seed(id = "2010"))
+        engine.unblock("2010", "曲名", "歌手", listOf("pyncmd"), 200_000L, skipProbe = true, forceRefresh = true)
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2010", "曲名", "歌手", 200_000L))
+
+        val seededRej = seed(id = "2011")
+        assertNotNull(seededRej)
+        engine.unblock("2011", "曲名", "歌手", listOf("pyncmd"), 200_000L, skipProbe = true, rejectedUrl = seededRej!!.url)
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2011", "曲名", "歌手", 200_000L))
+
+        // Late callback with stale epoch cannot resurrect
+        val staleEpoch = engine.currentPrefetchHandoffEpoch()
+        engine.invalidateSpeculativePrefetchHandoff()
+        assertNotNull(seed(id = "2012", epoch = staleEpoch))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "2012", "曲名", "歌手", 200_000L))
+
+        // Bounded capacity (max 16 entries evicts eldest)
+        val total = MusicUnblockEngine.EXHAUSTED_PYNCMD_HANDOFF_MAX_ENTRIES + 2
+        for (i in 0 until total) {
+            assertNotNull(seed(id = "${3000 + i}"))
+        }
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "3000", "曲名", "歌手", 200_000L))
+        assertNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "3001", "曲名", "歌手", 200_000L))
+        assertNotNull(engine.consumeExhaustedPyncmdPrefetchHandoff("netease", "${3000 + total - 1}", "曲名", "歌手", 200_000L))
+    }
 }

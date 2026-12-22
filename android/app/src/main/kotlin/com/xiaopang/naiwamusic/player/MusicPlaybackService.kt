@@ -1761,6 +1761,7 @@ class MusicPlaybackService : MediaSessionService() {
                 val rejected = shouldInvalidateResolvedUrlOnError(error)
                 if (rejected) {
                     resolvedUrlCache.invalidateSong(currentSongId)
+                    runCatching { NaiwaApp.instance.unblockEngine.invalidateExhaustedPyncmdHandoffForSong(currentSongId) }
                 }
                 val resumePositionMs = seeks.position(
                     currentInstanceId, exoPlayer.currentPosition, (cachedPositionSec * 1000).toLong()
@@ -2211,6 +2212,7 @@ class MusicPlaybackService : MediaSessionService() {
 
         shortAudioRetryCount += 1
         resolvedUrlCache.invalidateSong(currentSongId)
+        runCatching { NaiwaApp.instance.unblockEngine.invalidateExhaustedPyncmdHandoffForSong(currentSongId) }
         playedStreams.invalidateSong(currentSongId)
         recoverRemoteAudio(expectedDurationMs, resumePosMs = 0L, forceAlternate = true)
         return true
@@ -2306,6 +2308,7 @@ class MusicPlaybackService : MediaSessionService() {
                     (candidate.source == "migu" && "migu" !in nativeUnblockSources)) return@post
                 playedStreams.invalidateSong(songId)
                 resolvedUrlCache.invalidateSong(songId)
+                runCatching { NaiwaApp.instance.unblockEngine.invalidateExhaustedPyncmdHandoffForSong(songId) }
                 recoverRemoteAudio(durationMs, stalledPosition, false, reconnect = false, prepared = candidate)
             }
         }
