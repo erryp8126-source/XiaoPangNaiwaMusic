@@ -19183,3 +19183,117 @@ test("R92: mobilePlayerPresentation backdrop contrast, cover style cycling, aria
   assert.match(vueSrc, /:aria-pressed="isFavorite"/);
   assert.match(vueSrc, /role="button"/);
 });
+
+test("R94: desktopPlayerPresentation gradient order, scoped vars, slider keys, Space guard, and MusicFull/SimplePlayBar a11y", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const modPath = path.join(repoRoot, "upstream/src/renderer/utils/desktopPlayerPresentation.ts");
+  assert.equal(fs.existsSync(modPath), true, "desktopPlayerPresentation.ts must exist");
+  const mod = await import(pathToFileURL(modPath).href);
+  const colorMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/coverColorExtractor.ts")).href
+  );
+
+  // 1. Gradient color replacement MUST replace #ffffff8a before #ffffff
+  const grad = "linear-gradient(to right, #ffffff 0%, #ffffff 42%, #ffffff8a 42%, #ffffff8a 100%)";
+  const replaced = mod.applyLyricGradientColors(grad, "#111827", "rgba(17, 24, 39, 0.68)");
+  assert.equal(
+    replaced,
+    "linear-gradient(to right, #111827 0%, #111827 42%, rgba(17, 24, 39, 0.68) 42%, rgba(17, 24, 39, 0.68) 100%)",
+    "must not partially corrupt #ffffff8a into #1118278a"
+  );
+  assert.equal(replaced.includes("8a"), false);
+  assert.equal(mod.applyLyricGradientColors("", "#fff", "#ccc"), "");
+
+  // 2. Scoped desktop backdrop variables (no neon green, ultra-light cover safe, custom bg safe)
+  const ultraLightPalette = colorMod.buildDynamicPalette([255, 255, 255], [244, 247, 252]);
+  const darkVars = mod.buildDesktopBackdropVars({
+    theme: "default",
+    dynamicBackgroundEnabled: true,
+    useCustomBackground: false,
+    isLightSurface: false,
+    palette: ultraLightPalette,
+  });
+  assert.equal(darkVars["--text-color-active"], "#f8fafc");
+  assert.equal(darkVars["--player-play-ink"], "#0f172a");
+  assert.equal(darkVars["--player-cover-opacity"], "0.40");
+  assert.ok(!Object.values(darkVars).some((v) => /#1ed760|#73e49a/i.test(v)));
+
+  const lightVars = mod.buildDesktopBackdropVars({
+    theme: "light",
+    dynamicBackgroundEnabled: true,
+    useCustomBackground: false,
+    isLightSurface: true,
+    palette: ultraLightPalette,
+  });
+  assert.equal(lightVars["--text-color-active"], "#111827");
+  assert.equal(lightVars["--player-play-ink"], "#ffffff");
+  assert.equal(lightVars["--player-cover-opacity"], "0.22");
+
+  const customVars = mod.buildDesktopBackdropVars({
+    theme: "default",
+    dynamicBackgroundEnabled: true,
+    useCustomBackground: true,
+    isLightSurface: false,
+    palette: ultraLightPalette,
+  });
+  assert.equal(customVars["--player-cover-opacity"], "0");
+  assert.equal(customVars["--dyn-primary"], "#0f141e");
+
+  // 3. Progress slider keyboard actions (arrows, shift, page, home/end, clamping, non-intercept)
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowRight", false, 20, 240), 25);
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowLeft", false, 20, 240), 15);
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowRight", true, 20, 240), 35);
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowLeft", true, 5, 240), 0);
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowUp", false, 238, 240), 240);
+  assert.equal(mod.computeProgressSliderKeyAction("PageUp", false, 10, 240), 25);
+  assert.equal(mod.computeProgressSliderKeyAction("PageDown", false, 10, 240), 0);
+  assert.equal(mod.computeProgressSliderKeyAction("Home", false, 90, 240), 0);
+  assert.equal(mod.computeProgressSliderKeyAction("End", false, 90, 240), 239);
+  assert.equal(mod.computeProgressSliderKeyAction("Space", false, 90, 240), null);
+  assert.equal(mod.computeProgressSliderKeyAction(" ", false, 90, 240), null);
+  assert.equal(mod.computeProgressSliderKeyAction("ArrowRight", false, 10, 0), null);
+
+  // 4. Space propagation guard for buttons/inputs/sliders vs plain containers
+  assert.equal(mod.isInteractiveControlForSpace("BUTTON"), true);
+  assert.equal(mod.isInteractiveControlForSpace("INPUT"), true);
+  assert.equal(mod.isInteractiveControlForSpace("TEXTAREA"), true);
+  assert.equal(mod.isInteractiveControlForSpace("SELECT"), true);
+  assert.equal(mod.isInteractiveControlForSpace("DIV", "slider"), true);
+  assert.equal(mod.isInteractiveControlForSpace("DIV", null, true), true);
+  assert.equal(mod.isInteractiveControlForSpace("DIV", null, false), false);
+  assert.equal(mod.isInteractiveControlForSpace("SPAN"), false);
+
+  // 5. Desktop aria labels
+  const labels = mod.getDesktopPlayerAriaLabels({
+    isPlaying: true,
+    isFullScreen: false,
+    isMuted: true,
+    playModeText: "随机播放",
+    songTitle: "暮光车站",
+  });
+  assert.equal(labels.close, "收起全屏播放页");
+  assert.equal(labels.fullscreen, "进入全屏");
+  assert.equal(labels.mute, "取消静音");
+  assert.ok(labels.playPause.includes("暂停播放") && labels.playPause.includes("暮光车站"));
+  assert.ok(labels.playMode.includes("随机播放"));
+
+  // 6. Structural invariants: zero :root writes, explicit z-index 9998, focusable buttons, slider role
+  const musicFullSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/lyric/MusicFull.vue"),
+    "utf-8"
+  );
+  const simpleBarSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/player/SimplePlayBar.vue"),
+    "utf-8"
+  );
+  assert.doesNotMatch(musicFullSrc, /document\.documentElement\.style\.setProperty/);
+  assert.match(musicFullSrc, /:z-index="9998"/);
+  assert.match(musicFullSrc, /<button[^>]*control-btn-close/);
+  assert.match(musicFullSrc, /<button[^>]*control-btn-settings/);
+  assert.match(musicFullSrc, /<button[^>]*control-btn-fullscreen/);
+  assert.match(musicFullSrc, /applyLyricGradientColors/);
+  assert.match(musicFullSrc, /@keyup="handleDrawerKeyUp"/);
+  assert.match(simpleBarSrc, /role="slider"/);
+  assert.match(simpleBarSrc, /@keydown="handleProgressKeyDown"/);
+  assert.doesNotMatch(simpleBarSrc, /#1ed760|#73e49a/i);
+});
