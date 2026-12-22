@@ -5127,3 +5127,322 @@ test('R102 耗尽兜底排除强刷/固定顺序/未试 pyncmd/候选已拒/预�
     assert.deepEqual(started, []);
   }
 });
+
+test('R103 androidLocalPrefetch 严格限定本机回环/无自定义地址/合法令牌/禁重定向/令牌不进 URL', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_300_000 });
+  const { registerHooks } = await import('node:module');
+  const { existsSync } = await import('node:fs');
+  const { fileURLToPath, pathToFileURL } = await import('node:url');
+  const { dirname, resolve } = await import('node:path');
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    }
+  });
+  t.after(() => hook.deregister());
+  const {
+    resolveTrustedAndroidLocalMusicTarget,
+    isTrustedAndroidLocalMusicServerActive,
+    fetchAndroidExhaustedPyncmdPrefetch
+  } = await import('../src/renderer/services/androidLocalPrefetch.ts');
+  const { saveAndroidServerConfig } = await import('../src/renderer/utils/bridge/core.ts');
+
+  const validToken = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const prevWindow = globalThis.window;
+  const restoreWindow = () => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  };
+  t.after(restoreWindow);
+
+  let cfgObj = {
+    mode: 'local',
+    localPort: 30488,
+    localToken: validToken,
+    customApiUrl: '',
+    customMusicApiUrl: '',
+    floatingLyricEnabled: false
+  };
+  const setMockAndroid = (nextCfg, extraWindow = {}) => {
+    cfgObj = nextCfg;
+    globalThis.window = {
+      AlgerAndroid: {
+        getServerConfig: () => JSON.stringify(cfgObj),
+        setServerConfig: (raw) => {
+          cfgObj = JSON.parse(raw);
+          return JSON.stringify(cfgObj);
+        }
+      },
+      ...extraWindow
+    };
+  };
+
+  // 1) Valid Android local server -> exactly 1 fetch with strict security options & token only in header
+  {
+    setMockAndroid({
+      mode: 'local',
+      localPort: 30488,
+      localToken: validToken,
+      customApiUrl: '',
+      customMusicApiUrl: '',
+      floatingLyricEnabled: false
+    });
+    assert.equal(isTrustedAndroidLocalMusicServerActive(), true);
+    const target = resolveTrustedAndroidLocalMusicTarget();
+    assert.equal(target?.endpointUrl, 'http://127.0.0.1:30488/music');
+    assert.equal(target?.token, validToken);
+
+    const calls = [];
+    const res = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '测试歌', artist: '歌手甲 歌手乙', dt: 229500, source: 'netease' },
+      {
+        timeoutMs: 200,
+        fetchImpl: async (url, init) => {
+          calls.push({ url, init });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              code: 200,
+              data: {
+                url: 'https://cdn.example.org/py_108134.mp3',
+                platform: 'pyncmd',
+                source: 'pyncmd',
+                br: 320000,
+                size: 9100000,
+                verified: true,
+                fromCache: true
+              }
+            })
+          };
+        }
+      }
+    );
+    assert.equal(calls.length, 1);
+    const u = new URL(calls[0].url);
+    assert.equal(u.origin, 'http://127.0.0.1:30488');
+    assert.equal(u.pathname, '/music');
+    assert.equal(u.searchParams.get('id'), '108134');
+    assert.equal(u.searchParams.get('sources'), 'pyncmd');
+    assert.equal(u.searchParams.get('exhaustedPrefetchCacheOnly'), '1');
+    assert.equal(u.searchParams.has('token'), false);
+    assert.equal(calls[0].url.includes(validToken), false);
+    assert.equal(calls[0].init.method, 'GET');
+    assert.equal(calls[0].init.headers['X-Alger-Token'], validToken);
+    assert.equal(calls[0].init.credentials, 'omit');
+    assert.equal(calls[0].init.redirect, 'error');
+    assert.equal(calls[0].init.cache, 'no-store');
+    assert.ok(calls[0].init.signal instanceof AbortSignal);
+    assert.deepEqual(res, {
+      url: 'https://cdn.example.org/py_108134.mp3',
+      source: 'pyncmd',
+      strategy: 'unblockMusic',
+      platform: 'pyncmd',
+      br: 320000,
+      size: 9100000,
+      verified: true
+    });
+  }
+
+  // 2) Rejected environments & configs -> ZERO fetch calls
+  const badConfigs = [
+    { name: 'custom_music_url', cfg: { mode: 'local', localPort: 30488, localToken: validToken, customApiUrl: '', customMusicApiUrl: 'https://remote.example.com', floatingLyricEnabled: false } },
+    { name: 'custom_mode', cfg: { mode: 'custom', localPort: 30488, localToken: validToken, customApiUrl: 'https://api.example.com', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'port_zero', cfg: { mode: 'local', localPort: 0, localToken: validToken, customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'port_overflow', cfg: { mode: 'local', localPort: 70000, localToken: validToken, customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'missing_token', cfg: { mode: 'local', localPort: 30488, localToken: '', customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'short_token', cfg: { mode: 'local', localPort: 30488, localToken: 'abc123', customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'crlf_token', cfg: { mode: 'local', localPort: 30488, localToken: `${validToken}\r\nX-Bad:1`, customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false } },
+    { name: 'ios_platform', cfg: { mode: 'local', localPort: 30488, localToken: validToken, customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false }, extra: { __ALGER_PLATFORM__: 'ios' } },
+    { name: 'electron_env', cfg: { mode: 'local', localPort: 30488, localToken: validToken, customApiUrl: '', customMusicApiUrl: '', floatingLyricEnabled: false }, extra: { electron: {} } }
+  ];
+  for (const bc of badConfigs) {
+    setMockAndroid(bc.cfg, bc.extra || {});
+    let calls = 0;
+    const res = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '测试歌', artist: '歌手', dt: 229500 },
+      { fetchImpl: async () => { calls += 1; return { ok: true, status: 200, json: async () => ({}) }; } }
+    );
+    assert.equal(res, null, bc.name);
+    assert.equal(calls, 0, bc.name);
+  }
+  // Non-Android (no AlgerAndroid)
+  delete globalThis.window;
+  assert.equal(isTrustedAndroidLocalMusicServerActive(), false);
+  assert.equal(
+    await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '测试歌', artist: '歌手', dt: 229500 },
+      { fetchImpl: async () => { throw new Error('must not call'); } }
+    ),
+    null
+  );
+
+  // 3) Bad responses (redirect error, non-200, unverified, not fromCache, wrong platform, non-http url) & signal-ignoring timeout
+  setMockAndroid({
+    mode: 'local',
+    localPort: 30488,
+    localToken: validToken,
+    customApiUrl: '',
+    customMusicApiUrl: '',
+    floatingLyricEnabled: false
+  });
+  for (const badResp of [
+    async () => { throw new TypeError('redirect blocked'); },
+    async () => ({ ok: false, status: 403, json: async () => ({ code: 403 }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ code: 200, data: { url: 'https://cdn.example.org/a.mp3', platform: 'pyncmd', verified: false, fromCache: true } }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ code: 200, data: { url: 'https://cdn.example.org/a.mp3', platform: 'pyncmd', verified: true, fromCache: false } }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ code: 200, data: { url: 'https://cdn.example.org/a.mp3', platform: 'migu', verified: true, fromCache: true } }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ code: 200, data: { url: 'file:///tmp/a.mp3', platform: 'pyncmd', verified: true, fromCache: true } }) })
+  ]) {
+    const out = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '测试歌', artist: '歌手', dt: 229500 },
+      { fetchImpl: badResp }
+    );
+    assert.equal(out, null);
+  }
+  // Fetch ignores signal completely -> still resolves null promptly at 200ms
+  let lateTimerCleared = true;
+  const hangPromise = fetchAndroidExhaustedPyncmdPrefetch(
+    { id: '108134', name: '测试歌', artist: '歌手', dt: 229500 },
+    {
+      timeoutMs: 200,
+      fetchImpl: () =>
+        new Promise(() => {
+          lateTimerCleared = false;
+        })
+    }
+  );
+  t.mock.timers.tick(199);
+  await Promise.resolve();
+  t.mock.timers.tick(1);
+  assert.equal(await hangPromise, null);
+  assert.equal(lateTimerCleared, false);
+  // Restore clean bridge state
+  saveAndroidServerConfig({ mode: 'local', localPort: 30488, localToken: validToken, customApiUrl: '', customMusicApiUrl: '' });
+});
+
+test('R103 coordinator 真正限制 200ms 竞速上限（回调完全忽略 signal），切歌与二次上下文失效不误启播', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_350_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeFail = (key) => ({
+    key,
+    isOfficial: false,
+    resolve: ({ signal }) =>
+      new Promise((resolve) => {
+        const id = setTimeout(() => { if (!signal.aborted) resolve(null); }, 100);
+        signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 2000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R103 coord test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) Callback completely ignores signal and resolves late after 5000ms -> coordinator settles at ~300ms (100ms + 200ms)
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    let resolveLate;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r103-ignore-signal-timeout',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [makeFail('pyncmd'), makeFail('migu')],
+      consumeExhaustedPrefetchFallback: () =>
+        new Promise((resolve) => {
+          resolveLate = resolve;
+        }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'ignore-signal-timeout');
+    assert.equal(res.outcome, 'no-source');
+    assert.ok(res.elapsedMs <= 340, `expected <=340ms, got ${res.elapsedMs}`);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 0);
+    resolveLate?.({ url: 'https://cdn.example.org/late.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true });
+    await flush();
+    assert.deepEqual(started, []);
+  }
+
+  // 2) Track switch cancels signal-ignoring lookup immediately before 200ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    const started = [];
+    let resolveLate;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r103-cancel-ignore-signal',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      externalSignal: ac.signal,
+      fallbackProviders: [makeFail('pyncmd'), makeFail('migu')],
+      consumeExhaustedPrefetchFallback: () =>
+        new Promise((resolve) => {
+          resolveLate = resolve;
+        }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    await flush();
+    t.mock.timers.tick(120);
+    await flush();
+    ac.abort();
+    const res = await advanceToDone(job, 'cancel-ignore-signal', 500);
+    assert.equal(res.outcome, 'cancelled');
+    assert.ok(res.elapsedMs <= 160, `expected <=160ms, got ${res.elapsedMs}`);
+    resolveLate?.({ url: 'https://cdn.example.org/late-cancel.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true });
+    await flush();
+    assert.deepEqual(started, []);
+  }
+
+  // 3) Context flips invalid AFTER lookup returns -> discarded before startPlayer
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    let stillValid = true;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r103-ctx-changed-after-lookup',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [makeFail('pyncmd'), makeFail('migu')],
+      isExhaustedPrefetchStillValid: () => stillValid,
+      consumeExhaustedPrefetchFallback: async () => {
+        stillValid = false;
+        return {
+          url: 'https://cdn.example.org/stale-ctx.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true
+        };
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'ctx-changed-after-lookup');
+    assert.equal(res.outcome, 'no-source');
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 0);
+    assert.deepEqual(started, []);
+  }
+});

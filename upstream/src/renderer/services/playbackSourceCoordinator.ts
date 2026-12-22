@@ -395,6 +395,7 @@ export interface PlayWithCoordinatorOptions {
   allowEarlyOfficialRetry?: boolean;
   allowPostNeutralGdWindow?: boolean;
   allowSoleRotatingTailExtension?: boolean;
+  isExhaustedPrefetchStillValid?: () => boolean;
   consumeExhaustedPrefetchFallback?: (ctx: {
     signal: AbortSignal;
     timeoutMs: number;
@@ -1632,6 +1633,7 @@ export class PlaybackSourceCoordinator {
             optimisticClaimed ||
             optimisticFailed ||
             delivered.size > 0 ||
+            opts.isExhaustedPrefetchStillValid?.() === false ||
             liveRemainingMs <
               EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS + MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS
           ) {
@@ -1644,13 +1646,20 @@ export class PlaybackSourceCoordinator {
           const lookupCtrl = new AbortController();
           activeWorkerControllers.add(lookupCtrl);
           let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+          let onLookupAbort: (() => void) | undefined;
           const clearLookupTimer = () => {
             if (lookupTimer !== undefined) {
               clearTimeout(lookupTimer);
               lookupTimer = undefined;
             }
           };
-          lookupCtrl.signal.addEventListener('abort', clearLookupTimer, { once: true });
+          const abortRace = new Promise<null>((resolve) => {
+            onLookupAbort = () => {
+              clearLookupTimer();
+              resolve(null);
+            };
+            lookupCtrl.signal.addEventListener('abort', onLookupAbort, { once: true });
+          });
           lookupTimer = setTimeout(() => {
             lookupTimer = undefined;
             if (!lookupCtrl.signal.aborted) {
@@ -1660,17 +1669,22 @@ export class PlaybackSourceCoordinator {
 
           void (async () => {
             try {
-              const rawCand = await opts
-                .consumeExhaustedPrefetchFallback!({
-                  signal: lookupCtrl.signal,
-                  timeoutMs: EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS
-                })
+              const lookupWork = Promise.resolve()
+                .then(() =>
+                  opts.consumeExhaustedPrefetchFallback!({
+                    signal: lookupCtrl.signal,
+                    timeoutMs: EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS
+                  })
+                )
                 .catch(() => null);
+              void lookupWork.catch(() => {});
+              const rawCand = await Promise.race([lookupWork, abortRace]);
               clearLookupTimer();
               if (
                 settled ||
                 masterAbort.signal.aborted ||
                 lookupCtrl.signal.aborted ||
+                opts.isExhaustedPrefetchStillValid?.() === false ||
                 !rawCand?.url ||
                 !rawCand.url.startsWith('http') ||
                 rawCand.verified !== true ||
@@ -1718,7 +1732,13 @@ export class PlaybackSourceCoordinator {
                 })
                 .catch(() => false);
               lookupCtrl.signal.removeEventListener('abort', forwardAbort);
-              if (settled || masterAbort.signal.aborted || lookupCtrl.signal.aborted) {
+              if (
+                settled ||
+                masterAbort.signal.aborted ||
+                lookupCtrl.signal.aborted ||
+                opts.isExhaustedPrefetchStillValid?.() === false
+              ) {
+                if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
                 finishAllFailed();
                 return;
               }
@@ -1735,7 +1755,14 @@ export class PlaybackSourceCoordinator {
                 initialSeekSec,
                 startAttemptAt
               );
-              if (!ready || settled || masterAbort.signal.aborted || lookupCtrl.signal.aborted) {
+              if (
+                !ready ||
+                settled ||
+                masterAbort.signal.aborted ||
+                lookupCtrl.signal.aborted ||
+                opts.isExhaustedPrefetchStillValid?.() === false
+              ) {
+                if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
                 finishAllFailed();
                 return;
               }
@@ -1744,7 +1771,9 @@ export class PlaybackSourceCoordinator {
             } catch {
               finishAllFailed();
             } finally {
-              lookupCtrl.signal.removeEventListener('abort', clearLookupTimer);
+              if (onLookupAbort) {
+                lookupCtrl.signal.removeEventListener('abort', onLookupAbort);
+              }
               clearLookupTimer();
               activeWorkerControllers.delete(lookupCtrl);
             }

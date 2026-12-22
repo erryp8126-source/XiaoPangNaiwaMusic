@@ -1,6 +1,7 @@
 import { cloneDeep } from 'lodash';
 
 import { musicDB } from '@/hooks/musicDB';
+import { fetchAndroidExhaustedPyncmdPrefetch } from '@/services/androidLocalPrefetch';
 import {
   PLAYBACK_MAX_CONCURRENT_SOURCES,
   PLAYBACK_PROBE_TIMEOUT_MS,
@@ -460,42 +461,26 @@ export async function consumeAndroidExhaustedPyncmdPrefetch(
     const name = String(baseParams?.name ?? '').trim();
     const artist = String(baseParams?.artist ?? '').trim();
     const dt = Number(baseParams?.dt ?? 0);
-    if (!name || !artist || !Number.isFinite(dt) || dt <= 0) {
-      return null;
-    }
-    const resp = await requestMusic.get<any>('/music', {
-      params: {
-        ...baseParams,
-        sources: 'pyncmd',
-        exhaustedPrefetchCacheOnly: '1'
-      },
-      signal: options.signal,
-      timeout: Math.min(250, Math.max(50, options.timeoutMs ?? 200))
-    });
-    if (options.signal?.aborted || resp?.data?.code !== 200) {
-      return null;
-    }
-    const resolved = resp?.data?.data;
-    const platform = String(resolved?.platform || resolved?.source || '').trim().toLowerCase();
     if (
-      !resolved?.url ||
-      typeof resolved.url !== 'string' ||
-      !resolved.url.startsWith('http') ||
-      resolved.verified !== true ||
-      resolved.fromCache !== true ||
-      platform !== 'pyncmd'
+      baseParams.externalSource ||
+      baseParams.externalId ||
+      !name ||
+      !artist ||
+      !Number.isFinite(dt) ||
+      dt <= 0
     ) {
       return null;
     }
-    return {
-      url: resolved.url,
-      source: 'pyncmd',
-      strategy: 'unblockMusic',
-      platform: 'pyncmd',
-      br: Number(resolved.br) || 320000,
-      size: Number(resolved.size) || 0,
-      verified: true
-    };
+    return await fetchAndroidExhaustedPyncmdPrefetch(
+      {
+        id: cleanId,
+        name,
+        artist,
+        dt,
+        source: typeof data?.source === 'string' ? data.source : undefined
+      },
+      options
+    );
   } catch {
     return null;
   }

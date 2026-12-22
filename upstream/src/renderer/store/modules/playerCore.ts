@@ -11,6 +11,7 @@ import {
 } from '@/api/musicParser';
 import { useLyrics, useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService, isPlaybackCancelledError } from '@/services/audioService';
+import { isTrustedAndroidLocalMusicServerActive } from '@/services/androidLocalPrefetch';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import {
   IMPORT_LOCAL_FILE_LABEL,
@@ -1506,18 +1507,78 @@ export const usePlayerCoreStore = defineStore(
           const authGenAtStart = playbackSourceCoordinator.getAuthContextGeneration();
           const cacheEpochAtStart = playbackSourceCoordinator.getCacheEpoch();
           const qualityAtStart = currentQuality;
-          const allowExhaustedPyncmdHandoff = shouldEnableAndroidExhaustedPyncmdHandoff({
-            isAndroid: isAndroid(),
-            preserveSourceOrder,
-            hasSongCustomConfig,
-            isExternalTrack: isExtTrack,
-            useCustomApi,
-            unblockEnabled,
-            isOffline: isOfflineNow(),
-            forceRefresh: effectiveForceRefresh,
-            isNumericNetease,
-            fallbackProviderKeys: fallbackProviders.map((p) => p.key)
-          });
+          const readLocalTokenSafely = (): string | null => {
+            try {
+              if (typeof localStorage === 'undefined') return null;
+              return (localStorage.getItem('token') ?? '').trim();
+            } catch {
+              return null;
+            }
+          };
+          const tokenAtStart = readLocalTokenSafely();
+          const sourcesSnapshotAtStart = Array.isArray(settingsStore.setData?.enabledMusicSources)
+            ? settingsStore.setData.enabledMusicSources.join(',')
+            : null;
+          const customApiPluginAtStart = Boolean(settingsStore.setData?.customApiPlugin);
+          const allowExhaustedPyncmdHandoff =
+            isTrustedAndroidLocalMusicServerActive() &&
+            shouldEnableAndroidExhaustedPyncmdHandoff({
+              isAndroid: isAndroid(),
+              preserveSourceOrder,
+              hasSongCustomConfig,
+              isExternalTrack: isExtTrack,
+              useCustomApi,
+              unblockEnabled,
+              isOffline: isOfflineNow(),
+              forceRefresh: effectiveForceRefresh,
+              isNumericNetease,
+              fallbackProviderKeys: fallbackProviders.map((p) => p.key)
+            });
+          const isExhaustedPrefetchContextStillValid = (): boolean => {
+            if (!allowExhaustedPyncmdHandoff) return false;
+            try {
+              if (
+                !playbackRequestManager.isRequestValid(requestId) ||
+                userPlayIntent.value !== true ||
+                String(playMusic.value?.id ?? '') !== String(originalMusic.id ?? '') ||
+                isOfflineNow() ||
+                !isTrustedAndroidLocalMusicServerActive() ||
+                playbackSourceCoordinator.getAuthContextGeneration() !== authGenAtStart ||
+                playbackSourceCoordinator.getQqBindingGeneration() !== qqGenAtStart ||
+                playbackSourceCoordinator.getCacheEpoch() !== cacheEpochAtStart
+              ) {
+                return false;
+              }
+              const liveToken = readLocalTokenSafely();
+              if (tokenAtStart === null || liveToken !== tokenAtStart) return false;
+              const liveSetData = settingsStore.setData;
+              if (!liveSetData) return false;
+              const liveQuality = liveSetData.musicQuality || 'higher';
+              const liveSources = liveSetData.enabledMusicSources;
+              const liveSourcesSnapshot = Array.isArray(liveSources)
+                ? liveSources.join(',')
+                : null;
+              const liveCustomApiPlugin = Boolean(liveSetData.customApiPlugin);
+              const pyncmdStillEnabled =
+                liveSetData.enableMusicUnblock !== false &&
+                (!Array.isArray(liveSources) ||
+                  liveSources.length === 0 ||
+                  liveSources.includes('pyncmd'));
+              if (
+                liveQuality !== qualityAtStart ||
+                liveSourcesSnapshot !== sourcesSnapshotAtStart ||
+                liveCustomApiPlugin ||
+                liveCustomApiPlugin !== customApiPluginAtStart ||
+                !pyncmdStillEnabled ||
+                SongSourceConfigManager.getConfig(originalMusic.id) != null
+              ) {
+                return false;
+              }
+              return true;
+            } catch {
+              return false;
+            }
+          };
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
@@ -1560,30 +1621,23 @@ export const usePlayerCoreStore = defineStore(
               isOffline: isOfflineNow(),
               forceRefresh: effectiveForceRefresh
             }),
+            isExhaustedPrefetchStillValid: allowExhaustedPyncmdHandoff
+              ? isExhaustedPrefetchContextStillValid
+              : undefined,
             consumeExhaustedPrefetchFallback: allowExhaustedPyncmdHandoff
-              ? ({ signal, timeoutMs }) => {
-                  const liveQuality = settingsStore.setData?.musicQuality || 'higher';
-                  const liveSources = settingsStore.setData?.enabledMusicSources;
-                  const pyncmdStillEnabled =
-                    settingsStore.setData?.enableMusicUnblock !== false &&
-                    (!Array.isArray(liveSources) ||
-                      liveSources.length === 0 ||
-                      liveSources.includes('pyncmd'));
-                  if (
-                    !playbackRequestManager.isRequestValid(requestId) ||
-                    isOfflineNow() ||
-                    playbackSourceCoordinator.getAuthContextGeneration() !== authGenAtStart ||
-                    playbackSourceCoordinator.getQqBindingGeneration() !== qqGenAtStart ||
-                    playbackSourceCoordinator.getCacheEpoch() !== cacheEpochAtStart ||
-                    liveQuality !== qualityAtStart ||
-                    !pyncmdStillEnabled
-                  ) {
-                    return Promise.resolve(null);
+              ? async ({ signal, timeoutMs }) => {
+                  if (!isExhaustedPrefetchContextStillValid() || signal.aborted) {
+                    return null;
                   }
-                  return consumeAndroidExhaustedPyncmdPrefetch(originalMusic.id, originalMusic, {
-                    signal,
-                    timeoutMs
-                  });
+                  const hit = await consumeAndroidExhaustedPyncmdPrefetch(
+                    originalMusic.id,
+                    originalMusic,
+                    { signal, timeoutMs }
+                  );
+                  if (!hit || signal.aborted || !isExhaustedPrefetchContextStillValid()) {
+                    return null;
+                  }
+                  return hit;
                 }
               : undefined,
             officialTimeoutRetryDowngradeQuality,
