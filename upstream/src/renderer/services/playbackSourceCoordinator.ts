@@ -118,8 +118,91 @@ export interface ResolvedCandidateAudio {
   verified?: boolean;
   fromOfficial?: boolean;
   fallbackFrom?: string;
+  temporaryDowngrade?: boolean;
+  requestedQuality?: string;
+  effectiveQuality?: string;
   /** 仅内存态使用的 QQ songmid（用于真实起播门控后学习，绝不进入 verifiedCache 或普通来源偏好） */
   qqMid?: string;
+}
+
+export function resolveTemporaryDowngradeQuality(
+  requestedQuality: string | null | undefined
+): string | null {
+  const normalized = String(requestedQuality || '').trim().toLowerCase();
+  if (
+    normalized === 'jymaster' ||
+    normalized === 'sky' ||
+    normalized === 'jyeffect' ||
+    normalized === 'hires' ||
+    normalized === 'lossless' ||
+    normalized === 'exhigh'
+  ) {
+    return 'higher';
+  }
+  if (normalized === 'higher') {
+    return 'standard';
+  }
+  return null;
+}
+
+export function isWeakOrDataSaverNetwork(
+  connection?: { saveData?: boolean; rtt?: number; effectiveType?: string; downlink?: number },
+  slowWindowActive = false
+): boolean {
+  const slowDownlink =
+    typeof connection?.downlink === 'number' &&
+    Number.isFinite(connection.downlink) &&
+    connection.downlink > 0 &&
+    connection.downlink < 0.5;
+  return Boolean(
+    slowWindowActive ||
+      connection?.saveData ||
+      (connection?.rtt ?? 0) >= 400 ||
+      ['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '') ||
+      slowDownlink
+  );
+}
+
+export function shouldEnableAndroidWeakNetOfficialRetryDowngrade(params: {
+  isAndroid: boolean;
+  bridgeSupportsTemporaryDowngrade: boolean;
+  hasOfficialProvider: boolean;
+  isNumericNetease: boolean;
+  preserveSourceOrder: boolean;
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  isLocal: boolean;
+  isPodcast: boolean;
+  isDownloaded: boolean;
+  isPrewarm: boolean;
+  isOffline: boolean;
+  hasCompleteHighQualityCache: boolean;
+  hasPartialHighQualityCache: boolean;
+  isWeakOrDataSaver: boolean;
+  requestedQuality: string | null | undefined;
+}): string | null {
+  if (
+    !params.isAndroid ||
+    !params.bridgeSupportsTemporaryDowngrade ||
+    !params.hasOfficialProvider ||
+    !params.isNumericNetease ||
+    params.preserveSourceOrder ||
+    params.hasSongCustomConfig ||
+    params.isExternalTrack ||
+    params.useCustomApi ||
+    params.isLocal ||
+    params.isPodcast ||
+    params.isDownloaded ||
+    params.isPrewarm ||
+    params.isOffline ||
+    params.hasCompleteHighQualityCache ||
+    params.hasPartialHighQualityCache ||
+    !params.isWeakOrDataSaver
+  ) {
+    return null;
+  }
+  return resolveTemporaryDowngradeQuality(params.requestedQuality);
 }
 
 export function shouldEnableAndroidAutoGdYield(params: {
@@ -200,6 +283,8 @@ export interface SourceProviderDescriptor {
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
     allowAutoPrefetchReuse?: boolean;
+    temporaryDowngrade?: boolean;
+    downgradeQuality?: string;
     markNeutralSkip?: () => void;
   }) => Promise<ResolvedCandidateAudio | null>;
 }
@@ -255,6 +340,7 @@ export interface PlayWithCoordinatorOptions {
   forceRefresh?: boolean;
   allowHardRejectExtension?: boolean;
   allowEarlyOfficialRetry?: boolean;
+  officialTimeoutRetryDowngradeQuality?: string | null;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
   fallbackProviders: SourceProviderDescriptor[];
@@ -605,6 +691,10 @@ export class PlaybackSourceCoordinator {
 
   constructor(options: { nowFn?: () => number } = {}) {
     this.nowFn = options.nowFn ?? (() => Date.now());
+  }
+
+  public isInSlowWindow(): boolean {
+    return this.nowFn() < this.slowUntil;
   }
 
   // Background work must not compete with the current stream or take over its controller.
@@ -1271,7 +1361,9 @@ export class PlaybackSourceCoordinator {
           if (finalWinner.fromOfficial) {
             this.recordOfficialSuccess();
           }
-          this.setCachedVerifiedUrl(opts.cacheKey, finalWinner, VERIFIED_PLAYBACK_URL_TTL_MS, false, startEpoch);
+          if (!finalWinner.temporaryDowngrade) {
+            this.setCachedVerifiedUrl(opts.cacheKey, finalWinner, VERIFIED_PLAYBACK_URL_TTL_MS, false, startEpoch);
+          }
           const playingState: CoordinatorUiState = {
             status: 'playing',
             message: '',
@@ -1547,6 +1639,12 @@ export class PlaybackSourceCoordinator {
                   !opts.preserveSourceOrder &&
                   !(provider as any).__forceServerProbe
                 );
+                const useOfficialTimeoutDowngrade = Boolean(
+                  provider.isOfficial &&
+                  opts.officialTimeoutRetryDowngradeQuality &&
+                  attemptState.officialResolveTimedOut &&
+                  (isEarlyOfficialRetry || retry)
+                );
                 let rawCand;
                 resolvingWorkers.set(workerCtrl, {
                   key,
@@ -1564,7 +1662,10 @@ export class PlaybackSourceCoordinator {
                       neutralSkipped = true;
                     },
                     ...(allowAutoPrefetchReuse ? { allowAutoPrefetchReuse: true } : {}),
-                    ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {})
+                    ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {}),
+                    ...(useOfficialTimeoutDowngrade
+                      ? { temporaryDowngrade: true, downgradeQuality: opts.officialTimeoutRetryDowngradeQuality! }
+                      : {})
                   });
                 } catch (error) {
                   if (
@@ -1610,7 +1711,17 @@ export class PlaybackSourceCoordinator {
                 const cand: ResolvedCandidateAudio = {
                   ...rawCand,
                   source: rawCand.source || provider.key,
-                  fromOfficial: Boolean(provider.isOfficial || rawCand.fromOfficial)
+                  fromOfficial: Boolean(provider.isOfficial || rawCand.fromOfficial),
+                  ...(useOfficialTimeoutDowngrade
+                    ? {
+                        temporaryDowngrade: true,
+                        effectiveQuality:
+                          rawCand.effectiveQuality || opts.officialTimeoutRetryDowngradeQuality!,
+                        ...(rawCand.requestedQuality
+                          ? { requestedQuality: rawCand.requestedQuality }
+                          : {})
+                      }
+                    : {})
                 };
                 candidate = cand;
                 delivered.add(key);

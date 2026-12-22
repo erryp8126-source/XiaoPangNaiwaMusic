@@ -19,6 +19,7 @@ export interface NativeCapabilities {
   supportsBatteryOptimization: boolean;
   supportsAudioCache: boolean;
   supportsNativeQrScanner?: boolean;
+  supportsTemporaryQualityDowngrade?: boolean;
 }
 
 export interface AudioCacheLimitUpdateResult {

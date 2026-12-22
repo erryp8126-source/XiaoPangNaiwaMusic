@@ -22,6 +22,14 @@ export interface PlaybackAudioMeta {
   platform?: string;
   fallbackFrom?: string;
   fromDiskCache?: boolean;
+  temporaryDowngrade?: boolean;
+  requestedQuality?: string;
+  effectiveQuality?: string;
+}
+
+function appendDowngradeTag(label: string, temporaryDowngrade?: boolean): string {
+  if (!temporaryDowngrade || label.includes('弱网降档')) return label;
+  return `${label} (弱网降档)`;
 }
 
 export interface QualityInput {
@@ -38,7 +46,17 @@ const LOSSLESS_FORMATS = new Set(['flac', 'wav', 'ape', 'alac', 'aiff']);
 /** Prefer measured compressed audio over the requested quality, including after a WebView restart. */
 export function withAndroidStreamQuality(
   previous: PlaybackAudioMeta | undefined,
-  measurement: { instanceId: number; songId: string; bitrate: number; source?: string } | undefined,
+  measurement:
+    | {
+        instanceId: number;
+        songId: string;
+        bitrate: number;
+        source?: string;
+        temporaryDowngrade?: boolean;
+        effectiveQuality?: string;
+        requestedQuality?: string;
+      }
+    | undefined,
   instanceId: number,
   songId: string | number
 ) {
@@ -46,11 +64,33 @@ export function withAndroidStreamQuality(
       !Number.isInteger(measurement.bitrate) || measurement.bitrate < 8000 || measurement.bitrate > 512000 ||
       previous?.sourceCategory === 'local' || previous?.sourceCategory === 'downloaded') return previous;
   const { bitrate, source } = measurement;
+  const isDowngraded = Boolean(measurement.temporaryDowngrade || previous?.temporaryDowngrade);
+  const effectiveQuality = measurement.effectiveQuality || previous?.effectiveQuality;
+  const requestedQuality = measurement.requestedQuality || previous?.requestedQuality;
   if (source === 'migu' || source === 'official') {
-    return buildPlaybackMeta({ br: bitrate, rawSource: source });
+    return buildPlaybackMeta({
+      br: bitrate,
+      rawSource: source,
+      ...(isDowngraded
+        ? {
+            temporaryDowngrade: true,
+            effectiveQuality,
+            requestedQuality,
+            level: effectiveQuality
+          }
+        : {})
+    });
   }
   if (!previous) return previous;
-  return { ...previous, bitrate, qualityLabel: formatQualityLabel({ br: bitrate }) };
+  return {
+    ...previous,
+    bitrate,
+    qualityLabel: appendDowngradeTag(
+      formatQualityLabel({ br: bitrate, level: isDowngraded ? effectiveQuality : undefined }),
+      isDowngraded
+    ),
+    ...(isDowngraded ? { temporaryDowngrade: true, effectiveQuality, requestedQuality } : {})
+  };
 }
 
 function extractUrlExtension(url?: string | null): string {
@@ -138,10 +178,13 @@ export interface BuildPlaybackMetaOptions extends QualityInput {
   isDownloaded?: boolean;
   fromDiskCache?: boolean;
   fallbackFrom?: string;
+  temporaryDowngrade?: boolean;
+  requestedQuality?: string;
+  effectiveQuality?: string;
 }
 
 export function buildPlaybackMeta(options: BuildPlaybackMetaOptions): PlaybackAudioMeta {
-  const qualityLabel = formatQualityLabel(options);
+  const qualityLabel = appendDowngradeTag(formatQualityLabel(options), options.temporaryDowngrade);
   const rawSource = (options.rawSource || options.strategy || options.platform || '')
     .toLowerCase()
     .trim();
@@ -192,7 +235,14 @@ export function buildPlaybackMeta(options: BuildPlaybackMetaOptions): PlaybackAu
     format,
     platform: options.platform || options.rawSource || undefined,
     fallbackFrom: options.fallbackFrom,
-    fromDiskCache: Boolean(options.fromDiskCache)
+    fromDiskCache: Boolean(options.fromDiskCache),
+    ...(options.temporaryDowngrade
+      ? {
+          temporaryDowngrade: true,
+          requestedQuality: options.requestedQuality,
+          effectiveQuality: options.effectiveQuality
+        }
+      : {})
   };
 }
 

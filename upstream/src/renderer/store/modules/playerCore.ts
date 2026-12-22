@@ -13,12 +13,14 @@ import {
   NO_AVAILABLE_SOURCE_MESSAGE,
   PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
   confirmLiveAudio,
+  isWeakOrDataSaverNetwork,
   waitForPlaybackNetwork,
   watchRemotePlayback,
   playbackSourceCoordinator,
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
   shouldEnableAndroidEarlyOfficialRetry,
+  shouldEnableAndroidWeakNetOfficialRetryDowngrade,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
   type SourceProviderDescriptor,
@@ -45,6 +47,7 @@ import { isElectron } from '@/utils';
 import { preferDownloadedTrack } from '@/services/downloadClient';
 import {
   getActiveNativeHowl,
+  getNativeCapabilities,
   isAndroid,
   isAndroidAudioCached,
   isExternalAudioOutputConnected
@@ -586,13 +589,15 @@ export const usePlayerCoreStore = defineStore(
           ? {
               key: 'official',
               isOfficial: true,
-              resolve: async ({ signal, timeoutMs }) => {
+              resolve: async ({ signal, timeoutMs, temporaryDowngrade, downgradeQuality }) => {
                 if (signal.aborted) return null;
+                const useDowngrade = Boolean(temporaryDowngrade && downgradeQuality);
                 let data: any;
                 try {
                   const resp = await getMusicUrl(numericId, false, expectedDurationMs, {
                     signal,
-                    timeoutMs
+                    timeoutMs,
+                    ...(useDowngrade ? { qualityOverride: downgradeQuality } : {})
                   });
                   data = resp?.data;
                 } catch (err) {
@@ -619,12 +624,19 @@ export const usePlayerCoreStore = defineStore(
                   br: detail.br,
                   type: detail.type,
                   encodeType: detail.encodeType,
-                  level: detail.level || currentQuality,
-                  quality: currentQuality,
+                  level: detail.level || (useDowngrade ? downgradeQuality : currentQuality),
+                  quality: useDowngrade ? downgradeQuality : currentQuality,
                   time: detail.time,
                   dt: detail.dt,
                   freeTrialInfo: detail.freeTrialInfo,
-                  fromOfficial: true
+                  fromOfficial: true,
+                  ...(useDowngrade
+                    ? {
+                        temporaryDowngrade: true,
+                        requestedQuality: currentQuality,
+                        effectiveQuality: downgradeQuality
+                      }
+                    : {})
                 };
               }
             }
@@ -1394,6 +1406,28 @@ export const usePlayerCoreStore = defineStore(
 
           const diskUrl = isElectron && !useCustomApi ? await resolveElectronDiskUrl() : '';
           if (!playbackRequestManager.isRequestValid(requestId)) return 'cancelled';
+          const officialTimeoutRetryDowngradeQuality = shouldEnableAndroidWeakNetOfficialRetryDowngrade({
+            isAndroid: isAndroid(),
+            bridgeSupportsTemporaryDowngrade: Boolean(getNativeCapabilities().supportsTemporaryQualityDowngrade),
+            hasOfficialProvider: Boolean(officialProvider),
+            isNumericNetease,
+            preserveSourceOrder,
+            hasSongCustomConfig,
+            isExternalTrack: isExtTrack,
+            useCustomApi,
+            isLocal: isLocalInput,
+            isPodcast: Boolean(originalMusic.isPodcast),
+            isDownloaded: Boolean(originalMusic.isDownloadedTrack),
+            isPrewarm: false,
+            isOffline: isOfflineNow(),
+            hasCompleteHighQualityCache: hitAndroidDiskCacheEarly,
+            hasPartialHighQualityCache: discardPartialAudioCache,
+            isWeakOrDataSaver: isWeakOrDataSaverNetwork(
+              readNavigatorConnection(),
+              playbackSourceCoordinator.isInSlowWindow()
+            ),
+            requestedQuality: currentQuality
+          });
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
@@ -1417,6 +1451,7 @@ export const usePlayerCoreStore = defineStore(
               isNumericNetease,
               isOffline: isOfflineNow()
             }),
+            officialTimeoutRetryDowngradeQuality,
             onProviderFailure:
               trackPrefIdentity && !preserveSourceOrder && !useCustomApi
                 ? (failedKey) => {
@@ -1480,6 +1515,8 @@ export const usePlayerCoreStore = defineStore(
                 throw new Error('Request cancelled');
               }
               const finalPlayUrl = cand.url;
+              const isTempDowngrade = Boolean(cand.temporaryDowngrade);
+              const effectiveQuality = cand.effectiveQuality || cand.quality || cand.level || currentQuality;
               const meta = diskUrl && finalPlayUrl === diskUrl
                 ? inferPlaybackMetaFromUrl(diskUrl, { fromDiskCache: true })
                 : cand.fromOfficial
@@ -1488,8 +1525,15 @@ export const usePlayerCoreStore = defineStore(
                     br: cand.br,
                     type: cand.type,
                     encodeType: cand.encodeType,
-                    level: cand.level || currentQuality,
-                    rawSource: 'official'
+                    level: isTempDowngrade ? (cand.level || effectiveQuality) : (cand.level || currentQuality),
+                    rawSource: 'official',
+                    ...(isTempDowngrade
+                      ? {
+                          temporaryDowngrade: true,
+                          requestedQuality: cand.requestedQuality || currentQuality,
+                          effectiveQuality
+                        }
+                      : {})
                   })
                 : buildPlaybackMeta({
                     url: finalPlayUrl,
@@ -1521,8 +1565,19 @@ export const usePlayerCoreStore = defineStore(
                 lyric: resolvedLyric || originalMusic.lyric,
                 playMusicUrl: finalPlayUrl,
                 createdAt: nowMs,
-                expiredAt: isQqBoundWinner ? 1 : nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
-                discardPartialAudioCache,
+                expiredAt: isQqBoundWinner || isTempDowngrade ? 1 : nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
+                discardPartialAudioCache: isTempDowngrade ? false : discardPartialAudioCache,
+                ...(isTempDowngrade
+                  ? {
+                      temporaryDowngrade: true,
+                      requestedQuality: cand.requestedQuality || currentQuality,
+                      effectiveQuality
+                    }
+                  : {
+                      temporaryDowngrade: false,
+                      requestedQuality: undefined,
+                      effectiveQuality: undefined
+                    }),
                 playbackMeta: meta,
                 playLoading: true
               };

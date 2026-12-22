@@ -24,10 +24,11 @@ export const getMusicQualityDetail = (id: number) => {
 // 根据音乐Id获取音乐播放URl
 export const getMusicUrl = async (
   id: number, isDownloaded = false, expectedDurationMs = 0,
-  options?: { signal: AbortSignal; timeoutMs?: number }
+  options?: { signal: AbortSignal; timeoutMs?: number; qualityOverride?: string }
 ) => {
   const userStore = useUserStore();
   const settingStore = useSettingsStore();
+  const effectiveLevel = options?.qualityOverride?.trim() || settingStore.setData.musicQuality || 'higher';
   // 判断是否登录
   try {
     if (userStore.user && isDownloaded && userStore.user.vipType !== 0) {
@@ -56,8 +57,8 @@ export const getMusicUrl = async (
       ...(isRealAndroid && Number.isSafeInteger(expectedDurationMs) && expectedDurationMs > 0
         ? { expectedDurationMs }
         : {}),
-      level: settingStore.setData.musicQuality || 'higher',
-      encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac'
+      level: effectiveLevel,
+      encodeType: effectiveLevel == 'lossless' ? 'aac' : 'flac'
     }
   });
 };

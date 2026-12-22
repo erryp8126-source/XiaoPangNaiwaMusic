@@ -17220,3 +17220,343 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     globalThis.__r82Env = prevEnv;
   }
 });
+
+test("R83: Android weak-net official timeout retry temporarily downgrades without polluting caches or user settings", async () => {
+  const { registerHooks } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+
+  const coordMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+  const metaMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/playbackMeta.ts")).href
+  );
+  const bridgeCoreMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/core.ts")).href
+  );
+
+  // 1. Pure downgrade ladder, weak-net detection, and eligibility matrix
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("jymaster"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("sky"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("jyeffect"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("hires"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("lossless"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("exhigh"), "higher");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("higher"), "standard");
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("standard"), null);
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality("unknown"), null);
+  assert.equal(coordMod.resolveTemporaryDowngradeQuality(""), null);
+
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "4g", rtt: 50, downlink: 8 }, false), false);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "4g", rtt: 50, downlink: 0 }, false), false);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "3g", rtt: 50, downlink: 8 }, false), true);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "4g", rtt: 50, downlink: 0.3 }, false), true);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ saveData: true, effectiveType: "4g", rtt: 50, downlink: 8 }, false), true);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "4g", rtt: 450, downlink: 8 }, false), true);
+  assert.equal(coordMod.isWeakOrDataSaverNetwork({ effectiveType: "4g", rtt: 50, downlink: 8 }, true), true);
+
+  const baseEligible = {
+    isAndroid: true,
+    bridgeSupportsTemporaryDowngrade: true,
+    hasOfficialProvider: true,
+    isNumericNetease: true,
+    preserveSourceOrder: false,
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    isLocal: false,
+    isPodcast: false,
+    isDownloaded: false,
+    isPrewarm: false,
+    isOffline: false,
+    hasCompleteHighQualityCache: false,
+    hasPartialHighQualityCache: false,
+    isWeakOrDataSaver: true,
+    requestedQuality: "lossless",
+  };
+  assert.equal(coordMod.shouldEnableAndroidWeakNetOfficialRetryDowngrade(baseEligible), "higher");
+  assert.equal(coordMod.shouldEnableAndroidWeakNetOfficialRetryDowngrade({ ...baseEligible, requestedQuality: "higher" }), "standard");
+  for (const blocked of [
+    { isAndroid: false },
+    { bridgeSupportsTemporaryDowngrade: false },
+    { hasOfficialProvider: false },
+    { isNumericNetease: false },
+    { preserveSourceOrder: true },
+    { hasSongCustomConfig: true },
+    { isExternalTrack: true },
+    { useCustomApi: true },
+    { isLocal: true },
+    { isPodcast: true },
+    { isDownloaded: true },
+    { isPrewarm: true },
+    { isOffline: true },
+    { hasCompleteHighQualityCache: true },
+    { hasPartialHighQualityCache: true },
+    { isWeakOrDataSaver: false },
+    { requestedQuality: "standard" },
+    { requestedQuality: "unknown" },
+  ]) {
+    assert.equal(
+      coordMod.shouldEnableAndroidWeakNetOfficialRetryDowngrade({ ...baseEligible, ...blocked }),
+      null,
+      `Eligibility must block: ${JSON.stringify(blocked)}`
+    );
+  }
+
+  // 2. Real getMusicUrl qualityOverride never mutates settingsStore
+  const reqCalls = [];
+  const settingsState = { musicQuality: "lossless" };
+  const apiHook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "@/hooks/musicDB") return { url: "virtual:r83-db", shortCircuit: true };
+      if (specifier === "@/store") return { url: "virtual:r83-store", shortCircuit: true };
+      if (specifier === "@/utils") return { url: "virtual:r83-apputils", shortCircuit: true };
+      if (specifier === "@/utils/request") return { url: "virtual:r83-reqclient", shortCircuit: true };
+      if (specifier === "./musicParser") return { url: "virtual:r83-mparser", shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      const map = {
+        "virtual:r83-db": `export const musicDB = { saveData: async () => {}, getData: async () => null };`,
+        "virtual:r83-store": `export const useUserStore = () => ({ user: null });
+          export const useSettingsStore = () => ({ setData: globalThis.__r83ApiSettings });`,
+        "virtual:r83-apputils": `export const isRealAndroid = true;`,
+        "virtual:r83-reqclient": `export default { get: async (u, cfg) => { globalThis.__r83ReqCalls.push({ u, cfg }); return { data: { data: [{ url: 'https://m7.music.126.net/test.mp3' }] } }; }, post: async () => ({}) };`,
+        "virtual:r83-mparser": `export class MusicParser { static async parseMusic() { return null; } }`,
+      };
+      if (map[url]) return { format: "module", source: map[url], shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+  globalThis.__r83ApiSettings = settingsState;
+  globalThis.__r83ReqCalls = reqCalls;
+  try {
+    const musicApi = await import(
+      `${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/api/music.ts")).href}?r83_api=1`
+    );
+    const ac = new AbortController();
+    await musicApi.getMusicUrl(12345, false, 200_000, { signal: ac.signal, timeoutMs: 3000 });
+    assert.equal(reqCalls[0].cfg.params.level, "lossless");
+    assert.equal(reqCalls[0].cfg.params.encodeType, "aac");
+    await musicApi.getMusicUrl(12345, false, 200_000, { signal: ac.signal, timeoutMs: 3000, qualityOverride: "higher" });
+    assert.equal(reqCalls[1].cfg.params.level, "higher");
+    assert.equal(reqCalls[1].cfg.params.encodeType, "flac");
+    assert.equal(settingsState.musicQuality, "lossless", "qualityOverride must never mutate user settings");
+  } finally {
+    apiHook.deregister();
+    delete globalThis.__r83ApiSettings;
+    delete globalThis.__r83ReqCalls;
+  }
+
+  // 3. Coordinator R73 early retry, Round-2 retry, forceRefresh/hard-reject/prewarm counter-examples & verifiedCache isolation
+  const makeTimeoutErr = () => Object.assign(new Error("timeout"), { name: "TimeoutError", code: "ETIMEDOUT" });
+  const runCoordScenario = async ({ allowEarly, officialImpl, forceRefresh = false, downgradeQuality = "higher" }) => {
+    let fakeNow = 0;
+    const coord = new coordMod.PlaybackSourceCoordinator({ nowFn: () => fakeNow });
+    const officialCalls = [];
+    const res = await coord.playWithVerificationAndFallback({
+      cacheKey: "r83-song-key",
+      expectedDurationMs: 210_000,
+      budgetMs: 12_000,
+      forceRefresh,
+      allowEarlyOfficialRetry: allowEarly,
+      officialTimeoutRetryDowngradeQuality: downgradeQuality,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async (ctx) => {
+          officialCalls.push({
+            temporaryDowngrade: Boolean(ctx.temporaryDowngrade),
+            downgradeQuality: ctx.downgradeQuality,
+            forceRefresh: Boolean(ctx.forceRefresh),
+          });
+          return officialImpl(officialCalls.length, (delta) => { fakeNow += delta; });
+        },
+      },
+      fallbackProviders: [
+        { key: "migu", resolve: async () => { fakeNow += 3200; return null; } },
+        { key: "kugou", resolve: async () => { fakeNow += 3200; return null; } },
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {},
+    });
+    return { res, officialCalls, cached: coord.getCachedVerifiedUrl("r83-song-key") };
+  };
+
+  // Trigger A: R73 early retry after official timeout downgrades 2nd call only, never caches in verifiedCache
+  const early = await runCoordScenario({
+    allowEarly: true,
+    officialImpl: async (n) => {
+      if (n === 1) throw makeTimeoutErr();
+      return { url: "https://m8.music.126.net/early-higher.mp3", source: "official", br: 192000, time: 210000, fromOfficial: true };
+    },
+  });
+  assert.equal(early.res.outcome, "playing");
+  assert.equal(early.officialCalls.length, 2);
+  assert.deepEqual(early.officialCalls[0], { temporaryDowngrade: false, downgradeQuality: undefined, forceRefresh: false });
+  assert.equal(early.officialCalls[1].temporaryDowngrade, true);
+  assert.equal(early.officialCalls[1].downgradeQuality, "higher");
+  assert.equal(early.cached, null, "Temporary downgraded URL must never enter verifiedCache");
+
+  // Trigger B: Round-2 official timeout retry downgrades when early retry disabled
+  const round2 = await runCoordScenario({
+    allowEarly: false,
+    downgradeQuality: "standard",
+    officialImpl: async (n) => {
+      if (n === 1) throw makeTimeoutErr();
+      return { url: "https://m8.music.126.net/r2-std.mp3", source: "official", br: 128000, time: 210000, fromOfficial: true };
+    },
+  });
+  assert.equal(round2.res.outcome, "playing");
+  assert.equal(round2.officialCalls.length, 2);
+  assert.equal(round2.officialCalls[0].temporaryDowngrade, false);
+  assert.equal(round2.officialCalls[1].temporaryDowngrade, true);
+  assert.equal(round2.officialCalls[1].downgradeQuality, "standard");
+  assert.equal(round2.cached, null);
+
+  // Counter-example 1: forceRefresh=true on 1st call never triggers downgrade
+  const forceFirst = await runCoordScenario({
+    allowEarly: true,
+    forceRefresh: true,
+    officialImpl: async () => ({ url: "https://m8.music.126.net/hq.flac", source: "official", br: 999000, time: 210000, fromOfficial: true }),
+  });
+  assert.equal(forceFirst.officialCalls.length, 1);
+  assert.equal(forceFirst.officialCalls[0].temporaryDowngrade, false);
+  assert.ok(forceFirst.cached, "Normal HQ success still populates verifiedCache");
+
+  // Counter-example 2: official hard-reject (empty URL, not timeout) neither triggers early retry nor downgrades
+  const hardReject = await runCoordScenario({
+    allowEarly: true,
+    officialImpl: async () => null,
+  });
+  assert.equal(hardReject.res.outcome, "no-source");
+  assert.equal(hardReject.officialCalls.length, 1);
+  assert.equal(hardReject.officialCalls[0].temporaryDowngrade, false);
+
+  // Counter-example 2b: official hard-reject + fallback timeout triggers round-2 retry, still without downgrade
+  let hardRejectR2Now = 0;
+  const hardRejectR2Coord = new coordMod.PlaybackSourceCoordinator({ nowFn: () => hardRejectR2Now });
+  const hardRejectR2Calls = [];
+  await hardRejectR2Coord.playWithVerificationAndFallback({
+    cacheKey: "r83-hard-reject-r2",
+    expectedDurationMs: 210_000,
+    budgetMs: 12_000,
+    allowEarlyOfficialRetry: true,
+    officialTimeoutRetryDowngradeQuality: "higher",
+    canRetryTimeout: () => true,
+    officialProvider: {
+      key: "official",
+      isOfficial: true,
+      resolve: async (ctx) => {
+        hardRejectR2Calls.push(Boolean(ctx.temporaryDowngrade));
+        return null;
+      },
+    },
+    fallbackProviders: [
+      { key: "migu", resolve: async () => { hardRejectR2Now += 3200; throw makeTimeoutErr(); } },
+      { key: "kugou", resolve: async () => { hardRejectR2Now += 3200; throw makeTimeoutErr(); } },
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+  });
+  assert.equal(hardRejectR2Calls.length, 2);
+  assert.deepEqual(hardRejectR2Calls, [false, false]);
+
+  // Counter-example 3: prepareNext never sends temporaryDowngrade
+  const prewarmCoord = new coordMod.PlaybackSourceCoordinator();
+  let prewarmCtx = null;
+  await prewarmCoord.prepareNext({
+    cacheKey: "prewarm-key",
+    expectedDurationMs: 210_000,
+    officialProvider: {
+      key: "official",
+      isOfficial: true,
+      resolve: async (ctx) => { prewarmCtx = ctx; return null; },
+    },
+    fallbackProviders: [],
+    preserveSourceOrder: false,
+    officialOnly: true,
+    signal: new AbortController().signal,
+    valid: () => true,
+    probe: async () => true,
+  });
+  assert.equal(Boolean(prewarmCtx?.temporaryDowngrade), false);
+
+  // 4. Metadata & bridge capability compatibility
+  const downgradedMeta = metaMod.buildPlaybackMeta({
+    br: 192000,
+    level: "higher",
+    rawSource: "official",
+    temporaryDowngrade: true,
+    requestedQuality: "lossless",
+    effectiveQuality: "higher",
+  });
+  assert.equal(downgradedMeta.qualityLabel, "192k (弱网降档)");
+  assert.equal(downgradedMeta.temporaryDowngrade, true);
+  const measuredMeta = metaMod.withAndroidStreamQuality(
+    downgradedMeta,
+    { instanceId: 3, songId: "99", bitrate: 128000, source: "official", temporaryDowngrade: true, effectiveQuality: "standard", requestedQuality: "lossless" },
+    3,
+    "99"
+  );
+  assert.equal(measuredMeta.qualityLabel, "128k (弱网降档)");
+  assert.equal(measuredMeta.temporaryDowngrade, true);
+
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { AlgerAndroid: { getCapabilities: () => JSON.stringify({ supportsAudioCache: true }) } };
+    assert.equal(bridgeCoreMod.getNativeCapabilities().supportsTemporaryQualityDowngrade, false, "Old bridge must disable downgrade");
+    globalThis.window = { AlgerAndroid: { getCapabilities: () => JSON.stringify({ supportsAudioCache: true, supportsTemporaryQualityDowngrade: true }) } };
+    assert.equal(bridgeCoreMod.getNativeCapabilities().supportsTemporaryQualityDowngrade, true);
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // 5. NativeHowl payload carries temporaryDowngrade + effectiveQuality only when active
+  const nhHook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "./core" && context.parentURL?.includes("/bridge/nativeHowl.ts")) {
+        return { url: pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/core.ts")).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  let nativeHowlMod;
+  try {
+    nativeHowlMod = await import(
+      `${pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/bridge/nativeHowl.ts")).href}?r83_nh=1`
+    );
+  } finally {
+    nhHook.deregister();
+  }
+  const sentPayloads = [];
+  const prevWinNh = globalThis.window;
+  const prevLsNh = globalThis.localStorage;
+  try {
+    globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    globalThis.window = {
+      AlgerAndroid: {
+        audioLoad: (json) => sentPayloads.push(JSON.parse(json)),
+        audioStop() {},
+      },
+    };
+    new nativeHowlMod.NativeHowl({
+      src: ["https://m8.music.126.net/downgraded.mp3"],
+      track: { id: 93001, name: "降档曲", source: "netease", dt: 200000, temporaryDowngrade: true, effectiveQuality: "higher" },
+      autoplay: true,
+    });
+    new nativeHowlMod.NativeHowl({
+      src: ["https://m8.music.126.net/next.flac"],
+      track: { id: 93002, name: "下一首", source: "netease", dt: 200000 },
+      autoplay: true,
+    });
+    assert.equal(sentPayloads[0].temporaryDowngrade, true);
+    assert.equal(sentPayloads[0].effectiveQuality, "higher");
+    assert.equal(sentPayloads[1].temporaryDowngrade, undefined);
+    assert.equal(sentPayloads[1].effectiveQuality, undefined);
+  } finally {
+    globalThis.window = prevWinNh;
+    globalThis.localStorage = prevLsNh;
+  }
+});

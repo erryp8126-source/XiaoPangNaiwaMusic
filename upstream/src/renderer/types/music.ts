@@ -85,6 +85,9 @@ export interface SongResult {
   isPodcast?: boolean;
   discardPartialAudioCache?: boolean;
   isDownloadedTrack?: boolean;
+  temporaryDowngrade?: boolean;
+  effectiveQuality?: string;
+  requestedQuality?: string;
   playbackMeta?: PlaybackAudioMeta;
 }
 
