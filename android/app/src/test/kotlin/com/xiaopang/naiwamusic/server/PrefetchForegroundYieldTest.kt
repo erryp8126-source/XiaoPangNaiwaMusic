@@ -418,10 +418,10 @@ class PrefetchForegroundYieldTest {
             val fg1 = pool.submit<MusicUnblockEngine.UnblockResult?> {
                 engine.unblock("7001", "并发曲", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
             }
+            assertTrue(fg1Entered.await(3, TimeUnit.SECONDS))
             val fg2 = pool.submit<MusicUnblockEngine.UnblockResult?> {
                 engine.unblock("7001", "并发曲", "歌手", listOf("migu"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
             }
-            assertTrue(fg1Entered.await(3, TimeUnit.SECONDS))
             assertTrue(fg2Entered.await(3, TimeUnit.SECONDS))
             assertEquals(2, engine.activeForegroundInFlightCount())
 
