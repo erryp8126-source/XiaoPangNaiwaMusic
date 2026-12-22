@@ -22,6 +22,12 @@
     <div class="reparse-popover bg-light-100 dark:bg-dark-100 p-4 rounded-xl max-w-60">
       <div class="text-base font-medium mb-2">{{ t('player.reparse.title') }}</div>
       <div class="text-sm opacity-70 mb-3">{{ t('player.reparse.desc') }}</div>
+      <div
+        v-if="!eligibility.eligible && disabledReasonText"
+        class="mb-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+      >
+        {{ disabledReasonText }}
+      </div>
       <div class="mb-3 max-h-80 overflow-y-auto">
         <div class="flex flex-col space-y-2">
           <template v-for="(group, groupIndex) in groupedSources" :key="group.key">
@@ -35,15 +41,16 @@
               :key="source.id"
               class="source-button flex items-center p-2 rounded-lg transition-all duration-200"
               :class="[
-                source.available
+                canSelectSource(source)
                   ? 'cursor-pointer bg-light-200 dark:bg-dark-200 hover:bg-light-300 dark:hover:bg-dark-300'
                   : 'opacity-40 cursor-not-allowed bg-light-200 dark:bg-dark-200',
                 {
                   'bg-green-50 dark:bg-green-900/20 text-green-500': isCurrentSource(source.id),
-                  'opacity-50 cursor-not-allowed': isReparsing && source.available
+                  'opacity-50 cursor-not-allowed': isReparsing && source.available && eligibility.eligible
                 }
               ]"
-              @click="source.available && handleSourceClick(source)"
+              :aria-disabled="!canSelectSource(source)"
+              @click="canSelectSource(source) && handleSourceClick(source)"
             >
               <div
                 class="flex items-center justify-center w-6 h-6 mr-3 text-lg"
@@ -78,8 +85,9 @@
       </div>
       <!-- 清除自定义音源 -->
       <div
-        class="text-red-500 text-sm flex items-center bg-light-200 dark:bg-dark-200 rounded-lg p-2 cursor-pointer"
-        @click="clearCustomSource"
+        class="text-red-500 text-sm flex items-center bg-light-200 dark:bg-dark-200 rounded-lg p-2"
+        :class="playMusic?.id != null ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'"
+        @click="playMusic?.id != null && clearCustomSource()"
       >
         <div class="flex items-center justify-center w-6 h-6 mr-3 text-lg">
           <i class="ri-close-circle-line"></i>
@@ -97,9 +105,8 @@ import { useMessage } from 'naive-ui';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-import { CacheManager } from '@/api/musicParser';
 import { playMusic } from '@/hooks/MusicHook';
-import { initLxMusicRunner, setLxMusicRunner } from '@/services/LxMusicSourceRunner';
+import { isManualSourceEnabled } from '@/services/manualSourceSwitch';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import { usePlayerStore } from '@/store/modules/player';
@@ -125,24 +132,57 @@ const { t } = useI18n();
 const message = useMessage();
 const { allSources } = useMusicSources();
 
-// 音源重新解析状态
-const isReparsing = ref(false);
-const currentReparsingId = ref<string | null>(null);
-
-// 当前选中的音源条目 id（唯一标识，区分不同 lxMusic 脚本）
+const configRevision = ref(0);
+// 当前选中的音源条目 id（仅反映已确认生效的单曲配置）
 const selectedSourceId = ref<string | null>(null);
+
+const isReparsing = computed(() => Boolean(playerStore.manualSourceSwitchState?.isSwitching));
+const currentReparsingId = computed(
+  () => playerStore.manualSourceSwitchState?.switchingSourceId || null
+);
+
+const eligibility = computed(() => {
+  void configRevision.value;
+  void playMusic.value?.id;
+  void playMusic.value?.playMusicUrl;
+  void playerStore.play;
+  void playerStore.isPlay;
+  void playerStore.userPlayIntent;
+  return playerStore.getManualSourceSwitchEligibility(undefined, undefined, settingsStore.setData);
+});
+
+const disabledReasonText = computed(() => {
+  switch (eligibility.value.reason) {
+    case 'paused':
+      return t('player.reparse.pausedHint');
+    case 'offline':
+      return t('player.reparse.offlineHint');
+    case 'android-cache-isolation-unsupported':
+      return t('player.reparse.androidUnsupportedHint');
+    case 'bilibili-unsupported':
+      return t('player.reparse.bilibiliNotSupported');
+    case 'no-track':
+      return '';
+    default:
+      return eligibility.value.message || t('player.reparse.unsupportedTrack');
+  }
+});
 
 const isReparse = computed(() => selectedSourceId.value !== null);
 
-// 构建重解析音源列表：将 lxMusic 展开为每个导入的脚本
+const canSelectSource = (source: ReparseSourceItem) =>
+  Boolean(source.available && eligibility.value.eligible && !isReparsing.value);
+
+// 构建重解析音源列表：仅标记已启用且可安全解析的单个来源为可用
 const reparseSourceList = computed<ReparseSourceItem[]>(() => {
   const result: ReparseSourceItem[] = [];
   for (const source of allSources.value) {
     if (source.key === 'lxMusic') {
       const scripts: LxMusicScriptConfig[] = (settingsStore.setData.lxMusicScripts || []).filter(
-        (script: LxMusicScriptConfig) => script && script.enabled !== false
+        (script: LxMusicScriptConfig) => script && script.enabled !== false && Boolean(script.script)
       );
       for (const script of scripts) {
+        const status = isManualSourceEnabled('lxMusic', settingsStore.setData, script.id);
         result.push({
           id: `lxMusic:${script.id}`,
           platform: 'lxMusic',
@@ -150,7 +190,8 @@ const reparseSourceList = computed<ReparseSourceItem[]>(() => {
           icon: source.icon,
           color: source.color,
           group: source.group,
-          available: true,
+          available: status.enabled,
+          configHint: status.enabled ? undefined : 'player.reparse.sourceDisabledHint',
           lxScriptId: script.id
         });
       }
@@ -168,6 +209,8 @@ const reparseSourceList = computed<ReparseSourceItem[]>(() => {
         });
       }
     } else {
+      const status = isManualSourceEnabled(source.key, settingsStore.setData);
+      const available = source.available && status.enabled;
       result.push({
         id: source.key,
         platform: source.key,
@@ -175,8 +218,12 @@ const reparseSourceList = computed<ReparseSourceItem[]>(() => {
         icon: source.icon,
         color: source.color,
         group: source.group,
-        available: source.available,
-        configHint: source.configHint
+        available,
+        configHint: !source.available
+          ? source.configHint
+          : !status.enabled
+            ? 'player.reparse.sourceDisabledHint'
+            : undefined
       });
     }
   }
@@ -198,17 +245,20 @@ const isCurrentSource = (sourceId: string) => {
   return selectedSourceId.value === sourceId;
 };
 
-// 初始化选中的音源
+// 初始化选中的音源（仅读取已生效的配置，绝不提前写入）
 const initSelectedSources = () => {
-  const songId = playMusic.value.id;
+  const songId = playMusic.value?.id;
+  if (songId == null || String(songId).trim() === '') {
+    selectedSourceId.value = null;
+    return;
+  }
   const config = SongSourceConfigManager.getConfig(songId);
 
   if (config && config.sources.length > 0) {
     const platform = config.sources[0];
     if (platform === 'lxMusic') {
-      // lxMusic 需要结合当前激活的脚本 id 来定位
-      const activeId = settingsStore.setData.activeLxMusicApiId;
-      selectedSourceId.value = activeId ? `lxMusic:${activeId}` : null;
+      const scriptId = config.lxScriptId || settingsStore.setData.activeLxMusicApiId;
+      selectedSourceId.value = scriptId ? `lxMusic:${scriptId}` : null;
     } else {
       selectedSourceId.value = platform;
     }
@@ -217,100 +267,47 @@ const initSelectedSources = () => {
   }
 };
 
-// 清除自定义音源
+// 清除自定义音源（安全支持字符串 ID，不擅自开始播放）
 const clearCustomSource = () => {
-  SongSourceConfigManager.clearConfig(playMusic.value.id);
+  const cleared = playerStore.clearManualSourceOverride();
+  if (!cleared) return;
+  configRevision.value += 1;
   selectedSourceId.value = null;
+  message.success(t('player.reparse.cleared'));
 };
 
-// 点击音源条目
+// 点击音源条目：先验证新链接并原位续播，确认成功后才更新状态和提示
 const handleSourceClick = async (source: ReparseSourceItem) => {
-  if (source.lxScriptId) {
-    await reparseWithLxScript(source);
-  } else {
-    await directReparseMusic(source);
-  }
-};
-
-// 使用指定 lxMusic 脚本重新解析
-const reparseWithLxScript = async (source: ReparseSourceItem) => {
-  if (isReparsing.value || !source.lxScriptId) return;
-
-  const scripts: LxMusicScriptConfig[] = settingsStore.setData.lxMusicScripts || [];
-  const script = scripts.find((s) => s.id === source.lxScriptId);
-  if (!script || script.enabled === false) return;
-
+  if (!canSelectSource(source)) return;
   try {
-    isReparsing.value = true;
-    currentReparsingId.value = source.id;
+    const result = await playerStore.reparseCurrentSong(
+      source.platform,
+      false,
+      source.lxScriptId ? { lxScriptId: source.lxScriptId } : undefined
+    );
 
-    // 激活该脚本的 runner
-    setLxMusicRunner(null);
-    await initLxMusicRunner(script.script, {
-      scriptId: script.id,
-      scriptName: script.name
-    });
-    settingsStore.setSetData({ activeLxMusicApiId: script.id });
-
-    const songId = Number(playMusic.value.id);
-    await CacheManager.clearMusicCache(songId);
-
-    selectedSourceId.value = source.id;
-    SongSourceConfigManager.setConfig(songId, ['lxMusic'], 'manual');
-
-    const success = await playerStore.reparseCurrentSong('lxMusic', false);
-
-    if (success) {
-      message.success(t('player.reparse.success'));
-    } else {
-      message.error(t('player.reparse.failed'));
+    if (result.outcome === 'switched') {
+      configRevision.value += 1;
+      initSelectedSources();
+      message.success(t('player.reparse.switched'));
+    } else if (result.outcome === 'failed') {
+      initSelectedSources();
+      message.error(result.message || t('player.reparse.failedKeptOriginal'));
+    } else if (result.outcome === 'unavailable') {
+      message.warning(result.message || t('player.reparse.unsupportedTrack'));
     }
   } catch (error) {
-    console.error('解析失败:', error);
-    message.error(t('player.reparse.failed'));
-  } finally {
-    isReparsing.value = false;
-    currentReparsingId.value = null;
-  }
-};
-
-// 直接重新解析当前歌曲（非 lxMusic）
-const directReparseMusic = async (source: ReparseSourceItem) => {
-  if (isReparsing.value) return;
-
-  try {
-    isReparsing.value = true;
-    currentReparsingId.value = source.id;
-
-    const songId = Number(playMusic.value.id);
-    await CacheManager.clearMusicCache(songId);
-
-    selectedSourceId.value = source.id;
-    SongSourceConfigManager.setConfig(songId, [source.platform], 'manual');
-
-    const success = await playerStore.reparseCurrentSong(source.platform, false);
-
-    if (success) {
-      message.success(t('player.reparse.success'));
-    } else {
-      message.error(t('player.reparse.failed'));
-    }
-  } catch (error) {
-    console.error('解析失败:', error);
-    message.error(t('player.reparse.failed'));
-  } finally {
-    isReparsing.value = false;
-    currentReparsingId.value = null;
+    console.error('切源失败:', error instanceof Error ? error.message : error);
+    initSelectedSources();
+    message.error(t('player.reparse.failedKeptOriginal'));
   }
 };
 
 // 监听歌曲ID变化，初始化音源设置
 watch(
-  () => playMusic.value.id,
+  () => playMusic.value?.id,
   () => {
-    if (playMusic.value.id) {
-      initSelectedSources();
-    }
+    initSelectedSources();
   },
   { immediate: true }
 );
