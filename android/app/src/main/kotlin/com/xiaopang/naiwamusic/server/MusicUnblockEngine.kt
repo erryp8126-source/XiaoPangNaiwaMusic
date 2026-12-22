@@ -402,6 +402,8 @@ class MusicUnblockEngine internal constructor(
         }
 
         internal const val PREFETCH_HANDOFF_TTL_MS = 10_000L
+        internal const val TRUSTED_DURATION_DIFF_MS = 5_000L
+        internal const val TOLERATED_DURATION_DIFF_MS = 10_000L
         internal const val PREFETCH_HANDOFF_MAX_ENTRIES = 16
         internal const val FOREGROUND_IN_FLIGHT_TTL_MS = 10_000L
         internal const val FOREGROUND_IN_FLIGHT_MAX_ENTRIES = 32
@@ -1384,8 +1386,26 @@ class MusicUnblockEngine internal constructor(
             val score: Int,
             val rejectionReason: CandidateRejectionReason?,
             val hasVersionPenalty: Boolean,
-            val durationWithinTolerance: Boolean
+            val durationWithinTolerance: Boolean,
+            val titleCoreReliable: Boolean = false,
+            val artistReliable: Boolean = false,
+            val artistMatchTier: Int = 0,
+            val durationTrustTier: Int = 0
         )
+
+        private fun normalizeAlbumForCompare(raw: String): String {
+            val norm = normalizeTrackText(raw)
+            if (norm.isBlank()) return ""
+            return compactTrackText(stripBracketSuffixes(norm)).ifEmpty { compactTrackText(norm) }
+        }
+
+        private fun albumsMatch(targetAlbum: String, candidateAlbum: String): Boolean {
+            val t = normalizeAlbumForCompare(targetAlbum)
+            val c = normalizeAlbumForCompare(candidateAlbum)
+            if (t.length < 2 || c.length < 2) return false
+            if (t == "unknown" || t == "unknownalbum" || c == "unknown" || c == "unknownalbum") return false
+            return t == c || c.contains(t) || t.contains(c)
+        }
 
         internal data class RankedCandidatesResult<T>(
             val ranked: List<ScoredCandidate<T>>,
@@ -1454,18 +1474,24 @@ class MusicUnblockEngine internal constructor(
                 return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.BLANK_TITLE, false, false)
             }
 
+            val titleCoreReliable = targetCore.isEmpty() || titleScore >= 52
+
             // 2. 歌手匹配（二搜模式下禁止缺歌手或未知歌手占位符蒙混过关）
             val targetSet = extractArtistTokenSets(targetArtists)
             val candSet = extractArtistTokenSets(candidateArtists)
             val candAll = (candSet.primary + candSet.aliases).distinct()
             val hasTargetArtist = targetSet.primary.isNotEmpty() || targetSet.aliases.isNotEmpty()
-            val candArtistPool = if (strictSecondaryMatch) {
+            val candEffectivePool = run {
                 val candCompactWhole = compactTrackText(normalizeTrackText(candidateArtists))
                 if (candCompactWhole in UNKNOWN_ARTIST_PLACEHOLDERS) emptyList()
                 else candAll.filterNot { it in UNKNOWN_ARTIST_PLACEHOLDERS }
-            } else {
-                candAll
             }
+            val candEffectivePrimary = if (candEffectivePool.isEmpty()) {
+                emptyList()
+            } else {
+                candSet.primary.filterNot { it in UNKNOWN_ARTIST_PLACEHOLDERS }.ifEmpty { candEffectivePool }
+            }
+            val candArtistPool = if (strictSecondaryMatch) candEffectivePool else candAll
             if (strictSecondaryMatch && hasTargetArtist && candArtistPool.isEmpty()) {
                 return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
             }
@@ -1480,6 +1506,30 @@ class MusicUnblockEngine internal constructor(
                     targetSet.primary.isNotEmpty() && primaryMatched == targetSet.primary.size -> 40
                     targetSet.aliases.isNotEmpty() && aliasMatched == targetSet.aliases.size -> 40
                     else -> 30
+                }
+            }
+            val artistReliable: Boolean
+            val artistMatchTier: Int
+            if (!hasTargetArtist) {
+                artistReliable = true
+                artistMatchTier = 0
+            } else if (candEffectivePool.isEmpty()) {
+                artistReliable = false
+                artistMatchTier = 0
+            } else {
+                val effPrimaryMatched = targetSet.primary.count { tokenMatches(it, candEffectivePool) }
+                val effAliasMatched = targetSet.aliases.count { tokenMatches(it, candEffectivePool) }
+                val anyMatched = effPrimaryMatched > 0 || effAliasMatched > 0
+                val allTargetMatched = (targetSet.primary.isNotEmpty() && effPrimaryMatched == targetSet.primary.size) ||
+                    (targetSet.aliases.isNotEmpty() && effAliasMatched == targetSet.aliases.size)
+                val targetAll = (targetSet.primary + targetSet.aliases).distinct()
+                val hasExtraCandidateArtist = candEffectivePrimary.any { c -> targetAll.none { t -> artistTokensMatch(t, c) } }
+                artistReliable = anyMatched
+                artistMatchTier = when {
+                    allTargetMatched && !hasExtraCandidateArtist -> 3
+                    allTargetMatched -> 2
+                    anyMatched -> 1
+                    else -> 0
                 }
             }
 
@@ -1508,19 +1558,26 @@ class MusicUnblockEngine internal constructor(
             // 4. 时长一致性校验（二搜模式下正常曲目偏差 >10s 直接拒绝；缺省时长要求更严格的标题核心/别名匹配）
             var durationPenalty = false
             var durationWithinTolerance = false
+            var durationTrustTier = 0
             if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS) {
                 if (candidateDurationMs > 0L) {
                     val diffMs = abs(candidateDurationMs - expectedDurationMs)
-                    if (strictSecondaryMatch && diffMs > 10_000L) {
+                    if (strictSecondaryMatch && diffMs > TOLERATED_DURATION_DIFF_MS) {
                         return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.DURATION_MISMATCH, false, false)
                     }
                     val ratio = diffMs.toDouble() / expectedDurationMs.toDouble()
+                    durationTrustTier = when {
+                        diffMs <= TRUSTED_DURATION_DIFF_MS && ratio <= 0.20 -> 3
+                        diffMs <= TOLERATED_DURATION_DIFF_MS && ratio <= 0.20 -> 2
+                        ratio <= 0.20 -> 1
+                        else -> -1
+                    }
                     score += when {
                         diffMs <= 3_000L -> {
                             durationWithinTolerance = true
                             25
                         }
-                        diffMs <= 10_000L && ratio <= 0.20 -> {
+                        diffMs <= TOLERATED_DURATION_DIFF_MS && ratio <= 0.20 -> {
                             durationWithinTolerance = true
                             18
                         }
@@ -1548,7 +1605,16 @@ class MusicUnblockEngine internal constructor(
             } else {
                 null
             }
-            return CandidateEvaluation(score, rejection, versionPenalty, durationWithinTolerance)
+            return CandidateEvaluation(
+                score = score,
+                rejectionReason = rejection,
+                hasVersionPenalty = versionPenalty,
+                durationWithinTolerance = durationWithinTolerance,
+                titleCoreReliable = titleCoreReliable,
+                artistReliable = artistReliable,
+                artistMatchTier = artistMatchTier,
+                durationTrustTier = durationTrustTier
+            )
         }
 
         internal fun scoreCandidateMatch(
@@ -1574,13 +1640,17 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs: Long,
             allowVersionFallback: Boolean = true,
             strictSecondaryMatch: Boolean = false,
+            targetAlbum: String = "",
             extractor: (T) -> TrackCandidate
         ): RankedCandidatesResult<T> {
             data class RankedEntry<E>(
                 val candidate: ScoredCandidate<E>,
                 val durationDiffMs: Long,
                 val hasVersionPenalty: Boolean,
-                val durationWithinTolerance: Boolean
+                val coreAndArtistReliable: Boolean,
+                val durationTrustTier: Int,
+                val artistMatchTier: Int,
+                val albumMatched: Boolean
             )
             val rejectionCounts = LinkedHashMap<CandidateRejectionReason, Int>()
             val ranked = items.mapIndexedNotNull { idx, item ->
@@ -1605,7 +1675,10 @@ class MusicUnblockEngine internal constructor(
                         ScoredCandidate(item, eval.score, idx),
                         durationDiffMs,
                         eval.hasVersionPenalty,
-                        eval.durationWithinTolerance
+                        eval.titleCoreReliable && eval.artistReliable,
+                        eval.durationTrustTier,
+                        eval.artistMatchTier,
+                        albumsMatch(targetAlbum, info.album)
                     )
                 } else {
                     val reason = eval.rejectionReason ?: CandidateRejectionReason.LOW_SCORE
@@ -1614,7 +1687,10 @@ class MusicUnblockEngine internal constructor(
                 }
             }.sortedWith(
                 compareBy<RankedEntry<T>> { it.hasVersionPenalty }
-                    .thenByDescending { it.durationWithinTolerance }
+                    .thenByDescending { it.coreAndArtistReliable }
+                    .thenByDescending { it.durationTrustTier }
+                    .thenByDescending { it.artistMatchTier }
+                    .thenByDescending { it.albumMatched }
                     .thenByDescending { it.candidate.score }
                     .thenBy { it.durationDiffMs }
                     .thenBy { it.candidate.index }
@@ -1627,16 +1703,18 @@ class MusicUnblockEngine internal constructor(
             targetTitle: String,
             targetArtists: String,
             expectedDurationMs: Long,
+            targetAlbum: String = "",
             extractor: (T) -> TrackCandidate
         ): List<ScoredCandidate<T>> = rankCandidatesWithDiagnostics(
-            items, targetTitle, targetArtists, expectedDurationMs, allowVersionFallback = true, extractor = extractor
+            items, targetTitle, targetArtists, expectedDurationMs, allowVersionFallback = true, targetAlbum = targetAlbum, extractor = extractor
         ).ranked
     }
 
     internal data class TrackCandidate(
         val title: String,
         val artists: String,
-        val durationMs: Long = 0L
+        val durationMs: Long = 0L,
+        val album: String = ""
     )
 
     internal data class ScoredCandidate<T>(
