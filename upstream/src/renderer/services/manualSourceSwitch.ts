@@ -31,8 +31,32 @@ export interface ManualSourceSwitchResult {
   platform?: ManualSourceTargetPlatform;
   sourceId?: string;
   positionSec?: number;
+  durationMs?: number;
   recovered?: boolean;
 }
+
+export interface ManualSourceOptionItem {
+  id: string;
+  platform: ManualSourceTargetPlatform;
+  label: string;
+  group: 'official' | 'unblock' | 'extended' | 'plugin';
+  available: boolean;
+  lxScriptId?: string;
+  isSavedPreference: boolean;
+}
+
+export const MANUAL_SOURCE_DISPLAY_LABELS: Record<ManualSourceTargetPlatform, string> = {
+  official: '官方源',
+  migu: '咪咕',
+  kugou: '酷狗',
+  kuwo: '酷我',
+  pyncmd: '网易备用',
+  gdmusic: 'GD 扩展源',
+  lxMusic: 'LX 脚本',
+  custom: '自定义 API',
+  qq: 'GD 扩展源',
+  joox: 'GD 扩展源'
+};
 
 export interface ManualSourceSwitchState {
   isSwitching: boolean;
@@ -311,6 +335,141 @@ export function isManualSourceEnabled(
   return { enabled: true };
 }
 
+export function formatManualSourceLabel(
+  sourceId: string | null | undefined,
+  settings?: ManualSourceSettingsLike | null
+): string {
+  const raw = String(sourceId || '').trim();
+  if (!raw) return '自动选择';
+  if (raw.startsWith('lxMusic:')) {
+    const scriptId = raw.slice('lxMusic:'.length).trim();
+    const matched = settings?.lxMusicScripts?.find((s) => s && s.id === scriptId);
+    if (matched?.name) return matched.name;
+    return MANUAL_SOURCE_DISPLAY_LABELS.lxMusic;
+  }
+  const normalized = normalizeManualSourcePlatform(raw);
+  return normalized ? MANUAL_SOURCE_DISPLAY_LABELS[normalized] : raw;
+}
+
+export function buildManualSourceCandidateList(
+  settings: ManualSourceSettingsLike | null | undefined,
+  currentConfig: ManualSourceConfigLike | null | undefined,
+  options: { includeOfficial?: boolean; onlyAvailable?: boolean } = {}
+): ManualSourceOptionItem[] {
+  const includeOfficial = options.includeOfficial !== false;
+  const onlyAvailable = options.onlyAvailable !== false;
+  const savedSourceId = resolveCurrentSourceId(currentConfig, settings?.activeLxMusicApiId);
+  const items: ManualSourceOptionItem[] = [];
+
+  if (includeOfficial) {
+    items.push({
+      id: 'official',
+      platform: 'official',
+      label: MANUAL_SOURCE_DISPLAY_LABELS.official,
+      group: 'official',
+      available: true,
+      isSavedPreference: savedSourceId === 'official'
+    });
+  }
+
+  const builtins: Array<{ platform: ManualSourceTargetPlatform; group: 'unblock' | 'extended' }> = [
+    { platform: 'migu', group: 'unblock' },
+    { platform: 'kugou', group: 'unblock' },
+    { platform: 'kuwo', group: 'unblock' },
+    { platform: 'pyncmd', group: 'unblock' },
+    { platform: 'gdmusic', group: 'extended' }
+  ];
+
+  for (const entry of builtins) {
+    const status = isManualSourceEnabled(entry.platform, settings);
+    if (onlyAvailable && !status.enabled) continue;
+    items.push({
+      id: entry.platform,
+      platform: entry.platform,
+      label: MANUAL_SOURCE_DISPLAY_LABELS[entry.platform],
+      group: entry.group,
+      available: status.enabled,
+      isSavedPreference: savedSourceId === entry.platform
+    });
+  }
+
+  const scripts = Array.isArray(settings?.lxMusicScripts) ? settings!.lxMusicScripts! : [];
+  for (const script of scripts) {
+    if (!script || !script.id) continue;
+    const status = isManualSourceEnabled('lxMusic', settings, script.id);
+    if (onlyAvailable && !status.enabled) continue;
+    const id = formatManualSourceId('lxMusic', script.id);
+    items.push({
+      id,
+      platform: 'lxMusic',
+      label: script.name || MANUAL_SOURCE_DISPLAY_LABELS.lxMusic,
+      group: 'plugin',
+      available: status.enabled,
+      lxScriptId: script.id,
+      isSavedPreference: savedSourceId === id
+    });
+  }
+
+  const customStatus = isManualSourceEnabled('custom', settings);
+  if (!onlyAvailable || customStatus.enabled) {
+    items.push({
+      id: 'custom',
+      platform: 'custom',
+      label: MANUAL_SOURCE_DISPLAY_LABELS.custom,
+      group: 'plugin',
+      available: customStatus.enabled,
+      isSavedPreference: savedSourceId === 'custom'
+    });
+  }
+
+  return items;
+}
+
+export function clearSongManualPlaybackFields(song: SongResult): SongResult {
+  return {
+    ...song,
+    playMusicUrl: undefined,
+    expiredAt: undefined,
+    manualSourceNoCache: undefined,
+    discardPartialAudioCache: undefined,
+    playbackMeta: undefined
+  };
+}
+
+export function resolveRollbackSong(
+  snapshot: ManualSourceSwitchSnapshot,
+  nowMs: number = Date.now()
+): SongResult | null {
+  if (!snapshot?.song?.id && !snapshot?.url) return null;
+  const rawUrl = typeof snapshot.url === 'string' ? snapshot.url.trim() : '';
+  if (rawUrl.startsWith('local://')) {
+    return {
+      ...snapshot.song,
+      playMusicUrl: rawUrl
+    };
+  }
+  if (snapshot.song.temporaryDowngrade) {
+    return {
+      ...snapshot.song,
+      playMusicUrl: rawUrl || undefined,
+      expiredAt: 1
+    };
+  }
+  const existingExpiry = snapshot.song.expiredAt;
+  if (typeof existingExpiry === 'number' && existingExpiry > 0 && existingExpiry <= nowMs) {
+    // Do not blindly extend an already-expired signed URL; force clean re-resolution of original source.
+    return {
+      ...snapshot.song,
+      playMusicUrl: undefined,
+      expiredAt: undefined
+    };
+  }
+  return {
+    ...snapshot.song,
+    playMusicUrl: rawUrl || undefined
+  };
+}
+
 export function clampResumePosition(rawPositionSec: number, durationSec: number): number {
   if (!Number.isFinite(rawPositionSec) || rawPositionSec <= 0) return 0;
   if (Number.isFinite(durationSec) && durationSec > 1) {
@@ -454,7 +613,11 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
 
   const getState = (): ManualSourceSwitchState => ({ ...state });
 
-  const getEligibility = (targetPlatform?: string | null, lxScriptId?: string | null): ManualSourceSwitchEligibility => {
+  const getEligibility = (
+    targetPlatform?: string | null,
+    lxScriptId?: string | null,
+    settingsOverride?: ManualSourceSettingsLike | null
+  ): ManualSourceSwitchEligibility => {
     const song = deps.getCurrentSong();
     const isExt = Boolean(song && deps.isExternalTrack?.(song));
     const currentConfig = song?.id != null ? deps.getSongConfig(song.id) : null;
@@ -467,7 +630,7 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
       supportsManualSourceNoCache: deps.supportsManualSourceNoCache(),
       isExternalTrack: isExt,
       currentConfig,
-      settings: deps.getSettings(),
+      settings: settingsOverride ?? deps.getSettings(),
       targetPlatform,
       lxScriptId
     });
@@ -593,8 +756,11 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
     }
 
     const mySeq = ++switchSeq;
+    const startedAtMs = Date.now();
     const abortController = new AbortController();
     activeAbort = abortController;
+
+    const elapsedMs = () => Math.max(0, Date.now() - startedAtMs);
 
     const startSessionEpoch = deps.getSessionEpoch();
     const snapshotSong: SongResult = { ...startSong };
@@ -646,7 +812,7 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
       });
 
       if (!isStillCurrentSession()) {
-        return finishWithResult(mySeq, cancelledResult('session-changed'));
+        return finishWithResult(mySeq, { ...cancelledResult('session-changed'), durationMs: elapsedMs() });
       }
 
       if (!candidate || typeof candidate.url !== 'string' || !candidate.url.trim()) {
@@ -656,7 +822,8 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
           reason: 'resolve-empty',
           message: '所选音源未能解析到可用音频',
           platform: normalizedPlatform,
-          sourceId
+          sourceId,
+          durationMs: elapsedMs()
         });
       }
 
@@ -667,7 +834,8 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
           reason: 'restricted-preview',
           message: '所选音源仅返回试听或异常短片段',
           platform: normalizedPlatform,
-          sourceId
+          sourceId,
+          durationMs: elapsedMs()
         });
       }
 
@@ -680,7 +848,7 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
       });
 
       if (!isStillCurrentSession()) {
-        return finishWithResult(mySeq, cancelledResult('session-changed'));
+        return finishWithResult(mySeq, { ...cancelledResult('session-changed'), durationMs: elapsedMs() });
       }
 
       if (!probeOk) {
@@ -690,7 +858,8 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
           reason: 'probe-failed',
           message: '所选音源链接校验未通过，已保留原播放',
           platform: normalizedPlatform,
-          sourceId
+          sourceId,
+          durationMs: elapsedMs()
         });
       }
 
@@ -710,8 +879,18 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
         deps.getSessionEpoch() === handoff.handoffEpoch &&
         String(deps.getCurrentSong()?.id ?? '').trim() === startSongId;
 
-      if (handoff.outcome === 'cancelled' || handoff.outcome === 'autoplay-blocked' || !stillSameHandoff) {
-        return finishWithResult(mySeq, cancelledResult(handoff.outcome === 'autoplay-blocked' ? 'autoplay-blocked' : 'handoff-cancelled'));
+      if (
+        handoff.outcome === 'cancelled' ||
+        handoff.outcome === 'autoplay-blocked' ||
+        !stillSameHandoff ||
+        (handoff.outcome === 'playing' && (!deps.isPlaying() || !deps.getUserPlayIntent()))
+      ) {
+        return finishWithResult(mySeq, {
+          ...cancelledResult(
+            handoff.outcome === 'autoplay-blocked' ? 'autoplay-blocked' : 'handoff-cancelled'
+          ),
+          durationMs: elapsedMs()
+        });
       }
 
       if (handoff.outcome !== 'playing') {
@@ -742,6 +921,7 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
           platform: normalizedPlatform,
           sourceId,
           positionSec: handoffPosSec,
+          durationMs: elapsedMs(),
           recovered
         });
       }
@@ -765,11 +945,12 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
         outcome: 'switched',
         platform: normalizedPlatform,
         sourceId,
-        positionSec: handoffPosSec
+        positionSec: handoffPosSec,
+        durationMs: elapsedMs()
       });
     } catch (err) {
       if (abortController.signal.aborted || !isStillCurrentSession()) {
-        return finishWithResult(mySeq, cancelledResult('aborted'));
+        return finishWithResult(mySeq, { ...cancelledResult('aborted'), durationMs: elapsedMs() });
       }
       log.error?.(
         '[manualSourceSwitch] Switch failed:',
@@ -781,7 +962,8 @@ export function createManualSourceSwitchController(deps: ManualSourceSwitchDeps)
         reason: 'resolve-error',
         message: '所选音源解析失败，已保留原播放',
         platform: normalizedPlatform,
-        sourceId
+        sourceId,
+        durationMs: elapsedMs()
       });
     }
   };

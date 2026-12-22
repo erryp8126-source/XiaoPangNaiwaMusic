@@ -49,6 +49,7 @@ export const usePlayerStore = defineStore('player', () => {
     lastPlaybackError,
     lastFailureCode,
     manualSourceSwitchState,
+    manualSourceConfigVersion,
     playbackStatusBanner
   } = storeToRefs(playerCore);
 
@@ -111,6 +112,7 @@ export const usePlayerStore = defineStore('player', () => {
     lastPlaybackError,
     lastFailureCode,
     manualSourceSwitchState,
+    manualSourceConfigVersion,
     playbackStatusBanner,
 
     // PlayerCore - Computed

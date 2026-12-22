@@ -34,8 +34,11 @@ import {
   type QqBoundMidLearnerHandle
 } from '@/services/qqBoundMidCache';
 import {
+  clearSongManualPlaybackFields,
   createInitialManualSourceSwitchState,
   createManualSourceSwitchController,
+  resolveRollbackSong,
+  type ManualSourceSettingsLike,
   type ManualSourceSwitchEligibility,
   type ManualSourceSwitchResult,
   type ManualSourceSwitchState,
@@ -135,6 +138,7 @@ export const usePlayerCoreStore = defineStore(
     const manualSourceSwitchState = ref<ManualSourceSwitchState>(
       createInitialManualSourceSwitchState()
     );
+    const manualSourceConfigVersion = ref(0);
     let playbackSessionEpoch = 0;
     const playbackStatusBanner = ref<{
       status: 'idle' | 'no-source' | 'timeout';
@@ -1362,7 +1366,8 @@ export const usePlayerCoreStore = defineStore(
           !isOfflineNow() &&
           window.AlgerAndroid?.hasPartialAudioCache &&
           !isLocalInput &&
-          !originalMusic.manualSourceNoCache
+          !originalMusic.manualSourceNoCache &&
+          !originalMusic.temporaryDowngrade
         ) {
           if (window.AlgerAndroid.hasPartialAudioCache(String(originalMusic.id), currentQuality)) {
             discardPartialAudioCache = true;
@@ -2042,13 +2047,37 @@ export const usePlayerCoreStore = defineStore(
         }
 
         try {
-          const result = await playAudio(requestId, sameTrackPosition);
+          const result = await playAudio(
+            requestId,
+            sameTrackPosition,
+            false,
+            playbackRequestManager.getAbortSignal(requestId)
+          );
           if (!playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
           }
 
           if (result) {
+            const isUnloaded =
+              typeof (result as any).state === 'function' && (result as any).state() === 'unloaded';
+            if (isUnloaded) {
+              isBuffering.value = false;
+              if (playMusic.value) {
+                playMusic.value.playLoading = false;
+              }
+              playbackRequestManager.failRequest(requestId);
+              lastPlaybackOutcome.value = 'failed';
+              return 'failed';
+            }
+            const isSameActiveInstance =
+              audioService.getCurrentSound() === result &&
+              String(playMusic.value?.id ?? '') === String(updatedPlayMusic.id) &&
+              playMusicUrl.value === updatedPlayMusic.playMusicUrl;
+            if (!isSameActiveInstance || (shouldPlay && (!play.value || !userPlayIntent.value))) {
+              lastPlaybackOutcome.value = 'cancelled';
+              return 'cancelled';
+            }
             // 播放成功，清除 isFirstPlay 与 loading 标记
             playMusic.value.playLoading = false;
             playMusic.value.isFirstPlay = false;
@@ -2392,9 +2421,11 @@ export const usePlayerCoreStore = defineStore(
       getSongConfig: (songId) => SongSourceConfigManager.getConfig(songId),
       setSongConfig: (songId, sources, type, lxScriptId) => {
         SongSourceConfigManager.setConfig(songId, sources, type, lxScriptId);
+        manualSourceConfigVersion.value += 1;
       },
       clearSongConfig: (songId) => {
         SongSourceConfigManager.clearConfig(songId);
+        manualSourceConfigVersion.value += 1;
       },
       resolveSingleProvider: async ({ song, platform, lxScriptId, signal, timeoutMs }) => {
         const { useSettingsStore } = await import('./settings');
@@ -2456,12 +2487,8 @@ export const usePlayerCoreStore = defineStore(
         return { outcome, handoffEpoch };
       },
       rollbackOriginal: async (snapshot, seekSec) => {
-        if (!snapshot.url) return false;
-        const rollbackSong: SongResult = {
-          ...snapshot.song,
-          playMusicUrl: snapshot.url,
-          expiredAt: Math.max(Number(snapshot.song.expiredAt || 0), Date.now() + 60_000)
-        };
+        const rollbackSong = resolveRollbackSong(snapshot);
+        if (!rollbackSong) return false;
         const outcome = await handlePlayMusicWithOutcome(rollbackSong, true, seekSec, {
           suppressFailureToast: true
         });
@@ -2480,12 +2507,10 @@ export const usePlayerCoreStore = defineStore(
     const getManualSourceSwitchEligibility = (
       targetPlatform?: string | null,
       lxScriptId?: string | null,
-      settingsOverride?: Record<string, any> | null
+      settingsOverride?: ManualSourceSettingsLike | null
     ): ManualSourceSwitchEligibility => {
-      if (settingsOverride && !cachedSettingsStore) {
-        cachedSettingsStore = { setData: settingsOverride } as any;
-      }
-      return manualSourceController.getEligibility(targetPlatform, lxScriptId);
+      void manualSourceConfigVersion.value;
+      return manualSourceController.getEligibility(targetPlatform, lxScriptId, settingsOverride);
     };
 
     const clearManualSourceOverride = () => {
@@ -2493,6 +2518,29 @@ export const usePlayerCoreStore = defineStore(
       if (!currentSong || currentSong.id == null) return false;
       manualSourceController.cancelInFlight();
       SongSourceConfigManager.clearConfig(currentSong.id);
+      manualSourceConfigVersion.value += 1;
+      const targetId = String(currentSong.id);
+      const targetSource = currentSong.source;
+      // Mark current in-memory track as expired for future replays while preserving current playbackMeta display
+      playMusic.value = {
+        ...currentSong,
+        expiredAt: 1,
+        manualSourceNoCache: undefined
+      };
+      // Strip stale manual playback URL/cache fields from playlist entry so next play restores auto selection
+      void import('./playlist')
+        .then(({ usePlaylistStore }) => {
+          const playlistStore = usePlaylistStore();
+          const matched = playlistStore.playList.find(
+            (item) =>
+              String(item.id) === targetId &&
+              (item.source || 'netease') === (targetSource || 'netease')
+          );
+          if (matched) {
+            playlistStore.updateSong(clearSongManualPlaybackFields(matched));
+          }
+        })
+        .catch(() => {});
       return true;
     };
 
@@ -2871,6 +2919,7 @@ export const usePlayerCoreStore = defineStore(
       lastFailureCode,
       lastPlaybackOutcome,
       manualSourceSwitchState,
+      manualSourceConfigVersion,
       playbackStatusBanner,
       audioOutputDeviceId,
       availableAudioDevices,

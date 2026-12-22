@@ -548,9 +548,17 @@ export const useSongDetail = () => {
       throw new Error('Request cancelled');
     }
 
+    const hadInitialUrl = Boolean(playMusic.playMusicUrl && String(playMusic.playMusicUrl).trim());
+    const isTemporaryDowngradeWithUrl = Boolean(playMusic.temporaryDowngrade && hadInitialUrl);
+    const preserveShortExpiry = Boolean(playMusic.temporaryDowngrade);
+    const preserveExistingFutureExpiry =
+      hadInitialUrl &&
+      typeof playMusic.expiredAt === 'number' &&
+      playMusic.expiredAt > Date.now();
+
     if (playMusic.expiredAt && playMusic.expiredAt < Date.now()) {
-      // 本地音乐（local:// 协议）不会过期，跳过清除
-      if (!playMusic.playMusicUrl?.startsWith('local://')) {
+      // 本地音乐（local:// 协议）不会过期；临时弱网降档回滚沿用 expiredAt=1 也不得提前清掉本次流
+      if (!playMusic.playMusicUrl?.startsWith('local://') && !isTemporaryDowngradeWithUrl) {
         console.info(`歌曲已过期，重新获取: ${playMusic.name}`);
         playMusic.playMusicUrl = undefined;
       }
@@ -558,7 +566,11 @@ export const useSongDetail = () => {
 
     try {
       let discardPartialAudioCache = false;
-      if (!isOfflineNow() && window.AlgerAndroid?.hasPartialAudioCache && !playMusic.playMusicUrl?.startsWith('local:')) {
+      const skipPartialCacheDiscard =
+        Boolean(playMusic.manualSourceNoCache) ||
+        Boolean(playMusic.temporaryDowngrade) ||
+        Boolean(playMusic.playMusicUrl?.startsWith('local:'));
+      if (!isOfflineNow() && window.AlgerAndroid?.hasPartialAudioCache && !skipPartialCacheDiscard) {
         const { useSettingsStore } = await import('@/store/modules/settings');
         const quality = useSettingsStore().setData.musicQuality || 'higher';
         if (window.AlgerAndroid.hasPartialAudioCache(String(playMusic.id), quality)) {
@@ -590,8 +602,13 @@ export const useSongDetail = () => {
       }
 
       playMusic.createdAt = Date.now();
-      // 短 TTL 过期窗口（4 分钟），防止签名播放地址过期后复用失败
-      playMusic.expiredAt = playMusic.createdAt + VERIFIED_PLAYBACK_URL_TTL_MS;
+      // 短 TTL 过期窗口（4 分钟），防止签名播放地址过期后复用失败；
+      // 临时降档 / expiredAt=1 不得持久化为 4 分钟；已有效且未过期的签名地址不盲目续期
+      if (preserveShortExpiry) {
+        playMusic.expiredAt = 1;
+      } else if (!preserveExistingFutureExpiry || !hadInitialUrl) {
+        playMusic.expiredAt = playMusic.createdAt + VERIFIED_PLAYBACK_URL_TTL_MS;
+      }
 
       return { ...playMusic, playMusicUrl, discardPartialAudioCache, backgroundColor, primaryColor } as SongResult;
     } catch (error) {
