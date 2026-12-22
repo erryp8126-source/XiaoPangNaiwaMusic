@@ -1338,4 +1338,80 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertEqual(probeCallCount, 2)
         XCTAssertEqual(seenRangeHeaders, ["bytes=0-1", "bytes=0-1"])
     }
+
+    func testR81CrossPlatformRecordingRankingSoftPreferences() {
+        struct Item {
+            let id: String
+            let title: String
+            let artists: String
+            let durationMs: Int64
+            let album: String
+            init(_ id: String, _ title: String, _ artists: String, _ durationMs: Int64 = 0, _ album: String = "") {
+                self.id = id; self.title = title; self.artists = artists; self.durationMs = durationMs; self.album = album
+            }
+        }
+        func rankIds(_ items: [Item], _ title: String, _ artists: String, _ exp: Int64, _ album: String = "") -> [String] {
+            MusicUnblockEngine.rankCandidateInfos(
+                items,
+                targetTitle: title,
+                targetArtists: artists,
+                expectedDurationMs: exp,
+                targetAlbum: album
+            ) { MusicUnblockEngine.TrackCandidateInfo(title: $0.title, artists: $0.artists, durationMs: $0.durationMs, album: $0.album) }
+                .map { $0.id }
+        }
+
+        let exp: Int64 = 204_093
+        let bare6817 = Item("bare_6817", "星晴", "周杰伦", exp - 6_817)
+        let bracket83 = Item("bracket_83", "星晴 (Remaster)", "周杰伦", exp - 83)
+        XCTAssertEqual(rankIds([bare6817, bracket83], "星晴", "周杰伦", exp), ["bracket_83", "bare_6817"])
+        XCTAssertEqual(rankIds([bare6817], "星晴", "周杰伦", exp), ["bare_6817"])
+
+        let expDuet: Int64 = 232_000
+        XCTAssertEqual(
+            rankIds([Item("partial", "珊瑚海", "周杰伦", expDuet - 200), Item("complete", "珊瑚海", "周杰伦 / 梁心颐", expDuet - 1_500)], "珊瑚海", "周杰伦 / 梁心颐", expDuet),
+            ["complete", "partial"]
+        )
+        XCTAssertEqual(
+            rankIds([Item("guest", "晴天", "周杰伦 / 嘉宾甲", expDuet - 100), Item("solo", "晴天", "周杰伦", expDuet - 1_000)], "晴天", "周杰伦", expDuet),
+            ["solo", "guest"]
+        )
+        XCTAssertEqual(
+            rankIds([Item("alias_guest", "给我一个理由忘记", "A-Lin / 嘉宾乙", 285_000), Item("alias_exact", "给我一个理由忘记", "A-Lin", 285_000)], "给我一个理由忘记", "A-Lin", 285_000),
+            ["alias_exact", "alias_guest"]
+        )
+        XCTAssertEqual(
+            rankIds([Item("primary_guest", "给我一个理由忘记", "黄丽玲 / 嘉宾乙", 285_000), Item("primary_exact", "给我一个理由忘记", "黄丽玲", 285_000)], "给我一个理由忘记", "黄丽玲(A-Lin)", 285_000),
+            ["primary_exact", "primary_guest"]
+        )
+
+        let exp2: Int64 = 229_500
+        XCTAssertEqual(
+            rankIds([
+                Item("live_exact", "推开世界的门 (Live)", "杨乃文", exp2),
+                Item("remix_exact", "推开世界的门 (Remix)", "杨乃文", exp2),
+                Item("wrong_artist", "推开世界的门", "陌生歌手", exp2),
+                Item("unknown_artist", "推开世界的门", "未知歌手", exp2),
+                Item("missing_artist", "推开世界的门", "", exp2),
+                Item("studio_unknown", "推开世界的门", "杨乃文", 0),
+                Item("studio_6817", "推开世界的门", "杨乃文", exp2 - 6_817)
+            ], "推开世界的门", "杨乃文", exp2),
+            ["studio_6817", "studio_unknown", "missing_artist", "live_exact"]
+        )
+
+        let exp3: Int64 = 210_000
+        XCTAssertEqual(
+            rankIds([
+                Item("unknown", "稻香", "周杰伦", 0),
+                Item("ratio20", "稻香", "周杰伦", exp3 - 20_000),
+                Item("tolerated", "稻香", "周杰伦", exp3 - 8_000),
+                Item("trusted", "稻香", "周杰伦", exp3 - 2_000)
+            ], "稻香", "周杰伦", exp3),
+            ["trusted", "tolerated", "ratio20", "unknown"]
+        )
+        XCTAssertEqual(
+            rankIds([Item("other_alb", "稻香", "周杰伦", exp3 - 1_000, "合辑精选"), Item("match_alb", "稻香", "周杰伦", exp3 - 2_000, "魔杰座")], "稻香", "周杰伦", exp3, "魔杰座"),
+            ["match_alb", "other_alb"]
+        )
+    }
 }

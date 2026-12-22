@@ -177,10 +177,15 @@ final class MusicUnblockEngine {
     static let minValidAudioBytes: Int64 = 800 * 1024
     static let minShortTrackAudioBytes: Int64 = 80 * 1024
     static let shortTrackDurationThresholdMs: Int64 = 30_000
+    static let trustedDurationDiffMs: Int64 = 5_000
+    static let toleratedDurationDiffMs: Int64 = 10_000
     static let minCandidatePassScore = 35
     static let rejectCandidateScore = Int.min
     private static let maxSearchCandidates = 8
     private static let maxProbingCandidates = 3
+    private static let unknownArtistPlaceholders: Set<String> = [
+        "未知歌手", "未知", "unknown", "unknownartist", "variousartists", "群星", "va", "none", "null"
+    ]
 
     static func isSourceApplicable(_ sourceKey: String, songId: String, keyword: String) -> Bool {
         switch SourceHealthTracker.normalizeSourceKey(sourceKey) {
@@ -242,6 +247,14 @@ final class MusicUnblockEngine {
         let title: String
         let artists: String
         let durationMs: Int64
+        let album: String
+
+        init(title: String, artists: String, durationMs: Int64 = 0, album: String = "") {
+            self.title = title
+            self.artists = artists
+            self.durationMs = durationMs
+            self.album = album
+        }
     }
 
     private static let dictionary: [String: String] = {
@@ -475,14 +488,161 @@ final class MusicUnblockEngine {
         return score
     }
 
-    private static func rankCandidates(
-        _ items: [[String: Any]],
+    private static func extractArtistTokenSets(_ artists: String?) -> (primary: [String], aliases: [String]) {
+        let norm = normalizeTrackText(artists)
+        guard !norm.isEmpty else { return ([], []) }
+        let stripped = norm.replacingOccurrences(of: #"\([^)]*\)|\[[^\]]*\]|\{[^\}]*\}"#, with: " ", options: .regularExpression)
+        let primaryRaw = splitArtistTokens(stripped)
+        let primary = primaryRaw.isEmpty ? splitArtistTokens(norm) : primaryRaw
+        var aliases = [String]()
+        if let regex = try? NSRegularExpression(pattern: #"\(([^)]*)\)|\[([^\]]*)\]|\{([^\}]*)\}"#) {
+            let ns = norm as NSString
+            let matches = regex.matches(in: norm, range: NSRange(location: 0, length: ns.length))
+            for match in matches {
+                for grp in 1...3 {
+                    let range = match.range(at: grp)
+                    if range.location != NSNotFound {
+                        let inner = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasLive = inner.range(of: liveVersionPattern, options: [.regularExpression, .caseInsensitive]) != nil
+                        let hasSevere = severeVersionPatterns.contains {
+                            inner.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil
+                        }
+                        if !hasLive && !hasSevere {
+                            for tok in splitArtistTokens(inner) where !primary.contains(tok) && !aliases.contains(tok) {
+                                aliases.append(tok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (primary, aliases)
+    }
+
+    private static func artistTokensMatch(_ target: String, _ candidate: String) -> Bool {
+        if candidate == target { return true }
+        return min(candidate.count, target.count) >= 2 && (candidate.contains(target) || target.contains(candidate))
+    }
+
+    private static func normalizeAlbumForCompare(_ raw: String) -> String {
+        let norm = normalizeTrackText(raw)
+        guard !norm.isEmpty else { return "" }
+        let core = compactTrackText(stripBracketSuffixes(norm))
+        return core.isEmpty ? compactTrackText(norm) : core
+    }
+
+    private static func albumsMatch(_ targetAlbum: String, _ candidateAlbum: String) -> Bool {
+        let t = normalizeAlbumForCompare(targetAlbum)
+        let c = normalizeAlbumForCompare(candidateAlbum)
+        guard t.count >= 2 && c.count >= 2 else { return false }
+        if t == "unknown" || t == "unknownalbum" || c == "unknown" || c == "unknownalbum" { return false }
+        return t == c || c.contains(t) || t.contains(c)
+    }
+
+    private static func evaluateRankingSignals(
         targetTitle: String,
         targetArtists: String,
         expectedDurationMs: Int64,
-        extractor: ([String: Any]) -> TrackCandidateInfo
-    ) -> [[String: Any]] {
-        let scored: [(item: [String: Any], score: Int, index: Int)] = items.prefix(maxSearchCandidates).enumerated().compactMap { idx, item in
+        targetAlbum: String,
+        info: TrackCandidateInfo
+    ) -> (hasVersionPenalty: Bool, coreAndArtistReliable: Bool, durationTrustTier: Int, artistMatchTier: Int, albumMatched: Bool, durationDiffMs: Int64) {
+        let targetRawNorm = normalizeTrackText(targetTitle)
+        let candRawNorm = normalizeTrackText(info.title)
+        let targetCoreStr = stripBracketSuffixes(targetRawNorm)
+        let candCoreStr = stripBracketSuffixes(candRawNorm)
+        let targetRawCompact = compactTrackText(targetRawNorm)
+        let candRawCompact = compactTrackText(candRawNorm)
+        let targetCore = compactTrackText(targetCoreStr).isEmpty ? targetRawCompact : compactTrackText(targetCoreStr)
+        let candCore = compactTrackText(candCoreStr).isEmpty ? candRawCompact : compactTrackText(candCoreStr)
+
+        let titleCoreReliable = targetCore.isEmpty || candCore == targetCore || (!candRawCompact.isEmpty && candRawCompact == targetRawCompact)
+
+        let targetSet = extractArtistTokenSets(targetArtists)
+        let candSet = extractArtistTokenSets(info.artists)
+        let hasTargetArtist = !targetSet.primary.isEmpty || !targetSet.aliases.isEmpty
+        let candAll = Array(Set(candSet.primary + candSet.aliases))
+        let candWhole = compactTrackText(normalizeTrackText(info.artists))
+        let candEffectivePool = unknownArtistPlaceholders.contains(candWhole)
+            ? []
+            : candAll.filter { !unknownArtistPlaceholders.contains($0) }
+        let candEffectivePrimaryRaw = candEffectivePool.isEmpty ? [] : candSet.primary.filter { !unknownArtistPlaceholders.contains($0) }
+        let candEffectivePrimary = candEffectivePrimaryRaw.isEmpty ? candEffectivePool : candEffectivePrimaryRaw
+
+        var artistReliable = true
+        var artistMatchTier = 0
+        if hasTargetArtist {
+            if candEffectivePool.isEmpty {
+                artistReliable = false
+                artistMatchTier = 0
+            } else {
+                let pMatched = targetSet.primary.filter { t in candEffectivePool.contains { c in artistTokensMatch(t, c) } }.count
+                let aMatched = targetSet.aliases.filter { t in candEffectivePool.contains { c in artistTokensMatch(t, c) } }.count
+                let anyMatched = pMatched > 0 || aMatched > 0
+                let allTargetMatched = (!targetSet.primary.isEmpty && pMatched == targetSet.primary.count) ||
+                    (!targetSet.aliases.isEmpty && aMatched == targetSet.aliases.count)
+                let targetAll = Array(Set(targetSet.primary + targetSet.aliases))
+                let hasExtra = candEffectivePrimary.contains { c in !targetAll.contains { t in artistTokensMatch(t, c) } }
+                artistReliable = anyMatched
+                if allTargetMatched && !hasExtra { artistMatchTier = 3 }
+                else if allTargetMatched { artistMatchTier = 2 }
+                else if anyMatched { artistMatchTier = 1 }
+                else { artistMatchTier = 0 }
+            }
+        }
+
+        let candLive = candRawNorm.range(of: liveVersionPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        let targetLive = targetRawNorm.range(of: liveVersionPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        let hasUndesiredVersion = severeVersionPatterns.contains {
+            candRawNorm.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil &&
+                targetRawNorm.range(of: $0, options: [.regularExpression, .caseInsensitive]) == nil
+        }
+        let hasMissingRequestedVersion = severeVersionPatterns.contains {
+            targetRawNorm.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil &&
+                candRawNorm.range(of: $0, options: [.regularExpression, .caseInsensitive]) == nil
+        }
+        let hasVersionPenalty = (candLive && !targetLive) || (targetLive && !candLive) || hasUndesiredVersion || hasMissingRequestedVersion
+
+        var durationTrustTier = 0
+        var durationDiffMs = Int64.max
+        if expectedDurationMs > shortTrackDurationThresholdMs && info.durationMs > 0 {
+            durationDiffMs = abs(info.durationMs - expectedDurationMs)
+            let ratio = Double(durationDiffMs) / Double(expectedDurationMs)
+            if durationDiffMs <= trustedDurationDiffMs && ratio <= 0.20 { durationTrustTier = 3 }
+            else if durationDiffMs <= toleratedDurationDiffMs && ratio <= 0.20 { durationTrustTier = 2 }
+            else if ratio <= 0.20 { durationTrustTier = 1 }
+            else { durationTrustTier = -1 }
+        }
+
+        return (
+            hasVersionPenalty: hasVersionPenalty,
+            coreAndArtistReliable: titleCoreReliable && artistReliable,
+            durationTrustTier: durationTrustTier,
+            artistMatchTier: artistMatchTier,
+            albumMatched: albumsMatch(targetAlbum, info.album),
+            durationDiffMs: durationDiffMs
+        )
+    }
+
+    static func rankCandidateInfos<T>(
+        _ items: [T],
+        targetTitle: String,
+        targetArtists: String,
+        expectedDurationMs: Int64,
+        targetAlbum: String = "",
+        extractor: (T) -> TrackCandidateInfo
+    ) -> [T] {
+        struct RankedEntry<E> {
+            let item: E
+            let score: Int
+            let index: Int
+            let hasVersionPenalty: Bool
+            let coreAndArtistReliable: Bool
+            let durationTrustTier: Int
+            let artistMatchTier: Int
+            let albumMatched: Bool
+            let durationDiffMs: Int64
+        }
+        let scored: [RankedEntry<T>] = items.prefix(maxSearchCandidates).enumerated().compactMap { idx, item in
             let info = extractor(item)
             let s = scoreCandidateMatch(
                 targetTitle: targetTitle,
@@ -492,12 +652,52 @@ final class MusicUnblockEngine {
                 candidateArtists: info.artists,
                 candidateDurationMs: info.durationMs
             )
-            return s >= minCandidatePassScore ? (item, s, idx) : nil
+            guard s >= minCandidatePassScore else { return nil }
+            let sig = evaluateRankingSignals(
+                targetTitle: targetTitle,
+                targetArtists: targetArtists,
+                expectedDurationMs: expectedDurationMs,
+                targetAlbum: targetAlbum,
+                info: info
+            )
+            return RankedEntry(
+                item: item,
+                score: s,
+                index: idx,
+                hasVersionPenalty: sig.hasVersionPenalty,
+                coreAndArtistReliable: sig.coreAndArtistReliable,
+                durationTrustTier: sig.durationTrustTier,
+                artistMatchTier: sig.artistMatchTier,
+                albumMatched: sig.albumMatched,
+                durationDiffMs: sig.durationDiffMs
+            )
         }
         return scored.sorted { a, b in
+            if a.hasVersionPenalty != b.hasVersionPenalty { return !a.hasVersionPenalty && b.hasVersionPenalty }
+            if a.coreAndArtistReliable != b.coreAndArtistReliable { return a.coreAndArtistReliable && !b.coreAndArtistReliable }
+            if a.durationTrustTier != b.durationTrustTier { return a.durationTrustTier > b.durationTrustTier }
+            if a.artistMatchTier != b.artistMatchTier { return a.artistMatchTier > b.artistMatchTier }
+            if a.albumMatched != b.albumMatched { return a.albumMatched && !b.albumMatched }
             if a.score != b.score { return a.score > b.score }
+            if a.durationDiffMs != b.durationDiffMs { return a.durationDiffMs < b.durationDiffMs }
             return a.index < b.index
         }.map { $0.item }
+    }
+
+    private static func rankCandidates(
+        _ items: [[String: Any]],
+        targetTitle: String,
+        targetArtists: String,
+        expectedDurationMs: Int64,
+        extractor: ([String: Any]) -> TrackCandidateInfo
+    ) -> [[String: Any]] {
+        return rankCandidateInfos(
+            items,
+            targetTitle: targetTitle,
+            targetArtists: targetArtists,
+            expectedDurationMs: expectedDurationMs,
+            extractor: extractor
+        )
     }
 
     var syncHostsProvider: (() -> Set<String>)?
