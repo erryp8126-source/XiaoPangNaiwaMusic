@@ -5,8 +5,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -17,6 +19,7 @@ import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
@@ -304,8 +307,86 @@ class MusicPlaybackService : MediaSessionService() {
         internal const val LOCAL_CACHE_SYNTHETIC_URL_PREFIX = "https://cache-hit.naiwamusic.invalid/song/"
         internal const val START_BUFFER_MS = 700
         internal const val STALL_BUFFER_MS = 5_000
-        internal fun preloadDurationUs(online: Boolean, metered: Boolean, restrictData: Boolean): Long =
-            if (online && !metered && !restrictData) 3_000_000L else C.TIME_UNSET
+        internal const val SLOW_DOWNSTREAM_BANDWIDTH_KBPS = 500
+
+        internal fun isExplicitSlowNetwork(downstreamBandwidthKbps: Int?): Boolean =
+            downstreamBandwidthKbps != null && downstreamBandwidthKbps in 1 until SLOW_DOWNSTREAM_BANDWIDTH_KBPS
+
+        internal data class PreloadEnvironment(
+            val online: Boolean,
+            val metered: Boolean,
+            val restrictData: Boolean,
+            val powerSaveMode: Boolean,
+            val downstreamBandwidthKbps: Int? = null
+        ) {
+            fun allowsExtraPreload(): Boolean =
+                preloadDurationUs(online, metered, restrictData, powerSaveMode, downstreamBandwidthKbps) > 0L
+        }
+
+        internal data class PreloadEnvironmentTransition(
+            val shouldReconfigureBuffer: Boolean,
+            val shouldCancelSecondPrefetchOnly: Boolean,
+            val shouldRescheduleNextTrack: Boolean
+        )
+
+        internal fun readPreloadEnvironmentSafe(
+            queryOnline: () -> Boolean,
+            queryMetered: () -> Boolean,
+            queryRestrictData: () -> Boolean,
+            queryPowerSaveMode: () -> Boolean,
+            queryDownstreamKbps: () -> Int?
+        ): PreloadEnvironment {
+            val online = runCatching { queryOnline() }.getOrDefault(false)
+            val metered = runCatching { queryMetered() }.getOrDefault(true)
+            val restrictData = runCatching { queryRestrictData() }.getOrDefault(false)
+            val powerSave = runCatching { queryPowerSaveMode() }.getOrDefault(false)
+            val downstream = runCatching { queryDownstreamKbps() }.getOrNull()
+            return PreloadEnvironment(
+                online = online,
+                metered = metered,
+                restrictData = restrictData,
+                powerSaveMode = powerSave,
+                downstreamBandwidthKbps = downstream
+            )
+        }
+
+        internal fun evaluatePreloadEnvironmentTransition(
+            previous: PreloadEnvironment?,
+            current: PreloadEnvironment,
+            hasCurrentMediaItem: Boolean,
+            userPaused: Boolean,
+            alreadyPrequeued: Boolean
+        ): PreloadEnvironmentTransition {
+            if (!hasCurrentMediaItem) {
+                return PreloadEnvironmentTransition(
+                    shouldReconfigureBuffer = false,
+                    shouldCancelSecondPrefetchOnly = false,
+                    shouldRescheduleNextTrack = false
+                )
+            }
+            val prevAllows = previous?.allowsExtraPreload()
+            val currAllows = current.allowsExtraPreload()
+            val shouldReconfigure = previous == null || prevAllows != currAllows
+            val shouldCancelSecond = !currAllows && prevAllows != false
+            val recoveredConnectivity = previous == null || !previous.online || (prevAllows == false && currAllows)
+            val shouldReschedule = !userPaused && current.online && !alreadyPrequeued && recoveredConnectivity
+            return PreloadEnvironmentTransition(
+                shouldReconfigureBuffer = shouldReconfigure,
+                shouldCancelSecondPrefetchOnly = shouldCancelSecond,
+                shouldRescheduleNextTrack = shouldReschedule
+            )
+        }
+
+        internal fun preloadDurationUs(
+            online: Boolean,
+            metered: Boolean,
+            restrictData: Boolean,
+            powerSaveMode: Boolean = false,
+            downstreamBandwidthKbps: Int? = null
+        ): Long =
+            if (online && !metered && !restrictData && !powerSaveMode &&
+                !isExplicitSlowNetwork(downstreamBandwidthKbps)
+            ) 3_000_000L else C.TIME_UNSET
 
         internal fun accountCacheFingerprint(cookie: String): String {
             val normalized = cookie.trim()
@@ -354,11 +435,15 @@ class MusicPlaybackService : MediaSessionService() {
             durationMs: Long,
             positionMs: Long,
             hasUrlCache: (PrefetchTrackMeta) -> Boolean = { false },
-            hasDiskOrPartialCache: (PrefetchTrackMeta) -> Boolean = { false }
+            hasDiskOrPartialCache: (PrefetchTrackMeta) -> Boolean = { false },
+            powerSaveMode: Boolean = false,
+            downstreamBandwidthKbps: Int? = null
         ): PrefetchTrackMeta? {
             if (playMode != 0 || isFm || stopAfterCurrent) return null
             if (paused || !isPlaying || isBuffering || isTransitioning) return null
-            if (!online || metered || restrictData) return null
+            if (!online || metered || restrictData || powerSaveMode ||
+                isExplicitSlowNetwork(downstreamBandwidthKbps)
+            ) return null
             if (durationMs > 0L && durationMs - positionMs <= SECOND_PREFETCH_MIN_REMAINING_MS) return null
             if (queue.size < 3 || currentIndex !in queue.indices) return null
             val expectedFirstIdx = (currentIndex + 1) % queue.size
@@ -995,6 +1080,10 @@ class MusicPlaybackService : MediaSessionService() {
     private val playbackConfirmationTracker = PlaybackConfirmationTracker()
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var pendingBluetoothResumeRunnable: Runnable? = null
+    private var preloadNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var preloadPolicyReceiver: BroadcastReceiver? = null
+    private var lastPreloadEnvironment: PreloadEnvironment? = null
+    private val preloadEnvChangeRunnable = Runnable { applyPreloadEnvironmentChange() }
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -1144,6 +1233,7 @@ class MusicPlaybackService : MediaSessionService() {
         createNotificationChannel()
         initPlayerAndSession()
         registerBluetoothAudioDeviceCallback()
+        registerPreloadEnvironmentObservers()
         instance = this
 
         latestSyncedQueue?.let { syncQueue(it) }
@@ -1257,6 +1347,7 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingBluetoothResumeRunnable = null
         unregisterBluetoothAudioDeviceCallback()
+        unregisterPreloadEnvironmentObservers()
         seekConfirmRunnable?.let { uiHandler.removeCallbacks(it) }
         uiHandler.removeCallbacks(progressTicker)
         releaseTransitionWakeLock()
@@ -2152,15 +2243,15 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     private fun hasOnlineNetwork(): Boolean {
-        val online = run {
-            val manager = getSystemService(ConnectivityManager::class.java) ?: return@run false
-            val network = manager.activeNetwork ?: return@run false
-            val capabilities = manager.getNetworkCapabilities(network) ?: return@run false
+        val online = runCatching {
+            val manager = getSystemService(ConnectivityManager::class.java) ?: return@runCatching false
+            val network = manager.activeNetwork ?: return@runCatching false
+            val capabilities = manager.getNetworkCapabilities(network) ?: return@runCatching false
             // Some VPNs keep their virtual interface and INTERNET capability after Wi-Fi goes away.
             // Check for an actual carrier without depending on Google's validation servers.
             if (!hasUsableTransport(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                     @Suppress("DEPRECATION")
-                    manager.allNetworks.any { candidate ->
+                    runCatching { manager.allNetworks }.getOrDefault(emptyArray()).any { candidate ->
                         val caps = manager.getNetworkCapabilities(candidate) ?: return@any false
                         !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                             isUsableNetworkCapabilities(
@@ -2170,7 +2261,7 @@ class MusicPlaybackService : MediaSessionService() {
                                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
                             )
                     }
-                }) return@run false
+                }) return@runCatching false
             isUsableNetworkCapabilities(
                 hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
                 hasCaptivePortal = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
@@ -2180,9 +2271,126 @@ class MusicPlaybackService : MediaSessionService() {
                     true
                 }
             )
-        }
+        }.getOrDefault(false)
         backgroundPrefetchFailureCache.observeOnlineState(online)
         return online
+    }
+
+    private fun readDownstreamBandwidthKbps(manager: ConnectivityManager?): Int? = runCatching {
+        val cm = manager ?: return@runCatching null
+        val active = cm.activeNetwork ?: return@runCatching null
+        val capabilities = cm.getNetworkCapabilities(active) ?: return@runCatching null
+        val kbps = if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            @Suppress("DEPRECATION")
+            val underlying = runCatching { cm.allNetworks }.getOrDefault(emptyArray())
+                .mapNotNull { candidate -> runCatching { cm.getNetworkCapabilities(candidate) }.getOrNull() }
+                .firstOrNull { caps ->
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        isUsableNetworkCapabilities(
+                            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                            hasCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+                            isNotSuspended = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+                        )
+                }
+            underlying?.linkDownstreamBandwidthKbps ?: capabilities.linkDownstreamBandwidthKbps
+        } else {
+            capabilities.linkDownstreamBandwidthKbps
+        }
+        kbps.takeIf { it > 0 }
+    }.getOrNull()
+
+    private fun readPreloadEnvironment(): PreloadEnvironment {
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        val pm = runCatching { getSystemService(PowerManager::class.java) }.getOrNull()
+        return readPreloadEnvironmentSafe(
+            queryOnline = ::hasOnlineNetwork,
+            queryMetered = { cm?.isActiveNetworkMetered ?: true },
+            queryRestrictData = {
+                cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            },
+            queryPowerSaveMode = { pm?.isPowerSaveMode == true },
+            queryDownstreamKbps = { readDownstreamBandwidthKbps(cm) }
+        )
+    }
+
+    private fun registerPreloadEnvironmentObservers() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return@runCatching
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    schedulePreloadEnvironmentCheck()
+                }
+
+                override fun onLost(network: Network) {
+                    schedulePreloadEnvironmentCheck()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    schedulePreloadEnvironmentCheck()
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            preloadNetworkCallback = callback
+        }
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    schedulePreloadEnvironmentCheck()
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                addAction(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED)
+            }
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            preloadPolicyReceiver = receiver
+        }
+    }
+
+    private fun unregisterPreloadEnvironmentObservers() {
+        uiHandler.removeCallbacks(preloadEnvChangeRunnable)
+        preloadNetworkCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        preloadNetworkCallback = null
+        preloadPolicyReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        preloadPolicyReceiver = null
+    }
+
+    private fun schedulePreloadEnvironmentCheck() {
+        uiHandler.removeCallbacks(preloadEnvChangeRunnable)
+        uiHandler.postDelayed(preloadEnvChangeRunnable, 150L)
+    }
+
+    private fun applyPreloadEnvironmentChange() {
+        if (!::exoPlayer.isInitialized) return
+        val current = readPreloadEnvironment()
+        val curIdx = exoPlayer.currentMediaItemIndex
+        val alreadyPrequeued = prequeuedForInstanceId == currentInstanceId &&
+            curIdx >= 0 &&
+            exoPlayer.mediaItemCount > curIdx + 1
+        val transition = evaluatePreloadEnvironmentTransition(
+            previous = lastPreloadEnvironment,
+            current = current,
+            hasCurrentMediaItem = exoPlayer.currentMediaItem != null,
+            userPaused = userPaused,
+            alreadyPrequeued = alreadyPrequeued
+        )
+        lastPreloadEnvironment = current
+        if (transition.shouldReconfigureBuffer) {
+            configureNextAudioBuffer(current)
+        }
+        if (transition.shouldCancelSecondPrefetchOnly && alreadyPrequeued && prebufferJob?.isActive == true) {
+            prebufferJob?.cancel()
+            prebufferJob = null
+            pendingPreparation = null
+        }
+        if (transition.shouldRescheduleNextTrack) {
+            scheduleGaplessNextTrack(forceRefresh = false)
+        }
     }
 
     private suspend fun requestFreshFrontendUrl(requestId: Int, songId: String): String? {
@@ -2455,11 +2663,16 @@ class MusicPlaybackService : MediaSessionService() {
      * 在当前曲目正在播放、网络畅通时提前解析下一首并直接 append 到 ExoPlayer 原生播放列表，
      * 使 ExoPlayer 在曲目结束时 0ms 无缝自动切换，彻底绕开息屏后系统限制后台联网或冻结 WebView 的问题！
      */
-    private fun configureNextAudioBuffer() {
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return
-        val duration = preloadDurationUs(hasOnlineNetwork(), manager.isActiveNetworkMetered,
-            manager.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
-        if (exoPlayer.preloadConfiguration.targetPreloadDurationUs != duration) {
+    private fun configureNextAudioBuffer(env: PreloadEnvironment = readPreloadEnvironment()) {
+        lastPreloadEnvironment = env
+        val duration = preloadDurationUs(
+            env.online,
+            env.metered,
+            env.restrictData,
+            env.powerSaveMode,
+            env.downstreamBandwidthKbps
+        )
+        if (::exoPlayer.isInitialized && exoPlayer.preloadConfiguration.targetPreloadDurationUs != duration) {
             exoPlayer.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(duration))
         }
     }
@@ -2692,10 +2905,7 @@ class MusicPlaybackService : MediaSessionService() {
                 deferred.complete(null)
                 return@post
             }
-            val manager = getSystemService(ConnectivityManager::class.java)
-            val metered = manager?.isActiveNetworkMetered ?: true
-            val restrictData = manager?.restrictBackgroundStatus ==
-                ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            val env = readPreloadEnvironment()
             val durationRaw = exoPlayer.duration
             val durationMs = if (durationRaw == C.TIME_UNSET || durationRaw < 0L) 0L else durationRaw
             val positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -2714,11 +2924,13 @@ class MusicPlaybackService : MediaSessionService() {
                 isPlaying = exoPlayer.isPlaying,
                 isBuffering = isBufferingNow,
                 isTransitioning = isTransitioningTrack,
-                online = hasOnlineNetwork(),
-                metered = metered,
-                restrictData = restrictData,
+                online = env.online,
+                metered = env.metered,
+                restrictData = env.restrictData,
                 durationMs = durationMs,
-                positionMs = positionMs
+                positionMs = positionMs,
+                powerSaveMode = env.powerSaveMode,
+                downstreamBandwidthKbps = env.downstreamBandwidthKbps
             )
             deferred.complete(
                 picked?.let { p -> queue.getOrNull((currentIndex + 2) % queue.size)?.takeIf { it.id == p.id } }
