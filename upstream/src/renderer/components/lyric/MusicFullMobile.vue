@@ -2555,31 +2555,17 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
   &.full-style {
     width: 100%;
-    height: clamp(196px, 40vh, 340px);
+    height: clamp(224px, 45vh, 380px);
     position: relative;
     overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
 
     .img-wrapper {
       position: relative;
       width: 100%;
       height: 100%;
       background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-    }
-
-    &::after {
-      content: '';
-      position: absolute;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      height: 44%;
-      background: linear-gradient(
-        transparent,
-        var(--dyn-primary, #0f141e) 82%,
-        var(--dyn-primary, #0f141e) 100%
-      );
-      z-index: 2;
-      pointer-events: none;
     }
 
     .cover-image {
@@ -2601,6 +2587,11 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 #mobile-drawer-target.cover-style-full:not(.is-landscape) {
   .ios-layout-container {
     padding-top: 0;
+
+    .cover-container.full-style {
+      margin-top: 0;
+      margin-bottom: auto;
+    }
   }
 }
 
@@ -2658,6 +2649,10 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   background: var(--player-glass-bg);
   border: 1px solid var(--player-glass-border);
   color: var(--text-color-active);
+}
+
+#mobile-drawer-target:not(.is-landscape) .lyric-correction-panel {
+  top: calc(var(--safe-area-inset-top, 0px) + 114px);
 }
 
 .lyric-correction-panel {
