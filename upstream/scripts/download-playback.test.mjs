@@ -3744,3 +3744,166 @@ test('R51 真实生产 NativeHowl + AudioService + Coordinator：接管取消不
     else delete globalThis.navigator;
   }
 });
+
+test('R89 显式 stop 与按实例取消语义：兼容新旧桥、挂起/已载入及过期实例交错且不误停新实例', async () => {
+  const nativeHowlSrc = await readFile(
+    new URL('../src/renderer/utils/bridge/nativeHowl.ts', import.meta.url),
+    'utf8'
+  );
+  const nativeHowlJs = stripTypeScriptTypes(
+    nativeHowlSrc.replace("import { isAndroid } from './core';", 'const isAndroid = () => true;')
+  );
+  const { NativeHowl, getActiveNativeHowl } = await import(
+    'data:text/javascript;base64,' + Buffer.from(nativeHowlJs).toString('base64')
+  );
+
+  const audioSvcSrc = await readFile(
+    new URL('../src/renderer/services/audioService.ts', import.meta.url),
+    'utf8'
+  );
+  const sliceStart = audioSvcSrc.indexOf('export const isPlaybackCancelledError');
+  const sliceEnd = audioSvcSrc.indexOf('export const audioService = new AudioService();');
+  const audioSvcJs = stripTypeScriptTypes(
+    audioSvcSrc.slice(sliceStart, sliceEnd).replace('export const isPlaybackCancelledError', 'const isPlaybackCancelledError')
+  );
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const makeBridgeHarness = ({ withCancelMethod }) => {
+    const loads = [];
+    const stops = [];
+    const cancels = [];
+    const storageData = new Map();
+    const fakeLocalStorage = {
+      getItem: (k) => (storageData.has(k) ? storageData.get(k) : null),
+      setItem: (k, v) => storageData.set(k, String(v)),
+      removeItem: (k) => storageData.delete(k)
+    };
+    const bridge = {
+      audioLoad: (json) => { loads.push(JSON.parse(json)); },
+      audioStop: () => { stops.push(stops.length + 1); },
+      audioPause: () => {},
+      audioPlay: () => {},
+      audioSeek: () => {},
+      audioSetVolume: () => {},
+      audioSetRate: () => {},
+      audioGetState: () => JSON.stringify({ instanceId: loads.at(-1)?.instanceId ?? 0, playing: false, position: 0 }),
+      eqSetEnabled: () => {},
+      eqSetBandGain: () => {}
+    };
+    if (withCancelMethod) {
+      bridge.audioCancelPendingLoad = (instanceId, songId) => {
+        cancels.push({ instanceId, songId: String(songId) });
+      };
+    }
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { addEventListener: () => {}, removeEventListener: () => {}, AlgerAndroid: bridge }
+    });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: fakeLocalStorage });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });
+
+    const factory = new Function(
+      'Howl', 'Howler', 'isElectron', 'isAndroid', 'NativeHowl', 'onAndroidEvent',
+      'getNativeCapabilities', 'syncNativeAudioEnhancement', 'isAutoplayBlockedError',
+      'isTruncatedAudioDuration', 'isOfflineQuietError', 'notifyPlaybackBufferingRetry',
+      'showBottomToast', 'createDesktopAudioGuard', 'prepareDesktopAudio',
+      'acknowledgeNativeFavoriteAction', 'consumePendingNativeFavoriteActions',
+      'isLocalFavoriteSupportedSong', 'syncNativeMediaFavoriteState',
+      audioSvcJs + '\nreturn { svc: new AudioService(), isPlaybackCancelledError };'
+    );
+    const { svc, isPlaybackCancelledError } = factory(
+      class DummyHowl {}, { autoSuspend: false }, false, () => true, NativeHowl, () => {},
+      () => ({ supportsEq: false }), () => {}, () => false, () => false, () => false,
+      () => {}, () => {}, () => ({ start() {}, release() {} }), () => {},
+      () => {}, () => [], () => false, () => {}
+    );
+    return { svc, isPlaybackCancelledError, loads, stops, cancels };
+  };
+
+  const mkTrack = (id) => ({ id, name: `track-${id}`, source: 'netease', dt: 180_000, ar: [{ name: 'artist' }] });
+
+  try {
+    // 1. 旧桥（无 audioCancelPendingLoad）挂起加载 + 显式 stop() -> 必须发 audioStop、取消 promise、释放锁并置空 activeNativeHowl
+    const oldH = makeBridgeHarness({ withCancelMethod: false });
+    const oldPending = oldH.svc.play('https://a.example/old.mp3', mkTrack(101), true, 0).then(
+      () => 'ok',
+      (e) => (oldH.isPlaybackCancelledError(e) ? 'cancel' : 'err')
+    );
+    oldH.svc.stop();
+    assert.equal(await oldPending, 'cancel');
+    assert.equal(oldH.stops.length, 2);
+    assert.equal(oldH.cancels.length, 0);
+    assert.equal(oldH.svc.hasOperationLock(), false);
+    assert.equal(getActiveNativeHowl(), null);
+
+    // 2. 新桥（有 audioCancelPendingLoad）挂起加载 + 显式 stop() -> 即使原生已 READY 未回调，也必须发 audioStop 而非用 cancelPendingLoad 吞掉停止
+    const newH = makeBridgeHarness({ withCancelMethod: true });
+    const newPending = newH.svc.play('https://a.example/new.mp3', mkTrack(102), true, 0).then(
+      () => 'ok',
+      (e) => (newH.isPlaybackCancelledError(e) ? 'cancel' : 'err')
+    );
+    newH.svc.stop();
+    assert.equal(await newPending, 'cancel');
+    assert.equal(newH.stops.length, 2);
+    assert.equal(newH.cancels.length, 0);
+    assert.equal(newH.svc.hasOperationLock(), false);
+    assert.equal(getActiveNativeHowl(), null);
+
+    // 3. 新桥切歌（A 挂起 -> B 接管）与 AbortSignal 取消 -> 精确按实例调用 audioCancelPendingLoad，零全局 audioStop
+    const switchH = makeBridgeHarness({ withCancelMethod: true });
+    const pA = switchH.svc.play('https://a.example/a.mp3', mkTrack(201), true, 0).then(
+      () => 'a:ok',
+      (e) => (switchH.isPlaybackCancelledError(e) ? 'a:cancel' : 'a:err')
+    );
+    const sA = switchH.svc.getCurrentSound();
+    const acB = new AbortController();
+    const pB = switchH.svc.play('https://a.example/b.mp3', mkTrack(202), true, 0, undefined, acB.signal).then(
+      () => 'b:ok',
+      (e) => (switchH.isPlaybackCancelledError(e) ? 'b:cancel' : 'b:err')
+    );
+    const sB = switchH.svc.getCurrentSound();
+    assert.equal(await pA, 'a:cancel');
+    assert.equal(switchH.stops.length, 0);
+    assert.deepEqual(switchH.cancels, [{ instanceId: sA.instanceId, songId: '201' }]);
+
+    // 过期实例 A 调用 stop/unload/cancelPendingLoad 绝不能停掉或影响当前已接管的新实例 B
+    sA.stop();
+    sA.unload();
+    sA.cancelPendingLoad();
+    assert.equal(switchH.stops.length, 0);
+    assert.equal(getActiveNativeHowl(), sB);
+
+    // Coordinator AbortSignal 取消挂起的 B -> 精确取消 B，零全局 audioStop
+    acB.abort();
+    assert.equal(await pB, 'b:cancel');
+    assert.equal(switchH.stops.length, 0);
+    assert.deepEqual(switchH.cancels, [
+      { instanceId: sA.instanceId, songId: '201' },
+      { instanceId: sB.instanceId, songId: '202' }
+    ]);
+    assert.equal(switchH.svc.hasOperationLock(), false);
+
+    // 4. 已载入并播放的实例 + 显式 stop() -> 发送 audioStop、置空 activeNativeHowl、释放锁
+    const loadedH = makeBridgeHarness({ withCancelMethod: true });
+    const pLoaded = loadedH.svc.play('https://a.example/loaded.mp3', mkTrack(301), true, 0);
+    const sLoaded = loadedH.svc.getCurrentSound();
+    sLoaded.handleNativeEvent({ type: 'loaded', instanceId: sLoaded.instanceId, duration: 180 });
+    sLoaded.handleNativeEvent({ type: 'play', instanceId: sLoaded.instanceId });
+    await pLoaded;
+    loadedH.svc.stop();
+    assert.equal(loadedH.stops.length, 2);
+    assert.equal(loadedH.cancels.length, 0);
+    assert.equal(loadedH.svc.hasOperationLock(), false);
+    assert.equal(getActiveNativeHowl(), null);
+  } finally {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else delete globalThis.window;
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
+  }
+});

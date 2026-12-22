@@ -91,7 +91,7 @@ class AudioService {
   private favoriteDrainPending = false;
   private playGeneration = 0;
   private pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingNativeLoadCancel: (() => void) | null = null;
+  private pendingNativeLoadCancel: ((options?: { explicitStop?: boolean }) => void) | null = null;
 
   constructor() {
     if (isAndroid()) {
@@ -573,10 +573,10 @@ class AudioService {
     }
   }
 
-  private cancelPendingNativeLoad(): void {
+  private cancelPendingNativeLoad(options?: { explicitStop?: boolean }): void {
     const cancel = this.pendingNativeLoadCancel;
     this.pendingNativeLoadCancel = null;
-    cancel?.();
+    cancel?.(options);
   }
 
   // 释放操作锁
@@ -1165,7 +1165,7 @@ class AudioService {
     return new Promise<Howl>((resolve, reject) => {
       let settled = false;
       let nativeSound: NativeHowl | null = null;
-      let cancelPending: (() => void) | null = null;
+      let cancelPending: ((options?: { explicitStop?: boolean }) => void) | null = null;
       const onAbort = () => {
         cancelPending?.();
       };
@@ -1236,18 +1236,21 @@ class AudioService {
 
         this.currentSound = nativeSound as unknown as Howl;
 
-        cancelPending = () => {
+        cancelPending = (options?: { explicitStop?: boolean }) => {
           if (settled) return;
-          // 只针对当前未完成的 NativeHowl 撤销挂起装载并解绑事件，禁止调用 stop/unload 以免误发无实例参数的全局 audioStop。
+          // 显式 stop() 交由随后的 currentSound.stop()/unload() 发送 audioStop（兼容旧桥及原生已 READY 尚未回调场景），
+          // 绝不先调用 cancelPendingLoad() 清空 activeNativeHowl；切歌/接管/超时取消则仅按实例撤销挂起装载。
           try {
             nativeSound?.off();
           } catch {
             // ignore
           }
-          try {
-            nativeSound?.cancelPendingLoad();
-          } catch {
-            // ignore
+          if (!options?.explicitStop) {
+            try {
+              nativeSound?.cancelPendingLoad();
+            } catch {
+              // ignore
+            }
           }
           finishReject(createPlaybackCancelledError());
         };
@@ -1428,7 +1431,7 @@ class AudioService {
 
   stop() {
     this.clearPendingRetryTimer();
-    this.cancelPendingNativeLoad();
+    this.cancelPendingNativeLoad({ explicitStop: true });
     ++this.playGeneration;
     // 强制重置操作锁并继续执行
     this.forceResetOperationLock();
