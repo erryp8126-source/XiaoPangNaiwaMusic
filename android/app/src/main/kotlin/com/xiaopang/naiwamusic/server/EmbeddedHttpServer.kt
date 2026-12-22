@@ -79,6 +79,9 @@ class EmbeddedHttpServer(
         internal fun parseAutoMultiSourceGdYield(params: Map<String, String>): Boolean =
             params["gdAutoYield"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
+        internal fun parseAutoPrefetchHandoff(params: Map<String, String>): Boolean =
+            params["autoPrefetchReuse"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
@@ -343,6 +346,10 @@ class EmbeddedHttpServer(
         val forceRefresh = params["refresh"].let { it == "1" || it.equals("true", ignoreCase = true) }
         val allowHardRejectExtension = parseKuwoAutoExtend(params)
         val yieldCooledSharedGd = parseAutoMultiSourceGdYield(params)
+        val allowPrefetchHandoff = parseAutoPrefetchHandoff(params) &&
+            !forceRefresh &&
+            sources.size == 1 &&
+            MusicUnblockEngine.Companion.SourceHealthTracker.normalizeSourceKey(sources[0]) in setOf("migu", "kuwo")
         var cooledSkipped = false
 
         val timeoutSeen = AtomicBoolean()
@@ -359,6 +366,7 @@ class EmbeddedHttpServer(
             originalSource = originalSource,
             allowHardRejectExtension = allowHardRejectExtension,
             yieldCooledSharedGd = yieldCooledSharedGd,
+            allowPrefetchHandoff = allowPrefetchHandoff,
             onRequestDiagnostics = { diag ->
                 cooledSkipped = diag.winnerSource == null &&
                     diag.outcomes.isNotEmpty() &&

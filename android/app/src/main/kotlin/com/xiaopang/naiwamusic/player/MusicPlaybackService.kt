@@ -3382,9 +3382,11 @@ class MusicPlaybackService : MediaSessionService() {
 
             // 回退内置多平台解锁引擎（仅普通队列推测性预取启用短 TTL 确定失败止损）
             val engine = NaiwaApp.instance.unblockEngine
+            val isSpeculative = speculativePrefetch && !ignoreCaches && rejectedUrl == null
+            val handoffEpoch = if (isSpeculative) engine.currentPrefetchHandoffEpoch() else null
             val outcome = resolveMultiSourceWithPrefetchStopLoss(
                 cache = backgroundPrefetchFailureCache,
-                speculativePrefetch = speculativePrefetch && !ignoreCaches && rejectedUrl == null,
+                speculativePrefetch = isSpeculative,
                 songId = item.id,
                 songName = item.name,
                 artists = item.artist,
@@ -3409,6 +3411,7 @@ class MusicPlaybackService : MediaSessionService() {
                             forceRefresh = ignoreCaches,
                             rejectedUrl = rejectedUrl,
                             originalSource = itemSource,
+                            speculativePrefetchHandoffEpoch = handoffEpoch,
                             onRequestDiagnostics = onDiagnostics
                         )?.url
                     }.getOrNull()
@@ -3548,12 +3551,17 @@ class MusicPlaybackService : MediaSessionService() {
         clearPrequeuedMediaItems()
     }
 
+    private fun invalidateEnginePrefetchHandoff() {
+        runCatching { NaiwaApp.instance.unblockEngine.invalidateSpeculativePrefetchHandoff() }
+    }
+
     fun clearNativeUserCookie() {
         uiHandler.post {
             nativeUserCookie = ""
             queueRevision += 1L
             discardPreparedNext()
             resolvedUrlCache.clear()
+            invalidateEnginePrefetchHandoff()
             playedStreams.clear()
             backgroundPrefetchFailureCache.clear()
         }
@@ -3580,6 +3588,7 @@ class MusicPlaybackService : MediaSessionService() {
                     if (incomingCookie != nativeUserCookie) {
                         nativeUserCookie = incomingCookie
                         resolvedUrlCache.clear()
+                        invalidateEnginePrefetchHandoff()
                         backgroundPrefetchFailureCache.clear()
                     }
                 }
@@ -3643,6 +3652,7 @@ class MusicPlaybackService : MediaSessionService() {
                 val queueChanged = previousQueue != nativeQueue || previousIndex != nativeQueueIndex
                 if (prevQuality != nativeMusicQuality) {
                     backgroundPrefetchFailureCache.clear()
+                    invalidateEnginePrefetchHandoff()
                 }
                 if (sourceChanged || settingsChanged || queueChanged) {
                     queueRevision += 1L
@@ -3655,6 +3665,7 @@ class MusicPlaybackService : MediaSessionService() {
                     paused = userPaused,
                     clearLinks = {
                         resolvedUrlCache.clear()
+                        invalidateEnginePrefetchHandoff()
                         playedStreams.clear()
                         backgroundPrefetchFailureCache.clear()
                     },
@@ -4069,6 +4080,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     fun onPlaybackCacheCleared() {
         resolvedUrlCache.clear()
+        invalidateEnginePrefetchHandoff()
         backgroundPrefetchFailureCache.clear()
         uiHandler.post {
             playbackConfirmationTracker.reset()

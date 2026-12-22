@@ -400,6 +400,36 @@ class MusicUnblockEngine internal constructor(
             return SourceOutcomeCategory.UNKNOWN_FAILURE
         }
 
+        internal const val PREFETCH_HANDOFF_TTL_MS = 10_000L
+        internal const val PREFETCH_HANDOFF_MAX_ENTRIES = 16
+        private val PREFETCH_HANDOFF_PLATFORMS = setOf("migu", "kuwo")
+
+        internal fun buildPrefetchHandoffKey(
+            originalSource: String?,
+            songId: String,
+            songName: String,
+            artists: String,
+            expectedDurationMs: Long,
+            platform: String
+        ): String? {
+            val cleanId = songId.trim()
+            if (cleanId.isEmpty() || !cleanId.all { it.isDigit() }) return null
+            val normPlatform = SourceHealthTracker.normalizeSourceKey(platform)
+            if (normPlatform !in PREFETCH_HANDOFF_PLATFORMS) return null
+            val identity = TrackIdentity.from(
+                originalSource = originalSource,
+                songId = cleanId,
+                songName = songName,
+                artists = artists,
+                expectedDurationMs = expectedDurationMs
+            ) ?: return null
+            if (identity.originalSource != "netease") return null
+            val normTitle = normalizeTrackText(songName)
+            val normArtists = TrackIdentity.normalizeArtistsForKey(artists)
+            val durationBucket = TrackIdentity.durationBucket(expectedDurationMs.coerceAtLeast(0L))
+            return "netease|$cleanId|$normTitle|$normArtists|$durationBucket|$normPlatform"
+        }
+
         internal fun buildVerifiedCacheKey(
             originalSource: String?,
             songId: String,
@@ -1672,6 +1702,123 @@ class MusicUnblockEngine internal constructor(
 
     private val verifiedUrlCache = ConcurrentHashMap<String, CachedUnblockEntry>()
 
+    private data class PrefetchHandoffEntry(
+        val result: UnblockResult,
+        val expiresAtMs: Long
+    )
+
+    private val prefetchHandoffLock = Any()
+    private val prefetchHandoffEpoch = AtomicLong(0L)
+    private val prefetchHandoffHits = AtomicLong(0L)
+    private val speculativePrefetchHandoff = LinkedHashMap<String, PrefetchHandoffEntry>(
+        PREFETCH_HANDOFF_MAX_ENTRIES + 4,
+        0.75f,
+        true
+    )
+
+    internal fun currentPrefetchHandoffEpoch(): Long = prefetchHandoffEpoch.get()
+
+    internal fun getPrefetchHandoffHitCount(): Long = prefetchHandoffHits.get()
+
+    internal fun invalidateSpeculativePrefetchHandoff() {
+        synchronized(prefetchHandoffLock) {
+            prefetchHandoffEpoch.incrementAndGet()
+            speculativePrefetchHandoff.clear()
+        }
+    }
+
+    private fun recordSpeculativePrefetchHandoffIfEpochMatches(
+        expectedEpoch: Long,
+        originalSource: String?,
+        songId: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        result: UnblockResult,
+        isCancelled: (() -> Boolean)?
+    ): Boolean {
+        if (!result.verified || result.fromCache || !result.url.startsWith("http")) return false
+        val key = buildPrefetchHandoffKey(
+            originalSource = originalSource,
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            expectedDurationMs = expectedDurationMs,
+            platform = result.platform
+        ) ?: return false
+        val now = clockMs()
+        synchronized(prefetchHandoffLock) {
+            if (prefetchHandoffEpoch.get() != expectedEpoch || isCancelled?.invoke() == true) return false
+            val it = speculativePrefetchHandoff.entries.iterator()
+            while (it.hasNext()) {
+                if (now >= it.next().value.expiresAtMs) it.remove()
+            }
+            while (speculativePrefetchHandoff.size >= PREFETCH_HANDOFF_MAX_ENTRIES) {
+                val eldestKey = speculativePrefetchHandoff.keys.firstOrNull() ?: break
+                speculativePrefetchHandoff.remove(eldestKey)
+            }
+            speculativePrefetchHandoff[key] = PrefetchHandoffEntry(
+                result = result.copy(verified = true, fromCache = false),
+                expiresAtMs = now + PREFETCH_HANDOFF_TTL_MS
+            )
+            return true
+        }
+    }
+
+    private fun invalidateSpeculativePrefetchHandoffForRequest(
+        originalSource: String?,
+        songId: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        candidates: List<String>,
+        rejectedUrl: String?
+    ) {
+        synchronized(prefetchHandoffLock) {
+            if (!rejectedUrl.isNullOrBlank()) {
+                val it = speculativePrefetchHandoff.entries.iterator()
+                while (it.hasNext()) {
+                    if (it.next().value.result.url == rejectedUrl) it.remove()
+                }
+            }
+            for (src in candidates) {
+                buildPrefetchHandoffKey(
+                    originalSource = originalSource,
+                    songId = songId,
+                    songName = songName,
+                    artists = artists,
+                    expectedDurationMs = expectedDurationMs,
+                    platform = src
+                )?.let { speculativePrefetchHandoff.remove(it) }
+            }
+        }
+    }
+
+    private fun consumeSpeculativePrefetchHandoff(
+        originalSource: String?,
+        songId: String,
+        songName: String,
+        artists: String,
+        expectedDurationMs: Long,
+        platform: String
+    ): UnblockResult? {
+        val key = buildPrefetchHandoffKey(
+            originalSource = originalSource,
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            expectedDurationMs = expectedDurationMs,
+            platform = platform
+        ) ?: return null
+        val now = clockMs()
+        synchronized(prefetchHandoffLock) {
+            val entry = speculativePrefetchHandoff.remove(key) ?: return null
+            if (now >= entry.expiresAtMs) return null
+            prefetchHandoffHits.incrementAndGet()
+            return entry.result.copy(fromCache = true, verified = true)
+        }
+    }
+
     // Only bridge the two checks of the same fast-path candidate. This is not
     // the multi-minute resolved URL cache. Other requests must verify normally.
     private data class ProbeKey(val url: String, val durationMs: Long, val bitrate: Int)
@@ -1784,6 +1931,7 @@ class MusicUnblockEngine internal constructor(
 
     internal fun clearVerifiedCache() {
         verifiedUrlCache.clear()
+        invalidateSpeculativePrefetchHandoff()
         synchronized(recentStrictProbes) { recentStrictProbes.clear() }
         clearKuwoRetryDemotions()
     }
@@ -1822,6 +1970,8 @@ class MusicUnblockEngine internal constructor(
         originalSource: String? = null,
         allowHardRejectExtension: Boolean = false,
         yieldCooledSharedGd: Boolean = false,
+        speculativePrefetchHandoffEpoch: Long? = null,
+        allowPrefetchHandoff: Boolean = false,
         onRequestDiagnostics: ((RequestDiagnostics) -> Unit)? = null
     ): UnblockResult? {
         val keyword = "$songName $artists".trim()
@@ -1859,13 +2009,41 @@ class MusicUnblockEngine internal constructor(
         }
         if (forceRefresh || !rejectedUrl.isNullOrBlank()) {
             verifiedUrlCache.remove(cacheKey)
-        } else if (!skipProbe) {
-            getCachedVerifiedResult(cacheKey)?.let { cached ->
-                winnerSourceForDiag = cached.platform
-                fromCacheForDiag = true
-                recordRequestDiagnostics(songId, winnerSourceForDiag, true, emptyMap(), onRequestDiagnostics)
-                safeLogD("Unblock cache hit [$songId] via ${cached.platform}")
-                return cached
+            invalidateSpeculativePrefetchHandoffForRequest(
+                originalSource = originalSource,
+                songId = songId,
+                songName = songName,
+                artists = artists,
+                expectedDurationMs = expectedDurationMs,
+                candidates = allCandidates,
+                rejectedUrl = rejectedUrl
+            )
+        } else {
+            if (!skipProbe) {
+                getCachedVerifiedResult(cacheKey)?.let { cached ->
+                    winnerSourceForDiag = cached.platform
+                    fromCacheForDiag = true
+                    recordRequestDiagnostics(songId, winnerSourceForDiag, true, emptyMap(), onRequestDiagnostics)
+                    safeLogD("Unblock cache hit [$songId] via ${cached.platform}")
+                    return cached
+                }
+            }
+            if (allowPrefetchHandoff && allCandidates.size == 1 && allCandidates[0] in PREFETCH_HANDOFF_PLATFORMS) {
+                consumeSpeculativePrefetchHandoff(
+                    originalSource = originalSource,
+                    songId = songId,
+                    songName = songName,
+                    artists = artists,
+                    expectedDurationMs = expectedDurationMs,
+                    platform = allCandidates[0]
+                )?.let { hit ->
+                    recordAttemptIfAbsent(requestOutcomes, allCandidates[0], SourceOutcomeCategory.OK, false, 0L)
+                    winnerSourceForDiag = hit.platform
+                    fromCacheForDiag = true
+                    recordRequestDiagnostics(songId, winnerSourceForDiag, true, requestOutcomes, onRequestDiagnostics)
+                    safeLogD("Unblock prefetch handoff hit [$songId] via ${hit.platform}")
+                    return hit
+                }
             }
         }
 
@@ -1906,7 +2084,21 @@ class MusicUnblockEngine internal constructor(
                 )
                 if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
-                    if (!skipProbe) putCachedVerifiedResult(cacheKey, racedWinner)
+                    if (!skipProbe) {
+                        putCachedVerifiedResult(cacheKey, racedWinner)
+                        if (speculativePrefetchHandoffEpoch != null) {
+                            recordSpeculativePrefetchHandoffIfEpochMatches(
+                                expectedEpoch = speculativePrefetchHandoffEpoch,
+                                originalSource = originalSource,
+                                songId = songId,
+                                songName = songName,
+                                artists = artists,
+                                expectedDurationMs = expectedDurationMs,
+                                result = racedWinner,
+                                isCancelled = isCancelled
+                            )
+                        }
+                    }
                     winnerSourceForDiag = racedWinner.platform
                     safeLogD("Unblocked [$songId] via ${racedWinner.platform} (race<=2)")
                     return racedWinner
@@ -1953,7 +2145,21 @@ class MusicUnblockEngine internal constructor(
                     if (isCancelled?.invoke() == true) return null
                     if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
                         probeSucceeded = true
-                        if (!skipProbe) putCachedVerifiedResult(cacheKey, fallbackWinner)
+                        if (!skipProbe) {
+                            putCachedVerifiedResult(cacheKey, fallbackWinner)
+                            if (speculativePrefetchHandoffEpoch != null) {
+                                recordSpeculativePrefetchHandoffIfEpochMatches(
+                                    expectedEpoch = speculativePrefetchHandoffEpoch,
+                                    originalSource = originalSource,
+                                    songId = songId,
+                                    songName = songName,
+                                    artists = artists,
+                                    expectedDurationMs = expectedDurationMs,
+                                    result = fallbackWinner,
+                                    isCancelled = isCancelled
+                                )
+                            }
+                        }
                         winnerSourceForDiag = fallbackWinner.platform
                         safeLogD("Unblocked [$songId] via cooled fallback ${fallbackWinner.platform}")
                         return fallbackWinner

@@ -67,4 +67,14 @@ class EmbeddedHttpServerTest {
         assertTrue(!EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "0")))
         assertTrue(!EmbeddedHttpServer.parseAutoMultiSourceGdYield(mapOf("gdAutoYield" to "false")))
     }
+
+    @Test
+    fun parseAutoPrefetchHandoffIsStrictOptIn() {
+        assertTrue(EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("autoPrefetchReuse" to "1")))
+        assertTrue(EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("autoPrefetchReuse" to "TRUE")))
+        assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(emptyMap()))
+        assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("autoPrefetchReuse" to "0")))
+        assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("autoPrefetchReuse" to "false")))
+        assertTrue(!EmbeddedHttpServer.parseAutoPrefetchHandoff(mapOf("gdAutoYield" to "1")))
+    }
 }
