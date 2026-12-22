@@ -2409,7 +2409,7 @@ export const usePlayerCoreStore = defineStore(
         );
         const provider = platform === 'official' ? officialProvider : fallbackProviders[0] || null;
         if (!provider || signal.aborted) return null;
-        return provider.resolve({ signal, timeoutMs, forceRefresh: true });
+        return provider.resolve({ signal, timeoutMs, skipProbe: true, forceRefresh: true });
       },
       probeUrl: (candidateUrl, probeOpts) =>
         probeAudioUrlViaBackend(candidateUrl, {

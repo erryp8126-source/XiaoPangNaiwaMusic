@@ -18112,3 +18112,410 @@ test("R85-2: AMLL local-only setting, cloud-sync guard, privacy fetch, size limi
     hook.deregister();
   }
 });
+
+test("R86: reliable in-place single-track source switch enforces verification, race safety, cache isolation, and non-logging", async () => {
+  const { registerHooks } = await import("node:module");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const candidate of [base, `${base}.ts`, path.join(base, "index.ts")]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@/")) {
+        const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+        if (target) return { url: `${target}?r86=1`, shortCircuit: true };
+      }
+      if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+        const cleanParent = context.parentURL.split("?")[0];
+        const parentDir = path.dirname(fileURLToPath(cleanParent));
+        const target = resolveTsPath(path.resolve(parentDir, specifier));
+        if (target) return { url: `${target}?r86=1`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(String(k), String(v)); },
+    removeItem: (k) => { lsStore.delete(String(k)); },
+    clear: () => { lsStore.clear(); },
+  };
+
+  try {
+    const switchMod = await import(`${pathToFileURL(path.join(rendererRoot, "services/manualSourceSwitch.ts")).href}?r86=1`);
+    const cfgMod = await import(`${pathToFileURL(path.join(rendererRoot, "services/SongSourceConfigManager.ts")).href}?r86=1`);
+    const metaMod = await import(`${pathToFileURL(path.join(rendererRoot, "utils/playbackMeta.ts")).href}?r86=1`);
+    const bridgeCoreMod = await import(`${pathToFileURL(path.join(rendererRoot, "utils/bridge/core.ts")).href}?r86=1`);
+    const nativeHowlMod = await import(`${pathToFileURL(path.join(rendererRoot, "utils/bridge/nativeHowl.ts")).href}?r86=1`);
+
+    const makeHarness = (overrides = {}) => {
+      let currentSong = overrides.song ?? { id: 1001, name: "夜航测试", source: "netease", dt: 210_000, playMusicUrl: "https://old.example.com/a.mp3" };
+      let currentUrl = overrides.url ?? "https://old.example.com/a.mp3";
+      let sessionEpoch = overrides.sessionEpoch ?? 1;
+      let livePosSec = overrides.livePosSec ?? 12.5;
+      let isOffline = overrides.isOffline ?? false;
+      let isPlaying = overrides.isPlaying ?? true;
+      let userPlayIntent = overrides.userPlayIntent ?? true;
+      let isAndroidFlag = overrides.isAndroid ?? false;
+      let supportsNoCache = overrides.supportsNoCache ?? true;
+      const settings = overrides.settings ?? {
+        enableMusicUnblock: true,
+        enabledMusicSources: ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"],
+        customApiPlugin: "plugin-code",
+        activeLxMusicApiId: "script-a",
+        lxMusicScripts: [
+          { id: "script-a", name: "Script A", script: "/* @name A */", enabled: true },
+          { id: "script-b", name: "Script B", script: "/* @name B */", enabled: true },
+          { id: "script-off", name: "Script Off", script: "/* @name Off */", enabled: false },
+        ],
+      };
+      const calls = { resolve: [], probe: [], handoff: [], rollback: [], playlist: [], logs: [], states: [] };
+      const controller = switchMod.createManualSourceSwitchController({
+        getCurrentSong: () => currentSong,
+        getCurrentUrl: () => currentUrl,
+        getSessionEpoch: () => sessionEpoch,
+        getLivePositionSec: () => livePosSec,
+        isOffline: () => isOffline,
+        isPlaying: () => isPlaying,
+        getUserPlayIntent: () => userPlayIntent,
+        isAndroid: () => isAndroidFlag,
+        supportsManualSourceNoCache: () => supportsNoCache,
+        getSettings: () => settings,
+        getSongConfig: (id) => cfgMod.SongSourceConfigManager.getConfig(id),
+        setSongConfig: (id, sources, type, lxScriptId) => cfgMod.SongSourceConfigManager.setConfig(id, sources, type, lxScriptId),
+        clearSongConfig: (id) => cfgMod.SongSourceConfigManager.clearConfig(id),
+        resolveSingleProvider: overrides.resolveSingleProvider ?? (async (params) => {
+          calls.resolve.push(params);
+          return { url: "https://cdn.example.com/private/song.flac?sig=SECRET_TOKEN&auth=XYZ", source: params.platform, platform: params.platform, br: 999000 };
+        }),
+        probeUrl: overrides.probeUrl ?? (async (url, opts) => {
+          calls.probe.push({ url, opts });
+          return true;
+        }),
+        buildCandidateSong: ({ originalSong, candidate, platform, useNoCacheIsolation }) => ({
+          ...originalSong,
+          playMusicUrl: candidate.url,
+          manualSourceNoCache: useNoCacheIsolation,
+          playbackMeta: metaMod.buildPlaybackMeta({
+            url: candidate.url,
+            br: candidate.br,
+            rawSource: candidate.source || platform,
+            platform: candidate.platform || platform,
+          }),
+        }),
+        startHandoff: overrides.startHandoff ?? (async (song, seekSec) => {
+          calls.handoff.push({ song, seekSec });
+          return { outcome: "playing", handoffEpoch: ++sessionEpoch };
+        }),
+        rollbackOriginal: overrides.rollbackOriginal ?? (async (snapshot, seekSec) => {
+          calls.rollback.push({ snapshot, seekSec });
+          return true;
+        }),
+        updatePlaylistSong: async (song) => {
+          calls.playlist.push(song);
+        },
+        onStateChange: (st) => calls.states.push(st),
+        logger: {
+          log: (...args) => calls.logs.push(args.join(" ")),
+          warn: (...args) => calls.logs.push(args.join(" ")),
+          error: (...args) => calls.logs.push(args.join(" ")),
+        },
+      });
+      return {
+        controller,
+        calls,
+        setSong: (s) => { currentSong = s; },
+        setUrl: (u) => { currentUrl = u; },
+        bumpEpoch: () => ++sessionEpoch,
+        setPos: (p) => { livePosSec = p; },
+        setPlaying: (v) => { isPlaying = v; },
+        setIntent: (v) => { userPlayIntent = v; },
+        setOffline: (v) => { isOffline = v; },
+        setAndroid: (v, cap) => { isAndroidFlag = v; supportsNoCache = cap; },
+      };
+    };
+
+    // 1. In-place resume captures latest live position & commits pref/playlist ONLY after handoff 'playing'
+    lsStore.clear();
+    let releaseHandoff;
+    let handoffStarted;
+    const handoffReady = new Promise((r) => { handoffStarted = r; });
+    const h1 = makeHarness({
+      resolveSingleProvider: async (params) => {
+        h1.calls.resolve.push(params);
+        // Simulate playback advancing while resolving
+        h1.setPos(47.25);
+        return { url: "https://cdn.example.com/private/track.flac?sig=SECRET_TOKEN&auth=XYZ", source: "migu", platform: "migu", br: 999000 };
+      },
+      startHandoff: async (song, seekSec) => {
+        h1.calls.handoff.push({ song, seekSec });
+        const handoffEpoch = h1.bumpEpoch();
+        handoffStarted();
+        await new Promise((r) => { releaseHandoff = r; });
+        return { outcome: "playing", handoffEpoch };
+      },
+    });
+    const switchP = h1.controller.switchSource({ sourcePlatform: "migu" });
+    await handoffReady;
+    // Before handoff confirms success, preference & playlist must remain untouched
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+    assert.equal(h1.calls.playlist.length, 0);
+    assert.equal(h1.controller.getState().isSwitching, true);
+    releaseHandoff();
+    const res1 = await switchP;
+    assert.equal(res1.ok, true);
+    assert.equal(res1.outcome, "switched");
+    assert.equal(res1.positionSec, 47.25);
+    assert.equal(h1.calls.resolve.length, 1);
+    assert.equal(h1.calls.resolve[0].platform, "migu");
+    assert.equal(h1.calls.handoff[0].seekSec, 47.25);
+    assert.equal(h1.calls.handoff[0].song.playbackMeta.fromDiskCache, false);
+    assert.equal(Boolean(h1.calls.handoff[0].song.playbackMeta.temporaryDowngrade), false);
+    assert.equal(h1.calls.handoff[0].song.playbackMeta.qualityLabel.includes("弱网降档"), false);
+    assert.equal(h1.calls.handoff[0].song.playbackMeta.sourceLabel, "备用源");
+    assert.deepEqual(cfgMod.SongSourceConfigManager.getConfig(1001).sources, ["migu"]);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001).type, "manual");
+    assert.equal(h1.calls.playlist.length, 1);
+    assert.equal(h1.controller.getState().isSwitching, false);
+
+    // Signed URL query/path must never appear in logs
+    assert.equal(switchMod.redactUrlForLog("https://cdn.example.com/private/track.flac?sig=SECRET_TOKEN&auth=XYZ#frag"), "https://cdn.example.com");
+    const joinedLogs = h1.calls.logs.join("\n");
+    assert.equal(joinedLogs.includes("SECRET_TOKEN"), false);
+    assert.equal(joinedLogs.includes("auth=XYZ"), false);
+    assert.equal(joinedLogs.includes("/private/track.flac"), false);
+
+    // 2. Single-source gating rejects disabled/unconfigured sources without calling resolver
+    const hDisabled = makeHarness({
+      settings: {
+        enableMusicUnblock: true,
+        enabledMusicSources: ["migu"],
+        customApiPlugin: "",
+        activeLxMusicApiId: "script-a",
+        lxMusicScripts: [
+          { id: "script-a", name: "A", script: "/* @name A */", enabled: true },
+          { id: "script-off", name: "Off", script: "/* @name Off */", enabled: false },
+        ],
+      },
+    });
+    assert.equal((await hDisabled.controller.switchSource({ sourcePlatform: "kugou" })).reason, "source-disabled");
+    assert.equal((await hDisabled.controller.switchSource({ sourcePlatform: "custom" })).reason, "source-not-configured");
+    assert.equal((await hDisabled.controller.switchSource({ sourcePlatform: "lxMusic", lxScriptId: "script-off" })).reason, "source-disabled");
+    assert.equal(hDisabled.calls.resolve.length, 0);
+    assert.equal(hDisabled.calls.handoff.length, 0);
+    assert.equal(switchMod.isManualSourceEnabled("migu", { enableMusicUnblock: false, enabledMusicSources: ["migu"] }).enabled, false);
+    assert.equal(switchMod.isManualSourceEnabled("official", { enableMusicUnblock: false }).enabled, true);
+
+    // 3. Resolve empty / probe fail / restricted preview keep original playing & untouched
+    lsStore.clear();
+    const hEmpty = makeHarness({ resolveSingleProvider: async () => null });
+    const rEmpty = await hEmpty.controller.switchSource({ sourcePlatform: "kuwo" });
+    assert.equal(rEmpty.outcome, "failed");
+    assert.equal(rEmpty.reason, "resolve-empty");
+    assert.equal(hEmpty.calls.handoff.length, 0);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+
+    const hProbeFail = makeHarness({ probeUrl: async () => false });
+    const rProbeFail = await hProbeFail.controller.switchSource({ sourcePlatform: "kuwo" });
+    assert.equal(rProbeFail.outcome, "failed");
+    assert.equal(rProbeFail.reason, "probe-failed");
+    assert.equal(hProbeFail.calls.handoff.length, 0);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+
+    const hPreview = makeHarness({
+      resolveSingleProvider: async () => ({
+        url: "https://cdn.example.com/trial.mp3",
+        source: "kuwo",
+        time: 30_000,
+        dt: 210_000,
+      }),
+    });
+    const rPreview = await hPreview.controller.switchSource({ sourcePlatform: "kuwo" });
+    assert.equal(rPreview.outcome, "failed");
+    assert.equal(rPreview.reason, "restricted-preview");
+    assert.equal(hPreview.calls.probe.length, 0);
+    assert.equal(hPreview.calls.handoff.length, 0);
+
+    // 4. Handoff failure rolls back safely without committing pref or playlist
+    lsStore.clear();
+    const hRollback = makeHarness({
+      livePosSec: 63.0,
+      startHandoff: async (song, seekSec) => {
+        hRollback.calls.handoff.push({ song, seekSec });
+        return { outcome: "failed", handoffEpoch: hRollback.bumpEpoch() };
+      },
+    });
+    const rRollback = await hRollback.controller.switchSource({ sourcePlatform: "kugou" });
+    assert.equal(rRollback.ok, false);
+    assert.equal(rRollback.outcome, "failed");
+    assert.equal(rRollback.reason, "handoff-failed");
+    assert.equal(rRollback.recovered, true);
+    assert.equal(hRollback.calls.rollback.length, 1);
+    assert.equal(hRollback.calls.rollback[0].snapshot.url, "https://old.example.com/a.mp3");
+    assert.equal(hRollback.calls.rollback[0].seekSec, 63.0);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+    assert.equal(hRollback.calls.playlist.length, 0);
+
+    // 5. Paused state is strictly blocked (never auto-plays)
+    const hPaused = makeHarness({ isPlaying: false, userPlayIntent: false });
+    const ePaused = hPaused.controller.getEligibility();
+    assert.equal(ePaused.eligible, false);
+    assert.equal(ePaused.reason, "paused");
+    const rPaused = await hPaused.controller.switchSource({ sourcePlatform: "migu" });
+    assert.equal(rPaused.outcome, "unavailable");
+    assert.equal(rPaused.reason, "paused");
+    assert.equal(hPaused.calls.resolve.length, 0);
+    assert.equal(hPaused.calls.handoff.length, 0);
+
+    // 6. Double-click / duplicate in-flight guard invokes resolver only once
+    let finishDup;
+    const hDup = makeHarness({
+      resolveSingleProvider: async (params) => {
+        hDup.calls.resolve.push(params);
+        await new Promise((r) => { finishDup = r; });
+        return { url: "https://cdn.example.com/dup.mp3", source: "migu" };
+      },
+    });
+    const dup1 = hDup.controller.switchSource({ sourcePlatform: "migu" });
+    const dup2 = await hDup.controller.switchSource({ sourcePlatform: "migu" });
+    assert.equal(dup2.outcome, "cancelled");
+    assert.equal(dup2.reason, "duplicate-in-flight");
+    finishDup();
+    const dup1Res = await dup1;
+    assert.equal(dup1Res.outcome, "switched");
+    assert.equal(hDup.calls.resolve.length, 1);
+
+    // 7. Track switch (A->B), pause-during-resolve, and A->B->A epoch cancellation
+    lsStore.clear();
+    let finishRace;
+    const hSwitchTrack = makeHarness({
+      resolveSingleProvider: async () => {
+        await new Promise((r) => { finishRace = r; });
+        return { url: "https://cdn.example.com/stale.mp3", source: "migu" };
+      },
+    });
+    const pTrack = hSwitchTrack.controller.switchSource({ sourcePlatform: "migu" });
+    hSwitchTrack.setSong({ id: 2002, name: "Track B", source: "netease", dt: 200_000 });
+    hSwitchTrack.bumpEpoch();
+    finishRace();
+    assert.equal((await pTrack).outcome, "cancelled");
+    assert.equal(hSwitchTrack.calls.handoff.length, 0);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+
+    let finishPause;
+    const hPauseRace = makeHarness({
+      resolveSingleProvider: async () => {
+        await new Promise((r) => { finishPause = r; });
+        return { url: "https://cdn.example.com/stale2.mp3", source: "migu" };
+      },
+    });
+    const pPause = hPauseRace.controller.switchSource({ sourcePlatform: "migu" });
+    hPauseRace.setPlaying(false);
+    hPauseRace.setIntent(false);
+    finishPause();
+    assert.equal((await pPause).outcome, "cancelled");
+    assert.equal(hPauseRace.calls.handoff.length, 0);
+
+    let finishAba;
+    const hAba = makeHarness({
+      resolveSingleProvider: async () => {
+        await new Promise((r) => { finishAba = r; });
+        return { url: "https://cdn.example.com/aba-stale.mp3", source: "migu" };
+      },
+    });
+    const pAba = hAba.controller.switchSource({ sourcePlatform: "migu" });
+    // A -> B -> A: same songId returns, but session epoch changed
+    hAba.setSong({ id: 2002, name: "Track B", source: "netease", dt: 200_000 });
+    hAba.bumpEpoch();
+    hAba.setSong({ id: 1001, name: "夜航测试", source: "netease", dt: 210_000 });
+    hAba.bumpEpoch();
+    finishAba();
+    assert.equal((await pAba).outcome, "cancelled");
+    assert.equal(hAba.calls.handoff.length, 0);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+
+    // 8. ext_ / local / dl / BV / podcast / downloaded / NaN protections
+    for (const badId of ["ext_joox_123", "local_1", "dl_2", "BV1xx411c7mD", "12.3", "0", -5, NaN]) {
+      assert.equal(switchMod.isNumericNeteaseSongId(badId), null, `Must reject ${String(badId)}`);
+    }
+    assert.equal(
+      switchMod.evaluateManualSourceSwitchEligibility({
+        song: { id: "ext_joox_999", source: "external" },
+        isOffline: false, isPlaying: true, userPlayIntent: true, isAndroid: false, supportsManualSourceNoCache: true,
+      }).reason,
+      "unsupported-track"
+    );
+    assert.equal(
+      switchMod.evaluateManualSourceSwitchEligibility({
+        song: { id: 1001, source: "netease", isDownloadedTrack: true },
+        isOffline: false, isPlaying: true, userPlayIntent: true, isAndroid: false, supportsManualSourceNoCache: true,
+      }).reason,
+      "local-or-downloaded"
+    );
+    assert.equal(
+      switchMod.evaluateManualSourceSwitchEligibility({
+        song: { id: 1001, source: "bilibili", bvid: "BV1xx411c7mD" },
+        isOffline: false, isPlaying: true, userPlayIntent: true, isAndroid: false, supportsManualSourceNoCache: true,
+      }).reason,
+      "bilibili-unsupported"
+    );
+    assert.equal(
+      switchMod.evaluateManualSourceSwitchEligibility({
+        song: { id: 1001, source: "netease", isPodcast: true },
+        isOffline: false, isPlaying: true, userPlayIntent: true, isAndroid: false, supportsManualSourceNoCache: true,
+      }).reason,
+      "unsupported-track"
+    );
+
+    // 9. Android old bridge rejected; new bridge sends isolated manualSourceNoCache without weak-net flag
+    const hOldAndroid = makeHarness({ isAndroid: true, supportsNoCache: false });
+    const oldRes = await hOldAndroid.controller.switchSource({ sourcePlatform: "migu" });
+    assert.equal(oldRes.outcome, "unavailable");
+    assert.equal(oldRes.reason, "android-cache-isolation-unsupported");
+    assert.equal(hOldAndroid.calls.resolve.length, 0);
+
+    const hNewAndroid = makeHarness({ isAndroid: true, supportsNoCache: true });
+    const newRes = await hNewAndroid.controller.switchSource({ sourcePlatform: "lxMusic", lxScriptId: "script-b" });
+    assert.equal(newRes.outcome, "switched");
+    assert.equal(hNewAndroid.calls.handoff[0].song.manualSourceNoCache, true);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001).lxScriptId, "script-b");
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001).sources[0], "lxMusic");
+
+    const sentPayloads = [];
+    globalThis.window = {
+      AlgerAndroid: {
+        getCapabilities: () => JSON.stringify({ supportsAudioCache: true, supportsManualSourceNoCache: true }),
+        audioLoad: (json) => sentPayloads.push(JSON.parse(json)),
+        audioStop() {},
+      },
+    };
+    assert.equal(bridgeCoreMod.getNativeCapabilities().supportsManualSourceNoCache, true);
+    new nativeHowlMod.NativeHowl({
+      src: ["https://cdn.example.com/manual.mp3"],
+      track: { id: 1001, name: "手动切源", source: "netease", dt: 210_000, manualSourceNoCache: true },
+      autoplay: true,
+    });
+    assert.equal(sentPayloads[0].manualSourceNoCache, true);
+    assert.equal(sentPayloads[0].temporaryDowngrade, undefined);
+
+    // 10. Clear-to-auto removes source, type, AND lxScriptId keys cleanly
+    cfgMod.SongSourceConfigManager.clearConfig(1001);
+    assert.equal(cfgMod.SongSourceConfigManager.getConfig(1001), null);
+    assert.equal(lsStore.has("song_source_1001"), false);
+    assert.equal(lsStore.has("song_source_type_1001"), false);
+    assert.equal(lsStore.has("song_source_script_1001"), false);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevLs;
+    hook.deregister();
+  }
+});
