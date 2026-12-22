@@ -428,48 +428,94 @@ export function selectBestLyric(
   };
 }
 
-/**
- * 按邻近时间一对一贪心对齐翻译歌词，避免同长错位按索引配对和重复映射，同时保留已内嵌译文（如 TTML）
- */
-export function alignLyricTranslations(
+export const MAX_ALIGN_TRANSLATION_RAW_CHARS = 512 * 1024;
+export const MAX_ALIGN_LYRIC_LINES = 2000;
+export const MAX_ALIGN_TRANSLATION_LINES = 2000;
+export const MAX_ALIGN_NEIGHBORS_PER_LINE = 6;
+export const MAX_ALIGN_TOTAL_PAIRS = 12_000;
+
+interface TimedTranslationEntry {
+  index: number;
+  timeSec: number;
+  text: string;
+}
+
+function lowerBoundTimedTrans(arr: TimedTranslationEntry[], targetSec: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].timeSec < targetSec - 1e-6) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function alignTimedEntriesBounded(
   lyrics: ILyricText[],
   timesSec: number[],
-  rawTlyric: string | null | undefined,
-  maxDiffSec = 2.0
+  timedTrans: TimedTranslationEntry[],
+  maxDiffSec: number
 ): ILyricText[] {
   const result = lyrics.map((item) => ({
     ...item,
-    trText: typeof item.trText === 'string' ? item.trText : ''
+    trText: typeof item?.trText === 'string' ? item.trText : ''
   }));
+  if (timedTrans.length === 0 || result.length === 0) return result;
 
-  if (!rawTlyric || typeof rawTlyric !== 'string' || !rawTlyric.trim()) {
-    return result;
+  const sortedTrans = [...timedTrans].sort((a, b) => {
+    if (Math.abs(a.timeSec - b.timeSec) > 1e-6) return a.timeSec - b.timeSec;
+    return a.index - b.index;
+  });
+
+  // 预先记录每个量化时间戳在 sortedTrans 中的起止范围，以便重复时间戳时 O(1) 定位
+  const blockRanges = new Map<number, { start: number; end: number }>();
+  for (let idx = 0; idx < sortedTrans.length; idx++) {
+    const qKey = Math.round(sortedTrans[idx].timeSec * 1000);
+    const existing = blockRanges.get(qKey);
+    if (!existing) blockRanges.set(qKey, { start: idx, end: idx });
+    else existing.end = idx;
   }
 
-  const parsedTrans = parseRawTextCandidate(rawTlyric);
-  if (!parsedTrans || parsedTrans.lrcArray.length === 0) {
-    return result;
-  }
-
-  const timedTrans: Array<{ index: number; timeSec: number; text: string }> = [];
-  for (let t = 0; t < parsedTrans.lrcArray.length; t++) {
-    const trLine = parsedTrans.lrcArray[t];
-    const tSec = parsedTrans.lrcTimeArray[t];
-    const text = (trLine?.text || '').trim();
-    if (!text || !isFiniteTime(tSec) || tSec < 0) continue;
-    timedTrans.push({ index: t, timeSec: tSec, text });
-  }
-
-  if (timedTrans.length === 0) return result;
-
+  const sameTimeCursor = new Map<number, number>();
   const pairs: Array<{ lyricIdx: number; transIdx: number; diff: number }> = [];
-  for (let i = 0; i < result.length; i++) {
+  const lineLimit = Math.min(result.length, MAX_ALIGN_LYRIC_LINES);
+  const halfWindow = Math.max(1, Math.floor(MAX_ALIGN_NEIGHBORS_PER_LINE / 2));
+
+  for (let i = 0; i < lineLimit && pairs.length < MAX_ALIGN_TOTAL_PAIRS; i++) {
     const line = result[i];
-    if (!line.text.trim() || line.trText.trim()) continue;
+    if (!line || typeof line.text !== 'string' || !line.text.trim() || line.trText.trim()) continue;
     const lSec = timesSec[i];
     if (!isFiniteTime(lSec) || lSec < 0) continue;
-    for (let j = 0; j < timedTrans.length; j++) {
-      const diff = Math.abs(timedTrans[j].timeSec - lSec);
+
+    const qKey = Math.round(lSec * 1000);
+    const block = blockRanges.get(qKey);
+    let anchor: number;
+    if (block) {
+      const rank = sameTimeCursor.get(qKey) ?? 0;
+      sameTimeCursor.set(qKey, rank + 1);
+      anchor = Math.min(block.end, block.start + rank);
+    } else {
+      anchor = lowerBoundTimedTrans(sortedTrans, lSec);
+    }
+
+    const candidatesIdx = new Set<number>();
+    const startIdx = Math.max(0, anchor - halfWindow);
+    const endIdx = Math.min(sortedTrans.length - 1, anchor + halfWindow);
+    for (let j = startIdx; j <= endIdx && candidatesIdx.size < MAX_ALIGN_NEIGHBORS_PER_LINE; j++) {
+      candidatesIdx.add(j);
+    }
+    if (block && candidatesIdx.size < MAX_ALIGN_NEIGHBORS_PER_LINE) {
+      const blockFirst = Math.max(block.start, anchor - 1);
+      const blockLast = Math.min(block.end, anchor + 1);
+      for (let j = blockFirst; j <= blockLast && candidatesIdx.size < MAX_ALIGN_NEIGHBORS_PER_LINE; j++) {
+        candidatesIdx.add(j);
+      }
+    }
+
+    for (const j of candidatesIdx) {
+      if (pairs.length >= MAX_ALIGN_TOTAL_PAIRS) break;
+      const diff = Math.abs(sortedTrans[j].timeSec - lSec);
       if (diff <= maxDiffSec) {
         pairs.push({ lyricIdx: i, transIdx: j, diff });
       }
@@ -488,8 +534,82 @@ export function alignLyricTranslations(
     if (usedLyrics.has(p.lyricIdx) || usedTrans.has(p.transIdx)) continue;
     usedLyrics.add(p.lyricIdx);
     usedTrans.add(p.transIdx);
-    result[p.lyricIdx].trText = timedTrans[p.transIdx].text;
+    result[p.lyricIdx].trText = sortedTrans[p.transIdx].text;
   }
 
   return result;
+}
+
+/**
+ * 按邻近时间一对一贪心对齐翻译歌词（二分检索 + 有界近邻预算），避免重复时间戳爆炸、错位按索引配对和重复映射，同时保留已内嵌译文（如 TTML）
+ */
+export function alignLyricTranslations(
+  lyrics: ILyricText[],
+  timesSec: number[],
+  rawTlyric: string | null | undefined,
+  maxDiffSec = 2.0
+): ILyricText[] {
+  const normalized = lyrics.map((item) => ({
+    ...item,
+    trText: typeof item?.trText === 'string' ? item.trText : ''
+  }));
+
+  if (
+    !rawTlyric ||
+    typeof rawTlyric !== 'string' ||
+    !rawTlyric.trim() ||
+    rawTlyric.length > MAX_ALIGN_TRANSLATION_RAW_CHARS
+  ) {
+    return normalized;
+  }
+
+  const parsedTrans = parseRawTextCandidate(rawTlyric);
+  if (!parsedTrans || parsedTrans.lrcArray.length === 0) {
+    return normalized;
+  }
+
+  const timedTrans: TimedTranslationEntry[] = [];
+  const transLimit = Math.min(parsedTrans.lrcArray.length, MAX_ALIGN_TRANSLATION_LINES);
+  for (let t = 0; t < transLimit; t++) {
+    const trLine = parsedTrans.lrcArray[t];
+    const tSec = parsedTrans.lrcTimeArray[t];
+    const text = typeof trLine?.text === 'string' ? trLine.text.trim() : '';
+    if (!text || !isFiniteTime(tSec) || tSec < 0) continue;
+    timedTrans.push({ index: t, timeSec: tSec, text });
+  }
+
+  return alignTimedEntriesBounded(normalized, timesSec, timedTrans, maxDiffSec);
+}
+
+/**
+ * 将基础歌词（如原 LRC/YRC）中已有的译文按邻近时间一对一合并到新歌词（如 AMLL TTML），不覆盖已内嵌译文
+ */
+export function alignExistingLyricTranslations(
+  lyrics: ILyricText[],
+  timesSec: number[],
+  sourceLyrics: ILyricText[],
+  sourceTimesSec: number[],
+  maxDiffSec = 2.0
+): ILyricText[] {
+  const normalized = lyrics.map((item) => ({
+    ...item,
+    trText: typeof item?.trText === 'string' ? item.trText : ''
+  }));
+  if (!Array.isArray(sourceLyrics) || sourceLyrics.length === 0) return normalized;
+
+  const timedTrans: TimedTranslationEntry[] = [];
+  const srcLimit = Math.min(sourceLyrics.length, MAX_ALIGN_TRANSLATION_LINES);
+  for (let t = 0; t < srcLimit; t++) {
+    const src = sourceLyrics[t];
+    const text = typeof src?.trText === 'string' ? src.trText.trim() : '';
+    const tSec = isFiniteTime(sourceTimesSec?.[t])
+      ? sourceTimesSec[t]
+      : isFiniteTime(src?.startTime)
+        ? src.startTime / 1000
+        : -1;
+    if (!text || !isFiniteTime(tSec) || tSec < 0) continue;
+    timedTrans.push({ index: t, timeSec: tSec, text });
+  }
+
+  return alignTimedEntriesBounded(normalized, timesSec, timedTrans, maxDiffSec);
 }
