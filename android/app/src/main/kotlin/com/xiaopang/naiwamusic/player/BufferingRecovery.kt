@@ -104,13 +104,13 @@ internal object BufferingRecovery {
         }
     }
 
-    // A temporary downgrade or a reconnect on the old URL isn't a fresh resolution.
+    // A temporary downgrade, manual source switch, or reconnect on the old URL isn't a fresh resolution.
     fun shouldRefresh(reused: Boolean, cacheKey: String?, networkError: Boolean): Boolean =
-        networkError && (reused || cacheKey?.endsWith(CACHE_SUFFIX) == true || AudioCacheManager.isTemporaryNoCacheKey(cacheKey))
+        networkError && (reused || cacheKey?.endsWith(CACHE_SUFFIX) == true || AudioCacheManager.isNoCacheKey(cacheKey))
 
     fun recoveryKey(original: String, economy: Boolean, reuse: Boolean): String = when {
         reuse -> original
-        AudioCacheManager.isTemporaryNoCacheKey(original) -> ""
+        AudioCacheManager.isNoCacheKey(original) -> ""
         economy -> original.removeSuffix(CACHE_SUFFIX) + CACHE_SUFFIX
         else -> original.removeSuffix(CACHE_SUFFIX)
     }
@@ -121,7 +121,8 @@ internal object BufferingRecovery {
         podcast: Boolean, currentBitrate: Int
     ): Boolean = playingRequested && buffering && loaded && online && !alreadyRetried &&
         positionMs > 0 && bufferedMs < 1_000 && !cacheKey.isNullOrBlank() &&
-        !cacheKey.endsWith(CACHE_SUFFIX) && !podcast && currentBitrate !in 1..150_000
+        !cacheKey.endsWith(CACHE_SUFFIX) && !AudioCacheManager.isManualSourceNoCacheKey(cacheKey) &&
+        !podcast && currentBitrate !in 1..150_000
 
     fun resolve(
         original: String, songId: String, durationMs: Long, miguEnabled: Boolean,

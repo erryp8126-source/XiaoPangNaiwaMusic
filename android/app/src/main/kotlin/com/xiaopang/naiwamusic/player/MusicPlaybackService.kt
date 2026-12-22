@@ -315,7 +315,8 @@ class MusicPlaybackService : MediaSessionService() {
             val allowPlayedStreamWrite: Boolean,
             val discardPartialHighQualityCache: Boolean,
             val temporaryDowngrade: Boolean,
-            val effectiveQuality: String
+            val effectiveQuality: String,
+            val manualSourceNoCache: Boolean = false
         )
 
         internal fun resolveNativeLoadCachePlan(
@@ -325,10 +326,23 @@ class MusicPlaybackService : MediaSessionService() {
             temporaryDowngrade: Boolean,
             effectiveQuality: String?,
             discardPartialRequested: Boolean,
-            defaultCacheKey: String?
+            defaultCacheKey: String?,
+            manualSourceNoCache: Boolean = false,
+            instanceId: Int = 0
         ): NativeLoadCachePlan {
             val normRequested = requestedQuality.trim().ifBlank { "higher" }
             val normEffective = effectiveQuality?.trim().orEmpty()
+            if (manualSourceNoCache && songId.isNotBlank() && isRemoteCacheableHttpUrl(url)) {
+                return NativeLoadCachePlan(
+                    customCacheKey = AudioCacheManager.buildManualSourceNoCacheKey(songId, instanceId),
+                    writeResolvedUrlCache = false,
+                    allowPlayedStreamWrite = false,
+                    discardPartialHighQualityCache = false,
+                    temporaryDowngrade = false,
+                    effectiveQuality = normRequested,
+                    manualSourceNoCache = true
+                )
+            }
             val validDowngrade = temporaryDowngrade &&
                 normEffective.isNotBlank() &&
                 !normEffective.equals(normRequested, ignoreCase = true) &&
@@ -341,7 +355,8 @@ class MusicPlaybackService : MediaSessionService() {
                     allowPlayedStreamWrite = false,
                     discardPartialHighQualityCache = false,
                     temporaryDowngrade = true,
-                    effectiveQuality = normEffective
+                    effectiveQuality = normEffective,
+                    manualSourceNoCache = false
                 )
             }
             return NativeLoadCachePlan(
@@ -350,7 +365,8 @@ class MusicPlaybackService : MediaSessionService() {
                 allowPlayedStreamWrite = true,
                 discardPartialHighQualityCache = discardPartialRequested,
                 temporaryDowngrade = false,
-                effectiveQuality = normRequested
+                effectiveQuality = normRequested,
+                manualSourceNoCache = false
             )
         }
 
@@ -1047,6 +1063,8 @@ class MusicPlaybackService : MediaSessionService() {
     @Volatile
     private var currentTrackTemporaryDowngrade: Boolean = false
     @Volatile
+    private var currentTrackManualSourceNoCache: Boolean = false
+    @Volatile
     private var currentTrackEffectiveQuality: String = ""
     private var interruptedRetryInstanceId: Int? = null
     private var pausedRecoveryState: BufferingRecovery.Pending? = null
@@ -1658,6 +1676,7 @@ class MusicPlaybackService : MediaSessionService() {
                 if (isPlaying) {
                     val source = exoPlayer.currentMediaItem?.localConfiguration
                     if (!currentTrackTemporaryDowngrade &&
+                        !currentTrackManualSourceNoCache &&
                         source != null && source.customCacheKey == "song_${currentSongId}_${nativeMusicQuality}" &&
                         source.uri.toString() == currentPlayUrl && isRemoteCacheableHttpUrl(currentPlayUrl)) {
                         playedStreams.put(
@@ -2537,8 +2556,9 @@ class MusicPlaybackService : MediaSessionService() {
         val rejectedUrl = previousUrl.takeIf { rejectPrevious && it.isNotBlank() }
         val reuseStream = reconnect && rejectedUrl == null && isRemoteCacheableHttpUrl(previousUrl)
         val cacheKey = BufferingRecovery.recoveryKey(originalCacheKey, prepared != null, reuseStream)
-        if (!reuseStream && prepared == null && AudioCacheManager.isTemporaryNoCacheKey(originalCacheKey)) {
+        if (!reuseStream && prepared == null && AudioCacheManager.isNoCacheKey(originalCacheKey)) {
             currentTrackTemporaryDowngrade = false
+            currentTrackManualSourceNoCache = false
             currentTrackEffectiveQuality = ""
         }
 
@@ -3067,6 +3087,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBytes = null
         playbackConfirmationTracker.reset()
         currentTrackTemporaryDowngrade = false
+        currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
         currentPlayUrl = url
         nativeQueueIndex = queueIndex
@@ -3393,6 +3414,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBytes = null
         currentPlayUrl = ""
         currentTrackTemporaryDowngrade = false
+        currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
         progress = BufferingRecovery.Progress(currentInstanceId, currentSongId)
         shortAudioRetryJob?.cancel()
@@ -3811,6 +3833,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentSource = item.source.ifBlank { "netease" }
         playbackConfirmationTracker.reset()
         currentTrackTemporaryDowngrade = false
+        currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
         isNativeManagedTrack = true
         isTransitioningTrack = true
@@ -3925,6 +3948,7 @@ class MusicPlaybackService : MediaSessionService() {
             playedStreams.clear()
             backgroundPrefetchFailureCache.clear()
             currentTrackTemporaryDowngrade = false
+            currentTrackManualSourceNoCache = false
             currentTrackEffectiveQuality = ""
         }
     }
@@ -4136,6 +4160,9 @@ class MusicPlaybackService : MediaSessionService() {
                 val payloadDiscardPartial = payload.get("discardPartialAudioCache")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asBoolean == true
+                val payloadManualSourceNoCache = payload.get("manualSourceNoCache")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asBoolean == true
                 val cachePlan = resolveNativeLoadCachePlan(
                     songId = currentSongId,
                     url = url,
@@ -4143,12 +4170,15 @@ class MusicPlaybackService : MediaSessionService() {
                     temporaryDowngrade = payloadTemporaryDowngrade,
                     effectiveQuality = payloadEffectiveQuality,
                     discardPartialRequested = replacingStream || payloadDiscardPartial,
-                    defaultCacheKey = defaultRemoteCacheKey(currentSongId, url)
+                    defaultCacheKey = defaultRemoteCacheKey(currentSongId, url),
+                    manualSourceNoCache = payloadManualSourceNoCache,
+                    instanceId = currentInstanceId
                 )
                 queueRevision += 1L
                 currentSource = payloadSource
                 playbackConfirmationTracker.reset()
                 currentTrackTemporaryDowngrade = cachePlan.temporaryDowngrade
+                currentTrackManualSourceNoCache = cachePlan.manualSourceNoCache
                 currentTrackEffectiveQuality = if (cachePlan.temporaryDowngrade) cachePlan.effectiveQuality else ""
                 currentPlayUrl = url
                 if (currentSongId.isNotBlank()) {
@@ -4246,10 +4276,10 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.asBoolean == true
                 // A frontend retry can arrive before native recovery evicts the old response.
                 // Keep complete tracks, except when the active item itself is a short notice.
-                val rejectedKey = if (!cachePlan.temporaryDowngrade && replacingStream && !isPodcastFlag &&
+                val rejectedKey = if (!cachePlan.temporaryDowngrade && !cachePlan.manualSourceNoCache && replacingStream && !isPodcastFlag &&
                     shouldTriggerShortAudioRecovery(exoPlayer.duration, currentExpectedDurationMs, 0, true)
                 ) exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey else null
-                val discardPartial = !cachePlan.temporaryDowngrade && cachePlan.discardPartialHighQualityCache
+                val discardPartial = !cachePlan.temporaryDowngrade && !cachePlan.manualSourceNoCache && cachePlan.discardPartialHighQualityCache
                 val currentItem = NativeQueueItem(
                     id = currentSongId,
                     name = currentTitle,
@@ -4450,6 +4480,7 @@ class MusicPlaybackService : MediaSessionService() {
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
         currentTrackTemporaryDowngrade = false
+        currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
         clearPendingSeek()
         pausedRecoveryState = null
@@ -4504,6 +4535,7 @@ class MusicPlaybackService : MediaSessionService() {
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
         currentTrackTemporaryDowngrade = false
+        currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
         clearPendingSeek()
         pendingTrackSyncJson = null

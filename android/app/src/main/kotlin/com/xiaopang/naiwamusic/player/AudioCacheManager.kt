@@ -34,15 +34,25 @@ object AudioCacheManager {
     const val BYTES_PER_MB: Long = 1024L * 1024L
     const val MIN_VALID_CACHED_BYTES: Long = 800L * 1024L
     internal const val TEMP_DOWNGRADE_NOCACHE_PREFIX = "__tmp_downgrade_nocache__:"
+    internal const val MANUAL_SOURCE_NOCACHE_PREFIX = "__manual_source_nocache__:"
 
     internal fun buildTemporaryDowngradeNoCacheKey(songId: String, effectiveQuality: String): String =
         "${TEMP_DOWNGRADE_NOCACHE_PREFIX}${songId.trim()}_${effectiveQuality.trim().ifBlank { "standard" }}"
 
+    internal fun buildManualSourceNoCacheKey(songId: String, instanceId: Int): String =
+        "${MANUAL_SOURCE_NOCACHE_PREFIX}${songId.trim()}_${instanceId}"
+
     internal fun isTemporaryNoCacheKey(cacheKey: String?): Boolean =
         !cacheKey.isNullOrBlank() && cacheKey.startsWith(TEMP_DOWNGRADE_NOCACHE_PREFIX)
 
+    internal fun isManualSourceNoCacheKey(cacheKey: String?): Boolean =
+        !cacheKey.isNullOrBlank() && cacheKey.startsWith(MANUAL_SOURCE_NOCACHE_PREFIX)
+
+    internal fun isNoCacheKey(cacheKey: String?): Boolean =
+        isTemporaryNoCacheKey(cacheKey) || isManualSourceNoCacheKey(cacheKey)
+
     internal fun shouldBypassDiskCacheForSpec(uri: Uri?, cacheKey: String?): Boolean {
-        if (isTemporaryNoCacheKey(cacheKey)) return true
+        if (isNoCacheKey(cacheKey)) return true
         val scheme = uri?.scheme?.lowercase() ?: ""
         val host = uri?.host?.lowercase() ?: ""
         val isRemoteHttp = (scheme == "http" || scheme == "https") &&

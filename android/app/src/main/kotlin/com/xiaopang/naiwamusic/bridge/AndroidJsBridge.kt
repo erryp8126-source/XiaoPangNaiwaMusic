@@ -150,7 +150,8 @@ class AndroidJsBridge(
                 "supportsBatteryOptimization" to true,
                 "supportsAudioCache" to true,
                 "supportsNativeQrScanner" to false,
-                "supportsTemporaryQualityDowngrade" to true
+                "supportsTemporaryQualityDowngrade" to true,
+                "supportsManualSourceNoCache" to true
             )
         )
     }
