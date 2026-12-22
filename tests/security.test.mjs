@@ -19100,3 +19100,86 @@ test("R87-2: real playerCore direct confirmation, clear-to-auto playlist scrub, 
     hook.deregister();
   }
 });
+
+test("R92: mobilePlayerPresentation backdrop contrast, cover style cycling, aria labels, and MusicFullMobile a11y semantics", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const modPath = path.join(repoRoot, "upstream/src/renderer/utils/mobilePlayerPresentation.ts");
+  assert.equal(fs.existsSync(modPath), true, "mobilePlayerPresentation.ts must exist");
+  const mod = await import(pathToFileURL(modPath).href);
+  const colorMod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/coverColorExtractor.ts")).href
+  );
+
+  // 1. Cover style cycling order
+  assert.equal(mod.getNextMobileCoverStyle("record"), "square");
+  assert.equal(mod.getNextMobileCoverStyle("square"), "full");
+  assert.equal(mod.getNextMobileCoverStyle("full"), "record");
+  assert.equal(mod.getNextMobileCoverStyle("unknown"), "record");
+
+  // 2. Backdrop vars for dark/default, light (ultra-light cover), and dynamicBackground=false
+  const ultraLightPalette = colorMod.buildDynamicPalette([255, 255, 255], [245, 248, 252]);
+  const darkVars = mod.buildMobileBackdropVars({
+    theme: "default",
+    dynamicBackgroundEnabled: true,
+    palette: ultraLightPalette,
+  });
+  assert.equal(darkVars["--player-play-ink"], "#0f172a");
+  assert.equal(darkVars["--player-cover-opacity"], "0.42");
+  assert.ok(darkVars["--player-scrim-bottom"].includes("0.90"));
+  assert.ok(ultraLightPalette.contrastOnWhite >= 4.5, "ultra-light cover palette must stay dark enough for white ink");
+
+  const lightVars = mod.buildMobileBackdropVars({
+    theme: "light",
+    dynamicBackgroundEnabled: true,
+    palette: ultraLightPalette,
+  });
+  assert.equal(lightVars["--player-play-ink"], "#ffffff");
+  assert.equal(lightVars["--player-track-fill"], "#111827");
+  assert.equal(lightVars["--player-cover-opacity"], "0.24");
+
+  const dynOffVars = mod.buildMobileBackdropVars({
+    theme: "dark",
+    dynamicBackgroundEnabled: false,
+    palette: ultraLightPalette,
+  });
+  assert.equal(dynOffVars["--player-cover-opacity"], "0");
+  assert.equal(dynOffVars["--dyn-primary"], "#0f141e");
+
+  // 3. Chinese aria labels
+  const labels = mod.getMobilePlayerAriaLabels({
+    isPlaying: true,
+    isFavorite: false,
+    playModeText: "列表循环",
+    hasSleepTimer: true,
+    sleepTimerText: "15:00",
+    songTitle: "暮光车站",
+  });
+  assert.equal(labels.close, "收起播放页");
+  assert.ok(labels.more.includes("15:00"));
+  assert.equal(labels.playPause, "暂停播放");
+  assert.ok(labels.favorite.includes("暮光车站"));
+  assert.ok(labels.playMode.includes("列表循环"));
+
+  const favPlayingOff = mod.getMobilePlayerAriaLabels({
+    isPlaying: false,
+    isFavorite: true,
+    playModeText: "",
+    hasSleepTimer: false,
+  });
+  assert.equal(favPlayingOff.playPause, "开始播放");
+  assert.equal(favPlayingOff.favorite, "取消喜欢");
+
+  // 4. Component structural invariants (no fixed warm/blue orbs, no 40px rim, no luminosity blend, semantic buttons)
+  const vueSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/lyric/MusicFullMobile.vue"),
+    "utf-8"
+  );
+  assert.doesNotMatch(vueSrc, /aurora-warm-orb/);
+  assert.doesNotMatch(vueSrc, /aurora-sky-orb/);
+  assert.doesNotMatch(vueSrc, /border-\[40px\]/);
+  assert.doesNotMatch(vueSrc, /mix-blend-mode:\s*luminosity/);
+  assert.match(vueSrc, /control-btn-close/);
+  assert.match(vueSrc, /control-btn-more/);
+  assert.match(vueSrc, /:aria-pressed="isFavorite"/);
+  assert.match(vueSrc, /role="button"/);
+});

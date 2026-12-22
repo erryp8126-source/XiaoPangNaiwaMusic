@@ -3,7 +3,7 @@
     v-model:show="isVisible"
     height="100%"
     placement="bottom"
-    :style="{ background: '#0e1420' }"
+    :style="{ background: config.theme === 'light' ? '#f3f5f8' : '#0f141e' }"
     :to="`#layout-main`"
     :z-index="9998"
   >
@@ -12,15 +12,18 @@
       :class="[
         config.theme,
         `cover-style-${config.mobileCoverStyle}`,
-        { 'is-landscape': isLandscape },
-        { 'is-dark': isDark }
+        {
+          'is-landscape': isLandscape,
+          'is-dark': isDark,
+          'reduced-motion': settingsStore.effectiveReducedMotion
+        }
       ]"
+      :style="backdropVars"
     >
-      <!-- 多层专辑封面流光氛围背景 -->
+      <!-- 封面主导中性通透背景（去除固定暖金/天蓝光斑干扰，兼容亮暗与极浅封面） -->
       <div
         class="aurora-backdrop"
         :class="{ 'dynamic-disabled': !dynamicBackgroundEnabled }"
-        :style="auroraBackdropStyle"
         aria-hidden="true"
       >
         <div
@@ -29,44 +32,41 @@
           :style="{ backgroundImage: `url(${getImgUrl(coverRawUrl, '300y300')})` }"
         ></div>
         <div class="aurora-base-glow"></div>
-        <div v-if="!settingsStore.effectiveReducedMotion" class="aurora-warm-orb"></div>
-        <div v-if="!settingsStore.effectiveReducedMotion" class="aurora-sky-orb"></div>
+        <div v-if="dynamicBackgroundEnabled" class="aurora-ambient-wash"></div>
         <div class="aurora-scrim"></div>
       </div>
 
       <!-- 顶部控制按钮 -->
       <div v-if="playMusic?.playLoading" class="loading-overlay">
-        <i class="ri-loader-4-line loading-icon"></i>
+        <i class="ri-loader-4-line loading-icon" aria-hidden="true"></i>
       </div>
-      <div
-        class="control-btn absolute left-5"
+      <button
+        type="button"
+        class="control-btn control-btn-close"
         :class="{ 'pure-mode': config.pureModeEnabled }"
+        :aria-label="ariaLabels.close"
         @click="closeMusicFull"
       >
-        <i class="ri-arrow-down-s-line"></i>
-      </div>
+        <i class="ri-arrow-down-s-line" aria-hidden="true"></i>
+      </button>
 
       <!-- 右上角统一二级抽屉入口（收拢 EQ / 睡眠定时 / 音源详情 / 缓存清理） -->
-      <div
-        class="control-btn absolute right-5 flex items-center gap-2"
+      <button
+        type="button"
+        class="control-btn control-btn-more"
         :class="[
           { 'pure-mode': config.pureModeEnabled },
-          hasSleepTimerActive ? '!w-auto !px-3' : ''
+          { 'has-timer': hasSleepTimerActive }
         ]"
+        :aria-label="ariaLabels.more"
+        @click="showPlayerSettings = true"
       >
-        <!-- 定时器倒计时显示 -->
-        <div
-          v-if="hasSleepTimerActive"
-          class="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 text-xs text-amber-200"
-          @click="showPlayerSettings = true"
-        >
-          <i class="ri-timer-line text-amber-300"></i>
+        <span v-if="hasSleepTimerActive" class="timer-chip">
+          <i class="ri-timer-line" aria-hidden="true"></i>
           <span class="font-medium tabular-nums">{{ sleepTimerDisplayText }}</span>
-        </div>
-        <div class="flex items-center justify-center" @click="showPlayerSettings = true">
-          <i class="ri-more-2-fill"></i>
-        </div>
-      </div>
+        </span>
+        <i class="ri-more-2-fill" aria-hidden="true"></i>
+      </button>
 
       <!-- 播放设置弹窗 -->
       <mobile-player-settings v-model:visible="showPlayerSettings" />
@@ -78,15 +78,15 @@
         role="group"
         aria-label="歌词时间微调"
       >
-        <div class="flex items-center justify-between gap-2 px-2">
+        <div class="correction-header">
           <span class="font-semibold">歌词时间微调</span>
-          <output>
+          <output class="tabular-nums">
             {{ correctionTime > 0 ? '提前 ' : correctionTime < 0 ? '延后 ' : '' }}{{
               Math.abs(correctionTime).toFixed(1)
             }} 秒
           </output>
         </div>
-        <div class="flex items-center gap-1">
+        <div class="correction-actions">
           <button type="button" @click="adjustCorrectionTime(0.5)">提前 0.5秒</button>
           <button type="button" @click="adjustCorrectionTime(-0.5)">延后 0.5秒</button>
           <button type="button" :disabled="correctionTime === 0" @click="resetCorrectionTime">
@@ -100,7 +100,7 @@
       <transition name="fade">
         <div v-if="showFullLyrics && !isLandscape" class="fullscreen-lyrics" :class="config.theme">
           <div class="fullscreen-header">
-            <div class="flex gap-2">
+            <div class="fullscreen-header-actions">
               <button type="button" class="lyric-header-button" @click="closeFullLyrics">
                 <i class="ri-disc-line" aria-hidden="true"></i>
                 <span>返回封面</span>
@@ -117,7 +117,7 @@
                 <span>歌词微调</span>
               </button>
             </div>
-            <div class="song-title">{{ playMusic.name }}</div>
+            <div class="song-title" :title="playMusic.name">{{ playMusic.name }}</div>
             <div class="artist-name">
               <span v-for="(item, index) in artistList" :key="index">
                 {{ item.name }}{{ index < artistList.length - 1 ? ' / ' : '' }}
@@ -239,12 +239,12 @@
             </div>
           </div>
 
-          <div class="px-1 flex-1 flex flex-col justify-around w-[86%]">
-            <!-- 歌曲信息（现代左文右心布局） -->
+          <div class="portrait-meta-stack">
+            <!-- 歌曲信息（左文右心，对齐统一轨道） -->
             <div class="song-info song-info-modern">
               <div class="song-meta-col">
                 <div class="song-title-container">
-                  <h1 class="song-title">{{ playMusic.name }}</h1>
+                  <h1 class="song-title" :title="playMusic.name">{{ playMusic.name }}</h1>
                 </div>
                 <p class="song-artist">
                   <span
@@ -258,13 +258,28 @@
                   </span>
                 </p>
               </div>
-              <div class="favorite-icon favorite-pill" @click="toggleFavorite">
-                <i class="ri-heart-3-fill" :class="{ favorite: isFavorite }"></i>
-              </div>
+              <button
+                type="button"
+                class="favorite-icon favorite-pill"
+                :aria-label="ariaLabels.favorite"
+                :aria-pressed="isFavorite"
+                @click="toggleFavorite"
+              >
+                <i class="ri-heart-3-fill" :class="{ favorite: isFavorite }" aria-hidden="true"></i>
+              </button>
             </div>
 
             <!-- 歌词区域（主行展示当前正在唱的一句，次行展示下一句或当前句翻译） -->
-            <div class="lyrics-container" v-if="!config.hideLyrics" @click="showFullLyricScreen">
+            <div
+              class="lyrics-container"
+              v-if="!config.hideLyrics"
+              role="button"
+              tabindex="0"
+              :aria-label="ariaLabels.miniLyrics"
+              @click="showFullLyricScreen"
+              @keydown.enter.prevent="showFullLyricScreen"
+              @keydown.space.prevent="showFullLyricScreen"
+            >
               <div v-if="visibleLyrics.length > 0" class="lyrics-wrapper">
                 <div
                   v-for="line in visibleLyrics"
@@ -407,8 +422,8 @@
         <div class="landscape-lyrics-section">
           <!-- 歌曲信息放置在顶部 -->
           <div class="landscape-song-info">
-            <div class="flex flex-col flex-1">
-              <h1 class="song-title">{{ playMusic.name }}</h1>
+            <div class="flex flex-col flex-1 min-w-0">
+              <h1 class="song-title" :title="playMusic.name">{{ playMusic.name }}</h1>
               <p class="song-artist">
                 <span
                   v-for="(item, index) in artistList"
@@ -430,9 +445,15 @@
             >
               歌词微调
             </button>
-            <div class="favorite-icon landscape" @click="toggleFavorite">
-              <i class="ri-heart-3-fill" :class="{ favorite: isFavorite }"></i>
-            </div>
+            <button
+              type="button"
+              class="favorite-icon landscape"
+              :aria-label="ariaLabels.favorite"
+              :aria-pressed="isFavorite"
+              @click="toggleFavorite"
+            >
+              <i class="ri-heart-3-fill" :class="{ favorite: isFavorite }" aria-hidden="true"></i>
+            </button>
           </div>
 
           <!-- 歌词滚动区域 -->
@@ -502,109 +523,151 @@
 
           <!-- 右下角控制按钮 -->
           <div class="landscape-main-controls">
-            <div class="main-button prev" @click="prevSong">
-              <i class="ri-skip-back-fill"></i>
-            </div>
-            <div class="main-button play-pause" @click="togglePlay">
-              <i :class="playIcon"></i>
-            </div>
-            <div class="main-button next" @click="nextSong">
-              <i class="ri-skip-forward-fill"></i>
-            </div>
+            <button
+              type="button"
+              class="main-button prev"
+              :aria-label="ariaLabels.prev"
+              @click="prevSong"
+            >
+              <i class="ri-skip-back-fill" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="main-button play-pause"
+              :aria-label="ariaLabels.playPause"
+              @click="togglePlay"
+            >
+              <i :class="playIcon" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="main-button next"
+              :aria-label="ariaLabels.next"
+              @click="nextSong"
+            >
+              <i class="ri-skip-forward-fill" aria-hidden="true"></i>
+            </button>
           </div>
         </div>
       </div>
 
-      <!-- 竖屏模式的控制区域 -->
+      <!-- 竖屏模式的控制区域（in-flow，绝不遮挡封面或迷你歌词） -->
       <div
         v-if="!isLandscape"
         class="unified-controls"
         :class="{ 'fullscreen-mode': showFullLyrics }"
       >
-        <!-- 音源与音质状态胶囊（轻点直接展开二级抽屉查看音源详情） -->
-        <div class="mb-2">
-          <playback-unavailable-notice variant="immersive" />
-        </div>
-        <div v-if="!showFullLyrics && playbackBadgeText" class="audio-meta-pill-row">
-          <button
-            type="button"
-            class="audio-meta-pill cursor-pointer active:scale-95 transition-transform"
-            :class="`source-${currentPlaybackMeta?.sourceCategory || 'official'}`"
-            @click="showPlayerSettings = true"
-          >
-            <i class="audio-meta-icon" :class="playbackSourceIcon"></i>
-            <span class="audio-meta-text">{{ playbackBadgeText }}</span>
-            <i class="ri-arrow-right-s-line text-xs opacity-70"></i>
-          </button>
-        </div>
-        <div
-          v-if="!showFullLyrics && playbackVersionDiffHint.visible"
-          class="version-diff-hint-row"
-          role="status"
-        >
-          <button
-            v-if="supportAutoScroll"
-            type="button"
-            class="version-diff-hint-pill"
-            @click.stop="openVersionDiffLyricAdjust"
-          >
-            <i class="ri-information-line" aria-hidden="true"></i>
-            <span>{{ t('player.lrc.versionDiffHint') }}</span>
-          </button>
-          <span v-else class="version-diff-hint-pill is-static">
-            <i class="ri-information-line" aria-hidden="true"></i>
-            <span>{{ t('player.lrc.versionDiffHint') }}</span>
-          </span>
-        </div>
-
-        <!-- 进度条 (奶娃暖阳触控流畅版) -->
-        <div class="progress-container">
-          <div class="time-info">
-            <span class="current-time">{{ secondToMinute(displayTime) }}</span>
-            <span class="total-time">{{ secondToMinute(allTime) }}</span>
+        <div class="controls-inner">
+          <!-- 音源与音质状态胶囊（轻点直接展开二级抽屉查看音源详情） -->
+          <div class="notice-slot">
+            <playback-unavailable-notice variant="immersive" />
+          </div>
+          <div v-if="!showFullLyrics && playbackBadgeText" class="audio-meta-pill-row">
+            <button
+              type="button"
+              class="audio-meta-pill cursor-pointer active:scale-95 transition-transform"
+              :class="`source-${currentPlaybackMeta?.sourceCategory || 'official'}`"
+              @click="showPlayerSettings = true"
+            >
+              <i class="audio-meta-icon" :class="playbackSourceIcon" aria-hidden="true"></i>
+              <span class="audio-meta-text">{{ playbackBadgeText }}</span>
+              <i class="ri-arrow-right-s-line text-xs opacity-70" aria-hidden="true"></i>
+            </button>
           </div>
           <div
-            class="apple-style-progress"
-            :class="{ dragging: isDraggingProgress }"
-            @pointerdown="handleProgressPointerDown"
-            @pointermove="handleProgressPointerMove"
-            @pointerup="handleProgressPointerUp"
-            @pointercancel="handleProgressPointerCancel"
+            v-if="!showFullLyrics && playbackVersionDiffHint.visible"
+            class="version-diff-hint-row"
+            role="status"
           >
-            <div class="progress-track">
-              <div
-                class="progress-fill"
-                :style="{ width: `${displayProgressPercent}%` }"
-              ></div>
-              <div
-                class="progress-thumb"
-                :class="{ active: isDraggingProgress }"
-                :style="{ left: `${displayProgressPercent}%` }"
-              >
-                <div v-if="isDraggingProgress" class="thumb-time-bubble">
-                  {{ secondToMinute(displayTime) }}
+            <button
+              v-if="supportAutoScroll"
+              type="button"
+              class="version-diff-hint-pill"
+              @click.stop="openVersionDiffLyricAdjust"
+            >
+              <i class="ri-information-line" aria-hidden="true"></i>
+              <span>{{ t('player.lrc.versionDiffHint') }}</span>
+            </button>
+            <span v-else class="version-diff-hint-pill is-static">
+              <i class="ri-information-line" aria-hidden="true"></i>
+              <span>{{ t('player.lrc.versionDiffHint') }}</span>
+            </span>
+          </div>
+
+          <!-- 进度条 -->
+          <div class="progress-container">
+            <div class="time-info">
+              <span class="current-time tabular-nums">{{ secondToMinute(displayTime) }}</span>
+              <span class="total-time tabular-nums">{{ secondToMinute(allTime) }}</span>
+            </div>
+            <div
+              class="apple-style-progress"
+              :class="{ dragging: isDraggingProgress }"
+              @pointerdown="handleProgressPointerDown"
+              @pointermove="handleProgressPointerMove"
+              @pointerup="handleProgressPointerUp"
+              @pointercancel="handleProgressPointerCancel"
+            >
+              <div class="progress-track">
+                <div
+                  class="progress-fill"
+                  :style="{ width: `${displayProgressPercent}%` }"
+                ></div>
+                <div
+                  class="progress-thumb"
+                  :class="{ active: isDraggingProgress }"
+                  :style="{ left: `${displayProgressPercent}%` }"
+                >
+                  <div v-if="isDraggingProgress" class="thumb-time-bubble tabular-nums">
+                    {{ secondToMinute(displayTime) }}
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- 控制按钮 -->
-        <div class="control-buttons">
-          <div class="side-button" @click="togglePlayMode">
-            <i :class="[playModeIcon, { 'intelligence-active': playMode === 3 }]"></i>
-          </div>
-          <div class="main-button prev" @click="prevSong">
-            <i class="ri-skip-back-fill"></i>
-          </div>
-          <div class="main-button play-pause" @click="togglePlay">
-            <i :class="playIcon"></i>
-          </div>
-          <div class="main-button next" @click="nextSong">
-            <i class="ri-skip-forward-fill"></i>
-          </div>
-          <div class="side-button" @click="showPlaylist">
-            <i class="iconfont icon-list"></i>
+          <!-- 控制按钮（中性玻璃主播放键 + 克制无底框次级图标） -->
+          <div class="control-buttons">
+            <button
+              type="button"
+              class="side-button"
+              :aria-label="ariaLabels.playMode"
+              @click="togglePlayMode"
+            >
+              <i :class="[playModeIcon, { 'intelligence-active': playMode === 3 }]" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="main-button prev"
+              :aria-label="ariaLabels.prev"
+              @click="prevSong"
+            >
+              <i class="ri-skip-back-fill" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="main-button play-pause"
+              :aria-label="ariaLabels.playPause"
+              @click="togglePlay"
+            >
+              <i :class="playIcon" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="main-button next"
+              :aria-label="ariaLabels.next"
+              @click="nextSong"
+            >
+              <i class="ri-skip-forward-fill" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="side-button"
+              :aria-label="ariaLabels.playlist"
+              @click="showPlaylist"
+            >
+              <i class="iconfont icon-list" aria-hidden="true"></i>
+            </button>
           </div>
         </div>
       </div>
@@ -652,6 +715,11 @@ import {
 } from '@/utils/coverColorExtractor';
 import { animateGradient, getHoverBackgroundColor, getTextColors } from '@/utils/linearColor';
 import { getMobileMiniLyricLines } from '@/utils/miniLyricLines';
+import {
+  buildMobileBackdropVars,
+  getMobilePlayerAriaLabels,
+  getNextMobileCoverStyle
+} from '@/utils/mobilePlayerPresentation';
 import { formatPlaybackBadgeText, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { isCoverImagePreloaded } from '@/utils/playerUtils';
 import { showBottomToast } from '@/utils/shortcutToast';
@@ -723,23 +791,24 @@ watch(
   { immediate: true }
 );
 
-const auroraBackdropStyle = computed(() => {
-  const palette = dynamicPalette.value;
-  if (!dynamicBackgroundEnabled.value) {
-    return {
-      '--dyn-primary': '#0f1522',
-      '--dyn-secondary': '#141d30',
-      '--dyn-orb-primary': 'rgba(255, 194, 46, 0.2)',
-      '--dyn-orb-secondary': 'rgba(91, 196, 240, 0.16)'
-    };
-  }
-  return {
-    '--dyn-primary': palette.primaryCss,
-    '--dyn-secondary': palette.secondaryCss,
-    '--dyn-orb-primary': palette.orbPrimaryCss,
-    '--dyn-orb-secondary': palette.orbSecondaryCss
-  };
-});
+const backdropVars = computed(() =>
+  buildMobileBackdropVars({
+    theme: config.value.theme,
+    dynamicBackgroundEnabled: dynamicBackgroundEnabled.value,
+    palette: dynamicPalette.value
+  })
+);
+
+const ariaLabels = computed(() =>
+  getMobilePlayerAriaLabels({
+    isPlaying: play.value,
+    isFavorite: isFavorite.value,
+    playModeText: playModeText.value,
+    hasSleepTimer: hasSleepTimerActive.value,
+    sleepTimerText: sleepTimerDisplayText.value,
+    songTitle: playMusic.value?.name
+  })
+);
 
 // 音源与音质状态胶囊
 const currentPlaybackMeta = computed(() => {
@@ -1126,18 +1195,16 @@ const handleCoverClick = () => {
 
 // 封面样式循环切换
 const cycleCoverStyle = () => {
-  const styles = ['record', 'square', 'full'];
-  const currentIdx = styles.indexOf(config.value.mobileCoverStyle);
-  const nextIdx = (currentIdx + 1) % styles.length;
-  config.value.mobileCoverStyle = styles[nextIdx] as 'record' | 'square' | 'full';
+  config.value.mobileCoverStyle = getNextMobileCoverStyle(config.value.mobileCoverStyle);
 
-  // 添加动画反馈
+  // 轻量切换反馈（省电/减少动态时不触发动画）
+  if (settingsStore.effectiveReducedMotion) return;
   const container = document.querySelector('.cover-container');
   if (container) {
     container.classList.add('style-changing');
     setTimeout(() => {
       container.classList.remove('style-changing');
-    }, 500);
+    }, 320);
   }
 };
 
@@ -1268,11 +1335,11 @@ const isVisible = computed({
   set: (value) => emit('update:modelValue', value)
 });
 
-// 设置文字颜色（搭配深邃极光磨砂背景，确保歌词与按钮始终通透清晰）
+// 设置文字颜色（搭配封面主导通透背景，保证亮/暗主题与极浅封面高对比度）
 const setTextColors = (background: string) => {
   const isLightTheme = config.value.theme === 'light';
-  const activeColor = isLightTheme ? '#1e293b' : '#ffffff';
-  const primaryColor = isLightTheme ? 'rgba(30, 41, 59, 0.62)' : 'rgba(255, 255, 255, 0.66)';
+  const activeColor = isLightTheme ? '#111827' : '#f8fafc';
+  const primaryColor = isLightTheme ? 'rgba(17, 24, 39, 0.68)' : 'rgba(248, 250, 252, 0.68)';
 
   textColors.value = {
     theme: isLightTheme ? 'light' : 'dark',
@@ -1563,74 +1630,80 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 <style scoped lang="scss">
 #mobile-drawer-target {
   @apply top-0 left-0 absolute overflow-hidden flex flex-col w-full h-full;
-  animation-duration: 300ms;
+  animation-duration: 260ms;
+  background-color: var(--dyn-primary, #0f141e);
+  color: var(--text-color-active);
 
+  &.reduced-motion {
+    animation: none !important;
+    transition: none !important;
+
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+
+  button {
+    font-family: inherit;
+
+    &:focus-visible {
+      outline: 2px solid var(--player-focus-ring);
+      outline-offset: 2px;
+    }
+  }
+
+  // 封面主导通透背景（去除固定暖金/蓝光斑，亮暗与极浅封面均有稳定遮罩）
   .aurora-backdrop {
     position: absolute;
     inset: 0;
     z-index: 0;
     overflow: hidden;
     pointer-events: none;
-    background-color: var(--dyn-primary, #0f1522);
-    transition: background-color 0.85s ease;
+    background-color: var(--dyn-primary, #0f141e);
+    transition: background-color 0.65s ease;
 
     .aurora-cover-layer {
       position: absolute;
-      inset: -18%;
+      inset: -14%;
       background-size: cover;
       background-position: center;
-      filter: blur(62px) saturate(1.35) brightness(0.68);
-      transform: scale(1.2);
-      transition: background-image 0.75s ease, opacity 0.55s ease;
-      opacity: 0.58;
+      filter: blur(48px) saturate(1.12);
+      transform: scale(1.14);
+      opacity: var(--player-cover-opacity, 0.42);
+      transition: opacity 0.45s ease;
     }
 
     .aurora-base-glow {
       position: absolute;
-      inset: -10%;
-      background-color: var(--dyn-secondary, #141d30);
-      filter: blur(76px);
-      opacity: 0.62;
-      transition: background-color 0.85s ease, opacity 0.55s ease;
+      inset: 0;
+      background: linear-gradient(
+        160deg,
+        var(--dyn-primary, #0f141e) 0%,
+        var(--dyn-secondary, #161e2c) 100%
+      );
+      opacity: 0.72;
+      transition: background 0.65s ease, opacity 0.45s ease;
     }
 
-    .aurora-warm-orb {
+    .aurora-ambient-wash {
       position: absolute;
-      top: -12%;
-      right: -14%;
-      width: 72vw;
-      height: 72vw;
-      border-radius: 9999px;
-      background-color: var(--dyn-orb-primary, rgba(255, 194, 46, 0.24));
-      filter: blur(66px);
-      opacity: 0.44;
-      transition: background-color 0.85s ease, opacity 0.55s ease;
-    }
-
-    .aurora-sky-orb {
-      position: absolute;
-      bottom: 6%;
-      left: -16%;
-      width: 76vw;
-      height: 76vw;
-      border-radius: 9999px;
-      background-color: var(--dyn-orb-secondary, rgba(91, 196, 240, 0.2));
-      filter: blur(72px);
-      opacity: 0.4;
-      transition: background-color 0.85s ease, opacity 0.55s ease;
+      inset: 0;
+      background: radial-gradient(
+        120% 72% at 50% 24%,
+        var(--dyn-accent-soft, rgba(148, 163, 184, 0.14)) 0%,
+        transparent 72%
+      );
+      opacity: 0.42;
+      transition: opacity 0.45s ease;
     }
 
     &.dynamic-disabled {
-      .aurora-base-glow {
+      .aurora-cover-layer,
+      .aurora-ambient-wash {
         opacity: 0;
-      }
-
-      .aurora-warm-orb {
-        opacity: 0.14;
-      }
-
-      .aurora-sky-orb {
-        opacity: 0.12;
       }
     }
 
@@ -1639,9 +1712,9 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       inset: 0;
       background: linear-gradient(
         180deg,
-        rgba(8, 12, 22, 0.44) 0%,
-        rgba(8, 12, 22, 0.58) 46%,
-        rgba(7, 10, 18, 0.88) 100%
+        var(--player-scrim-top, rgba(10, 14, 22, 0.48)) 0%,
+        var(--player-scrim-mid, rgba(10, 14, 22, 0.62)) 48%,
+        var(--player-scrim-bottom, rgba(8, 11, 18, 0.90)) 100%
       );
     }
   }
@@ -1657,33 +1730,40 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 3px 10px;
+      min-height: 28px;
+      padding: 4px 11px;
       border-radius: 9999px;
-      background: rgba(255, 255, 255, 0.12);
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      color: rgba(255, 255, 255, 0.92);
+      background: var(--player-glass-bg);
+      border: 1px solid var(--player-glass-border);
+      color: var(--text-color-active);
       font-size: 11px;
       font-weight: 600;
-      letter-spacing: 0.03em;
-      line-height: 1.3;
+      letter-spacing: 0.02em;
+      line-height: 1.25;
+      max-width: 100%;
+
+      .audio-meta-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
 
       .audio-meta-icon {
         font-size: 12px;
-        color: #ffd147;
+        flex-shrink: 0;
+        opacity: 0.9;
       }
 
       &.source-cache .audio-meta-icon,
       &.source-downloaded .audio-meta-icon,
       &.source-local .audio-meta-icon {
-        color: #6ee7b7;
+        color: #10b981;
       }
 
       &.source-lx .audio-meta-icon,
       &.source-unblock .audio-meta-icon,
       &.source-custom .audio-meta-icon {
-        color: #7dd3fc;
+        color: #38bdf8;
       }
     }
   }
@@ -1703,14 +1783,15 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 2px 9px;
+      padding: 3px 10px;
       border-radius: 9999px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      background: rgba(255, 255, 255, 0.08);
-      color: rgba(255, 255, 255, 0.8);
+      border: 1px solid var(--player-glass-border);
+      background: var(--player-glass-bg);
+      color: var(--text-color-primary);
       font-size: 11px;
       line-height: 1.35;
       cursor: pointer;
+      max-width: 100%;
 
       &.is-static {
         cursor: default;
@@ -1718,125 +1799,97 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
-  .top-center-pill {
-    position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    top: calc(var(--safe-area-inset-top, 0px) + 22px);
-    z-index: 9999;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 14px;
-    border-radius: 9999px;
-    background: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    color: rgba(255, 255, 255, 0.9);
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    cursor: pointer;
-
-    .pill-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 9999px;
-      background: rgba(255, 255, 255, 0.45);
-      transition: all 0.3s ease;
-
-      &.playing {
-        background: #ffc83d;
-        box-shadow: 0 0 10px rgba(255, 200, 61, 0.9);
-      }
-    }
-  }
-
-  // 通用控制按钮样式
+  // 通用控制按钮样式（中性玻璃主播放键 + 克制无底框次级图标，触控区 >= 44px）
   .main-button {
-    @apply flex items-center justify-center cursor-pointer transition-all duration-200 rounded-full;
+    @apply flex items-center justify-center cursor-pointer transition-transform duration-150 rounded-full;
+    min-width: 44px;
+    min-height: 44px;
+    background: transparent;
+    border: none;
+    color: var(--text-color-active);
 
     i {
-      @apply text-2xl;
-      color: var(--text-color-active);
+      font-size: 28px;
+      color: currentColor;
     }
 
     &.play-pause {
+      background: var(--player-play-bg);
+      color: var(--player-play-ink);
+      border: 1px solid var(--player-glass-border);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+
       i {
-        @apply text-4xl;
+        font-size: 32px;
+        color: currentColor;
       }
     }
 
-    &:hover {
-      transform: scale(1.05);
+    &:hover:not(.play-pause) {
+      background: var(--player-glass-hover);
     }
 
     &:active {
-      transform: scale(0.92);
+      transform: scale(0.93);
     }
   }
 
-  // 通用进度条样式（整条 44px 宽容触控区 + 拖拽即时跟手无延迟）
+  // 通用进度条（44px 触控热区 + 中性高对比进度条）
   .apple-style-progress {
     @apply relative flex items-center cursor-pointer select-none;
     touch-action: none;
     height: 44px;
 
     .progress-track {
-      @apply relative w-full h-[6px] bg-white bg-opacity-25 rounded-full;
+      @apply relative w-full h-[4px] rounded-full;
+      background: var(--player-track-bg);
       transition: height 0.15s ease;
 
       .progress-fill {
         @apply absolute top-0 left-0 h-full rounded-full;
-        background: linear-gradient(90deg, #ffd147 0%, #fff3c4 65%, #ffffff 100%);
-        box-shadow: 0 0 12px rgba(255, 209, 71, 0.55);
+        background: var(--player-track-fill);
         z-index: 1;
         transition: width 0.08s linear;
         pointer-events: none;
       }
 
       .progress-thumb {
-        @apply absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full bg-white;
-        width: 16px;
-        height: 16px;
-        box-shadow:
-          0 0 0 3px rgba(255, 209, 71, 0.4),
-          0 2px 10px rgba(0, 0, 0, 0.35);
+        @apply absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full;
+        width: 12px;
+        height: 12px;
+        background: var(--player-thumb-bg);
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
         z-index: 2;
         transition: transform 0.15s ease-out;
         pointer-events: none;
 
         &.active {
-          transform: translate(-50%, -50%) scale(1.4);
-          box-shadow:
-            0 0 0 5px rgba(255, 209, 71, 0.45),
-            0 0 16px rgba(255, 209, 71, 0.95);
+          transform: translate(-50%, -50%) scale(1.35);
         }
 
         .thumb-time-bubble {
           position: absolute;
-          bottom: 24px;
+          bottom: 22px;
           left: 50%;
           transform: translateX(-50%);
           padding: 3px 9px;
           border-radius: 9999px;
-          background: rgba(15, 23, 42, 0.9);
-          border: 1px solid rgba(255, 209, 71, 0.55);
-          color: #fde68a;
+          background: var(--player-bubble-bg);
+          border: 1px solid var(--player-glass-border);
+          color: var(--player-bubble-ink);
           font-size: 11px;
           font-weight: 700;
           line-height: 1.3;
           white-space: nowrap;
           font-variant-numeric: tabular-nums;
-          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
         }
       }
     }
 
     &.dragging {
       .progress-track {
-        height: 8px;
+        height: 6px;
 
         .progress-fill {
           transition: none;
@@ -1845,27 +1898,24 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
-  // 通用唱片样式
+  // 轻量优雅黑胶唱片样式（减轻原 40px 粗黑边，保留纹理、旋转与暂停）
   .record-style-common {
     @apply rounded-full overflow-hidden relative;
-    aspect-ratio: 1/1;
+    aspect-ratio: 1 / 1;
+    background: radial-gradient(circle at center, #1e222b 0%, #111318 68%, #0a0c10 100%);
+    box-shadow:
+      0 18px 42px rgba(0, 0, 0, 0.36),
+      0 0 0 1px rgba(255, 255, 255, 0.12);
 
     &::before {
       content: '';
-      @apply absolute top-0 left-0 w-full h-full rounded-full z-10;
-      background: radial-gradient(
+      @apply absolute inset-0 rounded-full z-10;
+      background: repeating-radial-gradient(
         circle at center,
-        transparent 38%,
-        rgba(0, 0, 0, 0.15) 38%,
-        rgba(0, 0, 0, 0.15) 39%,
-        rgba(255, 255, 255, 0.1) 39%,
-        rgba(255, 255, 255, 0.1) 39.5%,
-        rgba(0, 0, 0, 0.08) 39.5%,
-        rgba(0, 0, 0, 0.08) 40.5%,
-        rgba(0, 0, 0, 0.2) 40.5%,
-        rgba(0, 0, 0, 0.2) 41.5%,
-        rgba(0, 0, 0, 0.6) 41.5%,
-        rgba(0, 0, 0, 0.6) 100%
+        transparent 0,
+        transparent 6px,
+        rgba(255, 255, 255, 0.03) 6px,
+        rgba(255, 255, 255, 0.03) 7px
       );
       pointer-events: none;
       animation: spin 20s linear infinite;
@@ -1874,43 +1924,33 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
     &::after {
       content: '';
-      @apply absolute w-6 h-6 rounded-full bg-gray-900 z-20;
+      @apply absolute w-5 h-5 rounded-full z-20;
       top: 50%;
       left: 50%;
       transform: translate(-50%, -50%);
-      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.4);
+      background: #111318;
+      box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
     }
 
     &.paused {
       &::before,
-      &::after {
+      &::after,
+      .cover-image {
         animation-play-state: paused;
       }
     }
 
     .img-wrapper {
-      @apply rounded-full overflow-hidden border-solid border-black z-0;
+      @apply rounded-full overflow-hidden z-0;
       position: absolute;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
+      inset: 0;
+      border-style: solid;
+      border-color: #12151c;
       background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-
-      &::after {
-        content: '';
-        @apply absolute top-0 left-0 w-full h-full rounded-full z-[2];
-        background: linear-gradient(
-          135deg,
-          rgba(255, 255, 255, 0.05) 0%,
-          rgba(255, 255, 255, 0) 50%,
-          rgba(0, 0, 0, 0.05) 100%
-        );
-        pointer-events: none;
-      }
     }
 
     .cover-image {
-      @apply w-full h-full rounded-full border-[2px] border-gray-900 object-cover;
+      @apply w-full h-full rounded-full object-cover;
       position: relative;
       z-index: 1;
       display: block;
@@ -1923,65 +1963,51 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
         opacity: 1;
       }
     }
-
-    &.paused .cover-image {
-      animation-play-state: paused;
-    }
   }
 
-  // 通用时间显示样式
   .time-info {
-    @apply flex justify-between items-center mb-2;
+    @apply flex justify-between items-center mb-0.5;
 
     .current-time,
     .total-time {
-      @apply text-sm;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
       color: var(--text-color-primary);
-      opacity: 0.8;
     }
   }
 
-  // 通用收藏按钮样式
   .favorite-icon {
-    @apply cursor-pointer transition-all duration-200;
+    @apply flex items-center justify-center cursor-pointer transition-transform duration-150;
+    min-width: 44px;
+    min-height: 44px;
+    background: transparent;
+    border: none;
+    color: var(--text-color-primary);
 
     i {
-      @apply text-xl;
-      color: var(--text-color-primary);
+      font-size: 22px;
+      color: currentColor;
 
       &.favorite {
-        @apply text-red-500 !important;
+        color: #ef4444 !important;
       }
-    }
-
-    &:hover {
-      transform: scale(1.1);
     }
 
     &:active {
-      transform: scale(0.9);
-    }
-
-    &.landscape {
-      i {
-        @apply text-3xl;
-      }
+      transform: scale(0.92);
     }
   }
 
-  // 通用歌曲信息样式
   .song-info-common {
-    @apply z-[9995];
-
     .song-title {
-      @apply font-bold line-clamp-1;
+      @apply font-bold;
       color: var(--text-color-active);
+      overflow-wrap: anywhere;
     }
 
     .song-artist {
       @apply font-medium line-clamp-1;
       color: var(--text-color-primary);
-      opacity: 0.9;
 
       .artist-name {
         @apply cursor-pointer;
@@ -1993,588 +2019,129 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
-  // 横屏模式布局
+  // 横屏模式布局（左封面+进度 / 右歌词+控制，不重叠不遮挡）
   &.is-landscape {
     .landscape-layout {
-      @apply flex flex-row w-full h-full overflow-hidden px-8 gap-4;
+      @apply flex flex-row w-full h-full overflow-hidden relative z-[2];
+      padding-top: calc(var(--safe-area-inset-top, 0px) + 10px);
+      padding-bottom: calc(var(--safe-area-inset-bottom, 0px) + 10px);
+      padding-left: calc(var(--safe-area-inset-left, 0px) + 20px);
+      padding-right: calc(var(--safe-area-inset-right, 0px) + 20px);
+      gap: 20px;
 
-      // 左侧区域
       .landscape-left-section {
-        @apply h-full flex flex-col items-center justify-center pt-6 pb-6 px-3 relative;
-        width: 35%;
-        min-width: 320px;
-        max-width: 480px;
+        @apply h-full flex flex-col items-center justify-center relative flex-shrink-0;
+        width: 38%;
+        min-width: 220px;
+        max-width: 340px;
+        padding-top: 38px;
 
-        // 封面
         .landscape-cover-container {
-          @apply flex-shrink-0 mx-auto mb-4 z-[9995];
-          width: 85%;
-          max-width: 260px;
-          min-width: 180px;
+          @apply flex-shrink-0 mx-auto mb-3;
+          width: clamp(128px, 42vh, 210px);
 
           &.record-style {
             @extend .record-style-common;
 
             .img-wrapper {
-              @apply border-[20px];
-              width: 90%;
-              height: 90%;
+              border-width: 10px;
             }
+          }
+
+          &.square-style {
+            width: clamp(128px, 42vh, 210px);
+            aspect-ratio: 1 / 1;
+            border-radius: 18px;
+          }
+
+          &.full-style {
+            width: 100%;
+            height: clamp(130px, 42vh, 210px);
+            border-radius: 18px;
           }
         }
 
-        // 左侧进度条
         .landscape-progress-container {
-          @apply mt-0 mb-2 px-2 w-full max-w-md;
+          @apply w-full px-1;
 
           .apple-style-progress {
-            height: 48px; // 增加高度使更容易点击
-
-            .progress-thumb {
-              @apply w-5 h-5;
-            }
+            height: 44px;
           }
         }
       }
 
-      // 右侧区域
       .landscape-lyrics-section {
-        @apply h-full flex-1 flex flex-col relative;
+        @apply h-full flex-1 min-w-0 min-h-0 flex flex-col relative;
 
-        // 歌曲信息
         .landscape-song-info {
-          @apply flex justify-between items-center pt-5 z-[9995] px-4;
+          @apply flex justify-between items-center gap-2 flex-shrink-0;
+          padding-top: 6px;
+          padding-right: 52px;
           @extend .song-info-common;
 
           .song-title {
-            @apply text-2xl mb-1;
+            @apply text-xl mb-0.5 line-clamp-1;
           }
 
           .song-artist {
-            @apply text-base;
+            @apply text-sm;
           }
         }
 
-        // 歌词滚动区域
         .landscape-lyrics-scroller {
-          @apply h-full w-full overflow-y-auto pt-24 pb-24;
+          @apply flex-1 min-h-0 w-full overflow-y-auto;
           scroll-behavior: smooth;
           -webkit-overflow-scrolling: touch;
           mask-image: linear-gradient(
             to bottom,
-            transparent 5%,
-            black 15%,
-            black 85%,
-            transparent 95%
+            transparent 0%,
+            black 12%,
+            black 86%,
+            transparent 100%
           );
           -webkit-mask-image: linear-gradient(
             to bottom,
-            transparent 5%,
-            black 15%,
-            black 85%,
-            transparent 95%
+            transparent 0%,
+            black 12%,
+            black 86%,
+            transparent 100%
           );
+
+          .lyrics-padding-top {
+            height: 28px;
+          }
+
+          .lyrics-padding-bottom {
+            height: 48px;
+          }
+
+          .lyric-line {
+            @apply px-2 py-2.5 text-left;
+            font-size: 20px;
+            overflow-wrap: anywhere;
+          }
+
+          .now-text {
+            font-size: 22px;
+          }
         }
 
-        // 控制按钮
         .landscape-main-controls {
-          @apply fixed bottom-6 right-6 flex items-center z-[10000];
+          @apply flex items-center gap-2 flex-shrink-0 self-end pt-1;
 
           .main-button {
-            @apply mx-2;
-            width: 54px;
-            height: 54px;
-            background-color: rgba(255, 255, 255, 0.15);
-            backdrop-filter: blur(8px);
-            border-radius: 50%;
+            width: 46px;
+            height: 46px;
 
             &.play-pause {
-              width: 70px;
-              height: 70px;
-              background-color: rgba(255, 255, 255, 0.25);
+              width: 54px;
+              height: 54px;
+
+              i {
+                font-size: 28px;
+              }
             }
           }
-        }
-      }
-    }
-  }
-
-  // 竖屏模式布局
-  &:not(.is-landscape) {
-    .ios-layout-container {
-      @apply flex flex-col items-center justify-between w-full h-full;
-      padding-top: calc(var(--safe-area-inset-top, 0px) + 52px);
-      padding-bottom: calc(var(--safe-area-inset-bottom, 14px) + 188px); // 为控制区域留出空间
-
-      // 封面样式
-      .cover-container {
-        @apply relative mb-6 transition-all duration-500 border-gray-900 z-[9995];
-
-        &.style-changing {
-          animation: styleChange 0.5s ease;
-        }
-
-        &.record-style {
-          @extend .record-style-common;
-          @apply w-72 h-72;
-
-          .img-wrapper {
-            @apply border-[40px];
-            width: 90%;
-            height: 90%;
-          }
-        }
-      }
-
-      // 歌曲信息（现代左文右心排版）
-      .song-info {
-        @apply flex flex-row items-center justify-between gap-3 mb-4 w-full z-[9995];
-        @extend .song-info-common;
-
-        .song-meta-col {
-          @apply flex-1 min-w-0 text-left;
-        }
-
-        .song-title-container {
-          @apply w-full text-left justify-start;
-
-          .song-title {
-            @apply text-[22px] font-extrabold tracking-tight text-left max-w-full;
-          }
-        }
-
-        .song-artist {
-          @apply text-[14px] mt-1 mb-0 text-left opacity-75;
-        }
-
-        .favorite-pill {
-          @apply w-11 h-11 rounded-full flex items-center justify-center flex-shrink-0;
-          background: rgba(255, 255, 255, 0.12);
-          border: 1px solid rgba(255, 255, 255, 0.15);
-          backdrop-filter: blur(12px);
-        }
-
-        .ri-heart-3-fill {
-          @apply text-xl;
-        }
-      }
-    }
-
-    // 统一控制区域
-    .unified-controls {
-      @apply fixed bottom-0 left-0 right-0 px-6 pt-4;
-      padding-bottom: calc(var(--safe-area-inset-bottom, 14px) + 22px);
-      background: linear-gradient(to top, rgba(10, 14, 24, 0.72) 0%, rgba(10, 14, 24, 0) 100%);
-      height: auto;
-      min-height: 196px;
-      pointer-events: auto;
-      z-index: 10000 !important;
-
-      .progress-container {
-        @apply w-full mb-3;
-        padding-inline: var(--player-seek-gutter, 0px);
-
-        .apple-style-progress {
-          height: 44px;
-
-          &::before {
-            content: '';
-            position: absolute;
-            inset: 0 -10px;
-          }
-
-          .progress-thumb {
-            @apply w-4 h-4;
-          }
-        }
-      }
-
-      .control-buttons {
-        @apply flex items-center justify-between w-full px-2;
-
-        .side-button {
-          @apply w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-all duration-200 active:scale-90;
-
-          i {
-            @apply text-2xl;
-            color: var(--text-color-primary);
-
-            &.intelligence-active {
-              color: #ffc533;
-            }
-          }
-
-          &:hover {
-            i {
-              color: var(--text-color-active);
-            }
-          }
-        }
-
-        .main-button {
-          @apply w-14 h-14;
-
-          i {
-            @apply text-3xl;
-          }
-
-          &.play-pause {
-            @apply w-[68px] h-[68px] rounded-full;
-            background: linear-gradient(135deg, #ffd147 0%, #f09000 100%);
-            box-shadow:
-              0 10px 28px rgba(240, 144, 0, 0.42),
-              inset 0 1px 1px rgba(255, 255, 255, 0.45);
-
-            i {
-              @apply text-[34px] text-white;
-              color: #ffffff;
-            }
-          }
-
-          &:hover:not(.play-pause) {
-            i {
-              color: var(--text-color-active);
-            }
-          }
-
-          &.play-pause:hover {
-            filter: brightness(1.06);
-          }
-        }
-      }
-    }
-  }
-}
-
-// 旋转动画
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-// 加载动画
-.loading-overlay {
-  @apply absolute top-0 left-0 w-full h-full flex items-center justify-center;
-  background-color: rgba(0, 0, 0, 0.5);
-  z-index: 9999999999;
-
-  .loading-icon {
-    font-size: 36px;
-    color: white;
-    animation: spin 1s linear infinite;
-  }
-}
-
-// 根据封面样式调整容器布局
-#mobile-drawer-target.cover-style-record {
-  .ios-layout-container .cover-container {
-    @apply mt-4;
-  }
-}
-
-#mobile-drawer-target.cover-style-full {
-  .ios-layout-container {
-    @apply pt-0;
-  }
-}
-
-// 过渡动画
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.3s ease;
-}
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
-}
-
-@keyframes styleChange {
-  0% {
-    opacity: 0.7;
-    transform: scale(0.95);
-  }
-  50% {
-    opacity: 0.9;
-    transform: scale(1.03);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes clickPulse {
-  0% {
-    opacity: 0.5;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.1);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes pulse {
-  0% {
-    opacity: 0.9;
-  }
-  50% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0.9;
-  }
-}
-
-.favorite-icon {
-  @apply cursor-pointer transition-all duration-200;
-
-  i {
-    @apply text-xl;
-    color: var(--text-color-primary);
-
-    &.favorite {
-      @apply text-red-500 !important;
-    }
-  }
-
-  &:hover {
-    transform: scale(1.1);
-  }
-
-  &:active {
-    transform: scale(0.9);
-  }
-
-  &.landscape {
-    @apply mt-2;
-    i {
-      @apply text-2xl;
-    }
-  }
-}
-
-// 歌曲标题容器样式
-.song-title-container {
-  @apply w-full flex items-center justify-start relative;
-
-  .song-title {
-    @apply text-left text-[22px] font-extrabold max-w-full truncate;
-    color: var(--text-color-active);
-  }
-}
-
-// 通用歌词样式
-.lyric-line {
-  @apply cursor-pointer transition-all duration-300 font-medium;
-  font-weight: 500;
-  letter-spacing: var(--lyric-letter-spacing, 0);
-  line-height: var(--lyric-line-height, 1.6);
-  color: var(--text-color-primary);
-  opacity: 0.8;
-
-  &.no-scroll-tip {
-    @apply text-base opacity-60 cursor-default py-2;
-    color: var(--text-color-primary);
-    font-weight: normal;
-
-    span {
-      padding-right: 0;
-    }
-  }
-
-  span {
-    background-clip: text !important;
-    -webkit-background-clip: text !important;
-  }
-
-  &.now-text {
-    @apply font-medium py-4;
-    color: var(--text-color-active);
-    opacity: 1;
-  }
-
-  &.clicked {
-    animation: clickPulse 0.3s ease-in-out;
-  }
-
-  .translation {
-    @apply font-normal opacity-70 mt-1 text-base;
-  }
-
-  // 逐字歌词样式
-  .word-by-word-lyric {
-    @apply flex flex-wrap justify-center;
-
-    .lyric-word {
-      @apply inline-block;
-      font-weight: inherit;
-      font-size: inherit;
-      letter-spacing: inherit;
-      line-height: inherit;
-      cursor: inherit;
-      position: relative;
-      padding-right: 0 !important;
-
-      &:hover {
-        background-color: rgba(255, 255, 255, 0.1);
-      }
-    }
-  }
-}
-
-// 全屏歌词相关样式
-.lyric-header-button {
-  @apply mb-1 flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-semibold;
-  color: var(--text-color-active);
-}
-
-.lyric-correction-panel {
-  @apply absolute left-1/2 z-[10001] flex w-max max-w-[calc(100%-16px)] -translate-x-1/2 flex-col gap-1 rounded-2xl bg-slate-900/95 p-2 text-sm text-white shadow-xl;
-  top: calc(var(--safe-area-inset-top, 12px) + 62px);
-
-  button {
-    @apply min-h-[44px] whitespace-nowrap rounded-lg bg-white/10 px-2 text-xs disabled:opacity-40;
-  }
-}
-
-.fullscreen-lyrics {
-  @apply flex flex-col w-full h-full relative;
-
-  &.light {
-    background: linear-gradient(to bottom, #ffffff, #f5f5f5);
-  }
-
-  &.dark {
-    background: linear-gradient(to bottom, #1a1a1a, #000000);
-  }
-
-  .fullscreen-header {
-    @apply flex flex-col items-center fixed top-0 left-0 w-full z-10;
-    padding-top: calc(var(--safe-area-inset-top, 12px) + 12px);
-    padding-bottom: 14px;
-    padding-left: 72px;
-    padding-right: 72px;
-    background: linear-gradient(to bottom, rgba(10, 14, 24, 0.55) 0%, rgba(10, 14, 24, 0) 100%);
-    pointer-events: auto;
-
-    .song-title {
-      @apply text-lg font-bold text-center mb-0.5 max-w-full line-clamp-1;
-      color: var(--text-color-active);
-    }
-
-    .artist-name {
-      @apply text-xs text-opacity-80 text-center max-w-full line-clamp-1;
-      color: var(--text-color-primary);
-    }
-  }
-
-  .lyrics-scroller {
-    @apply flex-1 overflow-y-auto px-4;
-    scroll-behavior: smooth;
-    -webkit-overflow-scrolling: touch;
-    mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%);
-    -webkit-mask-image: linear-gradient(
-      to bottom,
-      transparent 0%,
-      black 12%,
-      black 88%,
-      transparent 100%
-    );
-    padding-top: 24px;
-    padding-bottom: 200px;
-    margin-bottom: calc(var(--safe-area-inset-bottom, 14px) + 168px);
-    margin-top: calc(var(--safe-area-inset-top, 12px) + 132px);
-
-    .lyrics-padding-top {
-      height: 56px;
-      min-height: 56px;
-    }
-
-    .lyrics-padding-bottom {
-      height: 150px;
-      min-height: 150px;
-    }
-
-    .lyric-line {
-      @apply px-6 py-4 text-center;
-      font-size: var(--lyric-font-size, 22px);
-
-      span {
-        padding-right: 10px;
-      }
-    }
-
-    .now-text {
-      @apply text-2xl;
-    }
-  }
-}
-
-// 顶部胶囊磨砂控制按钮
-.control-btn {
-  @apply w-10 h-10 flex items-center justify-center rounded-full cursor-pointer transition-all duration-300 z-[9999] active:scale-90;
-  background: rgba(255, 255, 255, 0.12);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  top: calc(var(--safe-area-inset-top, 0px) + 18px);
-
-  i {
-    @apply text-xl;
-    color: var(--text-color-active);
-  }
-
-  &.pure-mode {
-    background: transparent;
-    backdrop-filter: none;
-
-    &:not(:hover) {
-      i {
-        opacity: 0;
-      }
-    }
-  }
-
-  &:hover {
-    background: rgba(126, 121, 121, 0.2);
-    i {
-      opacity: 1;
-    }
-  }
-}
-
-#mobile-drawer-target {
-  // 横屏模式下的歌词样式
-  &.is-landscape {
-    .landscape-lyrics-section {
-      .landscape-lyrics-scroller {
-        .lyrics-padding-top {
-          height: 30px;
-          min-height: 30px;
-        }
-
-        .lyrics-padding-bottom {
-          height: 100px;
-          min-height: 100px;
-        }
-
-        .lyric-line {
-          @apply px-4 py-3 text-left;
-          font-size: 26px;
-        }
-
-        .now-text {
-          @apply text-3xl;
         }
       }
     }
@@ -2584,67 +2151,353 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
-  .unified-controls {
-    &.fullscreen-mode {
-      background: linear-gradient(to top, rgba(0, 0, 0, 0.8) 0%, rgba(0, 0, 0, 0) 100%);
-    }
+  // 竖屏模式布局（Flex 纵列，封面/歌词与底控天然不重叠）
+  &:not(.is-landscape) {
+    .ios-layout-container {
+      @apply flex flex-col items-center w-full relative z-[2];
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      justify-content: space-between;
+      padding-top: calc(var(--safe-area-inset-top, 0px) + 64px);
+      padding-bottom: 8px;
+      gap: clamp(10px, 2vh, 22px);
 
-  }
+      .cover-container {
+        @apply relative flex-shrink-0 transition-transform duration-300;
+        margin-block: auto;
 
-  .ios-layout-container {
-    .lyrics-container {
-      @apply w-full flex-grow flex flex-col items-center justify-center mb-4 overflow-hidden cursor-pointer;
-      min-height: 58px;
+        &.style-changing {
+          animation: styleChange 0.3s ease;
+        }
 
-      .lyrics-wrapper {
-        @apply w-full flex flex-col items-center justify-center gap-1;
+        &.record-style {
+          @extend .record-style-common;
+          width: clamp(192px, min(72vw, 37vh), 304px);
 
-        .lyric-line.mini-lyric-line {
-          @apply w-full max-w-full text-center px-1 py-0 transition-all duration-200;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-          transform: none;
-
-          &.is-current {
-            @apply text-[17px] font-semibold opacity-100;
-            color: var(--text-color-active);
-            line-height: 1.45;
-            min-height: 25px;
-          }
-
-          &.is-secondary {
-            @apply text-[14px] font-normal opacity-70;
-            color: var(--text-color-primary);
-            line-height: 1.4;
-            min-height: 20px;
-          }
-
-          .mini-lyric-text {
-            background-clip: border-box !important;
-            -webkit-background-clip: border-box !important;
-            -webkit-text-fill-color: currentColor;
-          }
-
-          .word-by-word-lyric {
-            flex-wrap: nowrap;
-            overflow: hidden;
+          .img-wrapper {
+            border-width: clamp(12px, 3.2vw, 18px);
           }
         }
       }
 
-      .lyric-word {
-        @apply px-[2px];
+      .portrait-meta-stack {
+        @apply w-full flex flex-col justify-end flex-shrink-0;
+        max-width: 440px;
+        margin-inline: auto;
+        padding-inline: clamp(20px, 6vw, 28px);
+        gap: clamp(8px, 1.4vh, 14px);
       }
 
-      .no-lyrics {
-        @apply text-center text-base opacity-60;
-        color: var(--text-color-primary);
+      .song-info {
+        @apply flex flex-row items-center justify-between gap-3 w-full;
+        @extend .song-info-common;
+
+        .song-meta-col {
+          @apply flex-1 min-w-0 text-left;
+        }
+
+        .song-title-container {
+          @apply w-full flex items-center justify-start relative;
+
+          .song-title {
+            @apply text-left font-extrabold max-w-full line-clamp-2;
+            font-size: clamp(19px, 5vw, 23px);
+            line-height: 1.25;
+            color: var(--text-color-active);
+          }
+        }
+
+        .song-artist {
+          @apply text-[14px] mt-1 mb-0 text-left;
+        }
+
+        .favorite-pill {
+          @apply rounded-full flex items-center justify-center flex-shrink-0;
+          width: 44px;
+          height: 44px;
+          background: var(--player-glass-bg);
+          border: 1px solid var(--player-glass-border);
+        }
+      }
+
+      .lyrics-container {
+        @apply w-full flex flex-col items-center justify-center overflow-hidden cursor-pointer;
+        min-height: 50px;
+        padding: 4px 0;
+        border-radius: 12px;
+
+        &:focus-visible {
+          outline: 2px solid var(--player-focus-ring);
+          outline-offset: 2px;
+        }
+
+        .lyrics-wrapper {
+          @apply w-full flex flex-col items-center justify-center gap-1;
+
+          .lyric-line.mini-lyric-line {
+            @apply w-full max-w-full text-center px-1 py-0 transition-all duration-200;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            transform: none;
+
+            &.is-current {
+              @apply text-[16px] font-semibold opacity-100;
+              color: var(--text-color-active);
+              line-height: 1.45;
+              min-height: 24px;
+            }
+
+            &.is-secondary {
+              @apply text-[13px] font-normal;
+              color: var(--text-color-primary);
+              opacity: 0.78;
+              line-height: 1.4;
+              min-height: 19px;
+            }
+
+            .mini-lyric-text {
+              background-clip: border-box !important;
+              -webkit-background-clip: border-box !important;
+              -webkit-text-fill-color: currentColor;
+            }
+
+            .word-by-word-lyric {
+              flex-wrap: nowrap;
+              overflow: hidden;
+            }
+          }
+        }
+
+        .lyric-word {
+          @apply px-[1px];
+        }
+
+        .no-lyrics {
+          @apply text-center text-sm opacity-65;
+          color: var(--text-color-primary);
+        }
+      }
+    }
+
+    // 统一控制区域（in-flow，与上方封面/歌词/全屏歌词天然零重叠）
+    .unified-controls {
+      @apply relative w-full flex-shrink-0 z-[10];
+      padding-top: 8px;
+      padding-bottom: calc(var(--safe-area-inset-bottom, 12px) + 16px);
+      background: linear-gradient(
+        to top,
+        var(--player-controls-fade) 0%,
+        transparent 100%
+      );
+      pointer-events: auto;
+
+      &.fullscreen-mode {
+        padding-top: 6px;
+        background: linear-gradient(
+          to top,
+          var(--player-controls-fade) 40%,
+          transparent 100%
+        );
+      }
+
+      .controls-inner {
+        @apply w-full;
+        max-width: 440px;
+        margin-inline: auto;
+        padding-inline: clamp(20px, 6vw, 28px);
+      }
+
+      .notice-slot {
+        @apply empty:hidden mb-1.5;
+      }
+
+      .progress-container {
+        @apply w-full mb-1.5;
+        padding-inline: var(--player-seek-gutter, 0px);
+      }
+
+      .control-buttons {
+        @apply flex items-center justify-between w-full;
+
+        .side-button {
+          @apply flex items-center justify-center rounded-full cursor-pointer transition-transform duration-150 active:scale-90;
+          width: 44px;
+          height: 44px;
+          background: transparent;
+          border: none;
+          color: var(--text-color-primary);
+
+          i {
+            font-size: 22px;
+            color: currentColor;
+
+            &.intelligence-active {
+              color: #0ea5e9;
+            }
+          }
+
+          &:hover {
+            color: var(--text-color-active);
+            background: var(--player-glass-hover);
+          }
+        }
+
+        .main-button {
+          width: 50px;
+          height: 50px;
+
+          i {
+            font-size: 30px;
+          }
+
+          &.play-pause {
+            width: 64px;
+            height: 64px;
+
+            i {
+              font-size: 34px;
+            }
+          }
+        }
       }
     }
   }
 }
 
+// 短屏适配（如 360x640）
+@media (max-height: 680px) {
+  #mobile-drawer-target:not(.is-landscape) {
+    .ios-layout-container {
+      padding-top: calc(var(--safe-area-inset-top, 0px) + 56px);
+      gap: 8px;
+
+      .cover-container.record-style {
+        width: clamp(184px, 34vh, 228px);
+
+        .img-wrapper {
+          border-width: 11px;
+        }
+      }
+
+      .cover-container.square-style {
+        width: clamp(188px, 35vh, 232px);
+        margin-top: 0;
+        border-radius: 18px;
+      }
+
+      .cover-container.full-style {
+        height: clamp(158px, 31vh, 210px);
+      }
+
+      .song-info .song-title-container .song-title {
+        @apply line-clamp-1;
+        font-size: 18px;
+      }
+
+      .song-info .song-artist {
+        font-size: 13px;
+        margin-top: 2px;
+      }
+
+      .lyrics-container {
+        min-height: 42px;
+        padding: 2px 0;
+      }
+    }
+
+    .unified-controls {
+      padding-top: 4px;
+      padding-bottom: calc(var(--safe-area-inset-bottom, 8px) + 10px);
+
+      .progress-container {
+        margin-bottom: 2px;
+      }
+
+      .control-buttons .main-button.play-pause {
+        width: 56px;
+        height: 56px;
+
+        i {
+          font-size: 30px;
+        }
+      }
+    }
+  }
+}
+
+// 顶部控制按钮（语义化 <button>，>= 44x44px）
+.control-btn {
+  @apply absolute flex items-center justify-center rounded-full cursor-pointer transition-all duration-200 z-[20] active:scale-90;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
+  width: 44px;
+  padding: 0;
+  background: var(--player-glass-bg);
+  border: 1px solid var(--player-glass-border);
+  color: var(--text-color-active);
+  top: calc(var(--safe-area-inset-top, 0px) + 12px);
+
+  &.control-btn-close {
+    left: clamp(14px, 4.5vw, 20px);
+  }
+
+  &.control-btn-more {
+    right: clamp(14px, 4.5vw, 20px);
+    gap: 4px;
+
+    &.has-timer {
+      width: auto;
+      padding-inline: 10px;
+    }
+
+    .timer-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 11px;
+      color: var(--text-color-active);
+      white-space: nowrap;
+    }
+  }
+
+  i {
+    font-size: 20px;
+    color: currentColor;
+  }
+
+  &.pure-mode {
+    background: transparent;
+    border-color: transparent;
+
+    &:not(:hover):not(:focus-visible) {
+      i {
+        opacity: 0.25;
+      }
+    }
+  }
+
+  &:hover {
+    background: var(--player-glass-hover);
+  }
+}
+
+// 加载遮罩
+.loading-overlay {
+  @apply absolute inset-0 flex items-center justify-center;
+  background-color: rgba(0, 0, 0, 0.35);
+  z-index: 40;
+
+  .loading-icon {
+    font-size: 34px;
+    color: #ffffff;
+    animation: spin 1s linear infinite;
+  }
+}
+
+// 封面样式容器
 .cover-container {
   .cover-placeholder {
     position: absolute;
@@ -2654,9 +2507,9 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     align-items: center;
     justify-content: center;
     background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-    color: rgba(255, 209, 71, 0.48);
-    font-size: 52px;
-    transition: opacity 0.24s ease;
+    color: rgba(255, 255, 255, 0.35);
+    font-size: 48px;
+    transition: opacity 0.2s ease;
 
     &.is-hidden {
       opacity: 0;
@@ -2664,17 +2517,18 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
     }
   }
 
-  // 方形封面样式（圆润大卡 + 播放呼吸感）
   &.square-style {
-    @apply w-[82%] max-w-[330px] rounded-[28px] overflow-hidden mt-14 aspect-square;
+    width: clamp(192px, min(78vw, 38vh), 320px);
+    aspect-ratio: 1 / 1;
+    border-radius: 22px;
+    overflow: hidden;
     box-shadow:
-      0 24px 56px rgba(0, 0, 0, 0.45),
-      0 0 0 1px rgba(255, 255, 255, 0.16);
-    transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease;
+      0 20px 44px rgba(0, 0, 0, 0.32),
+      0 0 0 1px var(--player-glass-border);
+    transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.35s ease;
 
     &.paused {
-      transform: scale(0.92);
-      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32);
+      transform: scale(0.95);
     }
 
     .img-wrapper {
@@ -2691,26 +2545,24 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       z-index: 1;
       display: block;
       opacity: 0;
-      transition: transform 0.3s ease-out, opacity 0.24s ease-out;
+      transition: opacity 0.22s ease-out;
 
       &.is-loaded {
         opacity: 1;
       }
-
-      &:active {
-        transform: scale(0.96);
-      }
     }
   }
 
-  // 全屏封面样式
   &.full-style {
-    @apply w-full max-h-[50vh] relative overflow-hidden;
+    width: 100%;
+    height: clamp(196px, 40vh, 340px);
+    position: relative;
+    overflow: hidden;
 
     .img-wrapper {
       position: relative;
       width: 100%;
-      min-height: 220px;
+      height: 100%;
       background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
     }
 
@@ -2720,38 +2572,205 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       bottom: 0;
       left: 0;
       right: 0;
-      height: 40%;
+      height: 44%;
       background: linear-gradient(
         transparent,
-        var(--player-bg-color, rgba(18, 24, 38, 1)) 70%,
-        var(--player-bg-color, rgba(18, 24, 38, 1))
+        var(--dyn-primary, #0f141e) 82%,
+        var(--dyn-primary, #0f141e) 100%
       );
       z-index: 2;
       pointer-events: none;
     }
 
     .cover-image {
-      @apply w-full h-auto shadow-lg;
+      @apply w-full h-full object-cover;
+      object-position: center 25%;
       position: relative;
       z-index: 1;
       display: block;
       opacity: 0;
-      transition: opacity 0.24s ease-out;
+      transition: opacity 0.22s ease-out;
 
       &.is-loaded {
         opacity: 1;
-      }
-
-      &.full-blend {
-        mix-blend-mode: luminosity;
       }
     }
   }
 }
 
-.is-dark {
-  .square-style {
-    @apply shadow-2xl shadow-black/50;
+#mobile-drawer-target.cover-style-full:not(.is-landscape) {
+  .ios-layout-container {
+    padding-top: 0;
+  }
+}
+
+// 通用歌词样式
+.lyric-line {
+  @apply cursor-pointer transition-colors duration-200 font-medium;
+  letter-spacing: var(--lyric-letter-spacing, 0);
+  line-height: var(--lyric-line-height, 1.55);
+  color: var(--text-color-primary);
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+
+  &.no-scroll-tip {
+    @apply text-sm opacity-65 cursor-default py-2 font-normal;
+  }
+
+  span {
+    background-clip: text !important;
+    -webkit-background-clip: text !important;
+  }
+
+  &.now-text {
+    @apply font-semibold py-3;
+    color: var(--text-color-active);
+    opacity: 1;
+  }
+
+  .translation {
+    @apply font-normal mt-1;
+    font-size: 14px;
+    color: var(--text-color-primary);
+    opacity: 0.82;
+    line-height: 1.45;
+  }
+
+  .word-by-word-lyric {
+    @apply flex flex-wrap justify-center;
+
+    .lyric-word {
+      @apply inline-block;
+      font-weight: inherit;
+      font-size: inherit;
+      letter-spacing: inherit;
+      line-height: inherit;
+      cursor: inherit;
+      position: relative;
+      padding-right: 0 !important;
+    }
+  }
+}
+
+// 全屏歌词相关样式（Header / Scroller flex 分层，不挤压不重叠）
+.lyric-header-button {
+  @apply flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-semibold;
+  background: var(--player-glass-bg);
+  border: 1px solid var(--player-glass-border);
+  color: var(--text-color-active);
+}
+
+.lyric-correction-panel {
+  @apply absolute left-1/2 z-[30] flex flex-col gap-1.5 rounded-2xl p-2.5 text-sm shadow-xl;
+  transform: translateX(-50%);
+  width: calc(100% - 24px);
+  max-width: 360px;
+  top: calc(var(--safe-area-inset-top, 10px) + 62px);
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+
+  .correction-header {
+    @apply flex items-center justify-between gap-2 px-1;
+  }
+
+  .correction-actions {
+    @apply flex flex-wrap items-center gap-1.5;
+  }
+
+  button {
+    @apply min-h-[44px] flex-1 whitespace-nowrap rounded-xl px-2 text-xs font-medium disabled:opacity-40;
+    background: rgba(255, 255, 255, 0.12);
+    color: #f8fafc;
+  }
+}
+
+.fullscreen-lyrics {
+  @apply flex flex-col w-full relative z-[2];
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+
+  .fullscreen-header {
+    @apply flex flex-col items-center flex-shrink-0 w-full;
+    padding-top: calc(var(--safe-area-inset-top, 0px) + 12px);
+    padding-bottom: 10px;
+    padding-inline: 66px;
+
+    .fullscreen-header-actions {
+      @apply flex items-center justify-center gap-2 mb-1.5;
+    }
+
+    .song-title {
+      @apply text-base font-bold text-center mb-0.5 max-w-full line-clamp-1;
+      color: var(--text-color-active);
+    }
+
+    .artist-name {
+      @apply text-xs text-center max-w-full line-clamp-1;
+      color: var(--text-color-primary);
+    }
+  }
+
+  .lyrics-scroller {
+    @apply flex-1 min-h-0 overflow-y-auto px-4;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      black 10%,
+      black 88%,
+      transparent 100%
+    );
+
+    .lyrics-padding-top {
+      height: 28px;
+    }
+
+    .lyrics-padding-bottom {
+      height: 48px;
+    }
+
+    .lyric-line {
+      @apply px-3 py-3 text-center;
+      font-size: var(--lyric-font-size, 20px);
+    }
+
+    .now-text {
+      font-size: 22px;
+    }
+  }
+}
+
+@keyframes spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.22s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+@keyframes styleChange {
+  0% {
+    opacity: 0.78;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
   }
 }
 </style>
