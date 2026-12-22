@@ -471,10 +471,18 @@ class AndroidJsBridge(
     @JavascriptInterface
     fun audioLoad(payloadJson: String) {
         val obj = runCatching { JsonParser.parseString(payloadJson).asJsonObject }.getOrNull() ?: return
-        val ticket = pendingLoads.begin(obj.get("songId")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
+        val songId = obj.get("songId")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+        val instanceId = obj.get("instanceId")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asInt ?: 0
+        val ticket = pendingLoads.begin(songId, instanceId)
         MusicPlaybackService.ensureStarted(activity) { svc ->
-            svc.loadAndPrepare(obj) { pendingLoads.isCurrent(ticket) }
+            svc.loadAndPrepare(obj, ticket) { pendingLoads.isCurrent(ticket) }
         }
+    }
+
+    @JavascriptInterface
+    fun audioCancelPendingLoad(instanceId: Int, songId: String?) {
+        val revoked = pendingLoads.cancel(instanceId, songId.orEmpty()) ?: return
+        MusicPlaybackService.instance?.cancelPendingLoad(revoked)
     }
 
     @JavascriptInterface

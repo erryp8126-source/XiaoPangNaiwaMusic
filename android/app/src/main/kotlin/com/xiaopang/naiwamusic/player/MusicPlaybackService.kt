@@ -661,6 +661,24 @@ class MusicPlaybackService : MediaSessionService() {
         ): Boolean =
             pending != null && !userPaused && pending.supersededBy(target, activeInstance, activeSong, now)
 
+        internal fun shouldCancelPendingLoad(
+            activeTicket: PendingLoads.Ticket?,
+            cancelTicket: PendingLoads.Ticket,
+            activeInstance: Int,
+            activeSong: String,
+            hasNotifiedLoaded: Boolean,
+            userPaused: Boolean,
+            isNativeManagedTrack: Boolean
+        ): Boolean =
+            cancelTicket.instanceId > 0 &&
+                cancelTicket.song.isNotBlank() &&
+                activeTicket === cancelTicket &&
+                activeInstance == cancelTicket.instanceId &&
+                activeSong == cancelTicket.song &&
+                !hasNotifiedLoaded &&
+                !userPaused &&
+                !isNativeManagedTrack
+
         internal suspend fun resolveAfterReconnect(
             online: () -> Boolean, wait: suspend (Long) -> Unit, resolve: suspend () -> String?
         ): String? {
@@ -928,13 +946,33 @@ class MusicPlaybackService : MediaSessionService() {
     // An audioLoad can still be waiting for the service or main thread when
     // another song is selected. Use identity even for A → B → A.
     internal class PendingLoads {
-        class Ticket(val song: String)
-        private val current = java.util.concurrent.atomic.AtomicReference<Ticket>()
-        fun begin(song: String) = Ticket(song).also { current.set(it) }
-        fun isCurrent(ticket: Ticket): Boolean = current.get() === ticket
+        class Ticket(val song: String, val instanceId: Int = 0) {
+            internal val active = java.util.concurrent.atomic.AtomicBoolean(true)
+            internal val cancelDispatched = java.util.concurrent.atomic.AtomicBoolean(false)
+        }
+        private val latest = java.util.concurrent.atomic.AtomicReference<Ticket>()
+
+        fun begin(song: String, instanceId: Int = 0): Ticket {
+            val next = Ticket(song, instanceId)
+            latest.getAndSet(next)?.active?.set(false)
+            return next
+        }
+
+        fun isCurrent(ticket: Ticket): Boolean = latest.get() === ticket && ticket.active.get()
+
         fun supersede(target: String) {
-            val ticket = current.get() ?: return
-            if (target.isNotBlank() && ticket.song != target) current.compareAndSet(ticket, null)
+            val ticket = latest.get() ?: return
+            if (target.isNotBlank() && ticket.song != target) {
+                ticket.active.set(false)
+            }
+        }
+
+        fun cancel(instanceId: Int, song: String): Ticket? {
+            if (instanceId <= 0 || song.isBlank()) return null
+            val ticket = latest.get() ?: return null
+            if (ticket.instanceId != instanceId || ticket.song != song) return null
+            ticket.active.set(false)
+            return if (ticket.cancelDispatched.compareAndSet(false, true)) ticket else null
         }
     }
 
@@ -945,6 +983,7 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     @Volatile private var preparedStart: PreparedStart? = null
+    @Volatile private var activePendingLoadTicket: PendingLoads.Ticket? = null
     private var prequeuedForInstanceId: Int = 0
     private var prequeuedNextSongId: String = ""
     private var pendingTrackSyncJson: String? = null
@@ -1358,6 +1397,7 @@ class MusicPlaybackService : MediaSessionService() {
                         releaseTransitionWakeLock()
                         if (!hasNotifiedLoaded) {
                             hasNotifiedLoaded = true
+                            activePendingLoadTicket = null
                             initHardwareEqualizer(exoPlayer.audioSessionId)
                             initLoudnessEnhancer(exoPlayer.audioSessionId)
                             if (pendingFadeInOnReady && !userPaused) {
@@ -2708,6 +2748,7 @@ class MusicPlaybackService : MediaSessionService() {
         queueRevision += 1L
         currentInstanceId = nativeInstanceSeq
         preparedStart = null
+        activePendingLoadTicket = null
         currentSongId = songId
         currentSource = source
         currentTitle = title
@@ -2976,6 +3017,7 @@ class MusicPlaybackService : MediaSessionService() {
                 advanceNativeQueue(1, false)
                 if (currentSongId == target) {
                     preparedStart = PreparedStart(currentInstanceId, target, SystemClock.elapsedRealtime())
+                    activePendingLoadTicket = null
                 }
                 return@run true
             }
@@ -3020,6 +3062,7 @@ class MusicPlaybackService : MediaSessionService() {
         nativeInstanceSeq -= 1
         currentInstanceId = nativeInstanceSeq
         preparedStart = null
+        activePendingLoadTicket = null
         nativeQueueIndex = index
         currentSongId = candidate.id
         isNativeManagedTrack = true
@@ -3448,6 +3491,7 @@ class MusicPlaybackService : MediaSessionService() {
             currentArtworkBytes = null
         }
         preparedStart = null
+        activePendingLoadTicket = null
         val preservedArtworkBytes = if (reuseOptimisticState) currentArtworkBytes else null
         queueRevision += 1L
         nativeQueueIndex = index
@@ -3706,7 +3750,11 @@ class MusicPlaybackService : MediaSessionService() {
 
     // ==================== 播放控制接口 ====================
 
-    fun loadAndPrepare(payload: JsonObject, stillSelected: () -> Boolean) {
+    internal fun loadAndPrepare(
+        payload: JsonObject,
+        loadTicket: PendingLoads.Ticket? = null,
+        stillSelected: () -> Boolean
+    ) {
         uiHandler.post {
             if (!stillSelected()) return@post
             runCatching {
@@ -3800,6 +3848,7 @@ class MusicPlaybackService : MediaSessionService() {
                 preparedStart = if (autoplay) {
                     PreparedStart(currentInstanceId, currentSongId, SystemClock.elapsedRealtime())
                 } else null
+                activePendingLoadTicket = if (autoplay) loadTicket else null
                 userPaused = !autoplay
                 isTransitioningTrack = autoplay
                 if (autoplay) {
@@ -3927,6 +3976,9 @@ class MusicPlaybackService : MediaSessionService() {
                 fetchCoverArtworkAsync(currentCoverUrl, currentInstanceId)
             }.onFailure { err ->
                 Log.e(TAG, "loadAndPrepare failed: ${err.message}", err)
+                if (activePendingLoadTicket === loadTicket) {
+                    activePendingLoadTicket = null
+                }
                 isTransitioningTrack = false
                 releaseTransitionWakeLock()
                 emitAudioEvent("loaderror", err.message ?: "Invalid track payload")
@@ -4007,6 +4059,7 @@ class MusicPlaybackService : MediaSessionService() {
             pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
             pendingBluetoothResumeRunnable = null
             preparedStart = null
+            activePendingLoadTicket = null
             userPaused = true
             isTransitioningTrack = false
             pendingFadeInOnReady = false
@@ -4048,6 +4101,7 @@ class MusicPlaybackService : MediaSessionService() {
             pendingTrackSyncJson = null
         }
         preparedStart = null
+        activePendingLoadTicket = null
         pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
@@ -4077,6 +4131,57 @@ class MusicPlaybackService : MediaSessionService() {
         uiHandler.post {
             if (supersededBy != null && pending !== preparedStart) return@post
             stopPlaybackOnMainThread(supersededBy)
+        }
+    }
+
+    private fun cancelPendingLoadOnMainThread(ticket: PendingLoads.Ticket): Boolean {
+        if (!shouldCancelPendingLoad(
+                activeTicket = activePendingLoadTicket,
+                cancelTicket = ticket,
+                activeInstance = currentInstanceId,
+                activeSong = currentSongId,
+                hasNotifiedLoaded = hasNotifiedLoaded,
+                userPaused = userPaused,
+                isNativeManagedTrack = isNativeManagedTrack
+            )
+        ) return false
+        activePendingLoadTicket = null
+        preparedStart = null
+        preparing.cancel()
+        audioRecoveryGeneration++
+        shortAudioRetryJob?.cancel()
+        shortAudioRetryJob = null
+        pausedRecoveryState = null
+        interruptedRetryInstanceId = null
+        cancelBufferingTimeout()
+        pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingBluetoothResumeRunnable = null
+        bluetoothResumeGuard.onPlaybackStopped()
+        playbackConfirmationTracker.reset()
+        clearPendingSeek()
+        pendingTrackSyncJson = null
+        isTransitioningTrack = false
+        pendingFadeInOnReady = false
+        cancelNativeAutoAdvance()
+        cancelVolumeFade()
+        uiHandler.removeCallbacks(progressTicker)
+        releaseTransitionWakeLock()
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            exoPlayer.playWhenReady = false
+            exoPlayer.volume = effectiveTargetVolume()
+            snapshotPlayerState()
+        }
+        userPaused = true
+        progress = BufferingRecovery.Progress(currentInstanceId, currentSongId)
+        updateNotification()
+        return true
+    }
+
+    internal fun cancelPendingLoad(ticket: PendingLoads.Ticket) {
+        uiHandler.post {
+            cancelPendingLoadOnMainThread(ticket)
         }
     }
 
