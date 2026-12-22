@@ -15,6 +15,7 @@ export type SongSourceConfig = {
   sources: Platform[];
   type: 'manual' | 'auto';
   updatedAt: number;
+  lxScriptId?: string;
 };
 
 // 内存中缓存已尝试的音源（按歌曲隔离）
@@ -24,6 +25,7 @@ const triedSourceDiffsMap = new Map<string, Map<string, number>>();
 // localStorage key 前缀
 const STORAGE_KEY_PREFIX = 'song_source_';
 const STORAGE_TYPE_KEY_PREFIX = 'song_source_type_';
+const STORAGE_SCRIPT_KEY_PREFIX = 'song_source_script_';
 
 /**
  * 歌曲音源配置管理器
@@ -36,6 +38,7 @@ export class SongSourceConfigManager {
     const id = String(songId);
     const sourcesStr = localStorage.getItem(`${STORAGE_KEY_PREFIX}${id}`);
     const typeStr = localStorage.getItem(`${STORAGE_TYPE_KEY_PREFIX}${id}`);
+    const scriptIdStr = localStorage.getItem(`${STORAGE_SCRIPT_KEY_PREFIX}${id}`);
 
     if (!sourcesStr) {
       return null;
@@ -47,10 +50,12 @@ export class SongSourceConfigManager {
         return null;
       }
 
+      const trimmedScriptId = scriptIdStr?.trim() || undefined;
       return {
         sources,
         type: typeStr === 'auto' ? 'auto' : 'manual',
-        updatedAt: Date.now()
+        updatedAt: Date.now(),
+        ...(trimmedScriptId ? { lxScriptId: trimmedScriptId } : {})
       };
     } catch (error) {
       console.error(`[SongSourceConfigManager] 解析歌曲 ${id} 配置失败:`, error);
@@ -64,7 +69,8 @@ export class SongSourceConfigManager {
   static setConfig(
     songId: number | string,
     sources: Platform[],
-    type: 'manual' | 'auto' = 'manual'
+    type: 'manual' | 'auto' = 'manual',
+    lxScriptId?: string
   ): void {
     const id = String(songId);
 
@@ -76,6 +82,12 @@ export class SongSourceConfigManager {
     try {
       localStorage.setItem(`${STORAGE_KEY_PREFIX}${id}`, JSON.stringify(sources));
       localStorage.setItem(`${STORAGE_TYPE_KEY_PREFIX}${id}`, type);
+      const cleanScriptId = typeof lxScriptId === 'string' ? lxScriptId.trim() : '';
+      if (cleanScriptId && sources.includes('lxMusic')) {
+        localStorage.setItem(`${STORAGE_SCRIPT_KEY_PREFIX}${id}`, cleanScriptId);
+      } else {
+        localStorage.removeItem(`${STORAGE_SCRIPT_KEY_PREFIX}${id}`);
+      }
       console.log(`[SongSourceConfigManager] 设置歌曲 ${id} 音源: ${sources.join(', ')} (${type})`);
     } catch (error) {
       console.error(`[SongSourceConfigManager] 保存歌曲 ${id} 配置失败:`, error);
@@ -89,6 +101,7 @@ export class SongSourceConfigManager {
     const id = String(songId);
     localStorage.removeItem(`${STORAGE_KEY_PREFIX}${id}`);
     localStorage.removeItem(`${STORAGE_TYPE_KEY_PREFIX}${id}`);
+    localStorage.removeItem(`${STORAGE_SCRIPT_KEY_PREFIX}${id}`);
     // 同时清除内存中的已尝试音源
     this.clearTriedSources(songId);
     console.log(`[SongSourceConfigManager] 清除歌曲 ${id} 配置`);

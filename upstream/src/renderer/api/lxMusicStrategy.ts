@@ -8,6 +8,7 @@ import {
   assertSafeLxRequestUrl,
   getLxMusicRunner,
   initLxMusicRunner,
+  LxMusicSourceRunner,
   resolveSafeLxAudioUrl
 } from '@/services/LxMusicSourceRunner';
 import { useSettingsStore } from '@/store';
@@ -77,6 +78,15 @@ const getBestMatchingSource = (
   return availableSources[0] || null;
 };
 
+const redactLxLogUrl = (rawUrl: string): string => {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '[redacted-url]';
+  } catch {
+    return '[redacted-url]';
+  }
+};
+
 /**
  * 落雪音乐解析策略
  */
@@ -87,21 +97,21 @@ export class LxMusicStrategy {
   /**
    * 检查是否可以处理
    */
-  canHandle(sources: string[], settingsStore?: any): boolean {
+  canHandle(sources: string[], settingsStore?: any, options?: { scriptId?: string }): boolean {
     // 检查是否启用了落雪音源
     if (!sources.includes('lxMusic')) {
       return false;
     }
 
-    // 检查是否有激活的音源
-    const activeLxApiId = settingsStore?.setData?.activeLxMusicApiId;
-    if (!activeLxApiId) {
+    // 检查是否有激活或指定的音源
+    const targetLxApiId = options?.scriptId?.trim() || settingsStore?.setData?.activeLxMusicApiId;
+    if (!targetLxApiId) {
       return false;
     }
 
     // 检查音源列表中是否存在该 ID 且未因异常被自动停用
     const lxMusicScripts = settingsStore?.setData?.lxMusicScripts || [];
-    const activeScript = lxMusicScripts.find((script: any) => script.id === activeLxApiId);
+    const activeScript = lxMusicScripts.find((script: any) => script.id === targetLxApiId);
 
     return Boolean(activeScript && activeScript.script && activeScript.enabled !== false);
   }
@@ -113,26 +123,37 @@ export class LxMusicStrategy {
     id: number | string,
     data: SongResult,
     quality?: string,
-    _sources?: string[]
+    _sources?: string[],
+    options?: { scriptId?: string; bypassFailedCache?: boolean }
   ): Promise<MusicParseResult | null> {
+    const bypassFailedCache = Boolean(options?.bypassFailedCache);
     // 检查失败缓存
-    if (CacheManager.isInFailedCache(id, this.name)) {
+    if (!bypassFailedCache && CacheManager.isInFailedCache(id, this.name)) {
       return null;
     }
 
+    const recordFailure = () => {
+      if (!bypassFailedCache) {
+        CacheManager.addFailedCache(id, this.name);
+      }
+    };
+
+    let ephemeralRunner: LxMusicSourceRunner | null = null;
     try {
       const settingsStore = useSettingsStore();
 
-      // 获取激活的音源 ID
+      // 优先使用显式指定的脚本 ID（单曲手动切源时绝不修改全局 activeLxMusicApiId）
       const activeLxApiId = settingsStore.setData?.activeLxMusicApiId;
-      if (!activeLxApiId) {
+      const requestedScriptId = options?.scriptId?.trim() || '';
+      const targetScriptId = requestedScriptId || activeLxApiId;
+      if (!targetScriptId) {
         console.log('[LxMusicStrategy] 未选择激活的落雪音源');
         return null;
       }
 
-      // 从音源列表中获取激活的脚本
+      // 从音源列表中获取目标脚本
       const lxMusicScripts = settingsStore.setData?.lxMusicScripts || [];
-      const activeScript = lxMusicScripts.find((script: any) => script.id === activeLxApiId);
+      const activeScript = lxMusicScripts.find((script: any) => script.id === targetScriptId);
 
       if (!activeScript || !activeScript.script || activeScript.enabled === false) {
         console.log('[LxMusicStrategy] 未找到可用或未停用的激活落雪音源脚本');
@@ -140,17 +161,29 @@ export class LxMusicStrategy {
       }
 
       console.log(
-        `[LxMusicStrategy] 使用激活的音源: ${activeScript.name} (ID: ${activeScript.id})`
+        `[LxMusicStrategy] 使用音源脚本: ${activeScript.name} (ID: ${activeScript.id})`
       );
 
-      // 获取或初始化执行器
-      let runner = getLxMusicRunner();
-      if (!runner || !runner.isInitialized()) {
-        console.log('[LxMusicStrategy] 初始化落雪音源执行器...');
-        runner = await initLxMusicRunner(activeScript.script, {
+      // 与全局激活脚本一致时复用全局 runner；指定其他脚本时使用临时隔离 runner，不破坏全局 runner
+      let runner: LxMusicSourceRunner;
+      if (targetScriptId === activeLxApiId) {
+        const existing = getLxMusicRunner();
+        if (existing && existing.isInitialized()) {
+          runner = existing;
+        } else {
+          console.log('[LxMusicStrategy] 初始化落雪音源执行器...');
+          runner = await initLxMusicRunner(activeScript.script, {
+            scriptId: activeScript.id,
+            scriptName: activeScript.name
+          });
+        }
+      } else {
+        ephemeralRunner = new LxMusicSourceRunner(activeScript.script, undefined, {
           scriptId: activeScript.id,
           scriptName: activeScript.name
         });
+        await ephemeralRunner.initialize();
+        runner = ephemeralRunner;
       }
 
       // 获取可用音源
@@ -159,7 +192,7 @@ export class LxMusicStrategy {
 
       if (availableSourceKeys.length === 0) {
         console.log('[LxMusicStrategy] 没有可用的落雪音源');
-        CacheManager.addFailedCache(id, this.name);
+        recordFailure();
         return null;
       }
 
@@ -167,7 +200,7 @@ export class LxMusicStrategy {
       const bestSource = getBestMatchingSource(availableSourceKeys);
       if (!bestSource) {
         console.log('[LxMusicStrategy] 无法找到匹配的音源');
-        CacheManager.addFailedCache(id, this.name);
+        recordFailure();
         return null;
       }
 
@@ -184,13 +217,13 @@ export class LxMusicStrategy {
 
       if (!rawUrl) {
         console.log('[LxMusicStrategy] 获取 URL 失败');
-        CacheManager.addFailedCache(id, this.name);
+        recordFailure();
         return null;
       }
 
       // 校验脚本返回 URL 并解析可能是 API 端点的链接，最后再做安全核验与 https 升级
       const safeRawUrl = assertSafeLxRequestUrl(rawUrl);
-      console.log('[LxMusicStrategy] 脚本返回 URL:', safeRawUrl.substring(0, 80) + '...');
+      console.log('[LxMusicStrategy] 脚本返回 URL:', redactLxLogUrl(safeRawUrl));
 
       const rawResolvedUrl = await resolveAudioUrl(safeRawUrl);
       const upgradedUrl = rawResolvedUrl
@@ -200,11 +233,11 @@ export class LxMusicStrategy {
 
       if (!resolvedUrl) {
         console.log('[LxMusicStrategy] URL 解析失败');
-        CacheManager.addFailedCache(id, this.name);
+        recordFailure();
         return null;
       }
 
-      console.log('[LxMusicStrategy] 最终音频 URL:', resolvedUrl.substring(0, 80) + '...');
+      console.log('[LxMusicStrategy] 最终音频 URL:', redactLxLogUrl(resolvedUrl));
 
       return {
         data: {
@@ -218,9 +251,17 @@ export class LxMusicStrategy {
         }
       };
     } catch (error) {
-      console.error('[LxMusicStrategy] 解析失败:', error);
-      CacheManager.addFailedCache(id, this.name);
+      console.error('[LxMusicStrategy] 解析失败:', error instanceof Error ? error.message : error);
+      recordFailure();
       return null;
+    } finally {
+      if (ephemeralRunner) {
+        try {
+          ephemeralRunner.dispose();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     }
   }
 }

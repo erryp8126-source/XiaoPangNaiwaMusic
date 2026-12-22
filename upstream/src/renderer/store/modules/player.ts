@@ -48,6 +48,7 @@ export const usePlayerStore = defineStore('player', () => {
     isBuffering,
     lastPlaybackError,
     lastFailureCode,
+    manualSourceSwitchState,
     playbackStatusBanner
   } = storeToRefs(playerCore);
 
@@ -109,6 +110,7 @@ export const usePlayerStore = defineStore('player', () => {
     isBuffering,
     lastPlaybackError,
     lastFailureCode,
+    manualSourceSwitchState,
     playbackStatusBanner,
 
     // PlayerCore - Computed
@@ -134,6 +136,8 @@ export const usePlayerStore = defineStore('player', () => {
     clearPlaybackStatusBanner: playerCore.clearPlaybackStatusBanner,
     triggerImportLocalFile: playerCore.triggerImportLocalFile,
     reparseCurrentSong: playerCore.reparseCurrentSong,
+    getManualSourceSwitchEligibility: playerCore.getManualSourceSwitchEligibility,
+    clearManualSourceOverride: playerCore.clearManualSourceOverride,
     seedInitialLaunchTrack: playerCore.seedInitialLaunchTrack,
 
     // ========== 播放列表管理 (Playlist) ==========

@@ -25,6 +25,7 @@ export class NativeHowl {
     durationSec: number;
     isPodcast: boolean;
     discardPartialAudioCache: boolean;
+    manualSourceNoCache: boolean;
     temporaryDowngrade: boolean;
     effectiveQuality: string;
   };
@@ -96,6 +97,7 @@ export class NativeHowl {
       durationSec: expectedDur > 0 ? expectedDur : 0,
       isPodcast: track.isPodcast === true,
       discardPartialAudioCache: track.discardPartialAudioCache === true,
+      manualSourceNoCache: track.manualSourceNoCache === true,
       temporaryDowngrade: track.temporaryDowngrade === true,
       effectiveQuality: typeof track.effectiveQuality === 'string' ? track.effectiveQuality.trim() : ''
     };
@@ -150,6 +152,7 @@ export class NativeHowl {
       durationSec: expectedDur > 0 ? expectedDur : this.trackMeta.durationSec,
       isPodcast: track.isPodcast === true || this.trackMeta.isPodcast,
       discardPartialAudioCache: track.discardPartialAudioCache === true,
+      manualSourceNoCache: track.manualSourceNoCache === true,
       temporaryDowngrade: track.temporaryDowngrade === true,
       effectiveQuality: typeof track.effectiveQuality === 'string' ? track.effectiveQuality.trim() : ''
     };
@@ -196,6 +199,7 @@ export class NativeHowl {
           durationSec: this.trackMeta.durationSec,
           isPodcast: this.trackMeta.isPodcast,
           discardPartialAudioCache: this.trackMeta.discardPartialAudioCache,
+          ...(this.trackMeta.manualSourceNoCache ? { manualSourceNoCache: true } : {}),
           ...(this.trackMeta.temporaryDowngrade && this.trackMeta.effectiveQuality
             ? {
                 temporaryDowngrade: true,

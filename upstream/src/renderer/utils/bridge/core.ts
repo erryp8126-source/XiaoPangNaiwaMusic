@@ -670,7 +670,8 @@ export function getNativeCapabilities(): NativeCapabilities {
           supportsBatteryOptimization: Boolean(parsed.supportsBatteryOptimization),
           supportsAudioCache: Boolean(parsed.supportsAudioCache),
           supportsNativeQrScanner: Boolean(parsed.supportsNativeQrScanner),
-          supportsTemporaryQualityDowngrade: Boolean(parsed.supportsTemporaryQualityDowngrade)
+          supportsTemporaryQualityDowngrade: Boolean(parsed.supportsTemporaryQualityDowngrade),
+          supportsManualSourceNoCache: Boolean(parsed.supportsManualSourceNoCache)
         };
       }
     } catch (e) {
@@ -685,7 +686,8 @@ export function getNativeCapabilities(): NativeCapabilities {
         supportsBatteryOptimization: Boolean(caps.supportsBatteryOptimization),
         supportsAudioCache: Boolean(caps.supportsAudioCache),
         supportsNativeQrScanner: Boolean((caps as any).supportsNativeQrScanner),
-        supportsTemporaryQualityDowngrade: Boolean((caps as any).supportsTemporaryQualityDowngrade)
+        supportsTemporaryQualityDowngrade: Boolean((caps as any).supportsTemporaryQualityDowngrade),
+        supportsManualSourceNoCache: Boolean((caps as any).supportsManualSourceNoCache)
       };
     }
 
@@ -696,7 +698,8 @@ export function getNativeCapabilities(): NativeCapabilities {
       supportsBatteryOptimization: !isIos,
       supportsAudioCache: !isIos,
       supportsNativeQrScanner: isIos,
-      supportsTemporaryQualityDowngrade: false
+      supportsTemporaryQualityDowngrade: false,
+      supportsManualSourceNoCache: false
     };
   }
 
@@ -706,7 +709,8 @@ export function getNativeCapabilities(): NativeCapabilities {
     supportsBatteryOptimization: false,
     supportsAudioCache: false,
     supportsNativeQrScanner: false,
-    supportsTemporaryQualityDowngrade: false
+    supportsTemporaryQualityDowngrade: false,
+    supportsManualSourceNoCache: false
   };
 }
 

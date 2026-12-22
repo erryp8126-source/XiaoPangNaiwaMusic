@@ -3,7 +3,7 @@ import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 
 import i18n from '@/../i18n/renderer';
-import { getMusicUrl, getParsingMusicUrl } from '@/api/music';
+import { getMusicUrl } from '@/api/music';
 import { probeAudioUrlViaBackend, resolveSingleUnblockSource } from '@/api/musicParser';
 import { useLyrics, useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService, isPlaybackCancelledError } from '@/services/audioService';
@@ -33,6 +33,14 @@ import {
   qqBoundMidSessionCache,
   type QqBoundMidLearnerHandle
 } from '@/services/qqBoundMidCache';
+import {
+  createInitialManualSourceSwitchState,
+  createManualSourceSwitchController,
+  type ManualSourceSwitchEligibility,
+  type ManualSourceSwitchResult,
+  type ManualSourceSwitchState,
+  type ManualSourceTargetPlatform
+} from '@/services/manualSourceSwitch';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import {
   buildTrackPreferenceIdentity,
@@ -124,6 +132,10 @@ export const usePlayerCoreStore = defineStore(
     const lastPlaybackError = ref('');
     const lastFailureCode = ref<string>('');
     const lastPlaybackOutcome = ref<'idle' | PlayMusicOutcome>('idle');
+    const manualSourceSwitchState = ref<ManualSourceSwitchState>(
+      createInitialManualSourceSwitchState()
+    );
+    let playbackSessionEpoch = 0;
     const playbackStatusBanner = ref<{
       status: 'idle' | 'no-source' | 'timeout';
       message: string;
@@ -558,7 +570,10 @@ export const usePlayerCoreStore = defineStore(
     const buildSources = async (
       originalMusic: SongResult,
       settingsStore: ReturnType<typeof import('./settings').useSettingsStore>,
-      currentQuality: string
+      currentQuality: string,
+      options?: {
+        singleSourceOverride?: { platform: ManualSourceTargetPlatform; lxScriptId?: string };
+      }
     ) => {
       const idStr = String(originalMusic.id || '').trim();
       const isExtTrack = isExternalSong(originalMusic) || isExternalTrackId(originalMusic.id);
@@ -572,20 +587,29 @@ export const usePlayerCoreStore = defineStore(
             0
         ) || 0;
 
-      const songCustomConfig = SongSourceConfigManager.getConfig(originalMusic.id);
-      const configuredSources: string[] =
-        songCustomConfig && songCustomConfig.sources.length > 0
+      const singleOverride = options?.singleSourceOverride;
+      const songCustomConfig = singleOverride
+        ? null
+        : SongSourceConfigManager.getConfig(originalMusic.id);
+      const configuredSources: string[] = singleOverride
+        ? singleOverride.platform === 'official'
+          ? []
+          : [singleOverride.platform]
+        : songCustomConfig && songCustomConfig.sources.length > 0
           ? [...songCustomConfig.sources]
           : [...(settingsStore.setData?.enabledMusicSources || ['pyncmd', 'gdmusic', 'migu', 'kugou', 'kuwo'])];
       const unblockEnabled = settingsStore.setData?.enableMusicUnblock !== false;
-      const useCustomApi =
-        (configuredSources.includes('custom') ||
-          (settingsStore.setData?.enabledMusicSources || []).includes('custom')) &&
-        Boolean(settingsStore.setData?.customApiPlugin);
+      const useCustomApi = singleOverride
+        ? singleOverride.platform === 'custom' && Boolean(settingsStore.setData?.customApiPlugin)
+        : (configuredSources.includes('custom') ||
+            (settingsStore.setData?.enabledMusicSources || []).includes('custom')) &&
+          Boolean(settingsStore.setData?.customApiPlugin);
 
       let officialFailureEvidence: OfficialFailureEvidence = null;
       const officialProvider: SourceProviderDescriptor | null =
-        isNumericNetease && !songCustomConfig && !useCustomApi
+        isNumericNetease &&
+        ((singleOverride && singleOverride.platform === 'official') ||
+          (!singleOverride && !songCustomConfig && !useCustomApi))
           ? {
               key: 'official',
               isOfficial: true,
@@ -671,19 +695,37 @@ export const usePlayerCoreStore = defineStore(
       let ctxForUnblock: { authTag: string; qqTag: string; cacheEpoch: number } | null = null;
       let exactQqMid: string | null = null;
       let qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
-      if (unblockEnabled) {
+      const allowUnblockBranch =
+        unblockEnabled &&
+        (!singleOverride ||
+          (singleOverride.platform !== 'official' && singleOverride.platform !== 'custom'));
+      if (allowUnblockBranch) {
         if (configuredSources.includes('lxMusic')) {
+          const targetLxScriptId = singleOverride?.lxScriptId || songCustomConfig?.lxScriptId;
           fallbackProviders.push({
             key: 'lxMusic',
             resolve: async ({ signal }) => {
               if (signal.aborted) return null;
               const { LxMusicStrategy } = await import('@/api/lxMusicStrategy');
               const lxStrategy = new LxMusicStrategy();
-              if (!lxStrategy.canHandle(configuredSources, settingsStore)) return null;
+              if (
+                !lxStrategy.canHandle(
+                  configuredSources,
+                  settingsStore,
+                  targetLxScriptId ? { scriptId: targetLxScriptId } : undefined
+                )
+              ) {
+                return null;
+              }
               const lxRes = await lxStrategy.parse(
                 originalMusic.id,
                 cloneDeep(originalMusic),
-                currentQuality
+                currentQuality,
+                undefined,
+                {
+                  ...(targetLxScriptId ? { scriptId: targetLxScriptId } : {}),
+                  ...(singleOverride ? { bypassFailedCache: true } : {})
+                }
               );
               const lData = lxRes?.data?.data;
               if (!lData?.url) return null;
@@ -702,20 +744,22 @@ export const usePlayerCoreStore = defineStore(
         let acctStoreRef: any = null;
         let qqBoundAtStart = false;
         let qqCookieAtStart = '';
-        try {
-          const { usePlatformAccountsStore } = await import('./platformAccounts');
-          acctStoreRef = usePlatformAccountsStore();
-          qqBoundAtStart = Boolean(acctStoreRef.isQqBound);
-          qqCookieAtStart = acctStoreRef.getQqCookie?.() || '';
-        } catch {
-          // ignore if platformAccounts store unavailable
+        if (!singleOverride) {
+          try {
+            const { usePlatformAccountsStore } = await import('./platformAccounts');
+            acctStoreRef = usePlatformAccountsStore();
+            qqBoundAtStart = Boolean(acctStoreRef.isQqBound);
+            qqCookieAtStart = acctStoreRef.getQqCookie?.() || '';
+          } catch {
+            // ignore if platformAccounts store unavailable
+          }
         }
         const ctx = syncPlaybackContextGenerations(qqBoundAtStart, qqCookieAtStart);
         ctxForUnblock = ctx;
         qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
         exactQqMid = extractVerifiedQqMidFromTrack(originalMusic);
         const crossPlatformIdentityForQq =
-          !exactQqMid && !songCustomConfig && !useCustomApi && unblockEnabled
+          !singleOverride && !exactQqMid && !songCustomConfig && !useCustomApi && unblockEnabled
             ? buildTrackPreferenceIdentity(originalMusic)
             : null;
         const learnedQqMid =
@@ -724,7 +768,7 @@ export const usePlayerCoreStore = defineStore(
             : null;
         const qqMidToUse = exactQqMid || learnedQqMid || undefined;
 
-        if (qqBoundAtStart && qqCookieAtStart && (originalMusic.name || exactQqMid)) {
+        if (!singleOverride && qqBoundAtStart && qqCookieAtStart && (originalMusic.name || exactQqMid)) {
           fallbackProviders.push({
             key: 'qq-bound',
             resolve: async ({ signal, timeoutMs }) => {
@@ -782,18 +826,21 @@ export const usePlayerCoreStore = defineStore(
 
         const decodedExt = decodeExternalTrackId(originalMusic.id);
         const rawUnblockSources = configuredSources.filter(
-          (s) => !['custom', 'lxMusic'].includes(s)
+          (s) => !['custom', 'lxMusic', 'official'].includes(s)
         );
         const effectiveUnblockSources = (
-          rawUnblockSources.length > 0
+          singleOverride
             ? rawUnblockSources
-            : ['pyncmd', 'gdmusic', 'migu', 'kugou', 'kuwo']
+            : rawUnblockSources.length > 0
+              ? rawUnblockSources
+              : ['pyncmd', 'gdmusic', 'migu', 'kugou', 'kuwo']
         )
           .map((s) => (s === 'qq' || s === 'joox' ? 'gdmusic' : s))
           .filter((s, idx, arr) => arr.indexOf(s) === idx)
           .filter((s) => (s === 'pyncmd' ? isNumericNetease : true));
 
         if (
+          !singleOverride &&
           decodedExt?.provider === 'joox' &&
           effectiveUnblockSources.includes('gdmusic') &&
           effectiveUnblockSources[0] !== 'gdmusic'
@@ -803,29 +850,34 @@ export const usePlayerCoreStore = defineStore(
         }
 
         for (const srcKey of effectiveUnblockSources) {
-          const gdAutoYield = shouldEnableAndroidAutoGdYield({
-            isAndroid: isAndroid(),
-            sourceKey: srcKey,
-            effectiveSources: effectiveUnblockSources,
-            hasSongCustomConfig: Boolean(songCustomConfig),
-            isExternalTrack: isExtTrack,
-            useCustomApi,
-            unblockEnabled
-          });
-          const autoPrefetchReuseEligible = shouldEnableAndroidAutoPrefetchReuse({
-            isAndroid: isAndroid(),
-            sourceKey: srcKey,
-            hasSongCustomConfig: Boolean(songCustomConfig),
-            isExternalTrack: isExtTrack,
-            useCustomApi,
-            unblockEnabled,
-            isNumericNetease
-          });
+          const gdAutoYield = singleOverride
+            ? false
+            : shouldEnableAndroidAutoGdYield({
+                isAndroid: isAndroid(),
+                sourceKey: srcKey,
+                effectiveSources: effectiveUnblockSources,
+                hasSongCustomConfig: Boolean(songCustomConfig),
+                isExternalTrack: isExtTrack,
+                useCustomApi,
+                unblockEnabled
+              });
+          const autoPrefetchReuseEligible = singleOverride
+            ? false
+            : shouldEnableAndroidAutoPrefetchReuse({
+                isAndroid: isAndroid(),
+                sourceKey: srcKey,
+                hasSongCustomConfig: Boolean(songCustomConfig),
+                isExternalTrack: isExtTrack,
+                useCustomApi,
+                unblockEnabled,
+                isNumericNetease
+              });
           fallbackProviders.push({
             key: srcKey,
             resolve: options =>
               resolveSingleUnblockSource(originalMusic.id, originalMusic, srcKey, {
                 ...options,
+                ...(singleOverride ? { skipProbe: true, forceRefresh: true } : {}),
                 ...(gdAutoYield ? { gdAutoYield: true } : {}),
                 ...(autoPrefetchReuseEligible &&
                 options.allowAutoPrefetchReuse &&
@@ -849,7 +901,7 @@ export const usePlayerCoreStore = defineStore(
           .toLowerCase()
           .replace(/\|/g, '_') || 'netease';
       const cacheKey = `${idStr}|${normalizedSource}|${currentQuality}|${configuredSources.join(',')}|${unblockEnabled ? 'multi' : 'direct'}|${ctxForKey.authTag}|${ctxForKey.qqTag}`;
-      const preserveSourceOrder = Boolean(songCustomConfig || isExtTrack);
+      const preserveSourceOrder = Boolean(songCustomConfig || isExtTrack || singleOverride);
       const trackPrefIdentity =
         !preserveSourceOrder && !useCustomApi && unblockEnabled
           ? buildTrackPreferenceIdentity(originalMusic)
@@ -864,7 +916,7 @@ export const usePlayerCoreStore = defineStore(
         fallbackProviders,
         cacheKey,
         preserveSourceOrder,
-        hasSongCustomConfig: Boolean(songCustomConfig),
+        hasSongCustomConfig: Boolean(songCustomConfig || singleOverride),
         isExtTrack,
         isNumericNetease,
         trackPrefIdentity,
@@ -1084,8 +1136,10 @@ export const usePlayerCoreStore = defineStore(
     const handlePlayMusicWithOutcome = async (
       music: SongResult,
       shouldPlay: boolean = true,
-      resumePosition?: number
+      resumePosition?: number,
+      options?: { suppressFailureToast?: boolean }
     ): Promise<PlayMusicOutcome> => {
+      playbackSessionEpoch += 1;
       disposeSourceLearner();
       stopStreamWatch?.();
       lastScheduledRequestId = null;
@@ -1307,7 +1361,8 @@ export const usePlayerCoreStore = defineStore(
         if (
           !isOfflineNow() &&
           window.AlgerAndroid?.hasPartialAudioCache &&
-          !isLocalInput
+          !isLocalInput &&
+          !originalMusic.manualSourceNoCache
         ) {
           if (window.AlgerAndroid.hasPartialAudioCache(String(originalMusic.id), currentQuality)) {
             discardPartialAudioCache = true;
@@ -1317,6 +1372,7 @@ export const usePlayerCoreStore = defineStore(
         const hitAndroidDiskCacheEarly =
           isAndroid() &&
           !isLocalInput &&
+          !originalMusic.manualSourceNoCache &&
           !discardPartialAudioCache &&
           isAndroidAudioCached(originalMusic.id, currentQuality);
 
@@ -1567,6 +1623,11 @@ export const usePlayerCoreStore = defineStore(
                 createdAt: nowMs,
                 expiredAt: isQqBoundWinner || isTempDowngrade ? 1 : nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
                 discardPartialAudioCache: isTempDowngrade ? false : discardPartialAudioCache,
+                manualSourceNoCache: Boolean(
+                  hasSongCustomConfig &&
+                    isAndroid() &&
+                    getNativeCapabilities().supportsManualSourceNoCache
+                ),
                 ...(isTempDowngrade
                   ? {
                       temporaryDowngrade: true,
@@ -1890,6 +1951,9 @@ export const usePlayerCoreStore = defineStore(
             }
           });
         }
+        if (originalMusic.manualSourceNoCache) {
+          updatedPlayMusic.manualSourceNoCache = true;
+        }
         updatedPlayMusic.playLoading = true;
 
         // 若所有音源均未能返回有效播放地址，立即结束 loading 并给出清晰原因，杜绝无限转圈
@@ -1907,7 +1971,7 @@ export const usePlayerCoreStore = defineStore(
           });
           lastPlaybackError.value = isLocal || offlineNow ? diagnosis.userMessage : NO_AVAILABLE_SOURCE_MESSAGE;
           lastFailureCode.value = diagnosis.code;
-          if (!isLocal && !offlineNow) {
+          if (!isLocal && !offlineNow && !options?.suppressFailureToast) {
             playbackStatusBanner.value = {
               status: 'no-source',
               message: NO_AVAILABLE_SOURCE_MESSAGE,
@@ -1918,10 +1982,12 @@ export const usePlayerCoreStore = defineStore(
           updatedPlayMusic.playLoading = false;
           playMusic.value = updatedPlayMusic;
           setIsPlay(false);
-          notifyPlaybackUnavailable(updatedPlayMusic.name || originalMusic.name, {
-            isOffline: offlineNow,
-            isLocal
-          });
+          if (!options?.suppressFailureToast) {
+            notifyPlaybackUnavailable(updatedPlayMusic.name || originalMusic.name, {
+              isOffline: offlineNow,
+              isLocal
+            });
+          }
           playbackRequestManager.failRequest(requestId);
           lastPlaybackOutcome.value = 'failed';
           return 'failed';
@@ -1932,6 +1998,7 @@ export const usePlayerCoreStore = defineStore(
         const hitAndroidDiskCache =
           isAndroid() &&
           !isLocalUrl &&
+          !updatedPlayMusic.manualSourceNoCache &&
           isAndroidAudioCached(updatedPlayMusic.id, currentQuality);
 
         updatedPlayMusic.playbackMeta = inferPlaybackMetaFromUrl(updatedPlayMusic.playMusicUrl, {
@@ -2053,10 +2120,12 @@ export const usePlayerCoreStore = defineStore(
         });
         lastPlaybackError.value = diagnosis.userMessage;
         lastFailureCode.value = diagnosis.code;
-        notifyPlaybackUnavailable(originalMusic?.name || playMusic.value?.name, {
-          isOffline: offlineNow,
-          isLocal
-        });
+        if (!options?.suppressFailureToast) {
+          notifyPlaybackUnavailable(originalMusic?.name || playMusic.value?.name, {
+            isOffline: offlineNow,
+            isLocal
+          });
+        }
         if (playMusic.value) {
           playMusic.value.playLoading = false;
         }
@@ -2256,6 +2325,8 @@ export const usePlayerCoreStore = defineStore(
      * 暂停播放
      */
     const handlePause = async () => {
+      playbackSessionEpoch += 1;
+      manualSourceController.cancelInFlight();
       disposeSourceLearner();
       stopStreamWatch?.();
       lastScheduledRequestId = null;
@@ -2292,75 +2363,159 @@ export const usePlayerCoreStore = defineStore(
       }
     };
 
-    /**
-     * 使用指定音源重新解析当前歌曲
-     */
-    const reparseCurrentSong = async (sourcePlatform: Platform, isAuto: boolean = false) => {
-      try {
-        const currentSong = playMusic.value;
-        if (!currentSong || !currentSong.id) {
-          console.warn('没有有效的播放对象');
-          return false;
+    const manualSourceController = createManualSourceSwitchController({
+      getCurrentSong: () => (playMusic.value?.id != null ? playMusic.value : null),
+      getCurrentUrl: () => playMusicUrl.value || '',
+      getSessionEpoch: () => playbackSessionEpoch,
+      getLivePositionSec: () => {
+        const s = audioService.getCurrentSound();
+        const curTrack = audioService.getCurrentTrack();
+        if (
+          s &&
+          playMusic.value?.id != null &&
+          String(curTrack?.id) === String(playMusic.value.id)
+        ) {
+          const pos = Number(s.seek());
+          if (Number.isFinite(pos) && pos > 0) return pos;
         }
-
-        // 使用 SongSourceConfigManager 保存配置
-        SongSourceConfigManager.setConfig(
-          currentSong.id,
-          [sourcePlatform],
-          isAuto ? 'auto' : 'manual'
+        return 0;
+      },
+      isOffline: isOfflineNow,
+      isPlaying: () => Boolean(play.value && isPlay.value),
+      getUserPlayIntent: () => Boolean(userPlayIntent.value),
+      isAndroid: () => isAndroid(),
+      supportsManualSourceNoCache: () =>
+        Boolean(getNativeCapabilities().supportsManualSourceNoCache),
+      isExternalTrack: (song) =>
+        isExternalSong(song as SongResult) || isExternalTrackId(song.id),
+      getSettings: () => cachedSettingsStore?.setData ?? null,
+      getSongConfig: (songId) => SongSourceConfigManager.getConfig(songId),
+      setSongConfig: (songId, sources, type, lxScriptId) => {
+        SongSourceConfigManager.setConfig(songId, sources, type, lxScriptId);
+      },
+      clearSongConfig: (songId) => {
+        SongSourceConfigManager.clearConfig(songId);
+      },
+      resolveSingleProvider: async ({ song, platform, lxScriptId, signal, timeoutMs }) => {
+        const { useSettingsStore } = await import('./settings');
+        const settingsStore = useSettingsStore();
+        cachedSettingsStore = settingsStore;
+        const currentQuality = settingsStore.setData?.musicQuality || 'higher';
+        const { officialProvider, fallbackProviders } = await buildSources(
+          song,
+          settingsStore,
+          currentQuality,
+          { singleSourceOverride: { platform, lxScriptId } }
         );
-
-        const currentSound = audioService.getCurrentSound();
-        if (currentSound) {
-          currentSound.pause();
-        }
-
-        const numericId =
-          typeof currentSong.id === 'string' ? parseInt(currentSong.id, 10) : currentSong.id;
-
-        console.log(`使用音源 ${sourcePlatform} 重新解析歌曲 ${numericId}`);
-
-        const songData = cloneDeep(currentSong);
-        const res = await getParsingMusicUrl(numericId, songData);
-
-        if (res && res.data && res.data.data && res.data.data.url) {
-          const parsedData = res.data.data;
-          const newUrl = parsedData.url;
-          console.log(`解析成功，获取新URL: ${newUrl.substring(0, 50)}...`);
-
-          const updatedMusic = {
-            ...currentSong,
-            playMusicUrl: newUrl,
-            expiredAt: Date.now() + VERIFIED_PLAYBACK_URL_TTL_MS,
-            playbackMeta: buildPlaybackMeta({
-              url: newUrl,
-              br: parsedData.br,
-              type: parsedData.type,
-              encodeType: parsedData.encodeType,
-              level: parsedData.level,
-              quality: parsedData.quality,
-              strategy: parsedData._strategy || sourcePlatform,
-              rawSource: parsedData.source || parsedData.platform || sourcePlatform,
-              platform: parsedData.platform || sourcePlatform
-            })
-          };
-
-          await handlePlayMusic(updatedMusic, true);
-
-          // 更新播放列表中的歌曲信息
-          const { usePlaylistStore } = await import('./playlist');
-          const playlistStore = usePlaylistStore();
-          playlistStore.updateSong(updatedMusic);
-
-          return true;
-        } else {
-          console.warn(`使用音源 ${sourcePlatform} 解析失败`);
-          return false;
-        }
-      } catch (error) {
-        console.error('重新解析失败:', error);
-        return false;
+        const provider = platform === 'official' ? officialProvider : fallbackProviders[0] || null;
+        if (!provider || signal.aborted) return null;
+        return provider.resolve({ signal, timeoutMs, forceRefresh: true });
+      },
+      probeUrl: (candidateUrl, probeOpts) =>
+        probeAudioUrlViaBackend(candidateUrl, {
+          expectedDurationMs: probeOpts.expectedDurationMs,
+          bitrateBps: probeOpts.bitrateBps,
+          signal: probeOpts.signal,
+          timeoutMs: probeOpts.timeoutMs
+        }),
+      buildCandidateSong: ({ originalSong, candidate, platform, useNoCacheIsolation }) => {
+        const currentQuality = cachedSettingsStore?.setData?.musicQuality || 'higher';
+        const nowMs = Date.now();
+        const isOfficial = platform === 'official' || Boolean(candidate.fromOfficial);
+        const meta = buildPlaybackMeta({
+          url: candidate.url,
+          br: candidate.br,
+          type: candidate.type,
+          encodeType: candidate.encodeType,
+          level: candidate.level || (isOfficial ? currentQuality : undefined),
+          quality: candidate.quality || currentQuality,
+          strategy: candidate.strategy || (isOfficial ? 'official' : platform),
+          rawSource: candidate.source || candidate.platform || (isOfficial ? 'official' : platform),
+          platform: candidate.platform || (isOfficial ? 'official' : platform)
+        });
+        return {
+          ...originalSong,
+          playMusicUrl: candidate.url,
+          createdAt: nowMs,
+          expiredAt: nowMs + VERIFIED_PLAYBACK_URL_TTL_MS,
+          discardPartialAudioCache: false,
+          manualSourceNoCache: useNoCacheIsolation,
+          temporaryDowngrade: false,
+          requestedQuality: undefined,
+          effectiveQuality: undefined,
+          playbackMeta: meta,
+          playLoading: true
+        };
+      },
+      startHandoff: async (candidateSong, seekSec) => {
+        const playPromise = handlePlayMusicWithOutcome(candidateSong, true, seekSec, {
+          suppressFailureToast: true
+        });
+        const handoffEpoch = playbackSessionEpoch;
+        const outcome = await playPromise;
+        return { outcome, handoffEpoch };
+      },
+      rollbackOriginal: async (snapshot, seekSec) => {
+        if (!snapshot.url) return false;
+        const rollbackSong: SongResult = {
+          ...snapshot.song,
+          playMusicUrl: snapshot.url,
+          expiredAt: Math.max(Number(snapshot.song.expiredAt || 0), Date.now() + 60_000)
+        };
+        const outcome = await handlePlayMusicWithOutcome(rollbackSong, true, seekSec, {
+          suppressFailureToast: true
+        });
+        return outcome === 'playing';
+      },
+      updatePlaylistSong: async (song) => {
+        const { usePlaylistStore } = await import('./playlist');
+        const playlistStore = usePlaylistStore();
+        playlistStore.updateSong(song);
+      },
+      onStateChange: (next) => {
+        manualSourceSwitchState.value = next;
       }
+    });
+
+    const getManualSourceSwitchEligibility = (
+      targetPlatform?: string | null,
+      lxScriptId?: string | null,
+      settingsOverride?: Record<string, any> | null
+    ): ManualSourceSwitchEligibility => {
+      if (settingsOverride && !cachedSettingsStore) {
+        cachedSettingsStore = { setData: settingsOverride } as any;
+      }
+      return manualSourceController.getEligibility(targetPlatform, lxScriptId);
+    };
+
+    const clearManualSourceOverride = () => {
+      const currentSong = playMusic.value;
+      if (!currentSong || currentSong.id == null) return false;
+      manualSourceController.cancelInFlight();
+      SongSourceConfigManager.clearConfig(currentSong.id);
+      return true;
+    };
+
+    /**
+     * 使用指定已启用音源安全切源并原位续播（验证通过后才提交偏好与列表）
+     */
+    const reparseCurrentSong = async (
+      sourcePlatform: ManualSourceTargetPlatform | Platform,
+      isAuto: boolean = false,
+      options?: { lxScriptId?: string; timeoutMs?: number }
+    ): Promise<ManualSourceSwitchResult> => {
+      try {
+        const { useSettingsStore } = await import('./settings');
+        cachedSettingsStore = useSettingsStore();
+      } catch {
+        // leave cachedSettingsStore as-is
+      }
+      return manualSourceController.switchSource({
+        sourcePlatform,
+        isAuto,
+        lxScriptId: options?.lxScriptId,
+        timeoutMs: options?.timeoutMs
+      });
     };
 
     const normalizeSeedSong = (raw: any): SongResult | null => {
@@ -2715,6 +2870,7 @@ export const usePlayerCoreStore = defineStore(
       lastPlaybackError,
       lastFailureCode,
       lastPlaybackOutcome,
+      manualSourceSwitchState,
       playbackStatusBanner,
       audioOutputDeviceId,
       availableAudioDevices,
@@ -2745,6 +2901,8 @@ export const usePlayerCoreStore = defineStore(
       clearPlaybackStatusBanner,
       triggerImportLocalFile,
       reparseCurrentSong,
+      getManualSourceSwitchEligibility,
+      clearManualSourceOverride,
       seedInitialLaunchTrack,
       initializePlayState,
       refreshAudioDevices,

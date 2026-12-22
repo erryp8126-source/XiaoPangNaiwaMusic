@@ -20,6 +20,7 @@ export interface NativeCapabilities {
   supportsAudioCache: boolean;
   supportsNativeQrScanner?: boolean;
   supportsTemporaryQualityDowngrade?: boolean;
+  supportsManualSourceNoCache?: boolean;
 }
 
 export interface AudioCacheLimitUpdateResult {
