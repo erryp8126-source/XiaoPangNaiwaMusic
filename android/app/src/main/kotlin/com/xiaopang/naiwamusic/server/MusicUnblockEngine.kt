@@ -347,6 +347,7 @@ class MusicUnblockEngine internal constructor(
             AUDIO_REJECTED_CONTENT("audio_rejected_content", false),
             CANCELLED("cancelled", false),
             COOLED_SKIPPED("cooled_skipped", false),
+            FOREGROUND_IN_FLIGHT_SKIPPED("fg_in_flight_skipped", false),
             UNKNOWN_FAILURE("unknown_failure", true)
         }
 
@@ -402,6 +403,8 @@ class MusicUnblockEngine internal constructor(
 
         internal const val PREFETCH_HANDOFF_TTL_MS = 10_000L
         internal const val PREFETCH_HANDOFF_MAX_ENTRIES = 16
+        internal const val FOREGROUND_IN_FLIGHT_TTL_MS = 10_000L
+        internal const val FOREGROUND_IN_FLIGHT_MAX_ENTRIES = 32
         private val PREFETCH_HANDOFF_PLATFORMS = setOf("migu", "kuwo")
 
         internal fun buildPrefetchHandoffKey(
@@ -1708,13 +1711,28 @@ class MusicUnblockEngine internal constructor(
         val createdMonoNs: Long
     )
 
+    private data class ForegroundInFlightEntry(
+        val token: Long,
+        val key: String,
+        val epoch: Long,
+        val startedAtMs: Long,
+        val startedMonoNs: Long
+    )
+
     private val prefetchHandoffLock = Any()
     private val prefetchHandoffEpoch = AtomicLong(0L)
     private val prefetchHandoffHits = AtomicLong(0L)
+    private val foregroundInFlightSeq = AtomicLong(0L)
+    private val prefetchForegroundYields = AtomicLong(0L)
     private val speculativePrefetchHandoff = LinkedHashMap<String, PrefetchHandoffEntry>(
         PREFETCH_HANDOFF_MAX_ENTRIES + 4,
         0.75f,
         true
+    )
+    private val foregroundInFlight = LinkedHashMap<Long, ForegroundInFlightEntry>(
+        FOREGROUND_IN_FLIGHT_MAX_ENTRIES + 4,
+        0.75f,
+        false
     )
 
     private fun isPrefetchHandoffAlive(entry: PrefetchHandoffEntry, nowMs: Long, nowMonoNs: Long): Boolean {
@@ -1725,14 +1743,83 @@ class MusicUnblockEngine internal constructor(
         return true
     }
 
+    private fun isForegroundInFlightAlive(entry: ForegroundInFlightEntry, nowMs: Long, nowMonoNs: Long): Boolean {
+        val wallAgeMs = nowMs - entry.startedAtMs
+        if (wallAgeMs < 0L || wallAgeMs >= FOREGROUND_IN_FLIGHT_TTL_MS) return false
+        val monoAgeNs = nowMonoNs - entry.startedMonoNs
+        if (monoAgeNs < 0L || monoAgeNs >= TimeUnit.MILLISECONDS.toNanos(FOREGROUND_IN_FLIGHT_TTL_MS)) return false
+        return true
+    }
+
     internal fun currentPrefetchHandoffEpoch(): Long = prefetchHandoffEpoch.get()
 
     internal fun getPrefetchHandoffHitCount(): Long = prefetchHandoffHits.get()
+
+    internal fun getPrefetchForegroundYieldCount(): Long = prefetchForegroundYields.get()
+
+    internal fun activeForegroundInFlightCount(): Int =
+        synchronized(prefetchHandoffLock) { foregroundInFlight.size }
 
     internal fun invalidateSpeculativePrefetchHandoff() {
         synchronized(prefetchHandoffLock) {
             prefetchHandoffEpoch.incrementAndGet()
             speculativePrefetchHandoff.clear()
+            foregroundInFlight.clear()
+        }
+    }
+
+    private fun registerForegroundInFlight(key: String): Long {
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
+        val token = foregroundInFlightSeq.incrementAndGet()
+        synchronized(prefetchHandoffLock) {
+            val epoch = prefetchHandoffEpoch.get()
+            val it = foregroundInFlight.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next().value
+                if (!isForegroundInFlightAlive(entry, nowMs, nowMonoNs) || entry.epoch != epoch) {
+                    it.remove()
+                }
+            }
+            while (foregroundInFlight.size >= FOREGROUND_IN_FLIGHT_MAX_ENTRIES) {
+                val eldestToken = foregroundInFlight.keys.firstOrNull() ?: break
+                foregroundInFlight.remove(eldestToken)
+            }
+            foregroundInFlight[token] = ForegroundInFlightEntry(
+                token = token,
+                key = key,
+                epoch = epoch,
+                startedAtMs = nowMs,
+                startedMonoNs = nowMonoNs
+            )
+            return token
+        }
+    }
+
+    private fun unregisterForegroundInFlight(token: Long) {
+        if (token == 0L) return
+        synchronized(prefetchHandoffLock) {
+            foregroundInFlight.remove(token)
+        }
+    }
+
+    private fun isForegroundInFlightActiveForPrefetch(key: String, expectedEpoch: Long): Boolean {
+        val nowMs = clockMs()
+        val nowMonoNs = System.nanoTime()
+        synchronized(prefetchHandoffLock) {
+            if (prefetchHandoffEpoch.get() != expectedEpoch) return false
+            val it = foregroundInFlight.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next().value
+                if (!isForegroundInFlightAlive(entry, nowMs, nowMonoNs)) {
+                    it.remove()
+                    continue
+                }
+                if (entry.epoch == expectedEpoch && entry.key == key) {
+                    return true
+                }
+            }
+            return false
         }
     }
 
@@ -1793,6 +1880,7 @@ class MusicUnblockEngine internal constructor(
                     if (it.next().value.result.url == rejectedUrl) it.remove()
                 }
             }
+            val candidateKeys = HashSet<String>()
             for (src in candidates) {
                 buildPrefetchHandoffKey(
                     originalSource = originalSource,
@@ -1801,7 +1889,18 @@ class MusicUnblockEngine internal constructor(
                     artists = artists,
                     expectedDurationMs = expectedDurationMs,
                     platform = src
-                )?.let { speculativePrefetchHandoff.remove(it) }
+                )?.let {
+                    speculativePrefetchHandoff.remove(it)
+                    candidateKeys.add(it)
+                }
+            }
+            if (candidateKeys.isNotEmpty()) {
+                val inFlightIt = foregroundInFlight.entries.iterator()
+                while (inFlightIt.hasNext()) {
+                    if (inFlightIt.next().value.key in candidateKeys) {
+                        inFlightIt.remove()
+                    }
+                }
             }
             prefetchHandoffEpoch.incrementAndGet()
         }
@@ -2064,13 +2163,51 @@ class MusicUnblockEngine internal constructor(
         if (allCandidates.isEmpty()) return null
 
         val effectiveHandoffEpoch =
-            if (!skipProbe && !forceRefresh && rejectedUrl.isNullOrBlank()) speculativePrefetchHandoffEpoch else null
+            if (!skipProbe && !forceRefresh && rejectedUrl.isNullOrBlank() && !allowPrefetchHandoff) speculativePrefetchHandoffEpoch else null
+        val foregroundInFlightKey = if (
+            allowPrefetchHandoff &&
+            speculativePrefetchHandoffEpoch == null &&
+            !forceRefresh &&
+            rejectedUrl.isNullOrBlank() &&
+            allCandidates.size == 1 &&
+            allCandidates[0] in PREFETCH_HANDOFF_PLATFORMS
+        ) {
+            buildPrefetchHandoffKey(
+                originalSource = originalSource,
+                songId = songId,
+                songName = songName,
+                artists = artists,
+                expectedDurationMs = expectedDurationMs,
+                platform = allCandidates[0]
+            )
+        } else {
+            null
+        }
+        val speculativeYieldCheck: ((String) -> Boolean)? = effectiveHandoffEpoch?.let { expectedEpoch ->
+            { src: String ->
+                if (src !in PREFETCH_HANDOFF_PLATFORMS) {
+                    false
+                } else {
+                    val key = buildPrefetchHandoffKey(
+                        originalSource = originalSource,
+                        songId = songId,
+                        songName = songName,
+                        artists = artists,
+                        expectedDurationMs = expectedDurationMs,
+                        platform = src
+                    )
+                    key != null && isForegroundInFlightActiveForPrefetch(key, expectedEpoch)
+                }
+            }
+        }
         val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
         val isSingleSharedGdAutoMode = yieldCooledSharedGd &&
             allCandidates.size == 1 &&
             SourceHealthTracker.isSharedGdSource(allCandidates[0])
         val deadlineMs = clockMs() + (testRaceTimeoutMs ?: TOTAL_UNBLOCK_TIMEOUT_MS)
 
+        if (isCancelled?.invoke() == true) return null
+        val fgInFlightToken = foregroundInFlightKey?.let { registerForegroundInFlight(it) } ?: 0L
         try {
             if (healthySources.isNotEmpty()) {
                 for (cSrc in cooledSources) {
@@ -2096,7 +2233,8 @@ class MusicUnblockEngine internal constructor(
                     requestOutcomes,
                     forceRefresh = forceRefresh,
                     allowHardRejectExtension = allowHardRejectExtension,
-                    fastAbortGdRateLimit = isSingleSharedGdAutoMode
+                    fastAbortGdRateLimit = isSingleSharedGdAutoMode,
+                    shouldYieldSpeculativeSource = speculativeYieldCheck
                 )
                 if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
@@ -2156,7 +2294,8 @@ class MusicUnblockEngine internal constructor(
                         requestOutcomes,
                         forceRefresh = forceRefresh,
                         fastAbortGdRateLimit = isSingleSharedGdAutoMode,
-                        gdTransportFaultObservedOut = if (gdProbeToken > 0L) probeFaultObserved else null
+                        gdTransportFaultObservedOut = if (gdProbeToken > 0L) probeFaultObserved else null,
+                        shouldYieldSpeculativeSource = speculativeYieldCheck
                     )
                     if (isCancelled?.invoke() == true) return null
                     if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
@@ -2198,6 +2337,7 @@ class MusicUnblockEngine internal constructor(
             }
             return null
         } finally {
+            if (fgInFlightToken != 0L) unregisterForegroundInFlight(fgInFlightToken)
             recordRequestDiagnostics(songId, winnerSourceForDiag, fromCacheForDiag, requestOutcomes, onRequestDiagnostics)
         }
     }
@@ -2262,10 +2402,22 @@ class MusicUnblockEngine internal constructor(
         forceRefresh: Boolean = false,
         allowHardRejectExtension: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
-        gdTransportFaultObservedOut: AtomicBoolean? = null
+        gdTransportFaultObservedOut: AtomicBoolean? = null,
+        shouldYieldSpeculativeSource: ((String) -> Boolean)? = null
     ): UnblockResult? {
         if (sources.isEmpty() || timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         if (sources.size == 1) {
+            if (shouldYieldSpeculativeSource?.invoke(sources[0]) == true) {
+                prefetchForegroundYields.incrementAndGet()
+                recordAttemptIfAbsent(
+                    requestOutcomes,
+                    sources[0],
+                    SourceOutcomeCategory.FOREGROUND_IN_FLIGHT_SKIPPED,
+                    false,
+                    0L
+                )
+                return null
+            }
             return runSourceWithTimeout(
                 sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs,
                 isCancelled, skipProbe, timeoutSeen, rejectedUrl, identity, clearGen, requestOutcomes, forceRefresh,
@@ -2297,6 +2449,17 @@ class MusicUnblockEngine internal constructor(
                     queue.isNotEmpty()
                 ) {
                     val src = queue.removeFirst()
+                    if (shouldYieldSpeculativeSource?.invoke(src) == true) {
+                        prefetchForegroundYields.incrementAndGet()
+                        recordAttemptIfAbsent(
+                            requestOutcomes,
+                            src,
+                            SourceOutcomeCategory.FOREGROUND_IN_FLIGHT_SKIPPED,
+                            false,
+                            0L
+                        )
+                        continue
+                    }
                     inFlight++
                     pendingSources.add(src)
                     val startedAt = clockMs()
