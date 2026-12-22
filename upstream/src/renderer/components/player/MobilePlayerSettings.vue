@@ -108,25 +108,152 @@
 
             <!-- 音源详情与缓存清理（统一收入播放页二级抽屉） -->
             <div class="mb-5 space-y-2.5">
-              <div class="px-4 py-3 rounded-2xl bg-slate-800/90 border border-slate-700/80 space-y-2">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-sm font-semibold text-white">当前音源详情</span>
+              <div class="px-4 py-3 rounded-2xl bg-slate-800/90 border border-slate-700/80 space-y-2.5">
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                  <div class="min-w-0">
+                    <span class="text-sm font-semibold text-white">当前音源详情</span>
+                    <div class="text-xs text-slate-300 mt-1 break-words">
+                      {{ t('player.reparse.currentPlaying') }}：{{ currentMetaSummary.sourceLabel }} · {{ currentMetaSummary.qualityLabel }}
+                      <template v-if="currentMetaSummary.formatExtra"> · {{ currentMetaSummary.formatExtra }}</template>
+                    </div>
+                    <div class="text-[11px] text-slate-400 mt-0.5 break-words">
+                      <template v-if="hasManualOverride">
+                        本曲偏好：{{ savedPreferenceLabel }}（仅作用于本曲）
+                      </template>
+                      <template v-else>
+                        本曲偏好：{{ t('player.reparse.autoMode') }}
+                      </template>
+                    </div>
+                  </div>
                   <span
-                    class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                    class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30 shrink-0"
                   >
                     {{ currentMetaSummary.badge }}
                   </span>
                 </div>
-                <div class="text-xs text-slate-400 flex items-center justify-between gap-2 flex-wrap">
-                  <span>来源：{{ currentMetaSummary.sourceLabel }} · 音质：{{ currentMetaSummary.qualityLabel }}</span>
+
+                <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    v-if="showSwitchSourceControl"
+                    type="button"
+                    data-testid="mobile-switch-source-btn"
+                    class="min-h-[44px] flex-1 min-w-[132px] px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    :class="
+                      canOpenSwitcher
+                        ? sourceSwitcherExpanded
+                          ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                          : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/45 text-amber-200'
+                        : 'bg-slate-700/60 border-slate-600/60 text-slate-400 cursor-not-allowed'
+                    "
+                    :disabled="!canOpenSwitcher"
+                    :aria-expanded="canOpenSwitcher ? sourceSwitcherExpanded : false"
+                    aria-controls="mobile-source-switcher-panel"
+                    @click="toggleSourceSwitcher"
+                  >
+                    <i
+                      :class="
+                        isSwitchingCurrentSong
+                          ? 'ri-loader-4-line animate-spin text-sm'
+                          : 'ri-repeat-2-line text-sm'
+                      "
+                    ></i>
+                    <span>
+                      {{
+                        sourceSwitcherExpanded && canOpenSwitcher
+                          ? t('player.reparse.collapseSources')
+                          : t('player.reparse.switchSource')
+                      }}
+                    </span>
+                  </button>
                   <button
                     type="button"
-                    class="text-sky-300 hover:text-sky-200 font-semibold"
+                    data-testid="mobile-open-source-settings-btn"
+                    class="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold text-sky-200 bg-slate-700/70 hover:bg-slate-600/80 border border-slate-600/60 flex items-center justify-center gap-1 shrink-0 transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
                     @click="handleOpenSourceSettings"
                   >
-                    音源设置 <i class="ri-arrow-right-s-line"></i>
+                    <span>音源设置</span>
+                    <i class="ri-arrow-right-s-line text-sm"></i>
                   </button>
                 </div>
+
+                <div
+                  v-if="savedPreferenceMissing"
+                  role="note"
+                  class="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-xs text-amber-200/95"
+                >
+                  本曲指定的音源当前已停用或不存在，可切换其他已启用音源或恢复自动。
+                </div>
+
+                <div
+                  v-if="showSwitchSourceControl && !canOpenSwitcher && switchDisabledReason"
+                  role="note"
+                  data-testid="mobile-switch-disabled-reason"
+                  class="rounded-xl bg-slate-900/70 border border-slate-700 px-3 py-2 text-xs text-slate-300"
+                >
+                  {{ switchDisabledReason }}
+                </div>
+
+                <div
+                  v-if="activeFeedbackBanner"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="mobile-source-switch-feedback"
+                  class="rounded-xl px-3 py-2 text-xs border break-words"
+                  :class="activeFeedbackBanner.className"
+                >
+                  {{ activeFeedbackBanner.text }}
+                </div>
+
+                <div
+                  v-if="sourceSwitcherExpanded && canOpenSwitcher"
+                  id="mobile-source-switcher-panel"
+                  data-testid="mobile-source-switcher-panel"
+                  class="pt-2.5 border-t border-slate-700/75 space-y-2"
+                >
+                  <div v-if="availableCandidates.length === 0" class="text-xs text-slate-400 py-2">
+                    {{ t('player.reparse.noEnabledSources') }}
+                  </div>
+                  <button
+                    v-for="item in availableCandidates"
+                    :key="item.id"
+                    type="button"
+                    :data-source-id="item.id"
+                    :disabled="isSwitchingSource || !switchEligibility.eligible"
+                    :aria-busy="isSwitchingCurrentSong && activeSwitchingSourceId === item.id"
+                    class="w-full min-h-[44px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-left text-xs font-semibold transition-all active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-55 disabled:cursor-not-allowed"
+                    :class="
+                      item.isSavedPreference
+                        ? 'bg-amber-500/15 border-amber-400/50 text-amber-100'
+                        : 'bg-slate-900/70 hover:bg-slate-700/80 border-slate-700 text-slate-100'
+                    "
+                    @click="handleSelectCandidateSource(item)"
+                  >
+                    <span class="min-w-0 truncate">{{ item.label }}</span>
+                    <span class="flex items-center gap-1.5 shrink-0">
+                      <span
+                        v-if="item.isSavedPreference"
+                        class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                      >
+                        {{ t('player.reparse.savedPreference') }}
+                      </span>
+                      <i
+                        v-if="isSwitchingCurrentSong && activeSwitchingSourceId === item.id"
+                        class="ri-loader-4-line animate-spin text-sm text-amber-300"
+                      ></i>
+                    </span>
+                  </button>
+                </div>
+
+                <button
+                  v-if="hasManualOverride && currentSongId"
+                  type="button"
+                  data-testid="mobile-restore-auto-btn"
+                  class="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-600/80 bg-slate-900/60 hover:bg-slate-700/70 text-xs font-semibold text-rose-200 flex items-center justify-center gap-1.5 transition-all active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  @click="handleRestoreAutoSource"
+                >
+                  <i class="ri-refresh-line text-sm"></i>
+                  <span>{{ t('player.reparse.restoreAuto') }}</span>
+                </button>
               </div>
 
               <div
@@ -378,6 +505,13 @@ import { useRouter } from 'vue-router';
 import EqControl from '@/components/EQControl.vue';
 import { useDownload } from '@/hooks/useDownload';
 import { audioService } from '@/services/audioService';
+import {
+  buildManualSourceCandidateList,
+  formatManualSourceLabel,
+  isManualSourceEnabled,
+  type ManualSourceOptionItem
+} from '@/services/manualSourceSwitch';
+import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
@@ -441,12 +575,215 @@ const currentMetaSummary = computed(() => {
     fallbackQuality: settingsStore.setData?.musicQuality || 'higher',
     existing: song?.playbackMeta
   });
+  const fmt = typeof meta.format === 'string' && meta.format.trim() ? meta.format.trim().toUpperCase() : '';
+  const qualityLower = String(meta.qualityLabel || '').toLowerCase();
+  const formatExtra = fmt && !qualityLower.includes(fmt.toLowerCase()) ? fmt : '';
   return {
     sourceLabel: meta.sourceLabel,
     qualityLabel: meta.qualityLabel,
+    formatExtra,
     badge: formatPlaybackBadgeText(meta)
   };
 });
+
+const sourceSwitcherExpanded = ref(false);
+const localConfigRevision = ref(0);
+let switchFeedbackToken = 0;
+const switchFeedback = ref<{
+  songId: string;
+  tone: 'success' | 'error' | 'warning' | 'info';
+  text: string;
+} | null>(null);
+
+const currentSongId = computed(() =>
+  playerStore.playMusic?.id != null ? String(playerStore.playMusic.id).trim() : ''
+);
+
+const currentSongConfig = computed(() => {
+  void localConfigRevision.value;
+  void playerStore.manualSourceConfigVersion;
+  if (!currentSongId.value) return null;
+  return SongSourceConfigManager.getConfig(currentSongId.value);
+});
+
+const hasManualOverride = computed(() => Boolean(currentSongConfig.value?.type === 'manual'));
+
+const savedPreferenceLabel = computed(() => {
+  const cfg = currentSongConfig.value;
+  if (!cfg || !cfg.sources?.length) return t('player.reparse.autoMode');
+  const first = cfg.sources[0];
+  const rawId = first === 'lxMusic' && cfg.lxScriptId ? `lxMusic:${cfg.lxScriptId}` : first;
+  return formatManualSourceLabel(rawId, settingsStore.setData);
+});
+
+const savedPreferenceMissing = computed(() => {
+  const cfg = currentSongConfig.value;
+  if (!cfg || !cfg.sources?.length || cfg.type !== 'manual') return false;
+  const first = cfg.sources[0];
+  return !isManualSourceEnabled(first, settingsStore.setData, cfg.lxScriptId).enabled;
+});
+
+const switchEligibility = computed(() => {
+  void localConfigRevision.value;
+  void playerStore.manualSourceConfigVersion;
+  void playerStore.playMusic?.id;
+  void playerStore.playMusic?.playMusicUrl;
+  void playerStore.play;
+  void playerStore.isPlay;
+  void playerStore.userPlayIntent;
+  return playerStore.getManualSourceSwitchEligibility(undefined, undefined, settingsStore.setData);
+});
+
+const availableCandidates = computed<ManualSourceOptionItem[]>(() =>
+  buildManualSourceCandidateList(settingsStore.setData, currentSongConfig.value, {
+    includeOfficial: true,
+    onlyAvailable: true
+  })
+);
+
+const showSwitchSourceControl = computed(() => Boolean(currentSongId.value));
+const isSwitchingSource = computed(() => Boolean(playerStore.manualSourceSwitchState?.isSwitching));
+const activeSwitchingSourceId = computed(
+  () => playerStore.manualSourceSwitchState?.switchingSourceId || null
+);
+const isSwitchingCurrentSong = computed(
+  () =>
+    isSwitchingSource.value &&
+    Boolean(currentSongId.value) &&
+    playerStore.manualSourceSwitchState?.switchingSongId === currentSongId.value
+);
+
+const canOpenSwitcher = computed(
+  () => switchEligibility.value.eligible && availableCandidates.value.length > 0
+);
+
+const switchDisabledReason = computed(() => {
+  if (canOpenSwitcher.value) return '';
+  if (switchEligibility.value.eligible && availableCandidates.value.length === 0) {
+    return t('player.reparse.noEnabledSources');
+  }
+  switch (switchEligibility.value.reason) {
+    case 'paused':
+      return t('player.reparse.pausedHint');
+    case 'offline':
+      return t('player.reparse.offlineHint');
+    case 'android-cache-isolation-unsupported':
+      return t('player.reparse.androidUnsupportedHint');
+    case 'bilibili-unsupported':
+      return t('player.reparse.bilibiliNotSupported');
+    case 'no-track':
+      return '';
+    default:
+      return switchEligibility.value.message || t('player.reparse.unsupportedTrack');
+  }
+});
+
+const activeFeedbackBanner = computed(() => {
+  if (!currentSongId.value) return null;
+  if (isSwitchingCurrentSong.value) {
+    const label = formatManualSourceLabel(activeSwitchingSourceId.value, settingsStore.setData);
+    return {
+      className: 'bg-sky-500/10 border-sky-400/30 text-sky-200',
+      text: t('player.reparse.switchingSource', { source: label })
+    };
+  }
+  const fb = switchFeedback.value;
+  if (!fb || fb.songId !== currentSongId.value) return null;
+  const toneClass =
+    fb.tone === 'success'
+      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+      : fb.tone === 'error'
+        ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+        : fb.tone === 'warning'
+          ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+          : 'bg-sky-500/10 border-sky-400/30 text-sky-200';
+  return {
+    className: toneClass,
+    text: fb.text
+  };
+});
+
+const toggleSourceSwitcher = () => {
+  if (!canOpenSwitcher.value) return;
+  triggerHaptic('selection');
+  sourceSwitcherExpanded.value = !sourceSwitcherExpanded.value;
+};
+
+const handleSelectCandidateSource = async (item: ManualSourceOptionItem) => {
+  const clickedSongId = currentSongId.value;
+  if (!clickedSongId || isSwitchingSource.value || !switchEligibility.value.eligible) return;
+  triggerHaptic('selection');
+  const myToken = ++switchFeedbackToken;
+  try {
+    const result = await playerStore.reparseCurrentSong(
+      item.platform,
+      false,
+      item.lxScriptId ? { lxScriptId: item.lxScriptId } : undefined
+    );
+    if (myToken !== switchFeedbackToken || currentSongId.value !== clickedSongId) {
+      return;
+    }
+    if (result.outcome === 'switched') {
+      localConfigRevision.value += 1;
+      const elapsedSuffix =
+        typeof result.durationMs === 'number' && result.durationMs >= 0
+          ? `（${(result.durationMs / 1000).toFixed(1)}s）`
+          : '';
+      switchFeedback.value = {
+        songId: clickedSongId,
+        tone: 'success',
+        text: `${t('player.reparse.switched')}${elapsedSuffix}`
+      };
+    } else if (result.outcome === 'failed') {
+      switchFeedback.value = {
+        songId: clickedSongId,
+        tone: 'error',
+        text: result.message || t('player.reparse.failedKeptOriginal')
+      };
+    } else if (result.outcome === 'unavailable') {
+      switchFeedback.value = {
+        songId: clickedSongId,
+        tone: 'warning',
+        text: result.message || t('player.reparse.unsupportedTrack')
+      };
+    } else {
+      switchFeedback.value = null;
+    }
+  } catch (err) {
+    if (myToken !== switchFeedbackToken || currentSongId.value !== clickedSongId) {
+      return;
+    }
+    switchFeedback.value = {
+      songId: clickedSongId,
+      tone: 'error',
+      text: err instanceof Error && err.message ? err.message : t('player.reparse.failedKeptOriginal')
+    };
+  }
+};
+
+const handleRestoreAutoSource = () => {
+  const songId = currentSongId.value;
+  if (!songId) return;
+  triggerHaptic('selection');
+  switchFeedbackToken += 1;
+  const ok = playerStore.clearManualSourceOverride();
+  if (!ok) return;
+  localConfigRevision.value += 1;
+  switchFeedback.value = {
+    songId,
+    tone: 'info',
+    text: t('player.reparse.restoreAutoNextPlay')
+  };
+};
+
+watch(
+  () => playerStore.playMusic?.id,
+  () => {
+    switchFeedbackToken += 1;
+    switchFeedback.value = null;
+    sourceSwitcherExpanded.value = false;
+  }
+);
 
 const audioCacheBytes = ref<number>(0);
 const audioCacheMaxMb = ref<number>(
@@ -546,6 +883,7 @@ watch(
       }
     } else {
       showEqModal.value = false;
+      sourceSwitcherExpanded.value = false;
     }
   }
 );
