@@ -18,6 +18,7 @@ import {
   playbackSourceCoordinator,
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
+  shouldEnableAndroidEarlyOfficialRetry,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
   type SourceProviderDescriptor,
@@ -849,6 +850,9 @@ export const usePlayerCoreStore = defineStore(
         fallbackProviders,
         cacheKey,
         preserveSourceOrder,
+        hasSongCustomConfig: Boolean(songCustomConfig),
+        isExtTrack,
+        isNumericNetease,
         trackPrefIdentity,
         preferredFallbackKey,
         exactQqMid,
@@ -1273,6 +1277,9 @@ export const usePlayerCoreStore = defineStore(
             fallbackProviders,
             cacheKey,
             preserveSourceOrder,
+            hasSongCustomConfig,
+            isExtTrack,
+            isNumericNetease,
             trackPrefIdentity,
             preferredFallbackKey,
             exactQqMid,
@@ -1320,6 +1327,16 @@ export const usePlayerCoreStore = defineStore(
             preserveSourceOrder,
             preferredFallbackKey,
             allowHardRejectExtension: !preserveSourceOrder && !isOfflineNow(),
+            allowEarlyOfficialRetry: shouldEnableAndroidEarlyOfficialRetry({
+              isAndroid: isAndroid(),
+              hasOfficialProvider: Boolean(officialProvider),
+              preserveSourceOrder,
+              hasSongCustomConfig,
+              isExternalTrack: isExtTrack,
+              useCustomApi,
+              isNumericNetease,
+              isOffline: isOfflineNow()
+            }),
             onProviderFailure:
               trackPrefIdentity && !preserveSourceOrder && !useCustomApi
                 ? (failedKey) => {

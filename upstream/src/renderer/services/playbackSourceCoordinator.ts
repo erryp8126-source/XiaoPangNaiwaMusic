@@ -76,6 +76,10 @@ const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const BUDGET_STALL_RECORD_MS = 2500;
 const BUDGET_STALL_GLOBAL_FAULT_MS = 4000;
+const EARLY_OFFICIAL_RETRY_MIN_BUDGET_MS = 12_000;
+const EARLY_OFFICIAL_RETRY_MIN_ELAPSED_MS = 6_000;
+const EARLY_OFFICIAL_RETRY_MIN_REMAINING_MS = 3_500;
+const EARLY_OFFICIAL_RETRY_MIN_INDEPENDENT_FALLBACKS = 2;
 
 export const NO_AVAILABLE_SOURCE_MESSAGE = '这首歌暂无可用音源';
 export const IMPORT_LOCAL_FILE_LABEL = '导入本地文件';
@@ -164,6 +168,28 @@ export function shouldEnableAndroidAutoPrefetchReuse(params: {
   return params.sourceKey === 'migu' || params.sourceKey === 'kuwo';
 }
 
+export function shouldEnableAndroidEarlyOfficialRetry(params: {
+  isAndroid: boolean;
+  hasOfficialProvider: boolean;
+  preserveSourceOrder: boolean;
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  isNumericNetease: boolean;
+  isOffline: boolean;
+}): boolean {
+  return Boolean(
+    params.isAndroid &&
+    params.hasOfficialProvider &&
+    !params.preserveSourceOrder &&
+    !params.hasSongCustomConfig &&
+    !params.isExternalTrack &&
+    !params.useCustomApi &&
+    params.isNumericNetease &&
+    !params.isOffline
+  );
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -228,6 +254,7 @@ export interface PlayWithCoordinatorOptions {
   onProviderFailure?: (providerKey: string) => void;
   forceRefresh?: boolean;
   allowHardRejectExtension?: boolean;
+  allowEarlyOfficialRetry?: boolean;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
   fallbackProviders: SourceProviderDescriptor[];
@@ -753,6 +780,7 @@ export class PlaybackSourceCoordinator {
     const attemptState = {
       delivered: new Set<string>(),
       officialResolveTimedOut: false,
+      earlyOfficialRetryStarted: false,
       timedOutKeys: new Set<string>(),
       timedOutServices: new Set<string>(),
       rotatedKeys: new Set<string>()
@@ -763,7 +791,7 @@ export class PlaybackSourceCoordinator {
       onStateChange: state => {
         if (state.status !== 'timeout') opts.onStateChange?.(state);
       }
-    }, attemptState);
+    }, attemptState, false, mayRetry);
     if (!first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
       this.slowUntil = this.nowFn() + 90000;
     }
@@ -778,7 +806,7 @@ export class PlaybackSourceCoordinator {
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? 10000 : undefined),
       initialPositionSec: first.preservedPositionSec,
       forceRefresh: true
-    }, attemptState, true);
+    }, attemptState, true, mayRetry);
     return { ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs };
   }
 
@@ -787,11 +815,13 @@ export class PlaybackSourceCoordinator {
     attemptState = {
       delivered: new Set<string>(),
       officialResolveTimedOut: false,
+      earlyOfficialRetryStarted: false,
       timedOutKeys: new Set<string>(),
       timedOutServices: new Set<string>(),
       rotatedKeys: new Set<string>()
     },
-    retry = false
+    retry = false,
+    canRetryOnline?: () => boolean
   ): Promise<PlayWithCoordinatorResult> {
     const { delivered } = attemptState;
     const startEpoch = this.cacheEpoch;
@@ -1064,15 +1094,20 @@ export class PlaybackSourceCoordinator {
       }
       let officialAttemptedAndFailed = false;
       if (opts.officialProvider) {
-        // 首轮官方接口未给出可用地址时，重试先让两个备用源并发，保留官方兜底；
-        // 若首轮官方仅因轮换计时器或明确请求超时未返回，重试保留首位官方并发位，另一位仍跑独立备用源。
-        const defer =
-          retry &&
-          !delivered.has(opts.officialProvider.key) &&
-          !attemptState.officialResolveTimedOut &&
-          !opts.preserveSourceOrder;
-        fallbackList.splice(defer ? PLAYBACK_MAX_CONCURRENT_SOURCES : 0, 0, opts.officialProvider);
-        officialAttemptedAndFailed = defer;
+        if (retry && attemptState.earlyOfficialRetryStarted) {
+          // 首轮慢网窗口已提前消耗掉唯一一次官方重试，第二轮去重避免出现第三次官方请求。
+          officialAttemptedAndFailed = !delivered.has(opts.officialProvider.key);
+        } else {
+          // 首轮官方接口未给出可用地址时，重试先让两个备用源并发，保留官方兜底；
+          // 若首轮官方仅因轮换计时器或明确请求超时未返回，重试保留首位官方并发位，另一位仍跑独立备用源。
+          const defer =
+            retry &&
+            !delivered.has(opts.officialProvider.key) &&
+            !attemptState.officialResolveTimedOut &&
+            !opts.preserveSourceOrder;
+          fallbackList.splice(defer ? PLAYBACK_MAX_CONCURRENT_SOURCES : 0, 0, opts.officialProvider);
+          officialAttemptedAndFailed = defer;
+        }
       }
 
       if (masterAbort.signal.aborted) {
@@ -1096,6 +1131,8 @@ export class PlaybackSourceCoordinator {
         let optimisticFailed = false;
         let switchedAfterFailure = false;
         let switchingInProgress = false;
+        let officialFirstAttemptExited = false;
+        const attemptedFallbackServices = new Set<string>();
         const retriedServerProbeKeys = new Set<string>();
         const sourceStarts = new Map<ResolvedCandidateAudio, { key: string; at: number }>();
         const resolvingWorkers = new Map<
@@ -1325,6 +1362,41 @@ export class PlaybackSourceCoordinator {
           if (next <= 0) runningCounts.delete(svc);
           else runningCounts.set(svc, next);
         };
+        const officialService = opts.officialProvider ? this.service(opts.officialProvider.key) : null;
+        const canScheduleEarlyOfficialRetry = (): boolean => {
+          if (
+            !opts.allowEarlyOfficialRetry ||
+            retry ||
+            !opts.officialProvider ||
+            !officialService ||
+            opts.preserveSourceOrder ||
+            budgetMs < EARLY_OFFICIAL_RETRY_MIN_BUDGET_MS ||
+            attemptState.earlyOfficialRetryStarted ||
+            !attemptState.officialResolveTimedOut ||
+            !officialFirstAttemptExited ||
+            isServiceRunning(officialService) ||
+            attemptedFallbackServices.size < EARLY_OFFICIAL_RETRY_MIN_INDEPENDENT_FALLBACKS ||
+            optimisticClaimed ||
+            optimisticVerifiedAndFinishing ||
+            optimisticFailed ||
+            standbyVerifiedQueue.length > 0 ||
+            Boolean(starting) ||
+            delivered.size > 0 ||
+            settled ||
+            masterAbort.signal.aborted ||
+            opts.externalSignal?.aborted ||
+            !canRetryOnline?.()
+          ) {
+            return false;
+          }
+          const now = this.nowFn();
+          const elapsedMs = now - startedAt;
+          const remainingMs = startedAt + budgetMs - now;
+          return (
+            elapsedMs >= EARLY_OFFICIAL_RETRY_MIN_ELAPSED_MS &&
+            remainingMs >= EARLY_OFFICIAL_RETRY_MIN_REMAINING_MS
+          );
+        };
         const pumpWorkers = () => {
           if (settled || masterAbort.signal.aborted) return;
 
@@ -1333,26 +1405,39 @@ export class PlaybackSourceCoordinator {
             !optimisticVerifiedAndFinishing &&
             !masterAbort.signal.aborted &&
             inFlight < PLAYBACK_MAX_CONCURRENT_SOURCES &&
-            nextIdx < fallbackList.length
+            (nextIdx < fallbackList.length || (inFlight > 0 && canScheduleEarlyOfficialRetry()))
           ) {
-            // Keep both slots independent whenever there is another eligible service.
-            if (!opts.preserveSourceOrder && isServiceRunning('gdstudio') &&
-                this.service(fallbackList[nextIdx]!.key) === 'gdstudio') {
-              const other = fallbackList.findIndex((p, i) => i > nextIdx &&
-                !['gdstudio', 'custom', 'lxMusic', 'qq-bound'].includes(this.service(p.key)));
-              if (other > nextIdx) fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
+            let provider: SourceProviderDescriptor;
+            if (canScheduleEarlyOfficialRetry() && (nextIdx < fallbackList.length || inFlight > 0)) {
+              attemptState.earlyOfficialRetryStarted = true;
+              provider = {
+                ...opts.officialProvider!,
+                __earlyOfficialRetry: true
+              } as SourceProviderDescriptor;
+            } else {
+              // Keep both slots independent whenever there is another eligible service.
+              if (!opts.preserveSourceOrder && isServiceRunning('gdstudio') &&
+                  this.service(fallbackList[nextIdx]!.key) === 'gdstudio') {
+                const other = fallbackList.findIndex((p, i) => i > nextIdx &&
+                  !['gdstudio', 'custom', 'lxMusic', 'qq-bound'].includes(this.service(p.key)));
+                if (other > nextIdx) fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
+              }
+              if (
+                !opts.preserveSourceOrder &&
+                retry &&
+                isServiceRunning('gdstudio') &&
+                this.service(fallbackList[nextIdx]!.key) === 'gdstudio'
+              ) {
+                // 重试阶段不双压同一个 GD 服务；等待当前在途 GD 请求结束后再顺延下一个。
+                break;
+              }
+              provider = fallbackList[nextIdx++]!;
             }
-            if (
-              !opts.preserveSourceOrder &&
-              retry &&
-              isServiceRunning('gdstudio') &&
-              this.service(fallbackList[nextIdx]!.key) === 'gdstudio'
-            ) {
-              // 重试阶段不双压同一个 GD 服务；等待当前在途 GD 请求结束后再顺延下一个。
-              break;
-            }
-            const provider = fallbackList[nextIdx++]!;
+            const isEarlyOfficialRetry = Boolean((provider as any).__earlyOfficialRetry);
             const service = this.service(provider.key);
+            if (!provider.isOfficial && !provider.key.endsWith('#verified')) {
+              attemptedFallbackServices.add(service);
+            }
             incRunning(service);
             const workerCtrl = new AbortController();
             activeWorkerControllers.add(workerCtrl);
@@ -1372,7 +1457,7 @@ export class PlaybackSourceCoordinator {
                 patientActive = true;
                 patientService = service;
               }
-              const rotate = !patient && !retry && !opts.preserveSourceOrder &&
+              const rotate = !patient && !retry && !isEarlyOfficialRetry && !opts.preserveSourceOrder &&
                 !optimisticClaimed && nextIdx < fallbackList.length &&
                 !['custom', 'lxMusic', 'qq-bound'].includes(key) && !provider.key.endsWith('#verified');
               const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
@@ -1394,7 +1479,11 @@ export class PlaybackSourceCoordinator {
               const rotateTimeoutMs = grantIndependentShortGrace
                 ? baseRotateMs + INDEPENDENT_SHORT_SLOT_GRACE_MS
                 : baseRotateMs;
-              const timeoutMs = rotate ? Math.min(fullTimeout, rotateTimeoutMs) : fullTimeout;
+              const timeoutMs = rotate
+                ? Math.min(fullTimeout, rotateTimeoutMs)
+                : isEarlyOfficialRetry
+                  ? Math.max(1, Math.min(fullTimeout, remainingBudgetMs))
+                  : fullTimeout;
               let rotated = false;
               let replacedByPendingStandby = false;
               let resolveTimedOut = false;
@@ -1425,10 +1514,10 @@ export class PlaybackSourceCoordinator {
               };
               try {
                 // Release the slot only after the cancelled resolver has actually stopped.
-                const timer = timeoutMs < fullTimeout ? setTimeout(() => {
+                const timer = rotate && timeoutMs < fullTimeout ? setTimeout(() => {
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
                   rotated = requestTimedOut = true;
-                  if (!retry && provider.isOfficial) {
+                  if (!retry && !isEarlyOfficialRetry && provider.isOfficial) {
                     attemptState.officialResolveTimedOut = true;
                   }
                   rotations++;
@@ -1437,12 +1526,14 @@ export class PlaybackSourceCoordinator {
                 const allowHardRejectExtension = Boolean(
                   opts.allowHardRejectExtension &&
                   !retry &&
+                  !isEarlyOfficialRetry &&
                   !forceRefresh &&
                   !opts.preserveSourceOrder &&
                   !(provider as any).__forceServerProbe
                 );
                 const allowAutoPrefetchReuse = Boolean(
                   !retry &&
+                  !isEarlyOfficialRetry &&
                   !forceRefresh &&
                   !opts.preserveSourceOrder &&
                   !(provider as any).__forceServerProbe
@@ -1458,7 +1549,7 @@ export class PlaybackSourceCoordinator {
                   rawCand = await provider.resolve({
                     signal: workerCtrl.signal,
                     skipProbe: useSkipProbe,
-                    forceRefresh,
+                    forceRefresh: forceRefresh || isEarlyOfficialRetry,
                     timeoutMs,
                     markNeutralSkip: () => {
                       neutralSkipped = true;
@@ -1671,6 +1762,9 @@ export class PlaybackSourceCoordinator {
                 ) {
                   opts.onProviderFailure?.(key);
                 }
+                if (provider.isOfficial && !retry && !isEarlyOfficialRetry) {
+                  officialFirstAttemptExited = true;
+                }
                 decRunning(service);
                 if (!settled && !masterAbort.signal.aborted && !cancelledByError) {
                   if (rotated) {
@@ -1694,7 +1788,10 @@ export class PlaybackSourceCoordinator {
                 if (!settled && !masterAbort.signal.aborted) {
                   if (optimisticFailed && standbyVerifiedQueue.length > 0) {
                     void tryConsumeStandbyVerified();
-                  } else if (standbyVerifiedQueue.length === 0 && nextIdx < fallbackList.length) {
+                  } else if (
+                    standbyVerifiedQueue.length === 0 &&
+                    (nextIdx < fallbackList.length || (inFlight > 0 && canScheduleEarlyOfficialRetry()))
+                  ) {
                     pumpWorkers();
                   } else if (inFlight === 0 && standbyVerifiedQueue.length === 0 && !switchingInProgress) {
                     finishAllFailed();

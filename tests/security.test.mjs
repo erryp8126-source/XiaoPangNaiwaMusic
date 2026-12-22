@@ -15905,3 +15905,373 @@ test("R66 Android auto prefetch handoff opt-in scope excludes manual/external/cu
   });
   assert.deepEqual(observedManual, [false]);
 });
+
+test("R73 early in-round official retry on slow-net freed slot matches #29/#32 and enforces all safety boundaries", async (t) => {
+  const { PlaybackSourceCoordinator, shouldEnableAndroidEarlyOfficialRetry } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  // 1. Pure opt-in helper boundary checks
+  assert.equal(
+    shouldEnableAndroidEarlyOfficialRetry({
+      isAndroid: true,
+      hasOfficialProvider: true,
+      preserveSourceOrder: false,
+      hasSongCustomConfig: false,
+      isExternalTrack: false,
+      useCustomApi: false,
+      isNumericNetease: true,
+      isOffline: false
+    }),
+    true
+  );
+  for (const denied of [
+    { isAndroid: false, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: false, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: true, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: true, isExternalTrack: false, useCustomApi: false, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: true, useCustomApi: false, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: true, isNumericNetease: true, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, isNumericNetease: false, isOffline: false },
+    { isAndroid: true, hasOfficialProvider: true, preserveSourceOrder: false, hasSongCustomConfig: false, isExternalTrack: false, useCustomApi: false, isNumericNetease: true, isOffline: true }
+  ]) {
+    assert.equal(shouldEnableAndroidEarlyOfficialRetry(denied), false);
+  }
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
+  const flush = async (n = 24) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+  const stepTo = async (targetMs, baseNow) => {
+    let cur = Date.now() - baseNow;
+    while (cur < targetMs) {
+      const delta = Math.min(200, targetMs - cur);
+      t.mock.timers.tick(delta);
+      await flush();
+      cur = Date.now() - baseNow;
+    }
+  };
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    }, { once: true });
+  });
+
+  // 2. R72 #29 (1935ms retry) & #32 (329ms retry) & slow retry (>4000ms not short-rotated)
+  for (const [label, retryResolveMs, expectedElapsed] of [
+    ["r72-29", 1935, 8135],
+    ["r72-32", 329, 6529],
+    ["no-short-rotate-4500", 4500, 10700]
+  ]) {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const events = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r73-${label}`,
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          events.push({ key: "official", at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? retryResolveMs : 9_000, signal);
+          return { url: `https://official.example/${label}.mp3`, source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        {
+          key: "pyncmd",
+          resolve: async ({ signal }) => {
+            events.push({ key: "pyncmd", at: Date.now() - base });
+            await wait(15_000, signal);
+            return null;
+          }
+        },
+        {
+          key: "migu",
+          resolve: async ({ signal }) => {
+            events.push({ key: "migu", at: Date.now() - base });
+            await wait(2_200, signal); // started at 4000 -> frees slot at 6200
+            return null;
+          }
+        },
+        {
+          key: "kugou",
+          resolve: async ({ signal }) => {
+            events.push({ key: "kugou", at: Date.now() - base });
+            await wait(5_000, signal);
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    t.mock.timers.tick(4000);
+    await flush();
+    t.mock.timers.tick(2200);
+    await flush();
+    t.mock.timers.tick(retryResolveMs);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, "official", label);
+    assert.equal(res.maxObservedConcurrency, 2, label);
+    assert.equal(res.elapsedMs, expectedElapsed, label);
+    const offCalls = events.filter((e) => e.key === "official");
+    assert.equal(offCalls.length, 2, label);
+    assert.equal(offCalls[0].at, 0, label);
+    assert.equal(offCalls[0].forceRefresh, false, label);
+    assert.equal(offCalls[1].at, 6200, label);
+    assert.equal(offCalls[1].forceRefresh, true, label);
+  }
+
+  // 3. Opt-in disabled and short budget (<12s) keep legacy round-2-only official retry
+  for (const [label, budgetMs, optIn] of [
+    ["disabled", 12_000, false],
+    ["short-budget-8s", 8_000, true],
+    ["short-budget-10s", 10_000, true]
+  ]) {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r73-${label}`,
+      budgetMs,
+      allowEarlyOfficialRetry: optIn,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? 200 : 9_000, signal);
+          return { url: "https://official.example/r2.mp3", source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "migu", resolve: async ({ signal }) => { await wait(2_200, signal); return null; } },
+        { key: "kugou", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(budgetMs + 600, base);
+    const res = await job;
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(offStarts.length, 2, label);
+    assert.ok(offStarts[1].at >= budgetMs, `${label} must wait for round 2, got ${offStarts[1].at}`);
+  }
+
+  // 4. Official null / trial / short-preview / HTTP 500 never trigger early retry in round 1
+  for (const mode of ["null", "trial", "short-preview", "http-500"]) {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r73-nontmo-${mode}`,
+      expectedDurationMs: 200_000,
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async () => {
+          offStarts.push(Date.now() - base);
+          if (mode === "null") return null;
+          if (mode === "trial") return { url: "https://official.example/t.mp3", source: "official", freeTrialInfo: { start: 0, end: 30 } };
+          if (mode === "short-preview") return { url: "https://official.example/s.mp3", source: "official", time: 30_000, dt: 200_000 };
+          throw new Error("Request failed with status code 500");
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "migu", resolve: async ({ signal }) => { await wait(6_200, signal); return null; } },
+        { key: "kugou", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(12_200, base);
+    // Cancel in round 2 immediately after verifying round 1 only called official once
+    assert.equal(offStarts.length, 1, mode);
+    await stepTo(26_000, base);
+    await job;
+  }
+
+  // 5. Slow-exiting rotated official prevents overlap until first call has exited
+  {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    let firstExitedAt = -1;
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r73-slow-exit",
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ forceRefresh, signal }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          if (!forceRefresh) {
+            await wait(7_000); // intentionally ignores abort until 7000ms
+            firstExitedAt = Date.now() - base;
+            return null;
+          }
+          await wait(300, signal);
+          return { url: "https://official.example/after-exit.mp3", source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "migu", resolve: async ({ signal }) => { await wait(1_200, signal); return null; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(8_800, base);
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(offStarts.length, 2);
+    assert.ok(firstExitedAt >= 7_000);
+    assert.ok(offStarts[1].at >= firstExitedAt, `Early retry must wait for exit (${offStarts[1].at} >= ${firstExitedAt})`);
+  }
+
+  // 6. Pause / offline / track switch or external abort before slot frees prevents early retry
+  for (const kind of ["canRetry-false", "external-abort"]) {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const ext = new AbortController();
+    let allowRetry = true;
+    const offStarts = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r73-${kind}`,
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      externalSignal: ext.signal,
+      canRetryTimeout: () => allowRetry,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal }) => {
+          offStarts.push(Date.now() - base);
+          await wait(9_000, signal);
+          return null;
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "migu", resolve: async ({ signal }) => { await wait(2_200, signal); return null; } },
+        { key: "kugou", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(5_500, base);
+    if (kind === "canRetry-false") allowRetry = false;
+    else ext.abort();
+    await stepTo(13_000, base);
+    await job;
+    assert.equal(offStarts.length, 1, kind);
+  }
+
+  // 7. Early official retry fails -> Round 2 deduplicates (strictly 2 official calls total) and fallback wins
+  {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r73-early-fail-dedup",
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          if (!forceRefresh) {
+            await wait(9_000, signal);
+            return null;
+          }
+          await wait(500, signal);
+          return null; // early official retry fails
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "migu", resolve: async ({ signal }) => { await wait(2_200, signal); return null; } },
+        {
+          key: "kuwo",
+          resolve: async ({ signal, forceRefresh }) => {
+            if (!forceRefresh) {
+              await wait(15_000, signal);
+              return null;
+            }
+            await wait(200, signal);
+            return { url: "https://kuwo.example/r2-win.mp3", source: "kuwo", time: 200_000, dt: 200_000 };
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(15_000, base);
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "kuwo");
+    assert.equal(offStarts.length, 2, "Must NEVER execute a 3rd official call in round 2");
+    assert.equal(offStarts[1].at, 6200);
+    assert.equal(res.maxObservedConcurrency, 2);
+  }
+
+  // 8. Only GD aliases (pyncmd + gdmusic = 1 independent service) do NOT trigger early official retry
+  {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r73-single-service-gd",
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => true,
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? 200 : 9_000, signal);
+          return { url: "https://official.example/gd-only.mp3", source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        { key: "pyncmd", resolve: async ({ signal }) => { await wait(15_000, signal); return null; } },
+        { key: "gdmusic", resolve: async ({ signal }) => { await wait(2_200, signal); return null; } }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await flush();
+    await stepTo(12_600, base);
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(offStarts.length, 2);
+    assert.ok(offStarts[1].at >= 12_000, `Single-service GD must not trigger early retry, got ${offStarts[1].at}`);
+  }
+});
