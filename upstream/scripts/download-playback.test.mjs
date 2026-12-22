@@ -5446,3 +5446,162 @@ test('R103 coordinator 真正限制 200ms 竞速上限（回调完全忽略 sign
     assert.deepEqual(started, []);
   }
 });
+
+test('R104 目标切换（发出前/返回后/解析 JSON 后）均拒绝发送或丢弃结果，正常成功路径零次调用有效性校验', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_400_000 });
+  const { registerHooks } = await import('node:module');
+  const { existsSync } = await import('node:fs');
+  const { fileURLToPath, pathToFileURL } = await import('node:url');
+  const { dirname, resolve } = await import('node:path');
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    }
+  });
+  t.after(() => hook.deregister());
+  const { fetchAndroidExhaustedPyncmdPrefetch } = await import('../src/renderer/services/androidLocalPrefetch.ts');
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const prevWindow = globalThis.window;
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const tokA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const tokB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const baseCfg = {
+    mode: 'local',
+    localPort: 30488,
+    localToken: tokA,
+    customApiUrl: '',
+    customMusicApiUrl: '',
+    floatingLyricEnabled: false
+  };
+
+  // 1) Target switches BEFORE fetchFn runs (between 1st read and pre-send check) -> 0 fetch calls
+  for (const mutate of [
+    (c) => ({ ...c, localPort: 30489 }),
+    (c) => ({ ...c, localToken: tokB }),
+    (c) => ({ ...c, customMusicApiUrl: 'https://remote.example.invalid' }),
+    (c) => ({ ...c, mode: 'custom' })
+  ]) {
+    let reads = 0;
+    let fetchCalls = 0;
+    globalThis.window = {
+      AlgerAndroid: {
+        getServerConfig: () => {
+          reads += 1;
+          const active = reads >= 2 ? mutate(baseCfg) : baseCfg;
+          return JSON.stringify(active);
+        }
+      }
+    };
+    const out = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '歌', artist: '人', dt: 229500 },
+      { fetchImpl: async () => { fetchCalls += 1; return { ok: true, status: 200, json: async () => ({ code: 200 }) }; } }
+    );
+    assert.equal(out, null);
+    assert.equal(fetchCalls, 0);
+  }
+
+  // 2) Target switches DURING fetchFn -> response discarded (null)
+  for (const mutate of [
+    (c) => ({ ...c, localPort: 30489 }),
+    (c) => ({ ...c, localToken: tokB }),
+    (c) => ({ ...c, customMusicApiUrl: 'https://remote.example.invalid' })
+  ]) {
+    let cfg = baseCfg;
+    globalThis.window = {
+      AlgerAndroid: {
+        getServerConfig: () => JSON.stringify(cfg)
+      }
+    };
+    const out = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '歌', artist: '人', dt: 229500 },
+      {
+        fetchImpl: async () => {
+          cfg = mutate(baseCfg);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              code: 200,
+              data: { url: 'https://cdn.example.org/stale.mp3', platform: 'pyncmd', verified: true, fromCache: true }
+            })
+          };
+        }
+      }
+    );
+    assert.equal(out, null);
+  }
+
+  // 3) Target switches DURING resp.json() -> response discarded (null)
+  {
+    let cfg = baseCfg;
+    globalThis.window = {
+      AlgerAndroid: {
+        getServerConfig: () => JSON.stringify(cfg)
+      }
+    };
+    const out = await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: '108134', name: '歌', artist: '人', dt: 229500 },
+      {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            cfg = { ...baseCfg, localToken: tokB };
+            return {
+              code: 200,
+              data: { url: 'https://cdn.example.org/stale-json.mp3', platform: 'pyncmd', verified: true, fromCache: true }
+            };
+          }
+        })
+      }
+    );
+    assert.equal(out, null);
+  }
+
+  // 4) Normal success path calls isExhaustedPrefetchStillValid ZERO times and consumeExhaustedPrefetchFallback ZERO times
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let validChecks = 0;
+    let consumeCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r104-normal-zero-sync-check',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve({ url: 'https://cdn.example.org/ok.mp3', source: 'pyncmd', platform: 'pyncmd', time: 229500 }), 40)
+            )
+        },
+        {
+          key: 'migu',
+          resolve: () => new Promise((resolve) => setTimeout(() => resolve(null), 200))
+        }
+      ],
+      isExhaustedPrefetchStillValid: () => { validChecks += 1; return true; },
+      consumeExhaustedPrefetchFallback: async () => { consumeCalls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    t.mock.timers.tick(60);
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+    const res = await job;
+    assert.equal(res.outcome, 'playing');
+    assert.equal(validChecks, 0);
+    assert.equal(consumeCalls, 0);
+  }
+});

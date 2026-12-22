@@ -1520,20 +1520,18 @@ export const usePlayerCoreStore = defineStore(
             ? settingsStore.setData.enabledMusicSources.join(',')
             : null;
           const customApiPluginAtStart = Boolean(settingsStore.setData?.customApiPlugin);
-          const allowExhaustedPyncmdHandoff =
-            isTrustedAndroidLocalMusicServerActive() &&
-            shouldEnableAndroidExhaustedPyncmdHandoff({
-              isAndroid: isAndroid(),
-              preserveSourceOrder,
-              hasSongCustomConfig,
-              isExternalTrack: isExtTrack,
-              useCustomApi,
-              unblockEnabled,
-              isOffline: isOfflineNow(),
-              forceRefresh: effectiveForceRefresh,
-              isNumericNetease,
-              fallbackProviderKeys: fallbackProviders.map((p) => p.key)
-            });
+          const allowExhaustedPyncmdHandoff = shouldEnableAndroidExhaustedPyncmdHandoff({
+            isAndroid: isAndroid(),
+            preserveSourceOrder,
+            hasSongCustomConfig,
+            isExternalTrack: isExtTrack,
+            useCustomApi,
+            unblockEnabled,
+            isOffline: isOfflineNow(),
+            forceRefresh: effectiveForceRefresh,
+            isNumericNetease,
+            fallbackProviderKeys: fallbackProviders.map((p) => p.key)
+          });
           const isExhaustedPrefetchContextStillValid = (): boolean => {
             if (!allowExhaustedPyncmdHandoff) return false;
             try {

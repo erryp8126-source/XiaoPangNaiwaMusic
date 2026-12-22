@@ -19669,7 +19669,96 @@ test("R103 Android exhausted prefetch blocks custom/external/malformed targets a
     path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts"),
     "utf-8"
   );
-  assert.match(playerCoreSrc, /isTrustedAndroidLocalMusicServerActive\(\)/);
+  assert.match(playerCoreSrc, /const allowExhaustedPyncmdHandoff = shouldEnableAndroidExhaustedPyncmdHandoff\(/);
+  assert.doesNotMatch(
+    playerCoreSrc,
+    /const allowExhaustedPyncmdHandoff =\s*isTrustedAndroidLocalMusicServerActive\(\)/
+  );
+  assert.match(playerCoreSrc, /isExhaustedPrefetchContextStillValid[\s\S]{0,600}isTrustedAndroidLocalMusicServerActive\(\)/);
   assert.match(playerCoreSrc, /isExhaustedPrefetchStillValid:\s*allowExhaustedPyncmdHandoff/);
   assert.match(playerCoreSrc, /if \(!hit \|\| signal\.aborted \|\| !isExhaustedPrefetchContextStillValid\(\)\)/);
+});
+
+test("R104 androidLocalPrefetch rejects target switch across pre-send and post-fetch checks", async (t) => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath } = await import("node:url");
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(".") && context.parentURL?.startsWith("file:")) {
+        const candidate = path.resolve(path.dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+        if (fs.existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    }
+  });
+  t.after(() => hook.deregister());
+  const { fetchAndroidExhaustedPyncmdPrefetch } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/androidLocalPrefetch.ts")
+    ).href
+  );
+  const prevWindow = globalThis.window;
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const tok1 = "1111111111111111111111111111111111111111111111111111111111111111";
+  const tok2 = "2222222222222222222222222222222222222222222222222222222222222222";
+  let reads = 0;
+  let fetchCalls = 0;
+  globalThis.window = {
+    AlgerAndroid: {
+      getServerConfig: () => {
+        reads += 1;
+        return JSON.stringify({
+          mode: "local",
+          localPort: reads >= 2 ? 30490 : 30488,
+          localToken: tok1,
+          customApiUrl: "",
+          customMusicApiUrl: "",
+          floatingLyricEnabled: false
+        });
+      }
+    }
+  };
+  assert.equal(
+    await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: "108134", name: "Song", artist: "Artist", dt: 229500 },
+      { fetchImpl: async () => { fetchCalls += 1; throw new Error("must not call"); } }
+    ),
+    null
+  );
+  assert.equal(fetchCalls, 0);
+
+  let cfg = {
+    mode: "local",
+    localPort: 30488,
+    localToken: tok1,
+    customApiUrl: "",
+    customMusicApiUrl: "",
+    floatingLyricEnabled: false
+  };
+  globalThis.window = { AlgerAndroid: { getServerConfig: () => JSON.stringify(cfg) } };
+  assert.equal(
+    await fetchAndroidExhaustedPyncmdPrefetch(
+      { id: "108134", name: "Song", artist: "Artist", dt: 229500 },
+      {
+        fetchImpl: async () => {
+          cfg = { ...cfg, localToken: tok2 };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              code: 200,
+              data: { url: "https://cdn.example.org/x.mp3", platform: "pyncmd", verified: true, fromCache: true }
+            })
+          };
+        }
+      }
+    ),
+    null
+  );
 });

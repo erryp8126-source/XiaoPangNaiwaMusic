@@ -100,6 +100,19 @@ export function resolveTrustedAndroidLocalMusicTarget(): TrustedAndroidLocalMusi
   };
 }
 
+function isSameTrustedTarget(
+  expected: TrustedAndroidLocalMusicTarget,
+  actual: TrustedAndroidLocalMusicTarget | null
+): boolean {
+  return Boolean(
+    actual &&
+      actual.origin === expected.origin &&
+      actual.port === expected.port &&
+      actual.token === expected.token &&
+      actual.endpointUrl === expected.endpointUrl
+  );
+}
+
 export function isTrustedAndroidLocalMusicServerActive(): boolean {
   return resolveTrustedAndroidLocalMusicTarget() !== null;
 }
@@ -209,8 +222,11 @@ export async function fetchAndroidExhaustedPyncmdPrefetch(
 
   try {
     const work = (async (): Promise<ResolvedCandidateAudio | null> => {
-      // 发出前最后一次确认本机服务与令牌未变且未取消
-      if (localCtrl.signal.aborted || !resolveTrustedAndroidLocalMusicTarget()) {
+      // 发出前最后一次确认本机服务 origin/port/token 与首次校验完全一致且未取消
+      if (
+        localCtrl.signal.aborted ||
+        !isSameTrustedTarget(target, resolveTrustedAndroidLocalMusicTarget())
+      ) {
         return null;
       }
       const resp = await fetchFn(requestUrl, {
@@ -227,12 +243,17 @@ export async function fetchAndroidExhaustedPyncmdPrefetch(
         localCtrl.signal.aborted ||
         !resp ||
         !resp.ok ||
-        resp.status !== 200
+        resp.status !== 200 ||
+        !isSameTrustedTarget(target, resolveTrustedAndroidLocalMusicTarget())
       ) {
         return null;
       }
       const body = await resp.json();
-      if (localCtrl.signal.aborted || body?.code !== 200) {
+      if (
+        localCtrl.signal.aborted ||
+        body?.code !== 200 ||
+        !isSameTrustedTarget(target, resolveTrustedAndroidLocalMusicTarget())
+      ) {
         return null;
       }
       const resolved = body?.data;
