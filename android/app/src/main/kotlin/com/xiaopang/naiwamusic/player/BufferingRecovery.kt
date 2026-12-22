@@ -106,10 +106,11 @@ internal object BufferingRecovery {
 
     // A temporary downgrade or a reconnect on the old URL isn't a fresh resolution.
     fun shouldRefresh(reused: Boolean, cacheKey: String?, networkError: Boolean): Boolean =
-        networkError && (reused || cacheKey?.endsWith(CACHE_SUFFIX) == true)
+        networkError && (reused || cacheKey?.endsWith(CACHE_SUFFIX) == true || AudioCacheManager.isTemporaryNoCacheKey(cacheKey))
 
     fun recoveryKey(original: String, economy: Boolean, reuse: Boolean): String = when {
         reuse -> original
+        AudioCacheManager.isTemporaryNoCacheKey(original) -> ""
         economy -> original.removeSuffix(CACHE_SUFFIX) + CACHE_SUFFIX
         else -> original.removeSuffix(CACHE_SUFFIX)
     }

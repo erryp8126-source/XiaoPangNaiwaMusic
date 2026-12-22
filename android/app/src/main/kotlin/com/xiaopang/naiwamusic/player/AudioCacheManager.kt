@@ -33,6 +33,22 @@ object AudioCacheManager {
     private const val CACHE_DIR_NAME = "media_audio_cache"
     const val BYTES_PER_MB: Long = 1024L * 1024L
     const val MIN_VALID_CACHED_BYTES: Long = 800L * 1024L
+    internal const val TEMP_DOWNGRADE_NOCACHE_PREFIX = "__tmp_downgrade_nocache__:"
+
+    internal fun buildTemporaryDowngradeNoCacheKey(songId: String, effectiveQuality: String): String =
+        "${TEMP_DOWNGRADE_NOCACHE_PREFIX}${songId.trim()}_${effectiveQuality.trim().ifBlank { "standard" }}"
+
+    internal fun isTemporaryNoCacheKey(cacheKey: String?): Boolean =
+        !cacheKey.isNullOrBlank() && cacheKey.startsWith(TEMP_DOWNGRADE_NOCACHE_PREFIX)
+
+    internal fun shouldBypassDiskCacheForSpec(uri: Uri?, cacheKey: String?): Boolean {
+        if (isTemporaryNoCacheKey(cacheKey)) return true
+        val scheme = uri?.scheme?.lowercase() ?: ""
+        val host = uri?.host?.lowercase() ?: ""
+        val isRemoteHttp = (scheme == "http" || scheme == "https") &&
+            host != "127.0.0.1" && host != "localhost"
+        return !isRemoteHttp
+    }
 
     data class CacheLimitUpdateResult(
         val maxMb: Int,
@@ -335,12 +351,11 @@ object AudioCacheManager {
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val uri = dataSpec.uri
-            val scheme = uri.scheme?.lowercase() ?: ""
-            val host = uri.host?.lowercase() ?: ""
-            val isRemoteHttp = (scheme == "http" || scheme == "https") &&
-                host != "127.0.0.1" && host != "localhost"
-            val chosen = if (isRemoteHttp) cachedSource else directSource
+            val chosen = if (shouldBypassDiskCacheForSpec(dataSpec.uri, dataSpec.key)) {
+                directSource
+            } else {
+                cachedSource
+            }
             activeSource = chosen
             return chosen.open(dataSpec)
         }

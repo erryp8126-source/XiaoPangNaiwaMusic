@@ -309,6 +309,89 @@ class MusicPlaybackService : MediaSessionService() {
         internal const val STALL_BUFFER_MS = 5_000
         internal const val SLOW_DOWNSTREAM_BANDWIDTH_KBPS = 500
 
+        internal data class NativeLoadCachePlan(
+            val customCacheKey: String?,
+            val writeResolvedUrlCache: Boolean,
+            val allowPlayedStreamWrite: Boolean,
+            val discardPartialHighQualityCache: Boolean,
+            val temporaryDowngrade: Boolean,
+            val effectiveQuality: String
+        )
+
+        internal fun resolveNativeLoadCachePlan(
+            songId: String,
+            url: String,
+            requestedQuality: String,
+            temporaryDowngrade: Boolean,
+            effectiveQuality: String?,
+            discardPartialRequested: Boolean,
+            defaultCacheKey: String?
+        ): NativeLoadCachePlan {
+            val normRequested = requestedQuality.trim().ifBlank { "higher" }
+            val normEffective = effectiveQuality?.trim().orEmpty()
+            val validDowngrade = temporaryDowngrade &&
+                normEffective.isNotBlank() &&
+                !normEffective.equals(normRequested, ignoreCase = true) &&
+                songId.isNotBlank() &&
+                isRemoteCacheableHttpUrl(url)
+            if (validDowngrade) {
+                return NativeLoadCachePlan(
+                    customCacheKey = AudioCacheManager.buildTemporaryDowngradeNoCacheKey(songId, normEffective),
+                    writeResolvedUrlCache = false,
+                    allowPlayedStreamWrite = false,
+                    discardPartialHighQualityCache = false,
+                    temporaryDowngrade = true,
+                    effectiveQuality = normEffective
+                )
+            }
+            return NativeLoadCachePlan(
+                customCacheKey = defaultCacheKey,
+                writeResolvedUrlCache = true,
+                allowPlayedStreamWrite = true,
+                discardPartialHighQualityCache = discardPartialRequested,
+                temporaryDowngrade = false,
+                effectiveQuality = normRequested
+            )
+        }
+
+        internal fun fallbackBitrateForQuality(quality: String): Int? = when (quality.trim().lowercase()) {
+            "standard" -> 128_000
+            "higher" -> 192_000
+            "exhigh" -> 320_000
+            else -> null
+        }
+
+        internal fun buildStreamQualityPayload(
+            songId: String,
+            instanceId: Int,
+            bitrate: Int?,
+            economy: Boolean,
+            host: String?,
+            temporaryDowngrade: Boolean,
+            effectiveQuality: String,
+            requestedQuality: String
+        ): Map<String, Any>? {
+            if (temporaryDowngrade) {
+                val effectiveBitrate = bitrate ?: fallbackBitrateForQuality(effectiveQuality) ?: 128_000
+                return buildMap {
+                    put("songId", songId)
+                    put("instanceId", instanceId)
+                    put("bitrate", effectiveBitrate)
+                    put("source", "official")
+                    put("temporaryDowngrade", true)
+                    put("effectiveQuality", effectiveQuality)
+                    put("requestedQuality", requestedQuality)
+                }
+            }
+            val resolvedBitrate = bitrate ?: return null
+            return buildMap {
+                put("songId", songId)
+                put("instanceId", instanceId)
+                put("bitrate", resolvedBitrate)
+                if (economy) put("source", if (host == "app.pd.nf.migu.cn") "migu" else "official")
+            }
+        }
+
         internal fun isExplicitSlowNetwork(downstreamBandwidthKbps: Int?): Boolean =
             downstreamBandwidthKbps != null && downstreamBandwidthKbps in 1 until SLOW_DOWNSTREAM_BANDWIDTH_KBPS
 
@@ -961,6 +1044,10 @@ class MusicPlaybackService : MediaSessionService() {
     private var economyJob: Job? = null
     @Volatile
     private var streamQuality: Map<String, Any>? = null
+    @Volatile
+    private var currentTrackTemporaryDowngrade: Boolean = false
+    @Volatile
+    private var currentTrackEffectiveQuality: String = ""
     private var interruptedRetryInstanceId: Int? = null
     private var pausedRecoveryState: BufferingRecovery.Pending? = null
     private var reusedStreamInstance: Int? = null
@@ -1428,13 +1515,17 @@ class MusicPlaybackService : MediaSessionService() {
         val format = exoPlayer.audioFormat
         val bitrate = BufferingRecovery.compressedBitrate(
             format?.sampleMimeType, format?.averageBitrate ?: 0, economy
-        ) ?: return null
-        return buildMap {
-            put("songId", currentSongId)
-            put("instanceId", currentInstanceId)
-            put("bitrate", bitrate)
-            if (economy) put("source", if (config.uri.host == "app.pd.nf.migu.cn") "migu" else "official")
-        }
+        )
+        return buildStreamQualityPayload(
+            songId = currentSongId,
+            instanceId = currentInstanceId,
+            bitrate = bitrate,
+            economy = economy,
+            host = config.uri.host,
+            temporaryDowngrade = currentTrackTemporaryDowngrade,
+            effectiveQuality = currentTrackEffectiveQuality,
+            requestedQuality = nativeMusicQuality
+        )
     }
 
     private fun syncStreamQuality() {
@@ -1566,7 +1657,8 @@ class MusicPlaybackService : MediaSessionService() {
                 )
                 if (isPlaying) {
                     val source = exoPlayer.currentMediaItem?.localConfiguration
-                    if (source != null && source.customCacheKey == "song_${currentSongId}_${nativeMusicQuality}" &&
+                    if (!currentTrackTemporaryDowngrade &&
+                        source != null && source.customCacheKey == "song_${currentSongId}_${nativeMusicQuality}" &&
                         source.uri.toString() == currentPlayUrl && isRemoteCacheableHttpUrl(currentPlayUrl)) {
                         playedStreams.put(
                             currentSongId, nativeMusicQuality, currentPlayUrl,
@@ -2445,6 +2537,10 @@ class MusicPlaybackService : MediaSessionService() {
         val rejectedUrl = previousUrl.takeIf { rejectPrevious && it.isNotBlank() }
         val reuseStream = reconnect && rejectedUrl == null && isRemoteCacheableHttpUrl(previousUrl)
         val cacheKey = BufferingRecovery.recoveryKey(originalCacheKey, prepared != null, reuseStream)
+        if (!reuseStream && prepared == null && AudioCacheManager.isTemporaryNoCacheKey(originalCacheKey)) {
+            currentTrackTemporaryDowngrade = false
+            currentTrackEffectiveQuality = ""
+        }
 
         Log.w(
             TAG,
@@ -2970,6 +3066,8 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBitmap = null
         currentArtworkBytes = null
         playbackConfirmationTracker.reset()
+        currentTrackTemporaryDowngrade = false
+        currentTrackEffectiveQuality = ""
         currentPlayUrl = url
         nativeQueueIndex = queueIndex
         isNativeManagedTrack = true
@@ -3294,6 +3392,8 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBitmap = null
         currentArtworkBytes = null
         currentPlayUrl = ""
+        currentTrackTemporaryDowngrade = false
+        currentTrackEffectiveQuality = ""
         progress = BufferingRecovery.Progress(currentInstanceId, currentSongId)
         shortAudioRetryJob?.cancel()
         shortAudioRetryJob = null
@@ -3710,6 +3810,8 @@ class MusicPlaybackService : MediaSessionService() {
         currentSongId = item.id
         currentSource = item.source.ifBlank { "netease" }
         playbackConfirmationTracker.reset()
+        currentTrackTemporaryDowngrade = false
+        currentTrackEffectiveQuality = ""
         isNativeManagedTrack = true
         isTransitioningTrack = true
         userPaused = false
@@ -3822,6 +3924,8 @@ class MusicPlaybackService : MediaSessionService() {
             invalidateEnginePrefetchHandoff()
             playedStreams.clear()
             backgroundPrefetchFailureCache.clear()
+            currentTrackTemporaryDowngrade = false
+            currentTrackEffectiveQuality = ""
         }
     }
 
@@ -4022,17 +4126,40 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.asString
                     ?.ifBlank { "netease" }
                     ?: "netease"
+                val payloadTemporaryDowngrade = payload.get("temporaryDowngrade")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asBoolean == true
+                val payloadEffectiveQuality = payload.get("effectiveQuality")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString
+                    ?.trim()
+                val payloadDiscardPartial = payload.get("discardPartialAudioCache")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asBoolean == true
+                val cachePlan = resolveNativeLoadCachePlan(
+                    songId = currentSongId,
+                    url = url,
+                    requestedQuality = nativeMusicQuality,
+                    temporaryDowngrade = payloadTemporaryDowngrade,
+                    effectiveQuality = payloadEffectiveQuality,
+                    discardPartialRequested = replacingStream || payloadDiscardPartial,
+                    defaultCacheKey = defaultRemoteCacheKey(currentSongId, url)
+                )
                 queueRevision += 1L
                 currentSource = payloadSource
                 playbackConfirmationTracker.reset()
+                currentTrackTemporaryDowngrade = cachePlan.temporaryDowngrade
+                currentTrackEffectiveQuality = if (cachePlan.temporaryDowngrade) cachePlan.effectiveQuality else ""
                 currentPlayUrl = url
                 if (currentSongId.isNotBlank()) {
                     backgroundPrefetchFailureCache.invalidateSong(currentSongId)
-                    resolvedUrlCache.put(
-                        currentSongId, nativeMusicQuality, url,
-                        source = currentSource,
-                        accountKey = accountCacheFingerprint(nativeUserCookie)
-                    )
+                    if (cachePlan.writeResolvedUrlCache) {
+                        resolvedUrlCache.put(
+                            currentSongId, nativeMusicQuality, url,
+                            source = currentSource,
+                            accountKey = accountCacheFingerprint(nativeUserCookie)
+                        )
+                    }
                 }
                 val payloadFav = payload.get("isFavorite")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
@@ -4119,12 +4246,10 @@ class MusicPlaybackService : MediaSessionService() {
                     ?.asBoolean == true
                 // A frontend retry can arrive before native recovery evicts the old response.
                 // Keep complete tracks, except when the active item itself is a short notice.
-                val rejectedKey = if (replacingStream && !isPodcastFlag &&
+                val rejectedKey = if (!cachePlan.temporaryDowngrade && replacingStream && !isPodcastFlag &&
                     shouldTriggerShortAudioRecovery(exoPlayer.duration, currentExpectedDurationMs, 0, true)
                 ) exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey else null
-                val discardPartial = replacingStream || payload.get("discardPartialAudioCache")
-                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asBoolean == true
+                val discardPartial = !cachePlan.temporaryDowngrade && cachePlan.discardPartialHighQualityCache
                 val currentItem = NativeQueueItem(
                     id = currentSongId,
                     name = currentTitle,
@@ -4160,7 +4285,13 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 if (!discardPartial) {
                     val start = preparing.finish(ticket, currentInstanceId, userPaused) ?: return@post
-                    applyPreparedMediaItem(buildMediaItemWithMeta(currentItem, url, nativeQueueIndex, nativeIsFm), start.positionMs)
+                    applyPreparedMediaItem(
+                        buildMediaItemWithMeta(
+                            currentItem, url, nativeQueueIndex, nativeIsFm,
+                            customCacheKey = cachePlan.customCacheKey
+                        ),
+                        start.positionMs
+                    )
                 } else {
                     exoPlayer.clearMediaItems()
                     audioRecoveryGeneration++
@@ -4318,6 +4449,8 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
+        currentTrackTemporaryDowngrade = false
+        currentTrackEffectiveQuality = ""
         clearPendingSeek()
         pausedRecoveryState = null
         interruptedRetryInstanceId = null
@@ -4370,6 +4503,8 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
+        currentTrackTemporaryDowngrade = false
+        currentTrackEffectiveQuality = ""
         clearPendingSeek()
         pendingTrackSyncJson = null
         isTransitioningTrack = false
