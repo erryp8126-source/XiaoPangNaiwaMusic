@@ -162,4 +162,83 @@ class AndroidJsBridgeAudioLoadTest {
         assertSame(trackB, pendingLoads.cancel(11, "222"))
         assertFalse(pendingLoads.isCurrent(trackB))
     }
+
+    @Test
+    fun r90ExplicitAudioStopRevokesUndeliveredColdStartLoadWithoutBlockingLaterLoads() {
+        val pendingLoads = MusicPlaybackService.PendingLoads()
+        val delivered = mutableListOf<Triple<String, MusicPlaybackService.PendingLoads.Ticket, () -> Boolean>>()
+        var stopCalls = 0
+
+        // 1) Positive instanceId: cold-start load not yet delivered -> stop revokes synchronously -> late isCurrent=false
+        val coldA = AndroidJsBridge.dispatchAudioLoad(
+            """{"songId":"coldA","instanceId":7}""",
+            pendingLoads
+        ) { obj, ticket, stillSelected ->
+            delivered.add(Triple(obj.get("songId").asString, ticket, stillSelected))
+        }
+        assertNotNull(coldA)
+        assertTrue(delivered.last().third())
+
+        val revokedColdA = AndroidJsBridge.dispatchAudioStop(pendingLoads) { stopCalls++ }
+        assertSame(coldA, revokedColdA)
+        assertEquals(1, stopCalls)
+        assertFalse(pendingLoads.isCurrent(coldA!!))
+        assertFalse(delivered.last().third())
+
+        // 2) Duplicate explicit stop is idempotent and still invokes service stop
+        assertNull(AndroidJsBridge.dispatchAudioStop(pendingLoads) { stopCalls++ })
+        assertEquals(2, stopCalls)
+
+        // 3) Legacy omitted instanceId (0): cold-start load -> explicit stop prevents resurrection
+        val legacyCold = AndroidJsBridge.dispatchAudioLoad(
+            """{"songId":"legacyCold"}""",
+            pendingLoads
+        ) { obj, ticket, stillSelected ->
+            delivered.add(Triple(obj.get("songId").asString, ticket, stillSelected))
+        }
+        assertNotNull(legacyCold)
+        assertTrue(delivered.last().third())
+        assertSame(legacyCold, AndroidJsBridge.dispatchAudioStop(pendingLoads) { stopCalls++ })
+        assertEquals(3, stopCalls)
+        assertFalse(delivered.last().third())
+
+        // 4) Load A -> stop -> load B: B stays current and per-instance cancel still works for B
+        val aAfter = AndroidJsBridge.dispatchAudioLoad(
+            """{"songId":"100","instanceId":12}""",
+            pendingLoads
+        ) { obj, ticket, stillSelected ->
+            delivered.add(Triple(obj.get("songId").asString, ticket, stillSelected))
+        }
+        assertSame(aAfter, AndroidJsBridge.dispatchAudioStop(pendingLoads) { stopCalls++ })
+        val b = AndroidJsBridge.dispatchAudioLoad(
+            """{"songId":"200","instanceId":13}""",
+            pendingLoads
+        ) { obj, ticket, stillSelected ->
+            delivered.add(Triple(obj.get("songId").asString, ticket, stillSelected))
+        }
+        assertNotNull(b)
+        assertFalse(pendingLoads.isCurrent(aAfter!!))
+        assertTrue(pendingLoads.isCurrent(b!!))
+        assertTrue(delivered.last().third())
+        assertSame(b, pendingLoads.cancel(13, "200"))
+        assertFalse(delivered.last().third())
+
+        // 5) A -> B -> A -> stop -> A (identical songId & instanceId identity safety)
+        val x1 = AndroidJsBridge.dispatchAudioLoad("""{"songId":"555","instanceId":1}""", pendingLoads) { _, _, _ -> }!!
+        val y = AndroidJsBridge.dispatchAudioLoad("""{"songId":"666","instanceId":2}""", pendingLoads) { _, _, _ -> }!!
+        val x2 = AndroidJsBridge.dispatchAudioLoad("""{"songId":"555","instanceId":1}""", pendingLoads) { _, _, _ -> }!!
+        assertFalse(pendingLoads.isCurrent(x1))
+        assertFalse(pendingLoads.isCurrent(y))
+        assertTrue(pendingLoads.isCurrent(x2))
+        assertSame(x2, AndroidJsBridge.dispatchAudioStop(pendingLoads) { stopCalls++ })
+        assertFalse(pendingLoads.isCurrent(x2))
+        val x3 = AndroidJsBridge.dispatchAudioLoad("""{"songId":"555","instanceId":1}""", pendingLoads) { _, _, _ -> }!!
+        assertFalse(pendingLoads.isCurrent(x2))
+        assertTrue(pendingLoads.isCurrent(x3))
+
+        // 6) Normal load without stop remains current
+        val normal = AndroidJsBridge.dispatchAudioLoad("""{"songId":"777","instanceId":14}""", pendingLoads) { _, _, _ -> }!!
+        assertFalse(pendingLoads.isCurrent(x3))
+        assertTrue(pendingLoads.isCurrent(normal))
+    }
 }

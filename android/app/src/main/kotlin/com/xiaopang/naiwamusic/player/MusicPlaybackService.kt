@@ -1164,6 +1164,13 @@ class MusicPlaybackService : MediaSessionService() {
             ticket.active.set(false)
             return if (ticket.cancelDispatched.compareAndSet(false, true)) ticket else null
         }
+
+        fun revokeCurrent(): Ticket? {
+            val ticket = latest.get() ?: return null
+            val revokedNow = ticket.active.compareAndSet(true, false)
+            latest.compareAndSet(ticket, null)
+            return if (revokedNow) ticket else null
+        }
     }
 
     internal data class PreparedStart(val instance: Int, val song: String, val startedAt: Long) {

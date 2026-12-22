@@ -199,4 +199,44 @@ class PendingLoadCancelTest {
         pendingLoads.supersede("3396891269")
         assertTrue(pendingLoads.isCurrent(t))
     }
+
+    @Test
+    fun r90RevokeCurrentIsAtomicIdentitySafeAndPreservesPerInstanceCancel() {
+        val pendingLoads = MusicPlaybackService.PendingLoads()
+
+        // Empty stop returns null
+        assertNull(pendingLoads.revokeCurrent())
+
+        // Cold-start begin(A) -> revokeCurrent() -> isCurrent(A)==false; duplicate revoke returns null
+        val a = pendingLoads.begin("songA", 10)
+        assertTrue(pendingLoads.isCurrent(a))
+        assertSame(a, pendingLoads.revokeCurrent())
+        assertFalse(pendingLoads.isCurrent(a))
+        assertNull(pendingLoads.revokeCurrent())
+
+        // cancel() after revokeCurrent() returns null
+        assertNull(pendingLoads.cancel(10, "songA"))
+
+        // revokeCurrent() after begin(A) does not affect subsequent begin(B)
+        val b = pendingLoads.begin("songB", 11)
+        assertTrue(pendingLoads.isCurrent(b))
+        assertFalse(pendingLoads.isCurrent(a))
+        // Per-instance cancel on non-stopped load B still works unchanged
+        assertSame(b, pendingLoads.cancel(11, "songB"))
+        assertFalse(pendingLoads.isCurrent(b))
+        assertNull(pendingLoads.revokeCurrent())
+
+        // A -> B -> A identity revocation across identical (song, instanceId)
+        val a1 = pendingLoads.begin("3396891269", 1)
+        val mid = pendingLoads.begin("1060914", 2)
+        val a2 = pendingLoads.begin("3396891269", 1)
+        assertFalse(pendingLoads.isCurrent(a1))
+        assertFalse(pendingLoads.isCurrent(mid))
+        assertTrue(pendingLoads.isCurrent(a2))
+        assertSame(a2, pendingLoads.revokeCurrent())
+        assertFalse(pendingLoads.isCurrent(a2))
+        val a3 = pendingLoads.begin("3396891269", 1)
+        assertFalse(pendingLoads.isCurrent(a2))
+        assertTrue(pendingLoads.isCurrent(a3))
+    }
 }

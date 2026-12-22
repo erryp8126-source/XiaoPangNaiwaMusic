@@ -100,6 +100,15 @@ class AndroidJsBridge(
             return ticket
         }
 
+        internal fun dispatchAudioStop(
+            pendingLoads: MusicPlaybackService.PendingLoads,
+            onStopService: () -> Unit
+        ): MusicPlaybackService.PendingLoads.Ticket? {
+            val revoked = pendingLoads.revokeCurrent()
+            onStopService()
+            return revoked
+        }
+
         internal fun pickNeteaseUserCookie(candidates: List<String?>): String {
             for (raw in candidates) {
                 val trimmed = raw?.trim().orEmpty()
@@ -552,7 +561,9 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun audioStop() {
-        MusicPlaybackService.instance?.stopPlayback()
+        dispatchAudioStop(pendingLoads) {
+            MusicPlaybackService.instance?.stopPlayback()
+        }
     }
 
     @JavascriptInterface
