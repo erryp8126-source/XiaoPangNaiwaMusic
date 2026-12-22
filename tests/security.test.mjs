@@ -3614,6 +3614,9 @@ test("music-api observability & tiered rate limits: health syncs package.json ve
 
   const ncmApi = require("netease-cloud-music-api-alger");
   const originalLoginStatus = ncmApi.login_status;
+  // Pin Date.now inside this test scope to avoid flaky 60s rate-limit bucket rollovers
+  const originalDateNow = Date.now;
+  Date.now = () => 1_770_000_030_000;
 
   try {
     const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf-8"));
@@ -3760,6 +3763,7 @@ test("music-api observability & tiered rate limits: health syncs package.json ve
     assert.equal(writeLimited.headers.get("x-ratelimit-tier"), "write");
     assert.ok(Number(writeLimited.headers.get("retry-after")) >= 1);
   } finally {
+    Date.now = originalDateNow;
     ncmApi.login_status = originalLoginStatus;
     for (const k of envKeys) {
       if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
