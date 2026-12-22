@@ -17560,3 +17560,280 @@ test("R83: Android weak-net official timeout retry temporarily downgrades withou
     globalThis.localStorage = prevLsNh;
   }
 });
+
+test("R84: safe AMLL TTML subset parsing, lyric quality selection, translation alignment, and real loadLrc", async () => {
+  const { registerHooks, createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const req = createRequire(import.meta.url);
+  const { DOMParser: XmlDomParser } = req(
+    path.join(repoRoot, "upstream/node_modules/@xmldom/xmldom")
+  );
+  const domParserFactory = () => new XmlDomParser({ onError: () => {} });
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+
+  const resolveTsPath = (base) => {
+    for (const ext of ["", ".ts", ".js", "/index.ts"]) {
+      const candidate = base + ext;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+
+  const r84Modules = new Map([
+    ["virtual:r84-lodash", `export const cloneDeep = (v) => structuredClone(v);`],
+    ["virtual:r84-api-music", `export const getMusicLrc = async (id) => globalThis.__r84Env.getMusicLrc(id);
+      export const getMusicUrl = async () => ({ data: { data: [] } });
+      export const getParsingMusicUrl = async () => ({ data: { data: null } });`],
+    ["virtual:r84-api-search", `export const getExternalLyric = async (params) => globalThis.__r84Env.getExternalLyric(params);`],
+    ["virtual:r84-db", `export const musicDB = { getData: async () => null, saveData: async () => {} };`],
+    ["virtual:r84-reqmgr", `export const playbackRequestManager = { isRequestValid: () => true };`],
+    ["virtual:r84-offline", `export const useOfflineAvailabilityStore = () => ({ isOffline: false });`],
+    ["virtual:r84-songcfg", `export const SongSourceConfigManager = { getConfig: () => null };`],
+    ["virtual:r84-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false;`],
+    ["virtual:r84-linear", `export const getImageLinearBackground = async () => ({});`],
+    ["virtual:r84-feedback", `export const notifyPlaybackBufferingRetry = () => {};`],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (r84Modules.has(specifier)) return { url: specifier, shortCircuit: true };
+      const parentIsR84 =
+        context.parentURL?.includes("r84_spec") ||
+        context.parentURL?.includes("/upstream/src/renderer/");
+      if (parentIsR84) {
+        if (specifier === "lodash") return { url: "virtual:r84-lodash", shortCircuit: true };
+        if (specifier === "@/api/music") return { url: "virtual:r84-api-music", shortCircuit: true };
+        if (specifier === "@/api/search") return { url: "virtual:r84-api-search", shortCircuit: true };
+        if (specifier === "@/hooks/musicDB") return { url: "virtual:r84-db", shortCircuit: true };
+        if (specifier === "@/services/playbackRequestManager") return { url: "virtual:r84-reqmgr", shortCircuit: true };
+        if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:r84-songcfg", shortCircuit: true };
+        if (specifier === "@/store/modules/offlineAvailability") return { url: "virtual:r84-offline", shortCircuit: true };
+        if (specifier === "@/utils") return { url: "virtual:r84-utils", shortCircuit: true };
+        if (specifier === "@/utils/linearColor") return { url: "virtual:r84-linear", shortCircuit: true };
+        if (specifier === "@/utils/playbackFeedback") return { url: "virtual:r84-feedback", shortCircuit: true };
+        if (specifier.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+          if (target) return { url: `${target}?r84_spec=1`, shortCircuit: true };
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const cleanParent = context.parentURL.split("?")[0];
+          const parentDir = path.dirname(fileURLToPath(cleanParent));
+          const target = resolveTsPath(path.resolve(parentDir, specifier));
+          if (target) return { url: `${target}?r84_spec=1`, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (r84Modules.has(url)) return { format: "module", source: r84Modules.get(url), shortCircuit: true };
+      if (url.includes("/utils/yrcParser.ts")) {
+        const cleanPath = fileURLToPath(url.split("?")[0]);
+        const src = fs.readFileSync(cleanPath, "utf8").replace(
+          /export class LyricParseError extends Error \{\s*constructor\(\s*message: string,\s*public readonly line\?: string\s*\) \{\s*super\(message\);\s*this\.name = 'LyricParseError';\s*\}\s*\}/,
+          `export class LyricParseError extends Error {\n  line?: string;\n  constructor(message: string, line?: string) {\n    super(message);\n    this.line = line;\n    this.name = 'LyricParseError';\n  }\n}`
+        );
+        return { format: "module-typescript", source: src, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  const prevDomParser = globalThis.DOMParser;
+  const prevR84Env = globalThis.__r84Env;
+  globalThis.DOMParser = XmlDomParser;
+  globalThis.__r84Env = {
+    getMusicLrc: async () => ({ data: {} }),
+    getExternalLyric: async () => ({ data: {} }),
+  };
+
+  try {
+    const ttmlMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/ttmlParser.ts")).href}?r84_spec=1`
+    );
+    const qualityMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/lyricQuality.ts")).href}?r84_spec=1`
+    );
+    const hooksMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "hooks/usePlayerHooks.ts")).href}?r84_spec=1`
+    );
+
+    // 1. Timestamp parsing coverage
+    assert.equal(ttmlMod.parseTtmlTimestampMs("01:02:03.450"), 3_723_450);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("02:15.5"), 135_500);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("12.5s"), 12_500);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("500ms"), 500);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("0.5m"), 30_000);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("1h"), 3_600_000);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("-1s"), null);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("00:75.000"), null);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("999h"), null);
+    assert.equal(ttmlMod.parseTtmlTimestampMs("NaN"), null);
+
+    // 2. Valid AMLL namespaced TTML (word-by-word, spaces, head & inline translations, roman/bg exclusion, plain line)
+    const sampleTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    xmlns:amll="http://www.example.com/amll">
+  <head>
+    <metadata>
+      <amll:translations>
+        <amll:translation xml:lang="zh-CN">
+          <amll:text for="L1">你好世界</amll:text>
+        </amll:translation>
+      </amll:translations>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:00:01.000" end="00:00:04.500" itunes:key="L1">
+        <span begin="00:00:01.000" end="00:00:02.000">Hello</span> <span begin="00:00:02.100" end="00:00:03.400">world</span>
+        <span ttm:role="x-roman">he lo wor ld</span>
+        <span ttm:role="x-bg">(echo echo)</span>
+      </p>
+      <p begin="00:05.00" end="00:08.50" itunes:key="L2">
+        <span begin="5.0s" end="6.2s">晚风</span><span begin="6.3s" end="7.8s">轻轻吹</span>
+        <span ttm:role="x-translation">Soft evening breeze</span>
+        <span ttm:role="x-bg">(和声)</span>
+      </p>
+      <p begin="10s" dur="3000ms">单纯逐行歌词</p>
+    </div>
+  </body>
+</tt>`;
+    const parsedTtml = ttmlMod.parseTtmlLyrics(sampleTtml, { domParserFactory });
+    assert.equal(parsedTtml.success, true);
+    assert.equal(parsedTtml.format, "ttml");
+    assert.equal(parsedTtml.lyric.hasWordByWord, true);
+    assert.deepEqual(parsedTtml.lyric.lrcTimeArray, [1, 5, 10]);
+    assert.equal(parsedTtml.lyric.lrcArray[0].text, "Hello world");
+    assert.equal(parsedTtml.lyric.lrcArray[0].trText, "你好世界");
+    assert.equal(parsedTtml.lyric.lrcArray[0].words.length, 2);
+    assert.equal(parsedTtml.lyric.lrcArray[0].words[0].space, true);
+    assert.equal(parsedTtml.lyric.lrcArray[0].words[1].space, false);
+    assert.equal(parsedTtml.lyric.lrcArray[1].text, "晚风轻轻吹");
+    assert.equal(parsedTtml.lyric.lrcArray[1].trText, "Soft evening breeze");
+    assert.equal(parsedTtml.lyric.lrcArray[2].text, "单纯逐行歌词");
+    assert.equal(parsedTtml.lyric.lrcArray[2].hasWordByWord, false);
+    assert.ok(!JSON.stringify(parsedTtml.lyric).includes("echo echo"), "Background vocals must be excluded");
+    assert.ok(!JSON.stringify(parsedTtml.lyric).includes("he lo"), "Romanization must be excluded");
+
+    // 3. Malicious, oversized, deep, and malformed XML rejections
+    assert.equal(ttmlMod.parseTtmlLyrics(`<!DOCTYPE tt [<!ENTITY xxe "bad">]><tt><body><p begin="1s">&xxe;</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<?xml-stylesheet type="text/xsl" href="evil.xsl"?><tt><body><p begin="1s">a</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><script>alert(1)</script><p begin="1s">a</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><p begin="1s" onclick="x()">a</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><p begin="1s" href="javascript:alert(1)">a</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><p begin="1s">${"a".repeat(520 * 1024)}</p></body></tt>`, { domParserFactory }).success, false);
+    const deepOpen = "<div>".repeat(40);
+    const deepClose = "</div>".repeat(40);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body>${deepOpen}<p begin="1s">x</p>${deepClose}</body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><p begin="5s" end="2s">inverted</p></body></tt>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<tt><body><p begin="1s">unclosed`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(`<html><body>not ttml</body></html>`, { domParserFactory }).success, false);
+    assert.equal(ttmlMod.parseTtmlLyrics(sampleTtml, { domParserFactory: () => { throw new Error("boom"); } }).success, false);
+
+    // 4. Quality selection matrix (synthetic fixtures)
+    const fullLrc = Array.from({ length: 8 }, (_, i) => {
+      const sec = String((i + 1) * 5).padStart(2, "0");
+      return `[00:${sec}.00]第${i + 1}句完整歌词正文`;
+    }).join("\n");
+    const goodYrc = Array.from({ length: 8 }, (_, i) => {
+      const t = (i + 1) * 5000;
+      return `[${t},3000](${t},1000,0)第(${t + 1000},1000,0)句(${t + 2000},1000,0)歌词${i + 1}`;
+    }).join("\n");
+    const creditsOnlyYrc = `[0,2000](0,1000,0)作词：甲\n[2000,2000](2000,1000,0)作曲：乙`;
+    const sparseYrc = `[5000,2000](5000,1000,0)第(6000,1000,0)一\n[10000,2000](10000,1000,0)第(11000,1000,0)二`;
+    const outOfBoundsYrc = Array.from({ length: 8 }, (_, i) => {
+      const t = 400_000 + i * 5000;
+      return `[${t},3000](${t},1000,0)越(${t + 1000},1000,0)界(${t + 2000},1000,0)行${i}`;
+    }).join("\n");
+    const pseudoSingleWordYrc = Array.from({ length: 8 }, (_, i) => {
+      const t = (i + 1) * 5000;
+      return `[${t},3000](${t},3000,0)这是一整句伪逐字歌词内容${i}`;
+    }).join("\n");
+    const pseudoZeroDurYrc = Array.from({ length: 8 }, (_, i) => {
+      const t = (i + 1) * 5000;
+      return `[${t},3000](${t},0,0)伪(${t},0,0)逐(${t},0,0)字${i}`;
+    }).join("\n");
+
+    assert.equal(qualityMod.selectBestLyric([{ format: "yrc", raw: creditsOnlyYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 }).selectedFormat, "lrc");
+    assert.equal(qualityMod.selectBestLyric([{ format: "yrc", raw: sparseYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 }).selectedFormat, "lrc");
+    assert.equal(qualityMod.selectBestLyric([{ format: "yrc", raw: outOfBoundsYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 60_000 }).selectedFormat, "lrc");
+    const pseudoSel1 = qualityMod.selectBestLyric([{ format: "yrc", raw: pseudoSingleWordYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 });
+    assert.equal(pseudoSel1.lyric.hasWordByWord, false);
+    const pseudoSel2 = qualityMod.selectBestLyric([{ format: "yrc", raw: pseudoZeroDurYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 });
+    assert.equal(pseudoSel2.lyric.hasWordByWord, false);
+
+    const goodSel = qualityMod.selectBestLyric([{ format: "yrc", raw: goodYrc }, { format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 });
+    assert.equal(goodSel.selectedFormat, "yrc");
+    assert.equal(goodSel.lyric.hasWordByWord, true);
+
+    const ttmlSel = qualityMod.selectBestLyric([{ format: "ttml", raw: sampleTtml }, { format: "lrc", raw: "[00:01.00]Hello\n[00:05.00]晚风\n[00:10.00]单纯" }], { songDurationMs: 60_000, domParserFactory });
+    assert.equal(ttmlSel.selectedFormat, "ttml");
+    assert.equal(ttmlSel.lyric.hasWordByWord, true);
+
+    // Mixed invalid/untimed + valid timed lines
+    const mixedLrc = `乱码文本无时间\n[00:05.00]正常第一行歌词\n[00:10.00]正常第二行歌词\n[00:15.00]正常第三行歌词`;
+    const mixedSel = qualityMod.selectBestLyric([{ format: "lrc", raw: mixedLrc }], { songDurationMs: 60_000 });
+    assert.equal(mixedSel.report.usable, true);
+    assert.ok(mixedSel.report.timedLineCount >= 3);
+
+    // Existing usable lyric protection against empty/broken incoming
+    const existing = qualityMod.selectBestLyric([{ format: "lrc", raw: fullLrc }], { songDurationMs: 120_000 }).lyric;
+    const preserved = qualityMod.selectBestLyric([{ format: "yrc", raw: creditsOnlyYrc }], { songDurationMs: 120_000, existingLyric: existing });
+    assert.equal(preserved.lyric.lrcArray.length, 8);
+
+    // Pure instrumental, short song, and unknown duration (dt=0)
+    assert.equal(qualityMod.selectBestLyric([{ format: "lrc", raw: "[00:00.00]纯音乐，请欣赏" }], { songDurationMs: 180_000 }).report.usable, true);
+    assert.equal(qualityMod.selectBestLyric([{ format: "lrc", raw: "[00:05.00]短歌第一句\n[00:15.00]短歌第二句" }], { songDurationMs: 25_000 }).report.usable, true);
+    assert.equal(qualityMod.selectBestLyric([{ format: "lrc", raw: fullLrc }], { songDurationMs: 0 }).report.outOfBoundsCount, 0);
+
+    // 5. Unique nearest-time translation alignment (no index mismatch, no duplicates)
+    const lyricsForTr = [
+      { text: "Line A", trText: "", startTime: 5000, duration: 2000 },
+      { text: "Line B", trText: "", startTime: 6000, duration: 2000 },
+      { text: "Line C", trText: "内嵌译文", startTime: 20000, duration: 2000 },
+    ];
+    const tlyricShifted = `[00:05.10]翻译A\n[00:20.00]会被跳过\n[00:40.00]远离时间`;
+    const aligned = qualityMod.alignLyricTranslations(lyricsForTr, [5, 6, 20], tlyricShifted);
+    assert.equal(aligned[0].trText, "翻译A");
+    assert.equal(aligned[1].trText, "", "Translation must never be duplicated onto adjacent line");
+    assert.equal(aligned[2].trText, "内嵌译文", "Embedded TTML translation must be preserved");
+
+    // 6. Real loadLrc integration (broken YRC falls back to LRC; external track path works)
+    globalThis.__r84Env.getMusicLrc = async () => ({
+      data: {
+        yrc: { lyric: sparseYrc },
+        lrc: { lyric: fullLrc },
+        tlyric: { lyric: "[00:05.00]第一句译文\n[00:10.00]第二句译文" },
+      },
+    });
+    const loaded = await hooksMod.loadLrc(123456, { id: 123456, name: "测试", dt: 120_000, source: "netease" });
+    assert.equal(loaded.lrcArray.length, 8);
+    assert.equal(loaded.hasWordByWord, false);
+    assert.equal(loaded.lrcArray[0].trText, "第一句译文");
+    assert.equal(loaded.lrcArray[1].trText, "第二句译文");
+
+    globalThis.__r84Env.getExternalLyric = async () => ({
+      data: {
+        lrc: { lyric: "[00:02.00]外部第一句\n[00:06.00]外部第二句" },
+        tlyric: { lyric: "[00:02.10]External line 1" },
+      },
+    });
+    const extLoaded = await hooksMod.loadLrc("ext_joox_abc123", {
+      id: "ext_joox_abc123",
+      name: "外部歌",
+      dt: 60_000,
+      source: "external",
+      externalTrack: { provider: "joox", trackId: "abc123" },
+    });
+    assert.equal(extLoaded.lrcArray.length, 2);
+    assert.equal(extLoaded.lrcArray[0].trText, "External line 1");
+  } finally {
+    hook.deregister();
+    globalThis.DOMParser = prevDomParser;
+    globalThis.__r84Env = prevR84Env;
+  }
+});
