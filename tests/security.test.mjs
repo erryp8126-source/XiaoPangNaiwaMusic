@@ -19393,3 +19393,45 @@ test("R95-2: mobile landscape lyric centering math, instant/smooth policy, and s
   assert.match(vueSrc, /id="`landscape-lyric-line-\$\{index\}`"[\s\S]{0,240}@click\.stop="item\.startTime !== -1 \? seekToLyricLine\(index\) : null"/);
   assert.match(vueSrc, /scheduleImmediateLyricCenter\('landscape'\)/);
 });
+
+test("R98 Android post-neutral-GD independent window gate scopes strictly to auto first round", async () => {
+  const { shouldEnableAndroidPostNeutralGdWindow } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  const eligible = {
+    isAndroid: true,
+    preserveSourceOrder: false,
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    unblockEnabled: true,
+    isOffline: false,
+    forceRefresh: false
+  };
+  assert.equal(shouldEnableAndroidPostNeutralGdWindow(eligible), true);
+
+  for (const denied of [
+    { ...eligible, isAndroid: false },
+    { ...eligible, preserveSourceOrder: true },
+    { ...eligible, hasSongCustomConfig: true },
+    { ...eligible, isExternalTrack: true },
+    { ...eligible, useCustomApi: true },
+    { ...eligible, unblockEnabled: false },
+    { ...eligible, isOffline: true },
+    { ...eligible, forceRefresh: true }
+  ]) {
+    assert.equal(shouldEnableAndroidPostNeutralGdWindow(denied), false);
+  }
+
+  const playerCoreSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts"),
+    "utf-8"
+  );
+  assert.match(
+    playerCoreSrc,
+    /allowPostNeutralGdWindow:\s*shouldEnableAndroidPostNeutralGdWindow\(\{[\s\S]{0,360}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
+  );
+});

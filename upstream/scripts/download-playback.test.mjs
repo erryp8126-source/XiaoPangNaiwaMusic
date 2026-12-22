@@ -3907,3 +3907,432 @@ test('R89 显式 stop 与按实例取消语义：兼容新旧桥、挂起/已载
     else delete globalThis.navigator;
   }
 });
+
+test('R98 GD 中性跳过后允许后发独立源一次性获得 4300ms 窗口，108493/3382908505 首轮命中 migu 且保留另一路 2500ms 轮转', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 500_000 });
+  const { PlaybackSourceCoordinator, POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS } = await import(
+    '../src/renderer/services/playbackSourceCoordinator.ts'
+  );
+  assert.equal(POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS, 4300);
+
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeProvider = (key, planFn, log, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal, forceRefresh, timeoutMs, markNeutralSkip }) =>
+      new Promise((resolve) => {
+        const entry = {
+          key,
+          forceRefresh: Boolean(forceRefresh),
+          timeoutMs,
+          aborted: false,
+          result: 'pending'
+        };
+        log.push(entry);
+        const spec = planFn(entry);
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.neutral) markNeutralSkip?.();
+          entry.result = spec.candidate ? 'ok' : 'null';
+          resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(id);
+            entry.aborted = true;
+            entry.result = 'aborted';
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceTo = async (job, steps) => {
+    await flush();
+    for (const ms of steps) {
+      t.mock.timers.tick(ms);
+      await flush();
+    }
+    return await job;
+  };
+
+  // 1) Track 108493 simulated timeline: pyncmd neutral skip 89ms, kuwo fails 3453ms (rotated at 2500ms), migu ok 2719ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r98-108493',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      canRetryTimeout: () => true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 236 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 89, neutral: true }), log),
+        makeProvider('kuwo', () => ({ delayMs: 3453 }), log),
+        makeProvider('migu', () => ({
+          delayMs: 2719,
+          candidate: { url: 'https://migu.example/108493.mp3', source: 'migu', platform: 'migu', time: 247507 }
+        }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 3000 }), log),
+        makeProvider('kugou', () => ({ delayMs: 931 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceTo(job, [89, 147, 2353, 366]);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(res.elapsedMs, 2955);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 1);
+    assert.equal(pc.getPostNeutralGdWindowWinCount(), 1);
+    const kuwoCall = log.find((c) => c.key === 'kuwo');
+    const miguCalls = log.filter((c) => c.key === 'migu');
+    assert.equal(kuwoCall.timeoutMs, 2500);
+    assert.equal(kuwoCall.aborted, true);
+    assert.equal(miguCalls.length, 1);
+    assert.equal(miguCalls[0].forceRefresh, false);
+    assert.equal(miguCalls[0].timeoutMs, 4300);
+  }
+
+  // 2) Track 3382908505 simulated timeline: pyncmd neutral skip 98ms, migu ok 3847ms in round 1
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r98-3382908505',
+      expectedDurationMs: 185040,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      canRetryTimeout: () => true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 228 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 98, neutral: true }), log),
+        makeProvider('kuwo', () => ({ delayMs: 3100 }), log),
+        makeProvider('migu', () => ({
+          delayMs: 3847,
+          candidate: { url: 'https://migu.example/3382908505.mp3', source: 'migu', platform: 'migu', time: 185040 }
+        }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 45, neutral: true }), log),
+        makeProvider('kugou', () => ({ delayMs: 1004 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceTo(job, [98, 130, 2370, 45, 1004, 428]);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal(res.elapsedMs, 4075);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 1);
+    assert.equal(pc.getPostNeutralGdWindowWinCount(), 1);
+    const miguCalls = log.filter((c) => c.key === 'migu');
+    assert.equal(miguCalls.length, 1);
+    assert.equal(miguCalls[0].forceRefresh, false);
+    assert.equal(miguCalls[0].timeoutMs, 4300);
+    assert.equal(log.find((c) => c.key === 'kuwo').timeoutMs, 2500);
+  }
+
+  // 3) Symmetric migu -> kuwo order: kuwo gets 4300ms while migu keeps 2500ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r98-symmetric-kuwo',
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 90, neutral: true }), log),
+        makeProvider('migu', () => ({ delayMs: 3600 }), log),
+        makeProvider('kuwo', () => ({
+          delayMs: 3400,
+          candidate: { url: 'https://kuwo.example/sym.mp3', source: 'kuwo', platform: 'kuwo', time: 220000 }
+        }), log),
+        makeProvider('kugou', () => ({ delayMs: 1200 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceTo(job, [90, 110, 2390, 1010]);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(log.find((c) => c.key === 'migu').timeoutMs, 2500);
+    assert.equal(log.find((c) => c.key === 'kuwo').timeoutMs, 4300);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 1);
+    assert.equal(pc.getPostNeutralGdWindowWinCount(), 1);
+  }
+
+  // 4) Fast path unchanged & exhausted 4300ms window still rotates to kugou
+  {
+    const pcFast = new PlaybackSourceCoordinator();
+    const logFast = [];
+    const fastJob = pcFast.playWithVerificationAndFallback({
+      cacheKey: 'r98-fast',
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 150 }), logFast, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 80, neutral: true }), logFast),
+        makeProvider('kuwo', () => ({ delayMs: 2500 }), logFast),
+        makeProvider('migu', () => ({
+          delayMs: 280,
+          candidate: { url: 'https://migu.example/fast.mp3', source: 'migu', platform: 'migu', time: 220000 }
+        }), logFast),
+        makeProvider('kugou', () => ({ delayMs: 1000 }), logFast)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const fastRes = await advanceTo(fastJob, [80, 70, 280]);
+    assert.equal(fastRes.outcome, 'playing');
+    assert.equal(fastRes.winnerProviderKey, 'migu');
+    assert.equal(fastRes.elapsedMs, 430);
+
+    const pcExhaust = new PlaybackSourceCoordinator();
+    const logExhaust = [];
+    const exhaustJob = pcExhaust.playWithVerificationAndFallback({
+      cacheKey: 'r98-exhaust',
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), logExhaust, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 80, neutral: true }), logExhaust),
+        makeProvider('kuwo', () => ({ delayMs: 5000 }), logExhaust),
+        makeProvider('migu', () => ({ delayMs: 5000 }), logExhaust),
+        makeProvider('kugou', () => ({
+          delayMs: 2100,
+          candidate: { url: 'https://kugou.example/fallback.mp3', source: 'kugou', platform: 'kugou', time: 220000 }
+        }), logExhaust)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const exhaustRes = await advanceTo(exhaustJob, [80, 120, 2380, 1920, 180]);
+    assert.equal(exhaustRes.outcome, 'playing');
+    assert.equal(exhaustRes.winnerProviderKey, 'kugou');
+    assert.equal(logExhaust.find((c) => c.key === 'migu').timeoutMs, 4300);
+    assert.equal(logExhaust.find((c) => c.key === 'migu').aborted, true);
+    assert.equal(pcExhaust.getPostNeutralGdWindowGrantCount(), 1);
+    assert.equal(pcExhaust.getPostNeutralGdWindowWinCount(), 0);
+  }
+});
+
+test('R98 排除场景不授 4300ms 窗口、保留试听/探测校验、快速切歌取消后迟到结果绝不启播', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 800_000 });
+  const { PlaybackSourceCoordinator } = await import(
+    '../src/renderer/services/playbackSourceCoordinator.ts'
+  );
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeProvider = (key, planFn, log, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal, timeoutMs, markNeutralSkip }) =>
+      new Promise((resolve) => {
+        const entry = { key, timeoutMs, aborted: false };
+        log.push(entry);
+        const spec = planFn(entry);
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.neutral) markNeutralSkip?.();
+          resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(id);
+            entry.aborted = true;
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.then(() => { settled = true; }, () => { settled = true; });
+    await flush();
+    for (let elapsed = 0; !settled && elapsed < maxMs; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R98 test timed out: ${label}`);
+    return await job;
+  };
+
+  // Excluded cases: opt-in false, non-neutral GD 429, manual preserveSourceOrder,
+  // forceRefresh=true, weak-net budgetMs=12000 (no stacking over 4000), tight budgetMs=6500
+  const cases = [
+    { name: 'opt_in_false', opts: { allowPostNeutralGdWindow: false, budgetMs: 8000 }, neutral: true, expectMiguTmo: 2500 },
+    { name: 'gd_non_neutral_429', opts: { allowPostNeutralGdWindow: true, budgetMs: 8000 }, neutral: false, expectMiguTmo: 2500 },
+    { name: 'preserve_source_order', opts: { allowPostNeutralGdWindow: true, budgetMs: 8000, preserveSourceOrder: true }, neutral: true, expectMiguTmo: 6500 },
+    { name: 'force_refresh', opts: { allowPostNeutralGdWindow: true, budgetMs: 8000, forceRefresh: true }, neutral: true, expectMiguTmo: 2500 },
+    { name: 'weak_net_12000_no_stack', opts: { allowPostNeutralGdWindow: true, budgetMs: 12000 }, neutral: true, expectMiguTmo: 4000 },
+    { name: 'tight_budget_6500', opts: { allowPostNeutralGdWindow: true, budgetMs: 6500 }, neutral: true, expectMiguTmo: 2500 }
+  ];
+  for (const tc of cases) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r98-excl-${tc.name}`,
+      expectedDurationMs: 220000,
+      ...tc.opts,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 90, neutral: tc.neutral }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1000 }), log),
+        makeProvider('migu', () => ({ delayMs: 1000 }), log),
+        makeProvider('kugou', () => ({ delayMs: 100 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, tc.name);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 0, tc.name);
+    const migu = log.find((c) => c.key === 'migu');
+    assert.equal(migu.timeoutMs, tc.expectMiguTmo, tc.name);
+  }
+
+  // R49 already granted (1060914 pattern): kuwo gets 3200ms, migu stays 2500ms, zero post-neutral grants
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r98-1060914-no-dup',
+      expectedDurationMs: 266693,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 120 }), log, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 780, neutral: true }), log),
+        makeProvider('kuwo', () => ({
+          delayMs: 2890,
+          candidate: { url: 'https://kuwo.example/1060914.mp3', source: 'kuwo', platform: 'kuwo', time: 266693 }
+        }), log),
+        makeProvider('migu', () => ({ delayMs: 3109 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 500 }), log)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, '1060914-no-dup');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(log.find((c) => c.key === 'kuwo').timeoutMs, 3200);
+    assert.equal(log.find((c) => c.key === 'migu').timeoutMs, 2500);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 0);
+  }
+
+  // Trial clip returned inside 4300ms window is actually returned and rejected before kugou wins
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    const events = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r98-trial-reject',
+      expectedDurationMs: 240000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), [], true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 90, neutral: true }), []),
+        makeProvider('kuwo', () => ({ delayMs: 3000 }), []),
+        {
+          key: 'migu',
+          resolve: ({ signal }) => new Promise((resolve) => {
+            const id = setTimeout(() => {
+              if (signal.aborted) return;
+              events.push('migu-trial-returned');
+              resolve({ url: 'https://migu.example/trial.mp3', source: 'migu', platform: 'migu', time: 30000 });
+            }, 2900);
+            signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+          })
+        },
+        makeProvider('kugou', () => ({
+          delayMs: 800,
+          candidate: { url: 'https://kugou.example/full.mp3', source: 'kugou', platform: 'kugou', time: 240000 }
+        }), [])
+      ],
+      probeUrl: async (url) => !url.includes('trial'),
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'trial-reject');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kugou');
+    assert.equal(events.includes('migu-trial-returned'), true);
+    assert.deepEqual(started, ['https://kugou.example/full.mp3']);
+
+    // Quick track switch cancels in-flight 4300ms window and late result never starts playback
+    const switchPc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    const switchStarted = [];
+    const switchLog = [];
+    const switchJob = switchPc.playWithVerificationAndFallback({
+      cacheKey: 'r98-cancel',
+      expectedDurationMs: 240000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      externalSignal: ac.signal,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), switchLog, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 90, neutral: true }), switchLog),
+        makeProvider('kuwo', () => ({ delayMs: 3500 }), switchLog),
+        makeProvider('migu', () => ({
+          delayMs: 3200,
+          candidate: { url: 'https://migu.example/late.mp3', source: 'migu', platform: 'migu', time: 240000 }
+        }), switchLog),
+        makeProvider('kugou', () => ({ delayMs: 1000 }), switchLog)
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { switchStarted.push(cand.url); }
+    });
+    await flush();
+    t.mock.timers.tick(90); await flush();
+    t.mock.timers.tick(110); await flush();
+    assert.equal(switchLog.find((c) => c.key === 'migu').timeoutMs, 4300);
+    t.mock.timers.tick(1000); await flush();
+    ac.abort();
+    const cancelRes = await advanceToDone(switchJob, 'cancel');
+    assert.equal(cancelRes.outcome, 'cancelled');
+    t.mock.timers.tick(5000); await flush();
+    assert.deepEqual(switchStarted, []);
+  }
+
+  // Single fallback source, custom/lxMusic/qq-bound never receive 4300ms post-neutral window
+  for (const extra of [
+    { name: 'single_fallback', fb: ['pyncmd', 'migu'], expectTmo: { migu: 6500 } },
+    { name: 'custom_pinned', fb: ['pyncmd', 'kuwo', 'custom', 'kugou'], expectTmo: { custom: 6500 } },
+    { name: 'lx_pinned', fb: ['pyncmd', 'kuwo', 'lxMusic', 'kugou'], expectTmo: { lxMusic: 6500 } },
+    { name: 'qq_bound_pinned', fb: ['pyncmd', 'kuwo', 'qq-bound', 'kugou'], expectTmo: { 'qq-bound': 6500 } }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r98-extra-${extra.name}`,
+      expectedDurationMs: 220000,
+      budgetMs: 8000,
+      allowPostNeutralGdWindow: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200 }), log, true),
+      fallbackProviders: extra.fb.map((k) =>
+        makeProvider(k, () => ({ delayMs: k === 'pyncmd' ? 90 : 300, neutral: k === 'pyncmd' }), log)
+      ),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, extra.name);
+    assert.equal(pc.getPostNeutralGdWindowGrantCount(), 0, extra.name);
+    for (const [k, tmo] of Object.entries(extra.expectTmo)) {
+      assert.equal(log.find((c) => c.key === k).timeoutMs, tmo, `${extra.name}:${k}`);
+    }
+  }
+});

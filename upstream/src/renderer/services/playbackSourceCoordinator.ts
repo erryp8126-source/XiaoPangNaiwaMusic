@@ -73,6 +73,7 @@ export const NATIVE_STARTUP_WINDOW_MS = 10_000;
 export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
 const PENDING_START_TAKEOVER_DELAY_MS = 2500;
 const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
+export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const BUDGET_STALL_RECORD_MS = 2500;
 const BUDGET_STALL_GLOBAL_FAULT_MS = 4000;
@@ -273,6 +274,28 @@ export function shouldEnableAndroidEarlyOfficialRetry(params: {
   );
 }
 
+export function shouldEnableAndroidPostNeutralGdWindow(params: {
+  isAndroid: boolean;
+  preserveSourceOrder: boolean;
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  unblockEnabled: boolean;
+  isOffline: boolean;
+  forceRefresh: boolean;
+}): boolean {
+  return Boolean(
+    params.isAndroid &&
+    !params.preserveSourceOrder &&
+    !params.hasSongCustomConfig &&
+    !params.isExternalTrack &&
+    !params.useCustomApi &&
+    params.unblockEnabled &&
+    !params.isOffline &&
+    !params.forceRefresh
+  );
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -340,6 +363,7 @@ export interface PlayWithCoordinatorOptions {
   forceRefresh?: boolean;
   allowHardRejectExtension?: boolean;
   allowEarlyOfficialRetry?: boolean;
+  allowPostNeutralGdWindow?: boolean;
   officialTimeoutRetryDowngradeQuality?: string | null;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -639,10 +663,20 @@ export class PlaybackSourceCoordinator {
   private coldStartPending = true;
   private slowUntil = 0;
   private pendingStartTakeovers = 0;
+  private postNeutralGdWindowGrants = 0;
+  private postNeutralGdWindowWins = 0;
 
-  // Read-only counter for QA/diagnostics (no URLs, track IDs, or user data).
+  // Read-only counters for QA/diagnostics (no URLs, track IDs, or user data).
   public getPendingStartTakeoverCount(): number {
     return this.pendingStartTakeovers;
+  }
+
+  public getPostNeutralGdWindowGrantCount(): number {
+    return this.postNeutralGdWindowGrants;
+  }
+
+  public getPostNeutralGdWindowWinCount(): number {
+    return this.postNeutralGdWindowWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
@@ -1224,6 +1258,8 @@ export class PlaybackSourceCoordinator {
         let patientActive = false;
         let patientService: string | null = null;
         let independentShortGraceUsed = false;
+        let patientNeutralSkippedGd = false;
+        let postNeutralGdWindowUsed = false;
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -1233,7 +1269,10 @@ export class PlaybackSourceCoordinator {
         let officialFirstAttemptExited = false;
         const attemptedFallbackServices = new Set<string>();
         const retriedServerProbeKeys = new Set<string>();
-        const sourceStarts = new Map<ResolvedCandidateAudio, { key: string; at: number }>();
+        const sourceStarts = new Map<
+          ResolvedCandidateAudio,
+          { key: string; at: number; postNeutralWindow?: boolean }
+        >();
         const resolvingWorkers = new Map<
           AbortController,
           { key: string; service: string; at: number; isOfficial: boolean }
@@ -1348,6 +1387,9 @@ export class PlaybackSourceCoordinator {
           settled = true;
           const source = sourceStarts.get(winner);
           if (source) {
+            if (source.postNeutralWindow) {
+              this.postNeutralGdWindowWins += 1;
+            }
             this.observe(source.key, true, this.nowFn() - source.at);
             this.recordService(source.key, true);
           }
@@ -1577,9 +1619,37 @@ export class PlaybackSourceCoordinator {
               if (grantIndependentShortGrace) {
                 independentShortGraceUsed = true;
               }
+              const hasOtherIndependentResolving = Array.from(resolvingWorkers.values()).some(
+                (w) =>
+                  !w.isOfficial &&
+                  w.service !== 'gdstudio' &&
+                  w.service !== service &&
+                  !['custom', 'lxMusic', 'qq-bound'].includes(w.key)
+              );
+              const isPostNeutralTargetSource = key === 'migu' || key === 'kuwo';
+              const grantPostNeutralGdWindow =
+                Boolean(opts.allowPostNeutralGdWindow) &&
+                rotate &&
+                !forceRefresh &&
+                !provider.isOfficial &&
+                patientNeutralSkippedGd &&
+                !patientActive &&
+                !independentShortGraceUsed &&
+                !postNeutralGdWindowUsed &&
+                isPostNeutralTargetSource &&
+                hasOtherIndependentResolving &&
+                baseRotateMs < 3200 &&
+                remainingBudgetMs >=
+                  POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS + MIN_REMAINING_BUDGET_AFTER_GRACE_MS;
+              if (grantPostNeutralGdWindow) {
+                postNeutralGdWindowUsed = true;
+                this.postNeutralGdWindowGrants += 1;
+              }
               const rotateTimeoutMs = grantIndependentShortGrace
                 ? baseRotateMs + INDEPENDENT_SHORT_SLOT_GRACE_MS
-                : baseRotateMs;
+                : grantPostNeutralGdWindow
+                  ? POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS
+                  : baseRotateMs;
               const timeoutMs = rotate
                 ? Math.min(fullTimeout, rotateTimeoutMs)
                 : isEarlyOfficialRetry
@@ -1725,7 +1795,7 @@ export class PlaybackSourceCoordinator {
                 };
                 candidate = cand;
                 delivered.add(key);
-                sourceStarts.set(cand, { key, at });
+                sourceStarts.set(cand, { key, at, postNeutralWindow: grantPostNeutralGdWindow });
                 const canSkipOfficialProbe = Boolean(cand.fromOfficial && this.isOfficialSourceStable());
 
                 // Official stable fast-path inside max-2 race: skip Range verification completely
@@ -1870,6 +1940,15 @@ export class PlaybackSourceCoordinator {
               } finally {
                 if (patient) {
                   patientActive = false;
+                  if (
+                    patientService === 'gdstudio' &&
+                    neutralSkipped &&
+                    !candidate &&
+                    !workerCtrl.signal.aborted &&
+                    !masterAbort.signal.aborted
+                  ) {
+                    patientNeutralSkippedGd = true;
+                  }
                 }
                 if (
                   !settled &&

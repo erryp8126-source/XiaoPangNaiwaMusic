@@ -20,6 +20,7 @@ import {
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
   shouldEnableAndroidEarlyOfficialRetry,
+  shouldEnableAndroidPostNeutralGdWindow,
   shouldEnableAndroidWeakNetOfficialRetryDowngrade,
   type PlaybackPhase,
   type ResolvedCandidateAudio,
@@ -916,6 +917,7 @@ export const usePlayerCoreStore = defineStore(
       return {
         expectedDurationMs,
         useCustomApi,
+        unblockEnabled,
         officialProvider,
         fallbackProviders,
         cacheKey,
@@ -1426,6 +1428,7 @@ export const usePlayerCoreStore = defineStore(
           const {
             expectedDurationMs,
             useCustomApi,
+            unblockEnabled,
             officialProvider,
             fallbackProviders,
             cacheKey,
@@ -1489,13 +1492,17 @@ export const usePlayerCoreStore = defineStore(
             ),
             requestedQuality: currentQuality
           });
+          const effectiveForceRefresh = Boolean(
+            discardPartialAudioCache ||
+            (expiredUrl &&
+              !playbackSourceCoordinator.hasNewerPreparation(cacheKey, Number(originalMusic.expiredAt)))
+          );
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
             expectedDurationMs,
             initialPositionSec: sameTrackPosition,
-            forceRefresh: discardPartialAudioCache || (expiredUrl &&
-              !playbackSourceCoordinator.hasNewerPreparation(cacheKey, Number(originalMusic.expiredAt))),
+            forceRefresh: effectiveForceRefresh,
             onPhase: phase => {
               if (playbackRequestManager.isRequestValid(requestId)) playbackPhase.value = phase;
             },
@@ -1511,6 +1518,16 @@ export const usePlayerCoreStore = defineStore(
               useCustomApi,
               isNumericNetease,
               isOffline: isOfflineNow()
+            }),
+            allowPostNeutralGdWindow: shouldEnableAndroidPostNeutralGdWindow({
+              isAndroid: isAndroid(),
+              preserveSourceOrder,
+              hasSongCustomConfig,
+              isExternalTrack: isExtTrack,
+              useCustomApi,
+              unblockEnabled,
+              isOffline: isOfflineNow(),
+              forceRefresh: effectiveForceRefresh
             }),
             officialTimeoutRetryDowngradeQuality,
             onProviderFailure:
