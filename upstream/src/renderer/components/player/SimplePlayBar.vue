@@ -139,7 +139,11 @@ import { usePlayerStore } from '@/store/modules/player';
 import { secondToMinute } from '@/utils';
 import {
   computeProgressSliderKeyAction,
-  getDesktopPlayerAriaLabels
+  getDesktopPlayerAriaLabels,
+  hasVolumeChanged,
+  normalizePlayerVolume,
+  resolveMuteToggleVolume,
+  resolveWheelVolume
 } from '@/utils/desktopPlayerPresentation';
 
 const props = withDefaults(
@@ -160,23 +164,21 @@ const play = computed(() => playerStore.isPlay);
 // 播放模式
 const { playMode, playModeIcon, playModeText, togglePlayMode } = usePlayMode();
 
-// 音量控制
-const audioVolume = ref(
-  localStorage.getItem('volume') ? parseFloat(localStorage.getItem('volume') as string) : 1
-);
+// 音量控制（统一读写 playerStore.volume / setVolume，与底栏及快捷键同源且尊重 0）
+const currentVolume = computed(() => normalizePlayerVolume(playerStore.volume, 1));
 
 const volumeSlider = computed({
-  get: () => audioVolume.value * 100,
+  get: () => Math.round(currentVolume.value * 100),
   set: (value) => {
-    localStorage.setItem('volume', (value / 100).toString());
-    audioService.setVolume(value / 100);
-    audioVolume.value = value / 100;
+    const next = normalizePlayerVolume(value / 100, currentVolume.value);
+    if (!hasVolumeChanged(currentVolume.value, next)) return;
+    playerStore.setVolume(next);
   }
 });
 
 const getVolumeIcon = computed(() => {
-  if (audioVolume.value === 0) return 'ri-volume-mute-line';
-  if (audioVolume.value <= 0.5) return 'ri-volume-down-line';
+  if (currentVolume.value === 0) return 'ri-volume-mute-line';
+  if (currentVolume.value <= 0.5) return 'ri-volume-down-line';
   return 'ri-volume-up-line';
 });
 
@@ -184,7 +186,7 @@ const ariaLabels = computed(() =>
   getDesktopPlayerAriaLabels({
     isPlaying: play.value,
     isFullScreen: false,
-    isMuted: audioVolume.value === 0,
+    isMuted: currentVolume.value === 0,
     playModeText: playModeText.value,
     songTitle: playMusic.value?.name
   })
@@ -192,18 +194,18 @@ const ariaLabels = computed(() =>
 
 // 静音切换
 const mute = () => {
-  if (volumeSlider.value === 0) {
-    volumeSlider.value = 30;
-  } else {
-    volumeSlider.value = 0;
+  const next = resolveMuteToggleVolume(currentVolume.value);
+  if (hasVolumeChanged(currentVolume.value, next)) {
+    playerStore.setVolume(next);
   }
 };
 
 // 鼠标滚轮调整音量
 const handleVolumeWheel = (e: WheelEvent) => {
-  const delta = e.deltaY < 0 ? 5 : -5;
-  const newValue = Math.min(Math.max(volumeSlider.value + delta, 0), 100);
-  volumeSlider.value = newValue;
+  const next = resolveWheelVolume(currentVolume.value, e.deltaY);
+  if (hasVolumeChanged(currentVolume.value, next)) {
+    playerStore.setVolume(next);
+  }
 };
 
 // 播放控制

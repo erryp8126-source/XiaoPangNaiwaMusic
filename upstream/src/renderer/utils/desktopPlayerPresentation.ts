@@ -178,3 +178,39 @@ export function getDesktopPlayerAriaLabels(
     progress: '播放进度'
   };
 }
+
+/**
+ * 归一化播放器线性音量（严格尊重 0，避免 0 被 falsy 回退为 1）。
+ */
+export function normalizePlayerVolume(value: unknown, fallback = 1): number {
+  const safeFallback = Math.max(0, Math.min(1, Number.isFinite(fallback) ? fallback : 1));
+  if (value === null || value === undefined) return safeFallback;
+  if (typeof value === 'string' && value.trim() === '') return safeFallback;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return safeFallback;
+  return Math.max(0, Math.min(1, numeric));
+}
+
+/**
+ * 仅在音量产生实质变化时触发写入，避免打开全屏或边界滚轮时重复调用原生音量接口。
+ */
+export function hasVolumeChanged(current: number, next: number): boolean {
+  return Math.abs(normalizePlayerVolume(current) - normalizePlayerVolume(next)) >= 1e-4;
+}
+
+/**
+ * 桌面静音切换目标值：当前为 0 时恢复到 0.3，否则静音为 0。
+ */
+export function resolveMuteToggleVolume(current: number): number {
+  return normalizePlayerVolume(current) === 0 ? 0.3 : 0;
+}
+
+/**
+ * 滚轮微调音量（每格 5%，钳制在 [0, 1]）。
+ */
+export function resolveWheelVolume(current: number, deltaY: number): number {
+  const currentPercent = Math.round(normalizePlayerVolume(current) * 100);
+  const delta = deltaY < 0 ? 5 : -5;
+  const nextPercent = Math.min(100, Math.max(0, currentPercent + delta));
+  return Number((nextPercent / 100).toFixed(2));
+}

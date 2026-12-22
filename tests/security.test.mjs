@@ -19297,3 +19297,42 @@ test("R94: desktopPlayerPresentation gradient order, scoped vars, slider keys, S
   assert.match(simpleBarSrc, /@keydown="handleProgressKeyDown"/);
   assert.doesNotMatch(simpleBarSrc, /#1ed760|#73e49a/i);
 });
+
+test("R95-1: SimplePlayBar unifies volume state with playerStore, respects 0, and avoids redundant calls", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/desktopPlayerPresentation.ts")).href
+  );
+
+  // Respects 0 strictly and clamps out-of-range values
+  assert.equal(mod.normalizePlayerVolume(0), 0);
+  assert.equal(mod.normalizePlayerVolume("0"), 0);
+  assert.equal(mod.normalizePlayerVolume(-0.2), 0);
+  assert.equal(mod.normalizePlayerVolume(1.5), 1);
+  assert.equal(mod.normalizePlayerVolume(NaN, 0.5), 0.5);
+  assert.equal(mod.normalizePlayerVolume("", 0.4), 0.4);
+
+  // Guard against redundant setVolume calls
+  assert.equal(mod.hasVolumeChanged(0, 0), false);
+  assert.equal(mod.hasVolumeChanged(0.3, 0.30001), false);
+  assert.equal(mod.hasVolumeChanged(0, 0.3), true);
+
+  // Mute toggle and wheel step behavior
+  assert.equal(mod.resolveMuteToggleVolume(0), 0.3);
+  assert.equal(mod.resolveMuteToggleVolume(0.5), 0);
+  assert.equal(mod.resolveWheelVolume(0, 120), 0);
+  assert.equal(mod.resolveWheelVolume(0.3, -120), 0.35);
+  assert.equal(mod.resolveWheelVolume(0.3, 120), 0.25);
+  assert.equal(mod.resolveWheelVolume(1, -120), 1);
+
+  // Component must use playerStore.volume / playerStore.setVolume only
+  const simpleBarSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/player/SimplePlayBar.vue"),
+    "utf-8"
+  );
+  assert.match(simpleBarSrc, /playerStore\.volume/);
+  assert.match(simpleBarSrc, /playerStore\.setVolume/);
+  assert.doesNotMatch(simpleBarSrc, /localStorage\.getItem\(['"]volume['"]\)/);
+  assert.doesNotMatch(simpleBarSrc, /localStorage\.setItem\(['"]volume['"]/);
+  assert.doesNotMatch(simpleBarSrc, /audioService\.setVolume\(/);
+});
