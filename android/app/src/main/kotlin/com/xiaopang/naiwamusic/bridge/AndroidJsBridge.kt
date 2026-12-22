@@ -25,6 +25,7 @@ import com.xiaopang.naiwamusic.player.AudioCacheManager
 import com.xiaopang.naiwamusic.player.ListeningStatsTracker
 import com.xiaopang.naiwamusic.player.MusicPlaybackService
 import com.google.gson.Gson
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +52,53 @@ class AndroidJsBridge(
         private const val TAG = "AndroidJsBridge"
         internal const val NETEASE_AUTH_COOKIE_SECRET_KEY = "netease_auth_cookie"
         private val MUSIC_U_REGEX = Regex("(?:^|;\\s*)MUSIC_U=([^;\\s]+)")
+        private val DIGITS_ONLY_REGEX = Regex("^[0-9]+$")
+
+        internal sealed interface ParsedAudioLoad {
+            data class Valid(
+                val payload: JsonObject,
+                val songId: String,
+                val instanceId: Int
+            ) : ParsedAudioLoad
+
+            object Invalid : ParsedAudioLoad
+        }
+
+        internal fun parsePositiveIntInstanceId(element: JsonElement): Int? {
+            if (!element.isJsonPrimitive) return null
+            val primitive = element.asJsonPrimitive
+            if (!primitive.isNumber && !primitive.isString) return null
+            val text = runCatching { primitive.asString.trim() }.getOrNull() ?: return null
+            if (!DIGITS_ONLY_REGEX.matches(text)) return null
+            val value = text.toLongOrNull() ?: return null
+            return if (value in 1L..Int.MAX_VALUE.toLong()) value.toInt() else null
+        }
+
+        internal fun parseAudioLoadPayload(payloadJson: String): ParsedAudioLoad {
+            val obj = runCatching { JsonParser.parseString(payloadJson).asJsonObject }.getOrNull()
+                ?: return ParsedAudioLoad.Invalid
+            val rawInstanceId = obj.get("instanceId")
+            val instanceId = if (rawInstanceId == null || rawInstanceId.isJsonNull) {
+                0
+            } else {
+                val parsed = parsePositiveIntInstanceId(rawInstanceId) ?: return ParsedAudioLoad.Invalid
+                obj.addProperty("instanceId", parsed)
+                parsed
+            }
+            val songId = obj.get("songId")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+            return ParsedAudioLoad.Valid(obj, songId, instanceId)
+        }
+
+        internal fun dispatchAudioLoad(
+            payloadJson: String,
+            pendingLoads: MusicPlaybackService.PendingLoads,
+            onAccepted: (JsonObject, MusicPlaybackService.PendingLoads.Ticket, () -> Boolean) -> Unit
+        ): MusicPlaybackService.PendingLoads.Ticket? {
+            val parsed = parseAudioLoadPayload(payloadJson) as? ParsedAudioLoad.Valid ?: return null
+            val ticket = pendingLoads.begin(parsed.songId, parsed.instanceId)
+            onAccepted(parsed.payload, ticket) { pendingLoads.isCurrent(ticket) }
+            return ticket
+        }
 
         internal fun pickNeteaseUserCookie(candidates: List<String?>): String {
             for (raw in candidates) {
@@ -470,12 +518,10 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun audioLoad(payloadJson: String) {
-        val obj = runCatching { JsonParser.parseString(payloadJson).asJsonObject }.getOrNull() ?: return
-        val songId = obj.get("songId")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
-        val instanceId = obj.get("instanceId")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asInt ?: 0
-        val ticket = pendingLoads.begin(songId, instanceId)
-        MusicPlaybackService.ensureStarted(activity) { svc ->
-            svc.loadAndPrepare(obj, ticket) { pendingLoads.isCurrent(ticket) }
+        dispatchAudioLoad(payloadJson, pendingLoads) { obj, ticket, stillSelected ->
+            MusicPlaybackService.ensureStarted(activity) { svc ->
+                svc.loadAndPrepare(obj, ticket, stillSelected)
+            }
         }
     }
 
