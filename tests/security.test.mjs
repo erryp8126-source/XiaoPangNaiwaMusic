@@ -16588,3 +16588,181 @@ test("R74 exhausted-queue race: single-evaluation slot pick, boundary crossing, 
     assert.equal(startCalls, 1);
   }
 });
+
+test("R77 Android pending native load cancellation: targeted bridge call, idempotency, error resilience, and delivered-track protection", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const nativeHowlSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/utils/bridge/nativeHowl.ts"),
+    "utf8"
+  );
+  const nativeHowlJs = stripTypeScriptTypes(
+    nativeHowlSrc.replace("import { isAndroid } from './core';", "const isAndroid = () => true;")
+  );
+  const nativeHowlDataUrl = "data:text/javascript;base64," + Buffer.from(nativeHowlJs).toString("base64");
+  const { NativeHowl, getActiveNativeHowl } = await import(nativeHowlDataUrl);
+
+  const audioServiceSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/services/audioService.ts"),
+    "utf8"
+  );
+  const stubHeader = [
+    "const Howl = class {}; const Howler = {};",
+    "const isElectron = false;",
+    `import { NativeHowl } from ${JSON.stringify(nativeHowlDataUrl)};`,
+    "const acknowledgeNativeFavoriteAction = () => false;",
+    "const consumePendingNativeFavoriteActions = () => [];",
+    "const getNativeCapabilities = () => ({ supportsEq: false, supportsFloatingLyric: false, supportsBatteryOptimization: false, supportsAudioCache: false });",
+    "const isAndroid = () => typeof window !== 'undefined' && typeof window.AlgerAndroid !== 'undefined';",
+    "const isLocalFavoriteSupportedSong = () => false;",
+    "const onAndroidEvent = () => {};",
+    "const syncNativeAudioEnhancement = () => {};",
+    "const syncNativeMediaFavoriteState = () => {};",
+    "const isAutoplayBlockedError = () => false;",
+    "const isTruncatedAudioDuration = () => false;",
+    "const isOfflineQuietError = () => false;",
+    "const notifyPlaybackBufferingRetry = () => {};",
+    "const showBottomToast = () => {};",
+    "const createDesktopAudioGuard = () => null;",
+    "const prepareDesktopAudio = () => {};"
+  ].join("\n");
+  const patchedAudioServiceSrc = audioServiceSrc.replace(
+    /^[\s\S]*?from '\.\/desktopAudio';/,
+    stubHeader
+  );
+  const audioServiceJs = stripTypeScriptTypes(patchedAudioServiceSrc);
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); }
+  };
+
+  let loads = [];
+  let cancels = [];
+  let stops = 0;
+  let cancelImpl = (inst, songId) => { cancels.push([inst, songId]); };
+  const fakeBridge = {
+    audioLoad: (json) => { loads.push(JSON.parse(json)); },
+    audioStop: () => { stops++; },
+    audioPause: () => {},
+    audioPlay: () => {},
+    audioSetAudioEnhancement: () => {},
+    audioCancelPendingLoad: (inst, songId) => cancelImpl(inst, songId)
+  };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { AlgerAndroid: fakeBridge, addEventListener: () => {} }
+  });
+
+  try {
+    const { audioService, isPlaybackCancelledError } = await import(
+      "data:text/javascript;base64," + Buffer.from(audioServiceJs).toString("base64")
+    );
+
+    const resetCounters = () => {
+      loads = [];
+      cancels = [];
+      stops = 0;
+      cancelImpl = (inst, songId) => { cancels.push([inst, songId]); };
+      fakeBridge.audioCancelPendingLoad = (inst, songId) => cancelImpl(inst, songId);
+    };
+
+    // 1. Pending load aborted -> calls audioCancelPendingLoad(instanceId, normalizedSongId) ONCE, zero audioStop, unlocks operationLock
+    resetCounters();
+    const ctrl1 = new AbortController();
+    const p1 = audioService.play("https://example.test/11.mp3", { id: 3396891269, name: "Track11" }, true, 0, undefined, ctrl1.signal);
+    assert.equal(loads.length, 1);
+    const inst1 = loads[0].instanceId;
+    const song1 = loads[0].songId;
+    assert.equal(song1, "3396891269");
+    ctrl1.abort();
+    await assert.rejects(p1, (err) => isPlaybackCancelledError(err));
+    assert.deepEqual(cancels, [[inst1, "3396891269"]]);
+    assert.equal(stops, 0);
+    assert.equal(storageMap.has("audioOperationLock"), false);
+    // Repeated cancel on same instance is a no-op
+    assert.equal(audioService.getCurrentSound().cancelPendingLoad(), false);
+    assert.equal(cancels.length, 1);
+
+    // 2. Missing audioCancelPendingLoad (iOS / older bridge) -> still rejects cleanly and unlocks
+    resetCounters();
+    delete fakeBridge.audioCancelPendingLoad;
+    const ctrl2 = new AbortController();
+    const p2 = audioService.play("https://example.test/miss.mp3", { id: 2001, name: "Miss" }, true, 0, undefined, ctrl2.signal);
+    assert.equal(loads.length, 1);
+    ctrl2.abort();
+    await assert.rejects(p2, (err) => isPlaybackCancelledError(err));
+    assert.equal(stops, 0);
+    assert.equal(storageMap.has("audioOperationLock"), false);
+
+    // 3. Throwing audioCancelPendingLoad -> still rejects cleanly and unlocks
+    resetCounters();
+    cancelImpl = () => { throw new Error("bridge boom"); };
+    const ctrl3 = new AbortController();
+    const p3 = audioService.play("https://example.test/throw.mp3", { id: 2002, name: "Throw" }, true, 0, undefined, ctrl3.signal);
+    ctrl3.abort();
+    await assert.rejects(p3, (err) => isPlaybackCancelledError(err));
+    assert.equal(stops, 0);
+    assert.equal(storageMap.has("audioOperationLock"), false);
+
+    // 4. Already delivered (loaded / play emitted) -> abort does NOT call audioCancelPendingLoad or audioStop
+    resetCounters();
+    const ctrl4 = new AbortController();
+    const p4 = audioService.play("https://example.test/ok.mp3", { id: 2003, name: "Ok" }, true, 0, undefined, ctrl4.signal);
+    const loadedSound = audioService.getCurrentSound();
+    loadedSound.handleNativeEvent({ type: "loaded", instanceId: loadedSound.instanceId });
+    await p4;
+    ctrl4.abort();
+    assert.equal(loadedSound.cancelPendingLoad(), false);
+    assert.deepEqual(cancels, []);
+    assert.equal(stops, 0);
+
+    // 5. Song A pending -> Song B play() cancels A once with (instA, songA), zero audioStop, B loads & resolves cleanly
+    resetCounters();
+    const pA = audioService.play("https://example.test/a.mp3", { id: 3396891269, name: "A" }, true, 0);
+    const instA = loads[0].instanceId;
+    const pB = audioService.play("https://example.test/b.mp3", { id: 1060914, name: "B" }, true, 0);
+    await assert.rejects(pA, (err) => isPlaybackCancelledError(err));
+    assert.equal(loads.length, 2);
+    assert.deepEqual(cancels, [[instA, "3396891269"]]);
+    assert.equal(stops, 0);
+    const soundB = audioService.getCurrentSound();
+    soundB.handleNativeEvent({ type: "loaded", instanceId: soundB.instanceId });
+    await pB;
+    assert.equal(getActiveNativeHowl(), soundB);
+
+    // 6. attachOnly native-queue, deferred un-activated, empty URL, and empty songId never dispatch cancel
+    resetCounters();
+    const attached = new NativeHowl({ src: ["x"], track: { id: 99 }, attachOnly: true, fixedInstanceId: -2 });
+    const deferred = new NativeHowl({ src: ["y"], track: { id: 100 }, deferLoad: true });
+    const emptyUrl = new NativeHowl({ src: [""], track: { id: 101 } });
+    const emptyId = new NativeHowl({ src: ["https://example.test/z.mp3"], track: { id: "" } });
+    assert.equal(attached.cancelPendingLoad(), false);
+    assert.equal(deferred.cancelPendingLoad(), false);
+    assert.equal(emptyUrl.cancelPendingLoad(), false);
+    assert.equal(emptyId.cancelPendingLoad(), false);
+    assert.deepEqual(cancels, []);
+    assert.equal(stops, 0);
+
+    // 7. Pre-aborted sourceSignal rejects immediately with zero bridge calls
+    resetCounters();
+    const preCtrl = new AbortController();
+    preCtrl.abort();
+    await assert.rejects(
+      audioService.play("https://example.test/pre.mp3", { id: 3001, name: "Pre" }, true, 0, undefined, preCtrl.signal),
+      (err) => isPlaybackCancelledError(err)
+    );
+    assert.equal(loads.length, 0);
+    assert.deepEqual(cancels, []);
+    assert.equal(stops, 0);
+  } finally {
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete globalThis.window;
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  }
+});

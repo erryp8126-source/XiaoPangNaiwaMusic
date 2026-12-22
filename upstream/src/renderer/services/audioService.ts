@@ -1238,9 +1238,14 @@ class AudioService {
 
         cancelPending = () => {
           if (settled) return;
-          // 只解绑事件并结束 Promise，禁止调用 stop/unload，以免误发无实例参数的全局 audioStop。
+          // 只针对当前未完成的 NativeHowl 撤销挂起装载并解绑事件，禁止调用 stop/unload 以免误发无实例参数的全局 audioStop。
           try {
             nativeSound?.off();
+          } catch {
+            // ignore
+          }
+          try {
+            nativeSound?.cancelPendingLoad();
           } catch {
             // ignore
           }

@@ -41,6 +41,8 @@ export class NativeHowl {
   private onceListeners: Map<string, Set<Function>> = new Map();
   private loadedEmitted = false;
   private awaitingFirstLoad = true;
+  private pendingLoadDispatched = false;
+  private pendingLoadCancelSent = false;
 
   constructor(options: {
     src: string[];
@@ -196,6 +198,7 @@ export class NativeHowl {
           volumeNormalization
         })
       );
+      this.pendingLoadDispatched = typeof window.AlgerAndroid?.audioLoad === 'function';
       if (this._initialSeekTime > 0) {
         this._position = this._initialSeekTime;
         this._initialSeekTime = 0;
@@ -441,6 +444,33 @@ export class NativeHowl {
     }
     this.listeners.clear();
     this.onceListeners.clear();
+  }
+
+  public cancelPendingLoad(): boolean {
+    if (
+      !this.pendingLoadDispatched ||
+      this.pendingLoadCancelSent ||
+      this.loadedEmitted ||
+      this._state !== 'loading' ||
+      !Number.isSafeInteger(this.instanceId) ||
+      this.instanceId <= 0 ||
+      !this.trackMeta.id
+    ) {
+      return false;
+    }
+    this.pendingLoadCancelSent = true;
+    this._state = 'unloaded';
+    this._playing = false;
+    this._buffering = false;
+    if (activeNativeHowl === this) {
+      activeNativeHowl = null;
+    }
+    try {
+      window.AlgerAndroid?.audioCancelPendingLoad?.(this.instanceId, this.trackMeta.id);
+    } catch {
+      // 桥不可用或抛错时保持静默，由调用方正常完成 reject 与解锁
+    }
+    return true;
   }
 
   public seek(pos?: number): number | this {
