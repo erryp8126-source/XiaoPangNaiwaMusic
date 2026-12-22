@@ -18519,3 +18519,580 @@ test("R86: reliable in-place single-track source switch enforces verification, r
     hook.deregister();
   }
 });
+
+test("R87-1: getSongDetail preserves isolated manual/downgrade URLs against partial cache, guards direct rollback/expiry, and keeps eligibility reactive", async () => {
+  const { registerHooks } = await import("node:module");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const candidate of [base, `${base}.ts`, path.join(base, "index.ts")]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+
+  const r87Modules = new Map([
+    ["virtual:r87-lodash", `export const cloneDeep = (v) => structuredClone(v);`],
+    ["virtual:r87-api-music", `export const getMusicLrc = async () => ({ data: {} });
+      export const getMusicUrl = async (id) => globalThis.__r87Env.getMusicUrl(id);
+      export const getParsingMusicUrl = async (id) => globalThis.__r87Env.getParsingMusicUrl(id);`],
+    ["virtual:r87-api-search", `export const getExternalLyric = async () => ({ data: {} });`],
+    ["virtual:r87-db", `export const musicDB = { getData: async () => null, saveData: async () => {} };`],
+    ["virtual:r87-reqmgr", `export const playbackRequestManager = { isRequestValid: () => true };`],
+    ["virtual:r87-offline", `export const useOfflineAvailabilityStore = () => ({ isOffline: false });`],
+    ["virtual:r87-settings", `export const useSettingsStore = () => ({ setData: globalThis.__r87Env.settingsData });`],
+    ["virtual:r87-songcfg", `export const SongSourceConfigManager = { getConfig: () => null };`],
+    ["virtual:r87-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false;`],
+    ["virtual:r87-linear", `export const getImageLinearBackground = async () => ({ backgroundColor: "#111", primaryColor: "#222" });`],
+    ["virtual:r87-feedback", `export const notifyPlaybackBufferingRetry = () => {};`],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (r87Modules.has(specifier)) return { url: specifier, shortCircuit: true };
+      const parentIsR87 =
+        context.parentURL?.includes("r87=1") ||
+        context.parentURL?.includes("/upstream/src/renderer/");
+      if (parentIsR87) {
+        if (specifier === "lodash") return { url: "virtual:r87-lodash", shortCircuit: true };
+        if (specifier === "@/api/music") return { url: "virtual:r87-api-music", shortCircuit: true };
+        if (specifier === "@/api/search") return { url: "virtual:r87-api-search", shortCircuit: true };
+        if (specifier === "@/hooks/musicDB") return { url: "virtual:r87-db", shortCircuit: true };
+        if (specifier === "@/services/playbackRequestManager") return { url: "virtual:r87-reqmgr", shortCircuit: true };
+        if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:r87-songcfg", shortCircuit: true };
+        if (specifier === "@/store/modules/offlineAvailability") return { url: "virtual:r87-offline", shortCircuit: true };
+        if (specifier === "@/store/modules/settings") return { url: "virtual:r87-settings", shortCircuit: true };
+        if (specifier === "@/utils") return { url: "virtual:r87-utils", shortCircuit: true };
+        if (specifier === "@/utils/linearColor") return { url: "virtual:r87-linear", shortCircuit: true };
+        if (specifier === "@/utils/playbackFeedback") return { url: "virtual:r87-feedback", shortCircuit: true };
+        if (specifier.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+          if (target) return { url: `${target}?r87=1`, shortCircuit: true };
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const cleanParent = context.parentURL.split("?")[0];
+          const parentDir = path.dirname(fileURLToPath(cleanParent));
+          const target = resolveTsPath(path.resolve(parentDir, specifier));
+          if (target) return { url: `${target}?r87=1`, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (r87Modules.has(url)) return { format: "module", source: r87Modules.get(url), shortCircuit: true };
+      if (url.includes("/utils/yrcParser.ts")) {
+        const cleanPath = fileURLToPath(url.split("?")[0]);
+        const src = fs.readFileSync(cleanPath, "utf8").replace(
+          /export class LyricParseError extends Error \{\s*constructor\(\s*message: string,\s*public readonly line\?: string\s*\) \{\s*super\(message\);\s*this\.name = 'LyricParseError';\s*\}\s*\}/,
+          `export class LyricParseError extends Error {\n  line?: string;\n  constructor(message: string, line?: string) {\n    super(message);\n    this.line = line;\n    this.name = 'LyricParseError';\n  }\n}`
+        );
+        return { format: "module-typescript", source: src, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  const prevWin = globalThis.window;
+  const prevR87Env = globalThis.__r87Env;
+  const prevLs = globalThis.localStorage;
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(String(k), String(v)); },
+    removeItem: (k) => { lsStore.delete(String(k)); },
+    clear: () => { lsStore.clear(); },
+  };
+  let getMusicUrlCalls = 0;
+  let partialChecks = 0;
+  globalThis.__r87Env = {
+    settingsData: { musicQuality: "lossless" },
+    getMusicUrl: async () => {
+      getMusicUrlCalls += 1;
+      return { data: { data: [{ url: "https://fresh.example.com/auto.flac", br: 999000 }] } };
+    },
+    getParsingMusicUrl: async () => ({ data: { data: null } }),
+  };
+  globalThis.window = {
+    AlgerAndroid: {
+      hasPartialAudioCache: () => {
+        partialChecks += 1;
+        return true;
+      },
+    },
+  };
+
+  try {
+    const hooksMod = await import(`${pathToFileURL(path.join(rendererRoot, "hooks/usePlayerHooks.ts")).href}?r87=1`);
+    const switchMod = await import(`${pathToFileURL(path.join(rendererRoot, "services/manualSourceSwitch.ts")).href}?r87=1`);
+    const { getSongDetail } = hooksMod.useSongDetail();
+
+    // 1. Isolated manual candidate keeps verified URL and skips partial cache check & getSongUrl
+    getMusicUrlCalls = 0;
+    partialChecks = 0;
+    const manualFutureExp = Date.now() + 90_000;
+    const manualRes = await getSongDetail({
+      id: 7001,
+      name: "手选测试",
+      source: "netease",
+      dt: 200_000,
+      playMusicUrl: "https://manual.example.com/pinned.mp3",
+      manualSourceNoCache: true,
+      expiredAt: manualFutureExp,
+    }, "req-manual");
+    assert.equal(manualRes.playMusicUrl, "https://manual.example.com/pinned.mp3");
+    assert.equal(manualRes.discardPartialAudioCache, false);
+    assert.equal(manualRes.expiredAt, manualFutureExp, "Valid existing future expiry must not be blindly extended");
+    assert.equal(partialChecks, 0);
+    assert.equal(getMusicUrlCalls, 0);
+
+    // 2. Temporary weak-net downgrade keeps its URL and expiredAt=1 (never promoted to 4 min)
+    getMusicUrlCalls = 0;
+    partialChecks = 0;
+    const downRes = await getSongDetail({
+      id: 7002,
+      name: "降档回滚测试",
+      source: "netease",
+      dt: 200_000,
+      playMusicUrl: "https://downgrade.example.com/std.mp3",
+      temporaryDowngrade: true,
+      expiredAt: 1,
+    }, "req-down");
+    assert.equal(downRes.playMusicUrl, "https://downgrade.example.com/std.mp3");
+    assert.equal(downRes.discardPartialAudioCache, false);
+    assert.equal(downRes.expiredAt, 1);
+    assert.equal(partialChecks, 0);
+    assert.equal(getMusicUrlCalls, 0);
+
+    // 3. Ordinary track with partial cache still discards partial cache and calls getSongUrl
+    getMusicUrlCalls = 0;
+    partialChecks = 0;
+    const normalRes = await getSongDetail({
+      id: 7003,
+      name: "普通缓存测试",
+      source: "netease",
+      dt: 200_000,
+      playMusicUrl: "https://old.example.com/partial.flac",
+      expiredAt: Date.now() + 90_000,
+    }, "req-normal");
+    assert.equal(partialChecks, 1);
+    assert.equal(getMusicUrlCalls, 1);
+    assert.equal(normalRes.discardPartialAudioCache, true);
+    assert.equal(normalRes.playMusicUrl, "https://fresh.example.com/auto.flac");
+    assert.equal(normalRes.expiredAt > Date.now() + 60_000, true);
+
+    // 4. Force-refresh sentinel (expiredAt=1 without temporaryDowngrade) refreshes URL and gets normal TTL
+    getMusicUrlCalls = 0;
+    partialChecks = 0;
+    globalThis.window.AlgerAndroid.hasPartialAudioCache = () => false;
+    const refreshedRes = await getSongDetail({
+      id: 7004,
+      name: "清除手选重播",
+      source: "netease",
+      dt: 200_000,
+      playMusicUrl: undefined,
+      expiredAt: 1,
+    }, "req-refresh");
+    assert.equal(getMusicUrlCalls, 1);
+    assert.equal(refreshedRes.playMusicUrl, "https://fresh.example.com/auto.flac");
+    assert.equal(refreshedRes.expiredAt > Date.now() + 60_000, true);
+
+    // 5. resolveRollbackSong never blindly extends expired signed URLs and preserves temporaryDowngrade=1
+    const now = 1_700_000_000_000;
+    const expiredRb = switchMod.resolveRollbackSong(
+      { song: { id: 1, name: "过期", source: "netease", expiredAt: now - 1000 }, url: "https://expired.example.com/a.mp3", positionSec: 20 },
+      now
+    );
+    assert.equal(expiredRb.playMusicUrl, undefined);
+    assert.equal(expiredRb.expiredAt, undefined);
+
+    const downRb = switchMod.resolveRollbackSong(
+      { song: { id: 2, name: "降档", source: "netease", temporaryDowngrade: true, effectiveQuality: "higher", expiredAt: 1 }, url: "https://down.example.com/a.mp3", positionSec: 20 },
+      now
+    );
+    assert.equal(downRb.playMusicUrl, "https://down.example.com/a.mp3");
+    assert.equal(downRb.expiredAt, 1);
+    assert.equal(downRb.temporaryDowngrade, true);
+
+    const validRb = switchMod.resolveRollbackSong(
+      { song: { id: 3, name: "有效", source: "netease", expiredAt: now + 30_000 }, url: "https://ok.example.com/a.mp3", positionSec: 20 },
+      now
+    );
+    assert.equal(validRb.playMusicUrl, "https://ok.example.com/a.mp3");
+    assert.equal(validRb.expiredAt, now + 30_000);
+
+    // 6. clearSongManualPlaybackFields strips stale playlist playback fields
+    const clearedItem = switchMod.clearSongManualPlaybackFields({
+      id: 9,
+      name: "歌",
+      source: "netease",
+      playMusicUrl: "https://manual.example.com/old.mp3",
+      expiredAt: now + 60_000,
+      manualSourceNoCache: true,
+      discardPartialAudioCache: true,
+      playbackMeta: { sourceCategory: "unblock", sourceLabel: "备用源", qualityLabel: "320k" },
+    });
+    assert.equal(clearedItem.playMusicUrl, undefined);
+    assert.equal(clearedItem.expiredAt, undefined);
+    assert.equal(clearedItem.manualSourceNoCache, undefined);
+    assert.equal(clearedItem.discardPartialAudioCache, undefined);
+    assert.equal(clearedItem.playbackMeta, undefined);
+    assert.equal(clearedItem.id, 9);
+
+    // 7. Controller getEligibility uses live settingsOverride without caching stale snapshots + reports durationMs
+    let activePlaying = true;
+    let activeIntent = true;
+    const ctrl = switchMod.createManualSourceSwitchController({
+      getCurrentSong: () => ({ id: 8001, name: "动态设置", source: "netease", dt: 180_000 }),
+      getCurrentUrl: () => "https://orig.example.com/a.mp3",
+      getSessionEpoch: () => 1,
+      getLivePositionSec: () => 15,
+      isOffline: () => false,
+      isPlaying: () => activePlaying,
+      getUserPlayIntent: () => activeIntent,
+      isAndroid: () => false,
+      supportsManualSourceNoCache: () => true,
+      getSettings: () => ({ enableMusicUnblock: true, enabledMusicSources: ["migu"] }),
+      getSongConfig: () => null,
+      setSongConfig() {},
+      clearSongConfig() {},
+      resolveSingleProvider: async () => ({ url: "https://ok.example.com/migu.mp3", source: "migu" }),
+      probeUrl: async () => true,
+      buildCandidateSong: ({ originalSong, candidate }) => ({ ...originalSong, playMusicUrl: candidate.url }),
+      startHandoff: async () => {
+        activePlaying = false;
+        activeIntent = false;
+        return { outcome: "playing", handoffEpoch: 1 };
+      },
+      rollbackOriginal: async () => true,
+      updatePlaylistSong: async () => { throw new Error("Must not update playlist after pause during handoff"); },
+    });
+    assert.equal(ctrl.getEligibility("kugou", undefined, { enableMusicUnblock: true, enabledMusicSources: ["kugou"] }).eligible, true);
+    assert.equal(ctrl.getEligibility("kugou", undefined, { enableMusicUnblock: true, enabledMusicSources: ["migu"] }).eligible, false);
+    assert.equal(ctrl.getEligibility("migu", undefined, { enableMusicUnblock: false, enabledMusicSources: ["migu"] }).eligible, false);
+
+    // Pause during handoff must return cancelled with durationMs and NOT commit playlist
+    activePlaying = true;
+    activeIntent = true;
+    const midPauseRes = await ctrl.switchSource({ sourcePlatform: "migu" });
+    assert.equal(midPauseRes.outcome, "cancelled");
+    assert.equal(typeof midPauseRes.durationMs, "number");
+    assert.equal(midPauseRes.durationMs >= 0, true);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.__r87Env = prevR87Env;
+    globalThis.localStorage = prevLs;
+    hook.deregister();
+  }
+});
+
+test("R87-2: real playerCore direct confirmation, clear-to-auto playlist scrub, reactive eligibility, and mobile candidate list helpers", async () => {
+  const { registerHooks } = await import("node:module");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const candidate of [base, `${base}.ts`, path.join(base, "index.ts")]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+
+  const r87pModules = new Map([
+    [
+      "virtual:r87p-vue",
+      `export const ref = (v) => ({ value: v });
+       export const computed = (fn) => ({ get value() { return fn(); } });
+       export const watch = () => () => {};`,
+    ],
+    ["virtual:r87p-pinia", `export const defineStore = (_id, setup) => setup;`],
+    ["virtual:r87p-lodash", `export const cloneDeep = (v) => structuredClone(v);`],
+    ["virtual:r87p-i18n", `export default { global: { t: (k) => k } };`],
+    ["virtual:r87p-api-music", `export const getMusicUrl = async () => ({ data: { data: [] } });`],
+    ["virtual:r87p-platform-bind", `export const resolveQqBoundUnblockUrl = async () => ({ data: { data: null } });`],
+    [
+      "virtual:r87p-parser",
+      `export const probeAudioUrlViaBackend = async () => true;
+       export const resolveSingleUnblockSource = async () => null;`,
+    ],
+    [
+      "virtual:r87p-hooks",
+      `export const useLyrics = () => ({ loadLrc: async () => ({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false }) });
+       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m }) });`,
+    ],
+    [
+      "virtual:r87p-audio",
+      `export const isPlaybackCancelledError = (e) => e?.name === 'PlaybackCancelledError';
+       export const audioService = {
+         on() {}, off() {},
+         play: async (url, track) => globalThis.__r87pEnv.play(url, track),
+         stop() {}, pause() {},
+         getCurrentSound: () => globalThis.__r87pEnv?.currentSound ?? null,
+         getCurrentTrack: () => globalThis.__r87pEnv?.currentTrack ?? null,
+         setPlaybackRate() {}, setVolume() {},
+         isActuallyPlaying: () => Boolean(globalThis.__r87pEnv?.playing),
+         forceResetOperationLock() {},
+         getAudioOutputDevices: async () => [],
+         setAudioOutputDevice: async () => true,
+       };`,
+    ],
+    [
+      "virtual:r87p-req",
+      `let curId = null;
+       const ctrls = new Map();
+       export const playbackRequestManager = {
+         createRequest() { curId = 'r87p_' + Math.random().toString(36).slice(2); ctrls.set(curId, new AbortController()); return curId; },
+         activateRequest: (id) => id === curId,
+         completeRequest() {}, failRequest() {},
+         cancelRequest(id) { ctrls.get(id)?.abort(); if (curId === id) curId = null; },
+         cancelAllRequests() { for (const c of ctrls.values()) c.abort(); curId = null; },
+         isRequestValid: (id) => id === curId,
+         getAbortSignal: (id) => ctrls.get(id)?.signal,
+       };`,
+    ],
+    [
+      "virtual:r87p-preload",
+      `export const preloadService = {
+         consume: () => undefined,
+         cancel() {},
+         load: async (t) => globalThis.__r87pEnv.preloadLoad(t),
+       };`,
+    ],
+    [
+      "virtual:r87p-song-cfg",
+      `export const SongSourceConfigManager = {
+         clearTriedSources() {},
+         getConfig: (id) => globalThis.__r87pEnv.configs.get(String(id)) || null,
+         setConfig: (id, sources, type, lxScriptId) => {
+           globalThis.__r87pEnv.configs.set(String(id), { sources, type, updatedAt: Date.now(), ...(lxScriptId ? { lxScriptId } : {}) });
+         },
+         clearConfig: (id) => {
+           globalThis.__r87pEnv.configs.delete(String(id));
+           globalThis.__r87pEnv.clearedIds.push(String(id));
+         },
+       };`,
+    ],
+    ["virtual:r87p-utils", `export const isElectron = false; export const getImgUrl = (u) => u || '';`],
+    ["virtual:r87p-linear", `export const getImageLinearBackground = async () => ({ backgroundColor: '#111', primaryColor: '#fff' });`],
+    ["virtual:r87p-toast", `export const showFloatingToast = () => {}; export const showBottomToast = () => {};`],
+    [
+      "virtual:r87p-stores",
+      `export const useOfflineAvailabilityStore = () => ({ isOffline: false, markCached() {} });
+       export const usePlayHistoryStore = () => ({ addMusic() {}, addPodcast() {} });
+       export const useSettingsStore = () => ({ get setData() { return globalThis.__r87pEnv.settingsData; } });
+       export const useCloudSyncStore = () => ({ scheduleAutoSyncAfterPlay() {} });
+       export const usePlatformAccountsStore = () => ({ isQqBound: false, getQqCookie: () => '' });
+       export const usePlaylistStore = () => ({
+         get playList() { return globalThis.__r87pEnv.playList; },
+         preloadNextSongs() {},
+         updateSong: (song) => {
+           globalThis.__r87pEnv.updatedPlaylistSongs.push(song);
+           const idx = globalThis.__r87pEnv.playList.findIndex(
+             (item) => item.id === song.id && item.source === song.source
+           );
+           if (idx !== -1) globalThis.__r87pEnv.playList[idx] = song;
+         },
+       });`,
+    ],
+  ]);
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (r87pModules.has(specifier)) return { url: specifier, shortCircuit: true };
+      const parentIsR87p =
+        context.parentURL?.includes("r87p=1") ||
+        context.parentURL?.includes("/upstream/src/renderer/");
+      if (parentIsR87p) {
+        if (specifier === "vue") return { url: "virtual:r87p-vue", shortCircuit: true };
+        if (specifier === "pinia") return { url: "virtual:r87p-pinia", shortCircuit: true };
+        if (specifier === "lodash") return { url: "virtual:r87p-lodash", shortCircuit: true };
+        if (specifier === "@/../i18n/renderer") return { url: "virtual:r87p-i18n", shortCircuit: true };
+        if (specifier === "@/api/music") return { url: "virtual:r87p-api-music", shortCircuit: true };
+        if (specifier === "@/api/platformBind") return { url: "virtual:r87p-platform-bind", shortCircuit: true };
+        if (specifier === "@/api/musicParser") return { url: "virtual:r87p-parser", shortCircuit: true };
+        if (specifier === "@/hooks/usePlayerHooks") return { url: "virtual:r87p-hooks", shortCircuit: true };
+        if (specifier === "@/services/audioService") return { url: "virtual:r87p-audio", shortCircuit: true };
+        if (specifier === "@/services/playbackRequestManager") return { url: "virtual:r87p-req", shortCircuit: true };
+        if (specifier === "@/services/preloadService") return { url: "virtual:r87p-preload", shortCircuit: true };
+        if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:r87p-song-cfg", shortCircuit: true };
+        if (specifier === "@/utils") return { url: "virtual:r87p-utils", shortCircuit: true };
+        if (specifier === "@/utils/linearColor") return { url: "virtual:r87p-linear", shortCircuit: true };
+        if (specifier === "@/utils/shortcutToast") return { url: "virtual:r87p-toast", shortCircuit: true };
+        if (["./offlineAvailability", "./playHistory", "./settings", "./cloudSync", "./platformAccounts", "./playlist"].includes(specifier)) {
+          return { url: "virtual:r87p-stores", shortCircuit: true };
+        }
+        if (specifier.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+          if (target) return { url: `${target}?r87p=1`, shortCircuit: true };
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const cleanParent = context.parentURL.split("?")[0];
+          const parentDir = path.dirname(fileURLToPath(cleanParent));
+          const target = resolveTsPath(path.resolve(parentDir, specifier));
+          if (target) return { url: `${target}?r87p=1`, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (r87pModules.has(url)) return { format: "module", source: r87pModules.get(url), shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevR87pEnv = globalThis.__r87pEnv;
+
+  const lsStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(String(k), String(v)); },
+    removeItem: (k) => { lsStore.delete(String(k)); },
+    clear: () => { lsStore.clear(); },
+  };
+  globalThis.document = { title: "", addEventListener() {}, removeEventListener() {} };
+  globalThis.window = {
+    setTimeout,
+    clearTimeout,
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const fakeEnv = {
+    configs: new Map(),
+    clearedIds: [],
+    updatedPlaylistSongs: [],
+    playList: [],
+    settingsData: {
+      musicQuality: "higher",
+      enableMusicUnblock: true,
+      enabledMusicSources: ["migu", "kuwo"],
+      customApiPlugin: "",
+      activeLxMusicApiId: "lx-1",
+      lxMusicScripts: [
+        { id: "lx-1", name: "自定义脚本一", script: "/* @name 1 */", enabled: true },
+        { id: "lx-off", name: "停用脚本", script: "/* @name off */", enabled: false },
+      ],
+    },
+    currentSound: null,
+    currentTrack: null,
+    playing: true,
+    preloadLoad: async () => ({ state: () => "loaded", unload() {}, stop() {}, seek: () => 0, off() {} }),
+    play: async () => null,
+  };
+  globalThis.__r87pEnv = fakeEnv;
+
+  try {
+    const switchMod = await import(`${pathToFileURL(path.join(rendererRoot, "services/manualSourceSwitch.ts")).href}?r87p=1`);
+    const playerCoreMod = await import(`${pathToFileURL(path.join(rendererRoot, "store/modules/playerCore.ts")).href}?r87p=1`);
+
+    // 1. Mobile candidate list & display label helpers strictly reflect enabled single sources
+    const candidates = switchMod.buildManualSourceCandidateList(
+      fakeEnv.settingsData,
+      { sources: ["lxMusic"], type: "manual", lxScriptId: "lx-1" },
+      { includeOfficial: true, onlyAvailable: true }
+    );
+    assert.deepEqual(
+      candidates.map((c) => c.id),
+      ["official", "migu", "kuwo", "lxMusic:lx-1"]
+    );
+    assert.equal(candidates.find((c) => c.id === "lxMusic:lx-1")?.isSavedPreference, true);
+    assert.equal(candidates.find((c) => c.id === "migu")?.isSavedPreference, false);
+    assert.equal(switchMod.formatManualSourceLabel("lxMusic:lx-1", fakeEnv.settingsData), "自定义脚本一");
+    assert.equal(switchMod.formatManualSourceLabel("lxMusic:deleted-id", fakeEnv.settingsData), "LX 脚本");
+    assert.equal(switchMod.formatManualSourceLabel(null, fakeEnv.settingsData), "自动选择");
+
+    const disabledAll = switchMod.buildManualSourceCandidateList(
+      { enableMusicUnblock: false, enabledMusicSources: ["migu"], customApiPlugin: "" },
+      null,
+      { includeOfficial: false, onlyAvailable: true }
+    );
+    assert.equal(disabledAll.length, 0);
+
+    // 2. Real playerCore direct path confirms active instance, rejects unloaded/superseded/paused
+    const core = playerCoreMod.usePlayerCoreStore();
+    try {
+    const baseSong = {
+      id: 9101,
+      name: "直连校验曲",
+      source: "netease",
+      dt: 210_000,
+      playMusicUrl: "https://cdn.example.com/direct.mp3",
+      expiredAt: Date.now() + 120_000,
+      manualSourceNoCache: true,
+      playbackMeta: { sourceCategory: "unblock", sourceLabel: "备用源", qualityLabel: "320k", format: "mp3" },
+    };
+
+    // 2a. Unloaded sound must fail, never return 'playing'
+    const unloadedSound = { state: () => "unloaded", stop() {}, unload() {}, off() {}, seek: () => 0 };
+    fakeEnv.play = async (_url, track) => {
+      fakeEnv.currentSound = unloadedSound;
+      fakeEnv.currentTrack = track;
+      return unloadedSound;
+    };
+    assert.equal(await core.handlePlayMusicWithOutcome({ ...baseSong }, true, 10, { suppressFailureToast: true }), "failed");
+
+    // 2b. Superseded sound (currentSound !== returned) must return 'cancelled', never 'playing'
+    const oldSound = { state: () => "loaded", stop() {}, unload() {}, off() {}, seek: () => 0 };
+    const newerSound = { state: () => "loaded", stop() {}, unload() {}, off() {}, seek: () => 0 };
+    fakeEnv.play = async (_url, track) => {
+      fakeEnv.currentSound = newerSound;
+      fakeEnv.currentTrack = track;
+      return oldSound;
+    };
+    assert.equal(await core.handlePlayMusicWithOutcome({ ...baseSong }, true, 10, { suppressFailureToast: true }), "cancelled");
+
+    // 2c. Pause during direct playAudio must return 'cancelled', never 'playing'
+    const validSound = { state: () => "loaded", stop() {}, unload() {}, off() {}, seek: () => 12 };
+    fakeEnv.play = async (_url, track) => {
+      fakeEnv.currentSound = validSound;
+      fakeEnv.currentTrack = track;
+      await core.handlePause();
+      return validSound;
+    };
+    assert.equal(await core.handlePlayMusicWithOutcome({ ...baseSong }, true, 12, { suppressFailureToast: true }), "cancelled");
+
+    // 2d. Active loaded instance succeeds cleanly and preserves manualSourceNoCache & non-cache meta
+    fakeEnv.play = async (_url, track) => {
+      fakeEnv.currentSound = validSound;
+      fakeEnv.currentTrack = track;
+      return validSound;
+    };
+    assert.equal(await core.handlePlayMusicWithOutcome({ ...baseSong }, true, 24, { suppressFailureToast: true }), "playing");
+    assert.equal(core.playMusic.value.manualSourceNoCache, true);
+    assert.equal(core.playMusic.value.playbackMeta.sourceLabel, "备用源");
+
+    // 3. Reactive eligibility with settingsOverride must NOT poison cached snapshot
+    assert.equal(core.getManualSourceSwitchEligibility("kugou", undefined, { enableMusicUnblock: true, enabledMusicSources: ["kugou"] }).eligible, true);
+    assert.equal(core.getManualSourceSwitchEligibility("kugou", undefined, { enableMusicUnblock: true, enabledMusicSources: ["migu"] }).eligible, false);
+    assert.equal(core.getManualSourceSwitchEligibility("migu", undefined, { enableMusicUnblock: false, enabledMusicSources: ["migu"] }).eligible, false);
+
+    // 4. clearManualSourceOverride clears config, bumps version, expires current in-memory track, and scrubs playlist item
+    fakeEnv.configs.set("9101", { sources: ["migu"], type: "manual", updatedAt: Date.now() });
+    fakeEnv.playList = [{ ...baseSong }];
+    const verBefore = core.manualSourceConfigVersion.value;
+    assert.equal(core.clearManualSourceOverride(), true);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fakeEnv.configs.has("9101"), false);
+    assert.equal(core.manualSourceConfigVersion.value > verBefore, true);
+    assert.equal(core.playMusic.value.expiredAt, 1);
+    assert.equal(core.playMusic.value.manualSourceNoCache, undefined);
+    assert.equal(core.playMusic.value.playbackMeta.sourceLabel, "备用源", "Keep truthful current playing meta until next play");
+    assert.equal(fakeEnv.playList[0].playMusicUrl, undefined);
+    assert.equal(fakeEnv.playList[0].manualSourceNoCache, undefined);
+    assert.equal(fakeEnv.playList[0].playbackMeta, undefined);
+    } finally {
+      core.cancelPlaybackCheck();
+      await core.handlePause();
+    }
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.__r87pEnv = prevR87pEnv;
+    hook.deregister();
+  }
+});
