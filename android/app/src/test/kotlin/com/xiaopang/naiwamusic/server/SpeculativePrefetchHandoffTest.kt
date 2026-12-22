@@ -114,7 +114,7 @@ class SpeculativePrefetchHandoffTest {
     fun mismatchesExpiredUnverifiedCachedManualForceRefreshAndRejectedUrlNeverReuse() {
         val now = AtomicLong(1_700_000_000_000L)
         val runnerCalls = AtomicInteger(0)
-        val mode = AtomicInteger(0) // 0=migu ok, 1=pyncmd ok, 2=kuwo ok
+        val mode = AtomicInteger(0) // 0=migu ok, 1=pyncmd ok
         val engine = makeEngine(now::get) { src ->
             val n = runnerCalls.incrementAndGet()
             when {
@@ -122,8 +122,6 @@ class SpeculativePrefetchHandoffTest {
                     MusicUnblockEngine.UnblockResult("https://cdn.example.org/m_$n.mp3", 320_000, 9_000_000L, "migu")
                 mode.get() == 1 && src == "pyncmd" ->
                     MusicUnblockEngine.UnblockResult("https://cdn.example.org/p_$n.mp3", 320_000, 9_000_000L, "pyncmd")
-                mode.get() == 2 && src == "kuwo" ->
-                    MusicUnblockEngine.UnblockResult("https://cdn.example.org/k_$n.mp3", 320_000, 9_000_000L, "kuwo")
                 else -> null
             }
         }
@@ -229,19 +227,54 @@ class SpeculativePrefetchHandoffTest {
         engine.unblock("1006", "歌名", "歌手", listOf("migu"), 200_000L, skipProbe = true, rejectedUrl = seededRej!!.url, allowPrefetchHandoff = true)
         assertTrue(runnerCalls.get() > beforeRej)
 
-        // Kuwo eligible platform DOES hit cleanly too
-        mode.set(2)
-        val seededKw = seedMigu(id = "1007")
+        assertEquals(0L, engine.getPrefetchHandoffHitCount())
+        assertTrue(baseCalls > 0)
+    }
+
+    @Test
+    fun multiSourceVerifiedKuwoPrefetchIsConsumedOnceByAutoSingleSourceForeground() {
+        val kwNow = AtomicLong(1_700_000_000_000L)
+        val kwRunnerCalls = AtomicInteger(0)
+        val kwEngine = makeEngine(kwNow::get) { src ->
+            val n = kwRunnerCalls.incrementAndGet()
+            if (src == "kuwo") {
+                MusicUnblockEngine.UnblockResult("https://cdn.example.org/k_$n.mp3", 320_000, 9_000_000L, "kuwo")
+            } else {
+                null
+            }
+        }
+
+        val seededKw = kwEngine.unblock(
+            songId = "1007",
+            songName = "歌名",
+            artists = "歌手",
+            enabledSources = defaultMultiSources,
+            expectedDurationMs = 200_000L,
+            skipProbe = false,
+            originalSource = "netease",
+            speculativePrefetchHandoffEpoch = kwEngine.currentPrefetchHandoffEpoch()
+        )
         assertNotNull(seededKw)
-        val callsBeforeKwHit = runnerCalls.get()
-        val kwHit = engine.unblock("1007", "歌名", "歌手", listOf("kuwo"), 200_000L, skipProbe = true, allowPrefetchHandoff = true)
+        assertTrue(seededKw!!.verified)
+        assertFalse(seededKw.fromCache)
+        assertEquals("kuwo", seededKw.platform)
+
+        val callsBeforeKwHit = kwRunnerCalls.get()
+        val kwHit = kwEngine.unblock(
+            songId = "1007",
+            songName = "歌名",
+            artists = "歌手",
+            enabledSources = listOf("kuwo"),
+            expectedDurationMs = 200_000L,
+            skipProbe = true,
+            allowPrefetchHandoff = true
+        )
         assertNotNull(kwHit)
         assertTrue(kwHit!!.fromCache)
         assertTrue(kwHit.verified)
         assertEquals("kuwo", kwHit.platform)
-        assertEquals(callsBeforeKwHit, runnerCalls.get())
-        assertEquals(1L, engine.getPrefetchHandoffHitCount())
-        assertTrue(baseCalls > 0)
+        assertEquals(callsBeforeKwHit, kwRunnerCalls.get())
+        assertEquals(1L, kwEngine.getPrefetchHandoffHitCount())
     }
 
     @Test
