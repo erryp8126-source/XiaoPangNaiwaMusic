@@ -17837,3 +17837,278 @@ test("R84: safe AMLL TTML subset parsing, lyric quality selection, translation a
     globalThis.__r84Env = prevR84Env;
   }
 });
+
+test("R85-1: alignLyricTranslations handles 1500 duplicate timestamps, oversized input, and missing trText safely", async () => {
+  const { registerHooks } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const ext of ["", ".ts", ".js", "/index.ts"]) {
+      const candidate = base + ext;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@/")) {
+        const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+        if (target) return { url: `${target}?r85_1=1`, shortCircuit: true };
+      }
+      if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+        const cleanParent = context.parentURL.split("?")[0];
+        const parentDir = path.dirname(fileURLToPath(cleanParent));
+        const target = resolveTsPath(path.resolve(parentDir, specifier));
+        if (target) return { url: `${target}?r85_1=1`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.includes("/utils/yrcParser.ts")) {
+        const cleanPath = fileURLToPath(url.split("?")[0]);
+        const src = fs.readFileSync(cleanPath, "utf8").replace(
+          /export class LyricParseError extends Error \{\s*constructor\(\s*message: string,\s*public readonly line\?: string\s*\) \{\s*super\(message\);\s*this\.name = 'LyricParseError';\s*\}\s*\}/,
+          `export class LyricParseError extends Error {\n  line?: string;\n  constructor(message: string, line?: string) {\n    super(message);\n    this.line = line;\n    this.name = 'LyricParseError';\n  }\n}`
+        );
+        return { format: "module-typescript", source: src, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    const qualityMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/lyricQuality.ts")).href}?r85_1=1`
+    );
+    // 1. Stress test: 1500 lyrics x 1500 translations at identical [00:10.00]
+    const lyrics1500 = Array.from({ length: 1500 }, (_, i) => ({
+      text: `L${i}`,
+      trText: undefined,
+      startTime: 10_000,
+      duration: 1000,
+    }));
+    const times1500 = Array.from({ length: 1500 }, () => 10);
+    const tlyric1500 = Array.from({ length: 1500 }, (_, i) => `[00:10.00]T${i}`).join("\n");
+    const t0 = performance.now();
+    const aligned = qualityMod.alignLyricTranslations(lyrics1500, times1500, tlyric1500);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `Expected bounded alignment < 500ms, got ${elapsedMs.toFixed(1)}ms`);
+    const usedTranslations = aligned.map((l) => l.trText).filter(Boolean);
+    assert.ok(usedTranslations.length > 0);
+    assert.equal(new Set(usedTranslations).size, usedTranslations.length, "Translations must stay strictly 1-to-1");
+    assert.ok(aligned.every((l) => typeof l.trText === "string"), "Missing trText must normalize to string");
+
+    // 2. Oversized rawTlyric (> 512 KiB) returns safely and keeps embedded trText
+    const embedded = [{ text: "Keep", trText: "内嵌", startTime: 1000, duration: 1000 }, { text: "Missing", trText: undefined, startTime: 2000, duration: 1000 }];
+    const hugeTlyric = `[00:01.00]${"x".repeat(520 * 1024)}`;
+    const afterHuge = qualityMod.alignLyricTranslations(embedded, [1, 2], hugeTlyric);
+    assert.equal(afterHuge[0].trText, "内嵌");
+    assert.equal(afterHuge[1].trText, "");
+
+    // 3. alignExistingLyricTranslations merges base trText without overwriting embedded trText
+    const nextLines = [
+      { text: "Hello", trText: "", startTime: 5000, duration: 2000 },
+      { text: "World", trText: "自有译文", startTime: 10000, duration: 2000 },
+    ];
+    const baseLines = [
+      { text: "Hello", trText: "你好", startTime: 5100, duration: 2000 },
+      { text: "World", trText: "世界", startTime: 10000, duration: 2000 },
+    ];
+    const merged = qualityMod.alignExistingLyricTranslations(nextLines, [5, 10], baseLines, [5.1, 10]);
+    assert.equal(merged[0].trText, "你好");
+    assert.equal(merged[1].trText, "自有译文");
+  } finally {
+    hook.deregister();
+  }
+});
+
+test("R85-2: AMLL local-only setting, cloud-sync guard, privacy fetch, size limit, cancellation, and upgrade/fallback", async () => {
+  const { registerHooks, createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const req = createRequire(import.meta.url);
+  const { DOMParser: XmlDomParser } = req(
+    path.join(repoRoot, "upstream/node_modules/@xmldom/xmldom")
+  );
+  const domParserFactory = () => new XmlDomParser({ onError: () => {} });
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+
+  // 1. Default OFF in set.json and excluded from cloud sync
+  const setJson = JSON.parse(fs.readFileSync(path.join(repoRoot, "upstream/src/main/set.json"), "utf8"));
+  assert.equal(setJson.enableAmllLyrics, false, "enableAmllLyrics must default to false");
+  const syncPrefsMod = await import(
+    pathToFileURL(path.join(rendererRoot, "utils/syncPreferences.ts")).href
+  );
+  assert.equal(syncPrefsMod.SYNCABLE_PREF_KEYS.includes("enableAmllLyrics"), false);
+  const settingsSrc = fs.readFileSync(path.join(rendererRoot, "store/modules/settings.ts"), "utf8");
+  assert.match(settingsSrc, /delete\s+safePrefs\.enableAmllLyrics/);
+
+  const resolveTsPath = (base) => {
+    for (const ext of ["", ".ts", ".js", "/index.ts"]) {
+      const candidate = base + ext;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return pathToFileURL(candidate).href;
+      }
+    }
+    return null;
+  };
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@/")) {
+        const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+        if (target) return { url: `${target}?r85_2=1`, shortCircuit: true };
+      }
+      if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+        const cleanParent = context.parentURL.split("?")[0];
+        const parentDir = path.dirname(fileURLToPath(cleanParent));
+        const target = resolveTsPath(path.resolve(parentDir, specifier));
+        if (target) return { url: `${target}?r85_2=1`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.includes("/utils/yrcParser.ts")) {
+        const cleanPath = fileURLToPath(url.split("?")[0]);
+        const src = fs.readFileSync(cleanPath, "utf8").replace(
+          /export class LyricParseError extends Error \{\s*constructor\(\s*message: string,\s*public readonly line\?: string\s*\) \{\s*super\(message\);\s*this\.name = 'LyricParseError';\s*\}\s*\}/,
+          `export class LyricParseError extends Error {\n  line?: string;\n  constructor(message: string, line?: string) {\n    super(message);\n    this.line = line;\n    this.name = 'LyricParseError';\n  }\n}`
+        );
+        return { format: "module-typescript", source: src, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const amllMod = await import(
+      `${pathToFileURL(path.join(rendererRoot, "services/amllLyricsService.ts")).href}?r85_2=1`
+    );
+
+    // 2. Strict ID eligibility & fixed HTTPS URL
+    assert.equal(amllMod.parsePositiveNeteaseSongId("123456"), "123456");
+    assert.equal(amllMod.parsePositiveNeteaseSongId(9988), "9988");
+    for (const badId of [0, -1, "0", "0123", "12.3", "123abc", "ext_joox_1", "BV1xx", "local_1", ""]) {
+      assert.equal(amllMod.parsePositiveNeteaseSongId(badId), null, `Must reject ID: ${String(badId)}`);
+    }
+    assert.equal(
+      amllMod.buildAmllTtmlUrl(123456),
+      "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/123456.ttml"
+    );
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "local" }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "external" }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "bilibili" }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "netease", isPodcast: true }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "netease", isDownloadedTrack: true }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "netease" }, { isPrewarm: true }), null);
+    assert.equal(amllMod.isAmllEligibleSong({ id: 123, source: "netease" }), "123");
+
+    const goodTtml = `<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+      <p begin="00:01.00" end="00:04.00"><span begin="00:01.00" end="00:02.00">晚</span><span begin="00:02.10" end="00:03.80">风吹</span></p>
+      <p begin="00:05.00" end="00:08.00"><span begin="00:05.00" end="00:06.00">星</span><span begin="00:06.10" end="00:07.80">光闪</span></p>
+      <p begin="00:09.00" end="00:12.00"><span begin="00:09.00" end="00:10.00">夜</span><span begin="00:10.10" end="00:11.80">色柔</span></p>
+      <p begin="00:13.00" end="00:16.00"><span begin="00:13.00" end="00:14.00">梦</span><span begin="00:14.10" end="00:15.80">未醒</span></p>
+    </div></body></tt>`;
+    const baseLrc = {
+      lrcTimeArray: [1, 5, 9, 13],
+      lrcArray: [
+        { text: "晚风吹", trText: "Evening breeze", startTime: 1000, duration: 3000 },
+        { text: "星光闪", trText: "Starlight shines", startTime: 5000, duration: 3000 },
+        { text: "夜色柔", trText: "Soft night", startTime: 9000, duration: 3000 },
+        { text: "梦未醒", trText: "Dream lingers", startTime: 13000, duration: 3000 },
+      ],
+      hasWordByWord: false,
+    };
+
+    // 3. Disabled / offline / weak-net make zero requests; enabled sends strict privacy fetch options
+    const seenCalls = [];
+    let fakeNow = 1000;
+    const svc = new amllMod.AmllLyricsService({
+      nowFn: () => fakeNow,
+      timeoutMs: 80,
+      domParserFactory,
+      fetchImpl: async (url, init) => {
+        seenCalls.push({ url, init });
+        return new Response(goodTtml, { status: 200, headers: { "content-type": "application/xml" } });
+      },
+    });
+    const song = { id: 123456, name: "自创测试", source: "netease", dt: 60_000 };
+    assert.equal((await svc.resolveForActiveTrack({ enabled: false, song, baseLyric: baseLrc, isOffline: false, isWeakOrDataSaver: false })).upgraded, false);
+    assert.equal((await svc.resolveForActiveTrack({ enabled: true, song, baseLyric: baseLrc, isOffline: true, isWeakOrDataSaver: false })).upgraded, false);
+    assert.equal((await svc.resolveForActiveTrack({ enabled: true, song, baseLyric: baseLrc, isOffline: false, isWeakOrDataSaver: true })).upgraded, false);
+    assert.equal(seenCalls.length, 0);
+
+    const upgraded = await svc.resolveForActiveTrack({ enabled: true, song, baseLyric: baseLrc, isOffline: false, isWeakOrDataSaver: false });
+    assert.equal(seenCalls.length, 1);
+    assert.equal(seenCalls[0].url, "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/123456.ttml");
+    assert.equal(seenCalls[0].init.credentials, "omit");
+    assert.equal(seenCalls[0].init.referrerPolicy, "no-referrer");
+    assert.equal(seenCalls[0].init.redirect, "error");
+    assert.equal(seenCalls[0].init.cache, "no-store");
+    assert.equal(seenCalls[0].init.headers, undefined);
+    assert.equal(upgraded.upgraded, true);
+    assert.equal(upgraded.source, "amll");
+    assert.equal(upgraded.lyric.hasWordByWord, true);
+    assert.equal(upgraded.lyric.lrcArray[0].trText, "Evening breeze", "Must inherit base translation when AMLL lacks it");
+
+    // Sparse AMLL must NOT overwrite good base LRC
+    const sparseTtml = `<tt><body><p begin="1s" end="2s"><span begin="1s" end="1.5s">一</span><span begin="1.5s" end="2s">句</span></p></body></tt>`;
+    assert.equal(amllMod.evaluateAmllLyricUpgrade(sparseTtml, baseLrc, { songDurationMs: 60_000, domParserFactory }).upgraded, false);
+
+    // 4. Streaming 512 KiB limit enforced even with spoofed Content-Length: 64
+    const encoder = new TextEncoder();
+    const bigStream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 9; i++) controller.enqueue(encoder.encode("a".repeat(64 * 1024)));
+        controller.close();
+      },
+    });
+    const spoofedResp = new Response(bigStream, { status: 200, headers: { "content-length": "64" } });
+    const limitRes = await amllMod.readResponseTextWithByteLimit(spoofedResp, amllMod.AMLL_MAX_BYTES);
+    assert.equal(limitRes.ok, false);
+    assert.equal(limitRes.reason, "size-limit-exceeded");
+
+    // 5. Redirect, 404, timeout, and caller abort (track switch A->B)
+    const errSvc = new amllMod.AmllLyricsService({
+      timeoutMs: 40,
+      domParserFactory,
+      fetchImpl: async (url, init) => {
+        if (url.includes("/111.ttml")) return new Response("not found", { status: 404 });
+        if (url.includes("/222.ttml")) {
+          const fake = new Response(goodTtml, { status: 200 });
+          Object.defineProperty(fake, "redirected", { value: true });
+          return fake;
+        }
+        if (url.includes("/333.ttml")) {
+          return new Promise((_, reject) => {
+            init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+          });
+        }
+        throw new Error("network down");
+      },
+    });
+    assert.equal((await errSvc.fetchTtml(111)).reason, "http-404");
+    assert.equal((await errSvc.fetchTtml(222)).reason, "redirect-blocked");
+    assert.equal((await errSvc.fetchTtml(333)).reason, "timeout");
+    assert.equal((await errSvc.fetchTtml(444)).reason, "network-error");
+
+    let signalAborted = false;
+    const cancelSvc = new amllMod.AmllLyricsService({
+      timeoutMs: 5000,
+      domParserFactory,
+      fetchImpl: async (_url, init) => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => {
+          signalAborted = true;
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        }, { once: true });
+      }),
+    });
+    const switchAc = new AbortController();
+    const pendingA = cancelSvc.fetchTtml(555, { signal: switchAc.signal });
+    switchAc.abort();
+    assert.equal((await pendingA).reason, "aborted");
+    assert.equal(signalAborted, true);
+    cancelSvc.cancelAllAndClear();
+  } finally {
+    hook.deregister();
+  }
+});
