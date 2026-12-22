@@ -16275,3 +16275,316 @@ test("R73 early in-round official retry on slow-net freed slot matches #29/#32 a
     assert.ok(offStarts[1].at >= 12_000, `Single-service GD must not trigger early retry, got ${offStarts[1].at}`);
   }
 });
+
+test("R74 exhausted-queue race: single-evaluation slot pick, boundary crossing, and clean termination", async (t) => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_100_000 });
+  const flush = async (n = 24) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    }, { once: true });
+  });
+
+  // Case A: Exhausted queue + 1 in-flight, nowFn crosses +8500ms -> +8501ms on repeated reads
+  {
+    const base = Date.now();
+    let slotReleaseWindow = false;
+    let awaitingSlotNow = false;
+    let slotReleaseCanRetryCalls = 0;
+    let slotReleaseNowReads = 0;
+    const coordinator = new PlaybackSourceCoordinator({
+      nowFn: () => {
+        if (awaitingSlotNow) {
+          awaitingSlotNow = false;
+          slotReleaseNowReads++;
+          return slotReleaseNowReads <= 2 ? base + 8_500 : base + 8_501;
+        }
+        return Date.now();
+      }
+    });
+    const offStarts = [];
+    let startCalls = 0;
+    const officialProvider = {
+      key: "official",
+      isOfficial: true,
+      resolve: async ({ signal, forceRefresh }) => {
+        offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+        await wait(forceRefresh ? 1_500 : 9_000, signal);
+        return { url: "https://official.example/r74-a.mp3", source: "official", time: 200_000, dt: 200_000 };
+      }
+    };
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r74-now-boundary",
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => {
+        if (slotReleaseWindow) {
+          slotReleaseCanRetryCalls++;
+          awaitingSlotNow = true;
+        }
+        return true;
+      },
+      officialProvider,
+      fallbackProviders: [
+        {
+          key: "pyncmd",
+          resolve: async ({ signal }) => {
+            await wait(8_900, signal);
+            return { url: "https://pyncmd.example/r74-a-win.mp3", source: "pyncmd", time: 200_000, dt: 200_000 };
+          }
+        },
+        {
+          key: "migu",
+          resolve: async ({ signal }) => {
+            await wait(4_500, signal); // starts at 4000 -> exits at 8500
+            slotReleaseWindow = true;
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => { startCalls++; }
+    });
+    await flush();
+    t.mock.timers.tick(4_000);
+    await flush();
+    t.mock.timers.tick(4_500);
+    await flush();
+    slotReleaseWindow = false;
+    assert.equal(slotReleaseCanRetryCalls, 1, "Case A must evaluate canRetryTimeout exactly once per empty slot");
+    assert.equal(slotReleaseNowReads, 1, "Case A must read nowFn inside canScheduleEarlyOfficialRetry exactly once");
+    t.mock.timers.tick(400);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "pyncmd");
+    assert.equal(startCalls, 1);
+    assert.equal(offStarts.length, 2);
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.equal("__earlyOfficialRetry" in officialProvider, false);
+  }
+
+  // Case B: Exhausted queue + 1 in-flight, canRetryTimeout flips from true to false on repeated reads
+  for (const [label, seq] of [
+    ["flip-tt-f", [true, true, false]],
+    ["flip-t-f", [true, false]]
+  ]) {
+    const base = Date.now();
+    let slotReleaseWindow = false;
+    let slotReleaseCanRetryCalls = 0;
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    let startCalls = 0;
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r74-${label}`,
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      canRetryTimeout: () => {
+        if (slotReleaseWindow) {
+          const val = seq[Math.min(slotReleaseCanRetryCalls, seq.length - 1)];
+          slotReleaseCanRetryCalls++;
+          return val;
+        }
+        return true;
+      },
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? 1_500 : 9_000, signal);
+          return { url: `https://official.example/${label}.mp3`, source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        {
+          key: "pyncmd",
+          resolve: async ({ signal }) => {
+            await wait(8_900, signal);
+            return { url: `https://pyncmd.example/${label}-win.mp3`, source: "pyncmd", time: 200_000, dt: 200_000 };
+          }
+        },
+        {
+          key: "migu",
+          resolve: async ({ signal }) => {
+            await wait(4_500, signal); // starts at 4000 -> exits at 8500
+            slotReleaseWindow = true;
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => { startCalls++; }
+    });
+    await flush();
+    t.mock.timers.tick(4_000);
+    await flush();
+    t.mock.timers.tick(4_500);
+    await flush();
+    slotReleaseWindow = false;
+    assert.equal(slotReleaseCanRetryCalls, 1, `${label} must evaluate canRetryTimeout once`);
+    t.mock.timers.tick(400);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, "pyncmd", label);
+    assert.equal(startCalls, 1, label);
+    assert.ok(offStarts.length <= 2, label);
+    assert.equal(res.maxObservedConcurrency, 2, label);
+  }
+
+  // Case C: Exhausted queue + 1 in-flight already past boundary (+8501ms or online disabled)
+  for (const [label, miguWaitMs, allowDuringSlot] of [
+    ["past-8501ms", 4_501, true],
+    ["online-disabled", 3_000, false]
+  ]) {
+    const base = Date.now();
+    let slotReleaseWindow = false;
+    let slotReleaseCanRetryCalls = 0;
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const phases = [];
+    let startCalls = 0;
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: `r74-${label}`,
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      onPhase: (p) => phases.push(p),
+      canRetryTimeout: () => {
+        if (slotReleaseWindow) {
+          slotReleaseCanRetryCalls++;
+          return allowDuringSlot;
+        }
+        return true;
+      },
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? 200 : 9_000, signal);
+          return { url: `https://official.example/${label}.mp3`, source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        {
+          key: "pyncmd",
+          resolve: async ({ signal }) => {
+            await wait(9_000, signal);
+            return { url: `https://pyncmd.example/${label}-win.mp3`, source: "pyncmd", time: 200_000, dt: 200_000 };
+          }
+        },
+        {
+          key: "migu",
+          resolve: async ({ signal }) => {
+            await wait(miguWaitMs, signal); // starts at 4000 -> exits at 8501 or 7000
+            slotReleaseWindow = true;
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => { startCalls++; }
+    });
+    await flush();
+    t.mock.timers.tick(4_000);
+    await flush();
+    t.mock.timers.tick(miguWaitMs);
+    await flush();
+    slotReleaseWindow = false;
+    assert.equal(slotReleaseCanRetryCalls, 1, `${label} must check once`);
+    t.mock.timers.tick(9_000 - (4_000 + miguWaitMs));
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, "pyncmd", label);
+    assert.equal(offStarts.length, 1, `${label} must not fire an extra official request`);
+    assert.equal(phases.includes("retrying"), false, `${label} must not terminate early while in-flight remains`);
+    assert.equal(startCalls, 1, label);
+  }
+
+  // Case D: Exhausted queue + 0 in-flight inside [6000ms, 8500ms] must not append early official retry
+  {
+    const base = Date.now();
+    const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+    const offStarts = [];
+    const phases = [];
+    let canRetryCalls = 0;
+    let offStartsAtRetrying = -1;
+    let canRetryCallsAtRetrying = -1;
+    let startCalls = 0;
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "r74-zero-inflight",
+      budgetMs: 12_000,
+      allowEarlyOfficialRetry: true,
+      onPhase: (p) => {
+        phases.push(p);
+        if (p === "retrying") {
+          offStartsAtRetrying = offStarts.length;
+          canRetryCallsAtRetrying = canRetryCalls;
+        }
+      },
+      canRetryTimeout: () => {
+        canRetryCalls++;
+        return true;
+      },
+      officialProvider: {
+        key: "official",
+        isOfficial: true,
+        resolve: async ({ signal, forceRefresh }) => {
+          offStarts.push({ at: Date.now() - base, forceRefresh: Boolean(forceRefresh) });
+          await wait(forceRefresh ? 200 : 9_000, signal);
+          return { url: "https://official.example/r74-d-r2.mp3", source: "official", time: 200_000, dt: 200_000 };
+        }
+      },
+      fallbackProviders: [
+        {
+          key: "pyncmd",
+          resolve: async ({ signal }) => {
+            await wait(7_000, signal); // exits at 7000 with inFlight 1 -> 0
+            return null;
+          }
+        },
+        {
+          key: "migu",
+          resolve: async ({ signal }) => {
+            await wait(1_000, signal); // starts at 4000 -> exits at 5000 (too early)
+            return null;
+          }
+        }
+      ],
+      probeUrl: async () => true,
+      startPlayer: async () => { startCalls++; }
+    });
+    await flush();
+    t.mock.timers.tick(4_000);
+    await flush();
+    t.mock.timers.tick(1_000); // migu exits at 5000
+    await flush();
+    assert.equal(canRetryCalls, 1, "Case D migu exit at 5000ms checks once and returns false");
+    t.mock.timers.tick(2_000); // pyncmd exits at 7000 -> inFlight === 0 -> Round 1 terminates without early retry
+    await flush();
+    t.mock.timers.tick(200);
+    await flush();
+    const res = await job;
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "official");
+    assert.equal(phases.includes("retrying"), true, "Case D must end Round 1 and enter Round 2");
+    assert.equal(offStartsAtRetrying, 1, "Case D must not launch early official retry in Round 1");
+    assert.equal(canRetryCallsAtRetrying, 2, "Case D calls canRetryTimeout once at 5000ms and once for Round 2 gating, not in finally");
+    assert.equal(offStarts.length, 2);
+    assert.equal(offStarts[1].at, 7_000);
+    assert.equal(offStarts[1].forceRefresh, true);
+    assert.equal(startCalls, 1);
+  }
+});

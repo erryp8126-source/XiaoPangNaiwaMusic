@@ -1405,15 +1405,16 @@ export class PlaybackSourceCoordinator {
             !optimisticVerifiedAndFinishing &&
             !masterAbort.signal.aborted &&
             inFlight < PLAYBACK_MAX_CONCURRENT_SOURCES &&
-            (nextIdx < fallbackList.length || (inFlight > 0 && canScheduleEarlyOfficialRetry()))
+            (nextIdx < fallbackList.length || inFlight > 0)
           ) {
+            const hasQueuedFallback = nextIdx < fallbackList.length;
+            const isEarlyOfficialRetry = canScheduleEarlyOfficialRetry();
             let provider: SourceProviderDescriptor;
-            if (canScheduleEarlyOfficialRetry() && (nextIdx < fallbackList.length || inFlight > 0)) {
+            if (isEarlyOfficialRetry) {
               attemptState.earlyOfficialRetryStarted = true;
-              provider = {
-                ...opts.officialProvider!,
-                __earlyOfficialRetry: true
-              } as SourceProviderDescriptor;
+              provider = opts.officialProvider!;
+            } else if (!hasQueuedFallback) {
+              break;
             } else {
               // Keep both slots independent whenever there is another eligible service.
               if (!opts.preserveSourceOrder && isServiceRunning('gdstudio') &&
@@ -1433,7 +1434,6 @@ export class PlaybackSourceCoordinator {
               }
               provider = fallbackList[nextIdx++]!;
             }
-            const isEarlyOfficialRetry = Boolean((provider as any).__earlyOfficialRetry);
             const service = this.service(provider.key);
             if (!provider.isOfficial && !provider.key.endsWith('#verified')) {
               attemptedFallbackServices.add(service);
@@ -1790,7 +1790,7 @@ export class PlaybackSourceCoordinator {
                     void tryConsumeStandbyVerified();
                   } else if (
                     standbyVerifiedQueue.length === 0 &&
-                    (nextIdx < fallbackList.length || (inFlight > 0 && canScheduleEarlyOfficialRetry()))
+                    (nextIdx < fallbackList.length || inFlight > 0)
                   ) {
                     pumpWorkers();
                   } else if (inFlight === 0 && standbyVerifiedQueue.length === 0 && !switchingInProgress) {
