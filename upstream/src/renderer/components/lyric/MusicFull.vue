@@ -7,7 +7,7 @@
     :to="`#layout-main`"
     :z-index="9998"
   >
-    <!-- 背景层（用于图片模糊和明暗效果） -->
+    <!-- 背景层（用于自定义图片背景模式） -->
     <div
       v-if="
         config.useCustomBackground && config.backgroundMode === 'image' && config.backgroundImage
@@ -15,38 +15,101 @@
       class="background-layer"
       :style="backgroundImageStyle"
     ></div>
-    <div id="drawer-target" :class="[config.theme]" class="relative z-10">
+
+    <div
+      id="drawer-target"
+      ref="drawerTargetRef"
+      :class="[
+        config.theme,
+        {
+          'is-light-surface': isLightSurface,
+          'reduced-motion': settingsStore.effectiveReducedMotion,
+          'has-bottom-playbar': !config.hidePlayBar
+        }
+      ]"
+      :style="drawerTargetVars"
+      class="relative z-10"
+      @keyup="handleDrawerKeyUp"
+    >
+      <!-- 封面主导中性通透背景（尊重自定义背景、减少动态与省电模式） -->
+      <div
+        v-if="!config.useCustomBackground"
+        class="desktop-backdrop"
+        :class="{ 'dynamic-disabled': !dynamicBackgroundEnabled }"
+        aria-hidden="true"
+      >
+        <div
+          v-if="coverRawUrl && dynamicBackgroundEnabled"
+          class="backdrop-cover-layer"
+          :style="{ backgroundImage: `url(${getImgUrl(coverRawUrl, '300y300')})` }"
+        ></div>
+        <div class="backdrop-base-glow"></div>
+        <div v-if="dynamicBackgroundEnabled" class="backdrop-ambient-wash"></div>
+        <div class="backdrop-scrim"></div>
+      </div>
+
       <!-- 左侧关闭按钮 -->
       <div
-        class="control-left absolute top-8 left-8 z-[9999]"
+        class="control-left"
         :class="{ 'pure-mode': config.pureModeEnabled }"
       >
-        <div class="control-btn" @click="closeMusicFull">
-          <i class="ri-arrow-down-s-line"></i>
-        </div>
+        <button
+          type="button"
+          class="control-btn control-btn-close"
+          :aria-label="ariaLabels.close"
+          :title="ariaLabels.close"
+          @click="closeMusicFull"
+        >
+          <i class="ri-arrow-down-s-line" aria-hidden="true"></i>
+        </button>
       </div>
 
       <!-- 右侧功能按钮组 -->
       <div
-        class="control-right absolute top-8 right-8 z-[9999]"
+        class="control-right"
         :class="{ 'pure-mode': config.pureModeEnabled }"
       >
-        <n-popover trigger="click" placement="bottom" raw>
+        <n-popover
+          trigger="click"
+          placement="bottom-end"
+          raw
+          :to="drawerTargetRef || '#drawer-target'"
+        >
           <template #trigger>
-            <div class="control-btn">
-              <i class="ri-settings-3-line"></i>
-            </div>
+            <button
+              type="button"
+              class="control-btn control-btn-settings"
+              :aria-label="ariaLabels.settings"
+              :title="ariaLabels.settings"
+            >
+              <i class="ri-settings-3-line" aria-hidden="true"></i>
+            </button>
           </template>
           <lyric-settings ref="lyricSettingsRef" />
         </n-popover>
 
-        <div class="control-btn" @click="toggleFullScreen">
-          <i :class="isFullScreen ? 'ri-fullscreen-exit-line' : 'ri-fullscreen-line'"></i>
-        </div>
+        <button
+          type="button"
+          class="control-btn control-btn-fullscreen"
+          :aria-label="ariaLabels.fullscreen"
+          :title="ariaLabels.fullscreen"
+          @click="toggleFullScreen"
+        >
+          <i
+            :class="isFullScreen ? 'ri-fullscreen-exit-line' : 'ri-fullscreen-line'"
+            aria-hidden="true"
+          ></i>
+        </button>
       </div>
 
-      <div class="content-wrapper" :style="{ width: `${config.contentWidth}%` }">
-        <!-- 左侧：封面区域 -->
+      <div
+        class="content-wrapper"
+        :class="{
+          'single-column': config.hideCover || config.hideLyrics
+        }"
+        :style="{ width: `${config.contentWidth}%` }"
+      >
+        <!-- 左侧：大封面 + 曲名/歌手 + 进度与播控 -->
         <div
           v-if="!config.hideCover"
           class="left-side"
@@ -57,41 +120,51 @@
               ref="PicImgRef"
               :src="getImgUrl(playMusic?.picUrl, '500y500')"
               :loading="playMusic?.playLoading"
-              :max-tilt="12"
-              :scale="1.03"
-              :shine-intensity="0.25"
+              :disabled="settingsStore.effectiveReducedMotion"
+              :max-tilt="10"
+              :scale="1.02"
+              :shine-intensity="0.2"
             />
           </div>
           <div class="music-info">
-            <div class="music-content-name">{{ playMusic.name }}</div>
+            <div class="music-content-name" :title="playMusic.name">
+              <n-ellipsis
+                line-clamp="2"
+                :tooltip="{
+                  contentStyle: { maxWidth: '560px' },
+                  zIndex: 100030
+                }"
+              >
+                {{ playMusic.name }}
+              </n-ellipsis>
+            </div>
             <div class="music-content-singer">
               <n-ellipsis
                 class="text-ellipsis"
                 line-clamp="2"
                 :tooltip="{
-                  contentStyle: { maxWidth: '600px' },
-                  zIndex: 99999
+                  contentStyle: { maxWidth: '560px' },
+                  zIndex: 100030
                 }"
               >
                 <span
                   v-for="(item, index) in artistList"
                   :key="index"
-                  class="cursor-pointer hover:text-green-500"
+                  class="artist-link"
                   @click="handleArtistClick(item.id)"
                 >
-                  {{ item.name }}
-                  {{ index < artistList.length - 1 ? ' / ' : '' }}
+                  {{ item.name }}{{ index < artistList.length - 1 ? ' / ' : '' }}
                 </span>
               </n-ellipsis>
             </div>
-            <div class="mt-3">
+            <div class="notice-slot">
               <playback-unavailable-notice variant="immersive" />
             </div>
             <simple-play-bar
               v-if="!config.hideMiniPlayBar"
-              class="mt-4"
+              class="desktop-simple-bar"
               :pure-mode-enabled="config.pureModeEnabled"
-              :isDark="textColors.theme === 'dark'"
+              :isDark="isLightSurface"
             />
           </div>
         </div>
@@ -105,6 +178,42 @@
             'full-width': config.hideCover
           }"
         >
+          <!-- 隐藏封面时固定在歌词区顶部，避免滚动时曲名与播控滚出视口 -->
+          <div
+            v-if="config.hideCover"
+            class="music-info-header"
+            :style="{ textAlign: config.centerLyrics ? 'center' : 'left' }"
+          >
+            <div class="music-info-name" :title="playMusic.name">
+              <n-ellipsis
+                line-clamp="2"
+                :tooltip="{
+                  contentStyle: { maxWidth: '560px' },
+                  zIndex: 100030
+                }"
+              >
+                {{ playMusic.name }}
+              </n-ellipsis>
+            </div>
+            <div class="music-info-singer">
+              <span
+                v-for="(item, index) in artistList"
+                :key="index"
+                class="artist-link"
+                @click="handleArtistClick(item.id)"
+              >
+                {{ item.name }}{{ index < artistList.length - 1 ? ' / ' : '' }}
+              </span>
+            </div>
+            <simple-play-bar
+              v-if="!config.hideMiniPlayBar"
+              class="inline-simple-bar"
+              :class="{ 'is-centered': config.centerLyrics }"
+              :pure-mode-enabled="config.pureModeEnabled"
+              :isDark="isLightSurface"
+            />
+          </div>
+
           <n-layout
             ref="lrcSider"
             class="music-lrc"
@@ -112,28 +221,9 @@
             @mouseover="mouseOverLayout"
             @mouseleave="mouseLeaveLayout"
           >
-            <!-- 歌曲信息 -->
             <div class="music-lrc-container">
-              <div
-                v-if="config.hideCover"
-                class="music-info-header"
-                :style="{ textAlign: config.centerLyrics ? 'center' : 'left' }"
-              >
-                <div class="music-info-name">{{ playMusic.name }}</div>
-                <div class="music-info-singer">
-                  <span
-                    v-for="(item, index) in artistList"
-                    :key="index"
-                    class="cursor-pointer hover:text-green-500"
-                    @click="handleArtistClick(item.id)"
-                  >
-                    {{ item.name }}
-                    {{ index < artistList.length - 1 ? ' / ' : '' }}
-                  </span>
-                </div>
-              </div>
               <!-- 无时间戳歌词提示 -->
-              <div v-if="!supportAutoScroll" class="music-lrc-text no-scroll-tip">
+              <div v-if="lrcArray.length && !supportAutoScroll" class="music-lrc-text no-scroll-tip">
                 <span>{{ t('player.lrc.noAutoScroll') }}</span>
               </div>
               <div
@@ -150,6 +240,7 @@
               >
                 <span>{{ t('player.lrc.versionDiffHint') }}</span>
               </div>
+
               <div
                 v-for="(item, index) in lrcArray"
                 :id="`music-lrc-text-${index}`"
@@ -174,16 +265,18 @@
                 </div>
                 <!-- 普通歌词显示 -->
                 <span v-else :style="getLrcStyle(index)">{{ item.text }}</span>
-                <div v-show="config.showTranslation" class="music-lrc-text-tr">
+                <div v-if="config.showTranslation && item.trText" class="music-lrc-text-tr">
                   {{ item.trText }}
                 </div>
               </div>
 
-              <!-- 无歌词 -->
-              <div v-if="!lrcArray.length" class="music-lrc-text">
+              <!-- 无歌词 / 纯音乐 -->
+              <div v-if="!lrcArray.length" class="no-lyrics-state">
+                <i class="ri-music-2-line" aria-hidden="true"></i>
                 <span>{{ t('player.lrc.noLrc') }}</span>
               </div>
             </div>
+
             <!-- 歌词右下角矫正按钮组件 -->
             <lyric-correction-control
               v-if="!isMobile"
@@ -226,15 +319,57 @@ import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
 import { DEFAULT_LYRIC_CONFIG, LyricConfig } from '@/types/lyric';
 import { getImgUrl, isMobile } from '@/utils';
-import { animateGradient, getHoverBackgroundColor, getTextColors } from '@/utils/linearColor';
+import {
+  DEFAULT_DYNAMIC_PALETTE,
+  type DynamicCoverPalette,
+  extractCoverPalette
+} from '@/utils/coverColorExtractor';
+import {
+  applyLyricGradientColors,
+  buildDesktopBackdropVars,
+  getDesktopPlayerAriaLabels,
+  isInteractiveControlForSpace
+} from '@/utils/desktopPlayerPresentation';
+import { animateGradient, getTextColors } from '@/utils/linearColor';
 
 const { t } = useI18n();
-// 定义 refs
+const settingsStore = useSettingsStore();
+const playerStore = usePlayerStore();
+const { navigateToArtist } = useArtist();
+
+const drawerTargetRef = ref<HTMLElement | null>(null);
 const lrcSider = ref<any>(null);
 const isMouse = ref(false);
 const currentBackground = ref('');
 const animationFrame = ref<number | null>(null);
-const isDark = ref(false);
+const isLightSurface = ref(false);
+const showStickyHeader = ref(false);
+const lyricSettingsRef = ref<InstanceType<typeof LyricSettings>>();
+const isSongChanging = ref(false);
+const isFullScreen = ref(false);
+const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
+
+// 封面提取色板（仅在未开启自定义背景且允许动态背景时启用）
+const coverRawUrl = computed(() => playMusic.value?.picUrl || playMusic.value?.al?.picUrl || '');
+const dynamicBackgroundEnabled = computed(() => settingsStore.effectiveDynamicBackground);
+const dynamicPalette = ref<DynamicCoverPalette>(DEFAULT_DYNAMIC_PALETTE);
+let paletteReqSeq = 0;
+
+watch(
+  [coverRawUrl, dynamicBackgroundEnabled, () => config.value.useCustomBackground],
+  async ([picUrl, enabled, useCustom]) => {
+    const seq = ++paletteReqSeq;
+    if (!enabled || useCustom || !picUrl) {
+      dynamicPalette.value = DEFAULT_DYNAMIC_PALETTE;
+      return;
+    }
+    const palette = await extractCoverPalette(getImgUrl(picUrl, '120y120'));
+    if (seq === paletteReqSeq) {
+      dynamicPalette.value = palette;
+    }
+  },
+  { immediate: true }
+);
 
 // 计算自定义背景样式
 const customBackgroundStyle = computed(() => {
@@ -251,7 +386,6 @@ const customBackgroundStyle = computed(() => {
     }
     case 'image':
       if (!config.value.backgroundImage) return null;
-      // 构建完整的背景样式，包括滤镜效果
       return config.value.backgroundImage;
     case 'css':
       return config.value.customCss || null;
@@ -260,20 +394,18 @@ const customBackgroundStyle = computed(() => {
   }
 });
 
-// drawer 基础样式（非图片模式）
+// drawer 基础样式：自定义背景模式原样保留，默认/深浅主题使用中性封面氛围底色
 const drawerBaseStyle = computed(() => {
-  // 图片模式时不设置背景，使用单独的背景层
   if (config.value.useCustomBackground && config.value.backgroundMode === 'image') {
     return { background: 'transparent' };
   }
-  // 其他模式正常设置背景
   if (config.value.useCustomBackground && customBackgroundStyle.value) {
     return { background: customBackgroundStyle.value };
   }
-  return { background: currentBackground.value || props.background };
+  return { background: isLightSurface.value ? '#f3f5f8' : '#0f141e' };
 });
 
-// 背景图片层样式（只在图片模式下使用）
+// 背景图片层样式（仅在自定义图片模式下使用）
 const backgroundImageStyle = computed(() => {
   const blur = config.value.imageBlur || 0;
   const brightness = config.value.imageBrightness || 100;
@@ -282,12 +414,53 @@ const backgroundImageStyle = computed(() => {
     filter: `blur(${blur}px) brightness(${brightness}%)`
   };
 });
-const showStickyHeader = ref(false);
-const lyricSettingsRef = ref<InstanceType<typeof LyricSettings>>();
-const isSongChanging = ref(false);
-const isFullScreen = ref(false);
 
-const config = ref<LyricConfig>({ ...DEFAULT_LYRIC_CONFIG });
+// 字体栈计算（限定作用域到 #drawer-target）
+const resolvedFontFamily = computed(() => {
+  const defaultFonts =
+    'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  const newFont = settingsStore.setData.fontFamily;
+  const fontScope = settingsStore.setData.fontScope;
+
+  if (fontScope !== 'lyric' && fontScope !== 'global') {
+    return defaultFonts;
+  }
+  if (!newFont || newFont === 'system-ui') {
+    return defaultFonts;
+  }
+  const fontList = newFont.split(',').map((font) => {
+    const trimmedFont = font.trim();
+    return /[\s'"()]/.test(trimmedFont) && !/^['"].*['"]$/.test(trimmedFont)
+      ? `"${trimmedFont}"`
+      : trimmedFont;
+  });
+  return `${fontList.join(', ')}, ${defaultFonts}`;
+});
+
+// 作用域内 CSS 变量（不污染 document.documentElement）
+const drawerTargetVars = computed<Record<string, string>>(() => ({
+  ...buildDesktopBackdropVars({
+    theme: config.value.theme,
+    dynamicBackgroundEnabled: dynamicBackgroundEnabled.value,
+    useCustomBackground: Boolean(config.value.useCustomBackground),
+    isLightSurface: isLightSurface.value,
+    palette: dynamicPalette.value
+  }),
+  '--current-font-family': resolvedFontFamily.value,
+  '--lyric-font-size': `${config.value.fontSize || 22}px`,
+  '--lyric-font-weight': String(config.value.fontWeight || 500),
+  '--lyric-letter-spacing': `${config.value.letterSpacing ?? 0}px`,
+  '--lyric-line-height': String(config.value.lineHeight || 1.65)
+}));
+
+const ariaLabels = computed(() =>
+  getDesktopPlayerAriaLabels({
+    isPlaying: playerStore.isPlay,
+    isFullScreen: isFullScreen.value,
+    isMuted: false,
+    songTitle: playMusic.value?.name
+  })
+);
 
 watch(
   () => lyricSettingsRef.value?.config,
@@ -338,14 +511,25 @@ const isVisible = computed({
   set: (value) => emit('update:modelValue', value)
 });
 
+// 阻止已消费 Space 的控件/输入框向 document.onkeyup 冒泡，避免与全局空格切播重复触发
+const handleDrawerKeyUp = (e: KeyboardEvent) => {
+  if (e.code !== 'Space') return;
+  const target = e.target as HTMLElement | null;
+  if (!target) return;
+  if (isInteractiveControlForSpace(target.tagName, target.getAttribute('role'), target.isContentEditable)) {
+    e.stopPropagation();
+  }
+};
+
 // 歌词滚动方法
 const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = false) => {
   if (!isVisible.value || !lrcSider.value || !supportAutoScroll.value) return;
+  const effectiveBehavior: ScrollBehavior = settingsStore.effectiveReducedMotion ? 'auto' : behavior;
 
   if (forceTop) {
     lrcSider.value.scrollTo({
       top: 0,
-      behavior
+      behavior: effectiveBehavior
     });
     return;
   }
@@ -360,7 +544,7 @@ const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = fals
 
     lrcSider.value.scrollTo({
       top: scrollTop,
-      behavior
+      behavior: effectiveBehavior
     });
   }
 };
@@ -368,24 +552,21 @@ const lrcScroll = (behavior: ScrollBehavior = 'smooth', forceTop: boolean = fals
 const debouncedLrcScroll = useDebounceFn(lrcScroll, 200);
 
 const mouseOverLayout = () => {
-  if (isMobile.value) {
-    return;
-  }
+  if (isMobile.value) return;
   isMouse.value = true;
 };
 
+let mouseLeaveTimer: ReturnType<typeof setTimeout> | null = null;
 const mouseLeaveLayout = () => {
-  if (isMobile.value) {
-    return;
-  }
-  setTimeout(() => {
+  if (isMobile.value) return;
+  if (mouseLeaveTimer) clearTimeout(mouseLeaveTimer);
+  mouseLeaveTimer = setTimeout(() => {
     isMouse.value = false;
     lrcScroll();
   }, 2000);
 };
 
 watch(nowIndex, () => {
-  // 歌曲切换时不自动滚动
   if (isSongChanging.value) return;
   debouncedLrcScroll();
 });
@@ -395,42 +576,47 @@ watch(
   () => {
     if (isVisible.value) {
       nextTick(() => {
-        lrcScroll('instant');
+        lrcScroll('auto');
       });
     }
   }
 );
 
-const setTextColors = (background: string) => {
-  if (!background) {
-    textColors.value = getTextColors();
-    document.documentElement.style.setProperty('--hover-bg-color', getHoverBackgroundColor(false));
-    document.documentElement.style.setProperty('--text-color-primary', textColors.value.primary);
-    document.documentElement.style.setProperty('--text-color-active', textColors.value.active);
-    return;
+// 同步 textColors 供底部 PlayBar 保持高对比度（保持既有极性：theme='dark' 表示浅底深字，'light' 表示深底浅字）
+const updateTextColorState = (background: string) => {
+  let lightSurface = config.value.theme === 'light';
+
+  if (config.value.useCustomBackground && background) {
+    const computedColors = getTextColors(background);
+    lightSurface = computedColors.active === '#000000';
+  } else if (config.value.theme === 'dark') {
+    lightSurface = false;
+  } else if (config.value.theme === 'light') {
+    lightSurface = true;
+  } else {
+    lightSurface = false;
   }
 
-  // 更新文字颜色
-  textColors.value = getTextColors(background);
-  isDark.value = textColors.value.active === '#000000';
+  isLightSurface.value = lightSurface;
+  textColors.value = {
+    theme: lightSurface ? 'dark' : 'light',
+    active: lightSurface ? '#111827' : '#f8fafc',
+    primary: lightSurface ? 'rgba(17, 24, 39, 0.68)' : 'rgba(248, 250, 252, 0.68)'
+  };
 
-  document.documentElement.style.setProperty(
-    '--hover-bg-color',
-    getHoverBackgroundColor(isDark.value)
-  );
-  document.documentElement.style.setProperty('--text-color-primary', textColors.value.primary);
-  document.documentElement.style.setProperty('--text-color-active', textColors.value.active);
-
-  // 处理背景颜色动画
-  if (currentBackground.value) {
-    if (animationFrame.value) {
-      cancelAnimationFrame(animationFrame.value);
-    }
-    const result = animateGradient(currentBackground.value, background, (gradient) => {
-      currentBackground.value = gradient;
-    });
-    if (typeof result === 'number') {
-      animationFrame.value = result;
+  if (config.value.useCustomBackground && background) {
+    if (settingsStore.effectiveReducedMotion || !currentBackground.value) {
+      currentBackground.value = background;
+    } else {
+      if (animationFrame.value) {
+        cancelAnimationFrame(animationFrame.value);
+      }
+      const result = animateGradient(currentBackground.value, background, (gradient) => {
+        currentBackground.value = gradient;
+      });
+      if (typeof result === 'number') {
+        animationFrame.value = result;
+      }
     }
   } else {
     currentBackground.value = background;
@@ -449,13 +635,10 @@ const targetBackground = computed(() => {
   return props.background;
 });
 
-// 监听目标背景变化并更新文字颜色
 watch(
-  targetBackground,
-  (newBg) => {
-    if (newBg) {
-      setTextColors(newBg);
-    }
+  [targetBackground, () => config.value.theme, () => config.value.useCustomBackground],
+  ([newBg]) => {
+    updateTextColorState(newBg || '');
   },
   { immediate: true }
 );
@@ -467,26 +650,24 @@ const getLrcStyle = (index: number) => {
   const originalStyle = originalLrcStyle(index);
 
   if (index === nowIndex.value) {
-    // 当前播放的歌词
     if (originalStyle.backgroundImage) {
-      // 有渐变进度时，使用渐变效果
       return {
         ...originalStyle,
-        backgroundImage: originalStyle.backgroundImage
-          .replace(/#ffffff/g, colors.active)
-          .replace(/#ffffff8a/g, `${colors.primary}`),
+        backgroundImage: applyLyricGradientColors(
+          originalStyle.backgroundImage,
+          colors.active,
+          colors.primary
+        ),
         backgroundClip: 'text',
         WebkitBackgroundClip: 'text',
         color: 'transparent'
       };
-    } else {
-      return {
-        color: colors.primary
-      };
     }
+    return {
+      color: colors.active
+    };
   }
 
-  // 非当前播放的歌词，使用普通颜色
   return {
     color: colors.primary
   };
@@ -495,27 +676,21 @@ const getLrcStyle = (index: number) => {
 // 逐字歌词样式函数
 const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
   const colors = textColors.value || getTextColors();
-  // 如果不是当前行，返回普通样式
   if (lineIndex !== nowIndex.value) {
     return {
       color: colors.primary,
-      transition: 'color 0.3s ease',
-      // 重置背景相关属性
+      transition: settingsStore.effectiveReducedMotion ? 'none' : 'color 0.25s ease',
       backgroundImage: 'none',
       WebkitTextFillColor: 'initial'
     };
   }
 
-  // 当前行的逐字效果，应用歌词矫正时间
-  const currentTime = (nowTime.value + correctionTime.value) * 1000; // 转换为毫秒，确保与word时间单位一致
-
-  // 直接使用绝对时间比较
-  const wordStartTime = word.startTime; // 单词开始的绝对时间（毫秒）
+  const currentTime = (nowTime.value + correctionTime.value) * 1000;
+  const wordStartTime = word.startTime;
   const wordEndTime = word.startTime + word.duration;
 
-  if (currentTime >= wordStartTime && currentTime < wordEndTime) {
-    // 当前正在播放的单词 - 使用渐变进度效果
-    const progress = Math.min((currentTime - wordStartTime) / word.duration, 1);
+  if (word.duration > 0 && currentTime >= wordStartTime && currentTime < wordEndTime) {
+    const progress = Math.min(Math.max((currentTime - wordStartTime) / word.duration, 0), 1);
     const progressPercent = Math.round(progress * 100);
 
     return {
@@ -523,78 +698,28 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
       backgroundClip: 'text',
       WebkitBackgroundClip: 'text',
       WebkitTextFillColor: 'transparent',
-      textShadow: `0 0 8px ${colors.active}40`,
-      transition: 'all 0.1s ease'
+      textShadow: `0 0 8px ${colors.active}30`,
+      transition: settingsStore.effectiveReducedMotion ? 'none' : 'all 0.1s ease'
     };
-  } else if (currentTime >= wordEndTime) {
-    // 已经播放过的单词 - 纯色显示
+  }
+  if (currentTime >= wordEndTime) {
     return {
       color: colors.active,
       WebkitTextFillColor: 'initial',
       transition: 'none'
     };
-  } else {
-    // 还未播放的单词 - 普通状态
-    return {
-      color: colors.primary,
-      WebkitTextFillColor: 'initial',
-      transition: 'none'
-    };
   }
+  return {
+    color: colors.primary,
+    WebkitTextFillColor: 'initial',
+    transition: 'none'
+  };
 };
-
-// 组件卸载时清理动画
-onBeforeUnmount(() => {
-  if (animationFrame.value) {
-    cancelAnimationFrame(animationFrame.value);
-  }
-});
-
-const settingsStore = useSettingsStore();
-
-const { navigateToArtist } = useArtist();
 
 const handleArtistClick = (id: number) => {
   isVisible.value = false;
   navigateToArtist(id);
 };
-
-const setData = computed(() => settingsStore.setData);
-
-// 监听字体变化并更新 CSS 变量
-watch(
-  () => [setData.value.fontFamily, setData.value.fontScope],
-  ([newFont, fontScope]) => {
-    const defaultFonts =
-      'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
-
-    // 如果不是歌词模式或全局模式，使用默认字体
-    if (fontScope !== 'lyric' && fontScope !== 'global') {
-      document.documentElement.style.setProperty('--current-font-family', defaultFonts);
-      return;
-    }
-
-    if (newFont === 'system-ui') {
-      document.documentElement.style.setProperty('--current-font-family', defaultFonts);
-    } else {
-      // 处理多个字体，确保每个字体名都被正确引用
-      const fontList = newFont.split(',').map((font) => {
-        const trimmedFont = font.trim();
-        // 如果字体名包含空格或特殊字符，添加引号（如果还没有引号的话）
-        return /[\s'"()]/.test(trimmedFont) && !/^['"].*['"]$/.test(trimmedFont)
-          ? `"${trimmedFont}"`
-          : trimmedFont;
-      });
-
-      // 将选择的字体和默认字体组合
-      document.documentElement.style.setProperty(
-        '--current-font-family',
-        `${fontList.join(', ')}, ${defaultFonts}`
-      );
-    }
-  },
-  { immediate: true }
-);
 
 // 监听滚动事件
 const handleScroll = () => {
@@ -603,12 +728,9 @@ const handleScroll = () => {
   showStickyHeader.value = scrollTop > 100;
 };
 
-const playerStore = usePlayerStore();
-
 const closeMusicFull = () => {
-  // 退出全屏模式
   if (isFullScreen.value && document.fullscreenElement) {
-    document.exitFullscreen();
+    document.exitFullscreen().catch(() => {});
   }
   isVisible.value = false;
   playerStore.setMusicFull(false);
@@ -618,11 +740,9 @@ const closeMusicFull = () => {
 const toggleFullScreen = async () => {
   try {
     if (!document.fullscreenElement) {
-      // 进入全屏
       await document.documentElement.requestFullscreen();
       isFullScreen.value = true;
     } else {
-      // 退出全屏
       await document.exitFullscreen();
       isFullScreen.value = false;
     }
@@ -631,88 +751,49 @@ const toggleFullScreen = async () => {
   }
 };
 
-// 监听全屏状态变化
 const handleFullScreenChange = () => {
-  isFullScreen.value = !!document.fullscreenElement;
+  isFullScreen.value = Boolean(document.fullscreenElement);
 };
 
-// 添加滚动监听和全屏状态监听
 onMounted(() => {
+  const savedConfig = localStorage.getItem('music-full-config');
+  if (savedConfig) {
+    try {
+      config.value = { ...config.value, ...JSON.parse(savedConfig) };
+    } catch {
+      // ignore corrupted config
+    }
+  }
   if (lrcSider.value?.$el) {
     lrcSider.value.$el.addEventListener('scroll', handleScroll);
   }
   document.addEventListener('fullscreenchange', handleFullScreenChange);
 });
 
-// 移除滚动监听和全屏状态监听
 onBeforeUnmount(() => {
   if (animationFrame.value) {
     cancelAnimationFrame(animationFrame.value);
+  }
+  if (mouseLeaveTimer) {
+    clearTimeout(mouseLeaveTimer);
   }
   if (lrcSider.value?.$el) {
     lrcSider.value.$el.removeEventListener('scroll', handleScroll);
   }
   document.removeEventListener('fullscreenchange', handleFullScreenChange);
-  // 退出全屏模式
   if (document.fullscreenElement) {
-    document.exitFullscreen();
+    document.exitFullscreen().catch(() => {});
   }
 });
 
-// 监听字体大小变化
-watch(
-  () => config.value.fontSize,
-  (newSize) => {
-    document.documentElement.style.setProperty('--lyric-font-size', `${newSize}px`);
-  }
-);
-
-// 监听字体粗细变化
-watch(
-  () => config.value.fontWeight,
-  (newWeight) => {
-    document.documentElement.style.setProperty('--lyric-font-weight', newWeight.toString());
-  }
-);
-
-// 添加文字间距监听
-watch(
-  () => config.value.letterSpacing,
-  (newSpacing) => {
-    document.documentElement.style.setProperty('--lyric-letter-spacing', `${newSpacing}px`);
-  }
-);
-
-// 添加行高监听
-watch(
-  () => config.value.lineHeight,
-  (newLineHeight) => {
-    document.documentElement.style.setProperty('--lyric-line-height', newLineHeight.toString());
-  }
-);
-
-// 加载保存的配置
-onMounted(() => {
-  const savedConfig = localStorage.getItem('music-full-config');
-  if (savedConfig) {
-    config.value = { ...config.value, ...JSON.parse(savedConfig) };
-  }
-  if (lrcSider.value?.$el) {
-    lrcSider.value.$el.addEventListener('scroll', handleScroll);
-  }
-});
-
-// 添加对 playMusic.id 的监听，歌曲切换时滚动到顶部
+// 歌曲切换时滚动到顶部
 watch(
   () => playMusic.value.id,
   (newId, oldId) => {
-    // 只在歌曲真正切换时滚动到顶部
     if (newId !== oldId && newId) {
       isSongChanging.value = true;
-      // 延迟滚动，确保 nowIndex 已重置
       setTimeout(() => {
-        lrcScroll('instant', true);
-        // 延迟恢复自动滚动，等待歌词数据更新
+        lrcScroll('auto', true);
         setTimeout(() => {
           isSongChanging.value = false;
         }, 300);
@@ -728,20 +809,9 @@ defineExpose({
 </script>
 
 <style scoped lang="scss">
-@keyframes round {
-  0% {
-    transform: rotate(0deg);
-  }
-
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
 .background-layer {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 0;
   width: 100%;
   height: 100%;
   background-size: cover;
@@ -750,79 +820,231 @@ defineExpose({
   z-index: 0;
 }
 
-.drawer-back {
-  @apply absolute bg-cover bg-center;
-  z-index: -1;
-  width: 200%;
-  height: 200%;
-  top: -50%;
-  left: -50%;
-}
-
-.drawer-back.paused {
-  animation-play-state: paused;
-}
-
 #drawer-target {
-  @apply top-0 left-0 absolute overflow-hidden rounded w-full h-full;
-  animation-duration: 300ms;
+  @apply top-0 left-0 absolute overflow-hidden w-full h-full;
+  color: var(--text-color-active);
 
-  .content-wrapper {
-    @apply grid items-center mx-auto h-full;
-    grid-template-columns: minmax(300px, 40%) 1fr;
-    gap: 4rem;
-    max-width: 1600px;
-    padding: 2rem;
-    transition: width 0.3s ease;
-
-    @media (max-width: 1024px) {
-      grid-template-columns: 1fr;
-      grid-template-rows: auto 1fr;
-      gap: 2rem;
+  &.reduced-motion {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
     }
   }
 
+  button {
+    font-family: inherit;
+
+    &:focus-visible {
+      outline: 2px solid var(--player-focus-ring);
+      outline-offset: 2px;
+    }
+  }
+
+  // 封面主导通透背景（无固定暖金色块，亮暗与极浅封面均高对比）
+  .desktop-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    background-color: var(--dyn-primary, #0f141e);
+    transition: background-color 0.55s ease;
+
+    .backdrop-cover-layer {
+      position: absolute;
+      inset: -12%;
+      background-size: cover;
+      background-position: center;
+      filter: blur(56px) saturate(1.1);
+      transform: scale(1.12);
+      opacity: var(--player-cover-opacity, 0.4);
+      transition: opacity 0.4s ease;
+    }
+
+    .backdrop-base-glow {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        155deg,
+        var(--dyn-primary, #0f141e) 0%,
+        var(--dyn-secondary, #161e2c) 100%
+      );
+      opacity: 0.72;
+      transition: opacity 0.4s ease;
+    }
+
+    .backdrop-ambient-wash {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(
+        90% 80% at 24% 38%,
+        var(--dyn-accent-soft, rgba(148, 163, 184, 0.14)) 0%,
+        transparent 68%
+      );
+      opacity: 0.42;
+      transition: opacity 0.4s ease;
+    }
+
+    &.dynamic-disabled {
+      .backdrop-cover-layer,
+      .backdrop-ambient-wash {
+        opacity: 0;
+      }
+    }
+
+    .backdrop-scrim {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        180deg,
+        var(--player-scrim-top, rgba(10, 14, 22, 0.50)) 0%,
+        var(--player-scrim-mid, rgba(10, 14, 22, 0.64)) 50%,
+        var(--player-scrim-bottom, rgba(8, 11, 18, 0.90)) 100%
+      );
+    }
+  }
+
+  .content-wrapper {
+    @apply relative z-[2] grid items-center mx-auto h-full;
+    grid-template-columns: minmax(270px, min(40%, 420px)) minmax(0, 1fr);
+    gap: clamp(24px, 4vw, 64px);
+    max-width: 1520px;
+    padding-top: clamp(54px, 7vh, 72px);
+    padding-inline: clamp(24px, 4vw, 56px);
+    padding-bottom: clamp(20px, 3vh, 36px);
+    box-sizing: border-box;
+    min-height: 0;
+    transition: width 0.25s ease;
+
+    &.single-column {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    @media (max-width: 759px) {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 16px;
+    }
+  }
+
+  &.has-bottom-playbar .content-wrapper {
+    padding-bottom: clamp(88px, 11vh, 102px);
+  }
+
   .left-side {
-    @apply flex flex-col items-center justify-center h-full;
-    transition: all 0.3s ease;
+    @apply flex flex-col items-center justify-center min-h-0 max-h-full;
+    overflow: hidden;
+    gap: clamp(12px, 2vh, 22px);
+    transition: opacity 0.25s ease;
 
     &.only-cover {
-      @apply col-span-2;
-
       .img-container {
-        @apply w-[60vh] aspect-square;
+        width: min(100%, clamp(210px, min(40vw, 44vh), 420px));
       }
 
       .music-info {
-        @apply max-w-[800px];
+        max-width: 520px;
       }
     }
 
     .img-container {
-      @apply relative w-[45vh] mb-8 aspect-square;
-      max-width: 100%;
+      @apply relative aspect-square flex-shrink-0;
+      width: min(100%, clamp(172px, min(26vw, 37vh), 380px));
+      border-radius: 16px;
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.34);
     }
 
     .music-info {
-      @apply w-full text-center max-w-[400px];
+      @apply w-full text-center flex-shrink-0;
+      max-width: 390px;
 
       .music-content-name {
-        @apply text-3xl font-bold mb-2 line-clamp-2;
+        @apply font-extrabold mb-1;
+        font-size: clamp(20px, 2.2vw, 28px);
+        line-height: 1.25;
         color: var(--text-color-active);
       }
 
       .music-content-singer {
-        @apply text-lg opacity-80;
+        @apply opacity-85;
+        font-size: clamp(13px, 1.3vw, 16px);
+        line-height: 1.4;
         color: var(--text-color-primary);
+      }
+
+      .notice-slot {
+        @apply empty:hidden mt-2;
+      }
+
+      .desktop-simple-bar {
+        @apply mt-3;
       }
     }
   }
 
+  .artist-link {
+    cursor: pointer;
+    transition: color 0.18s ease;
+
+    &:hover {
+      color: var(--text-color-active);
+      text-decoration: underline;
+    }
+  }
+
   .right-side {
-    @apply flex flex-col justify-center h-full relative overflow-hidden;
+    @apply flex flex-col justify-center h-full min-h-0 min-w-0 relative overflow-hidden;
+
+    &:hover .lyric-correction,
+    &:focus-within .lyric-correction {
+      opacity: 1 !important;
+      pointer-events: auto !important;
+    }
 
     &.full-width {
-      @apply col-span-2;
+      .music-info-header,
+      .music-lrc {
+        width: 100%;
+        max-width: 820px;
+        margin-inline: auto;
+      }
+
+      .music-lrc {
+        flex: 1;
+        min-height: 0;
+      }
+
+      .music-lrc-container {
+        padding: 18vh 0 28vh;
+      }
+    }
+
+    .music-info-header {
+      @apply flex-shrink-0 mb-3 pb-4 px-4;
+      border-bottom: 1px solid var(--player-glass-border);
+
+      .music-info-name {
+        @apply font-extrabold mb-1;
+        font-size: clamp(24px, 2.6vw, 32px);
+        line-height: 1.25;
+        color: var(--text-color-active);
+      }
+
+      .music-info-singer {
+        font-size: clamp(14px, 1.3vw, 16px);
+        color: var(--text-color-primary);
+      }
+
+      .inline-simple-bar {
+        @apply mt-3;
+        max-width: 420px;
+
+        &.is-centered {
+          margin-inline: auto;
+        }
+      }
     }
 
     &.center {
@@ -849,63 +1071,51 @@ defineExpose({
       mask-image: linear-gradient(
         to bottom,
         transparent 0%,
-        black 15%,
-        black 85%,
+        black 8%,
+        black 90%,
         transparent 100%
       );
       -webkit-mask-image: linear-gradient(
         to bottom,
         transparent 0%,
-        black 15%,
-        black 85%,
+        black 8%,
+        black 90%,
         transparent 100%
       );
-
-      .music-info-header {
-        @apply mb-8;
-
-        .music-info-name {
-          @apply text-4xl font-bold mb-2 line-clamp-2;
-          color: var(--text-color-active);
-        }
-
-        .music-info-singer {
-          @apply text-xl opacity-80;
-          color: var(--text-color-primary);
-        }
-      }
     }
 
     .music-lrc-container {
-      padding: 50vh 0;
+      padding: 34vh 0;
       min-height: 100%;
     }
 
     .music-lrc-text {
-      @apply text-2xl cursor-pointer font-bold px-4 py-3;
+      @apply cursor-pointer px-4 py-2.5 rounded-xl;
       font-family: var(--current-font-family);
-      font-weight: var(--lyric-font-weight, bold) !important;
-      transition: all 0.3s ease;
-      background-color: transparent;
-      font-size: var(--lyric-font-size, 22px) !important;
-      letter-spacing: var(--lyric-letter-spacing, 0) !important;
-      line-height: var(--lyric-line-height, 2) !important;
-      opacity: 0.6;
+      font-weight: var(--lyric-font-weight, 500);
+      font-size: var(--lyric-font-size, 22px);
+      letter-spacing: var(--lyric-letter-spacing, 0);
+      line-height: var(--lyric-line-height, 1.65);
+      color: var(--text-color-primary);
+      opacity: 0.62;
+      overflow-wrap: anywhere;
       transform-origin: left center;
+      transition:
+        opacity 0.22s ease,
+        transform 0.22s ease,
+        background-color 0.2s ease;
 
       &.now-text {
         opacity: 1;
-        transform: scale(1.05);
+        font-weight: 700;
+        transform: scale(1.02);
+        color: var(--text-color-active);
       }
 
       &.no-scroll-tip {
-        @apply text-base opacity-60 cursor-default py-2;
+        @apply text-base opacity-65 cursor-default py-2;
         color: var(--text-color-primary);
         font-weight: normal;
-
-        span {
-          padding-right: 0;
-        }
 
         &:hover {
           background-color: transparent;
@@ -915,16 +1125,16 @@ defineExpose({
       span {
         background-clip: text !important;
         -webkit-background-clip: text !important;
-        padding-right: 30px;
       }
 
       &-tr {
-        @apply font-normal;
-        opacity: 0.7;
+        @apply font-normal mt-1;
+        font-size: clamp(13px, calc(var(--lyric-font-size, 22px) * 0.66), 17px);
+        line-height: 1.45;
+        opacity: 0.78;
         color: var(--text-color-primary);
       }
 
-      // 逐字歌词样式
       .word-by-word-lyric {
         @apply flex flex-wrap;
 
@@ -937,17 +1147,13 @@ defineExpose({
           line-height: inherit;
           cursor: inherit;
           position: relative;
-
-          &:hover {
-            background-color: rgba(255, 255, 255, 0.1);
-          }
         }
       }
     }
 
     .hover-text {
       &:hover {
-        @apply font-bold opacity-100 rounded-xl;
+        opacity: 0.96;
         background-color: var(--hover-bg-color);
 
         span {
@@ -955,116 +1161,81 @@ defineExpose({
         }
       }
     }
-  }
-}
 
-.mobile {
-  #drawer-target {
-    @apply p-4 pt-8;
+    .no-lyrics-state {
+      @apply flex flex-col items-center justify-center gap-2 py-12 text-center;
+      color: var(--text-color-primary);
+      font-size: 16px;
 
-    .content-wrapper {
-      @apply flex-col justify-start p-0;
-    }
-
-    .music-img {
-      display: none;
-    }
-
-    .music-lrc {
-      height: calc(100vh - 260px) !important;
-      width: 100vw;
-
-      span {
-        padding-right: 0px !important;
+      i {
+        font-size: 36px;
+        opacity: 0.65;
       }
+    }
+  }
 
-      .hover-text {
-        &:hover {
-          background-color: transparent;
+  &.reduced-motion .right-side .music-lrc-text.now-text {
+    transform: none;
+  }
+
+  .control-left,
+  .control-right {
+    position: absolute;
+    top: clamp(14px, 2.5vh, 24px);
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+
+    &.pure-mode {
+      pointer-events: auto;
+
+      .control-btn {
+        opacity: 0;
+        transition: opacity 0.25s ease;
+
+        &:focus-visible {
+          opacity: 1;
         }
       }
 
-      .music-lrc-text {
-        @apply text-xl text-center;
+      &:hover .control-btn,
+      &:focus-within .control-btn {
+        opacity: 1;
       }
     }
-
-    .music-content {
-      @apply h-[calc(100vh-120px)];
-      width: 100vw !important;
-    }
-  }
-}
-
-.music-drawer {
-  transition: none; // 移除之前的过渡效果，现在使用 JS 动画
-}
-
-// 添加全局字体样式
-// 字体设置已移至上方或不再需要单独的 drawer-target 块
-:root {
-  --current-font-family:
-    system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
-    sans-serif;
-}
-
-.close-btn {
-  opacity: 0.3;
-  transition: opacity 0.3s ease;
-
-  &:hover {
-    opacity: 1;
-  }
-}
-
-.control-left,
-.control-right {
-  &.pure-mode {
-    @apply pointer-events-auto;
-
-    .control-btn {
-      @apply opacity-0 transition-all duration-300;
-      pointer-events: none;
-    }
-
-    &:hover .control-btn {
-      @apply opacity-100;
-      pointer-events: auto;
-    }
   }
 
-  &:not(.pure-mode) .control-btn {
-    pointer-events: auto;
+  .control-left {
+    left: clamp(16px, 2.5vw, 28px);
   }
-}
 
-.control-right {
-  @apply flex items-center gap-2;
-}
+  .control-right {
+    right: clamp(16px, 2.5vw, 28px);
+  }
 
-.control-btn {
-  @apply w-9 h-9 flex items-center justify-center rounded cursor-pointer transition-all duration-300;
-  background: rgba(142, 142, 142, 0.192);
-  backdrop-filter: blur(12px);
-
-  i {
-    @apply text-xl;
+  .control-btn {
+    @apply flex items-center justify-center rounded-full cursor-pointer transition-all duration-150;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border: 1px solid var(--player-glass-border);
+    background: var(--player-glass-bg);
     color: var(--text-color-active);
-  }
-
-  &:hover {
-    background: rgba(126, 121, 121, 0.2);
+    backdrop-filter: blur(12px);
 
     i {
-      opacity: 1;
+      font-size: 20px;
+      color: currentColor;
     }
-  }
-}
 
-.lyric-correction {
-  .music-lrc:hover & {
-    opacity: 1 !important;
-    pointer-events: auto !important;
+    &:hover {
+      background: var(--player-glass-hover);
+    }
+
+    &:active {
+      transform: scale(0.94);
+    }
   }
 }
 
