@@ -499,7 +499,7 @@
                 'now-text': index === nowIndex,
                 'hover-text': item.text && item.startTime !== -1
               }"
-              @click="item.startTime !== -1 ? seekToLyricLine(index) : null"
+              @click.stop="item.startTime !== -1 ? seekToLyricLine(index) : null"
             >
               <!-- 逐字歌词显示 -->
               <div
@@ -717,8 +717,10 @@ import { animateGradient, getHoverBackgroundColor, getTextColors } from '@/utils
 import { getMobileMiniLyricLines } from '@/utils/miniLyricLines';
 import {
   buildMobileBackdropVars,
+  computeCenteredLyricScrollTop,
   getMobilePlayerAriaLabels,
-  getNextMobileCoverStyle
+  getNextMobileCoverStyle,
+  resolveLyricScrollBehavior
 } from '@/utils/mobilePlayerPresentation';
 import { formatPlaybackBadgeText, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
 import { isCoverImagePreloaded } from '@/utils/playerUtils';
@@ -935,36 +937,85 @@ const isSongChanging = ref(false);
 const { width, height } = useWindowSize();
 const isLandscape = computed(() => width.value > height.value);
 const landscapeLyricsRef = ref<HTMLElement | null>(null);
+let lyricCenterTimer: number | null = null;
+let lyricCenterRaf: number | null = null;
+let landscapeResizeObserver: ResizeObserver | null = null;
+let lastLandscapeScrollerHeight = 0;
 
-// 监听横屏变化
-watch(isLandscape, (newVal) => {
-  if (newVal) {
-    // 横屏模式下，确保歌词容器可见并滚动到当前歌词
-    nextTick(() => {
-      setTimeout(() => {
+const disconnectLandscapeObserver = () => {
+  if (landscapeResizeObserver) {
+    landscapeResizeObserver.disconnect();
+    landscapeResizeObserver = null;
+  }
+  lastLandscapeScrollerHeight = 0;
+};
+
+const cancelPendingLyricCenter = () => {
+  if (lyricCenterRaf !== null) {
+    cancelAnimationFrame(lyricCenterRaf);
+    lyricCenterRaf = null;
+  }
+  if (lyricCenterTimer !== null) {
+    clearTimeout(lyricCenterTimer);
+    lyricCenterTimer = null;
+  }
+};
+
+const scheduleImmediateLyricCenter = (target: 'landscape' | 'portrait') => {
+  cancelPendingLyricCenter();
+  nextTick(() => {
+    const run = () => {
+      if (!isVisible.value) return;
+      if (target === 'landscape' && isLandscape.value) {
         scrollToCurrentLyric(true, landscapeLyricsRef.value);
-      }, 300);
+      } else if (target === 'portrait' && !isLandscape.value && showFullLyrics.value) {
+        scrollToCurrentLyric(true);
+      }
+    };
+    lyricCenterRaf = requestAnimationFrame(() => {
+      lyricCenterRaf = null;
+      run();
     });
+    lyricCenterTimer = window.setTimeout(() => {
+      lyricCenterTimer = null;
+      run();
+    }, 260);
+  });
+};
+
+// 监听横屏变化与横屏歌词容器挂载/尺寸展开（确保旋转后 DOM 高度稳定立刻居中）
+watch([isLandscape, landscapeLyricsRef], ([newLandscape, scrollerEl]) => {
+  disconnectLandscapeObserver();
+  if (newLandscape && scrollerEl) {
+    if (typeof ResizeObserver !== 'undefined') {
+      lastLandscapeScrollerHeight = scrollerEl.clientHeight;
+      landscapeResizeObserver = new ResizeObserver(() => {
+        const nextHeight = scrollerEl.clientHeight;
+        if (
+          nextHeight > 0 &&
+          nextHeight !== lastLandscapeScrollerHeight &&
+          isVisible.value &&
+          isLandscape.value &&
+          !isTouchScrolling.value
+        ) {
+          lastLandscapeScrollerHeight = nextHeight;
+          scrollToCurrentLyric(true, scrollerEl);
+        } else {
+          lastLandscapeScrollerHeight = nextHeight;
+        }
+      });
+      landscapeResizeObserver.observe(scrollerEl);
+    }
+    if (isVisible.value) {
+      scheduleImmediateLyricCenter('landscape');
+    }
   }
 });
 
 // 显示全屏歌词
-// 显示全屏歌词
 const showFullLyricScreen = () => {
   showFullLyrics.value = true;
-
-  // 使用多次延迟尝试滚动，确保能够滚动到当前歌词
-  nextTick(() => {
-    scrollToCurrentLyric(true);
-
-    setTimeout(() => {
-      scrollToCurrentLyric(true);
-    }, 200);
-
-    setTimeout(() => {
-      scrollToCurrentLyric(true);
-    }, 500);
-  });
+  scheduleImmediateLyricCenter('portrait');
 };
 
 const supportAutoScroll = computed(() => {
@@ -1050,52 +1101,56 @@ const scrollToCurrentLyric = (immediate = false, customScrollerRef?: HTMLElement
 
     const containerRect = scrollerRef.getBoundingClientRect();
     const lineRect = activeEl.getBoundingClientRect();
-
-    // 优化滚动位置计算，确保当前歌词在视图中央
-    const scrollTop =
-      scrollerRef.scrollTop +
-      (lineRect.top - containerRect.top) -
-      containerRect.height / 2 +
-      lineRect.height / 2;
-
-    console.log(`滚动到歌词 #${nowIndex.value}, 位置: ${scrollTop}px`);
-
-    scrollerRef.scrollTo({
-      top: scrollTop,
-      behavior: immediate ? 'auto' : 'smooth'
+    const targetScrollTop = computeCenteredLyricScrollTop({
+      containerTop: containerRect.top,
+      containerHeight: containerRect.height,
+      currentScrollTop: scrollerRef.scrollTop,
+      lineTop: lineRect.top,
+      lineHeight: lineRect.height,
+      maxScrollTop: Math.max(0, scrollerRef.scrollHeight - scrollerRef.clientHeight)
     });
+    const behavior = resolveLyricScrollBehavior({
+      immediate,
+      reducedMotion: settingsStore.effectiveReducedMotion
+    });
+
+    if (behavior === 'instant') {
+      // 直接赋值 scrollTop，避免 CSS 或浏览器平滑过渡拖慢即时定位
+      scrollerRef.scrollTop = targetScrollTop;
+    } else {
+      scrollerRef.scrollTo({
+        top: targetScrollTop,
+        behavior: 'smooth'
+      });
+    }
   } catch (err) {
     console.error('滚动歌词出错:', err);
   }
 };
 
-const centerVisibleLyric = () => {
+const centerVisibleLyric = (immediate = false) => {
   if (isLandscape.value) {
-    scrollToCurrentLyric(false, landscapeLyricsRef.value);
+    scrollToCurrentLyric(immediate, landscapeLyricsRef.value);
   } else if (showFullLyrics.value) {
-    scrollToCurrentLyric();
+    scrollToCurrentLyric(immediate);
   }
 };
 
 const seekToLyricLine = (index: number) => {
   releaseLyricScroll();
   setAudioTime(index);
-  void nextTick(centerVisibleLyric);
+  void nextTick(() => centerVisibleLyric(true));
 };
 
 // 歌词换行后再滚动，避免每次播放计时更新都打断滚动动画。
 watch([nowIndex, lrcArray], () => {
-  if (!isSongChanging.value) void nextTick(centerVisibleLyric);
+  if (!isSongChanging.value) void nextTick(() => centerVisibleLyric(false));
 });
 
 // 当显示状态变化时，触发滚动
 watch(showFullLyrics, (newVal) => {
   if (newVal) {
-    nextTick(() => {
-      setTimeout(() => {
-        scrollToCurrentLyric(true);
-      }, 300);
-    });
+    scheduleImmediateLyricCenter('portrait');
   }
 });
 
@@ -1285,7 +1340,7 @@ const finishProgressDrag = (commit: boolean, e?: PointerEvent) => {
     nowTime.value = targetTime;
     refreshLyricPosition();
     audioService.seek(targetTime);
-    void nextTick(centerVisibleLyric);
+    void nextTick(() => centerVisibleLyric(true));
   }
 };
 
@@ -1404,6 +1459,8 @@ onBeforeUnmount(() => {
   if (autoScrollTimer.value) {
     clearTimeout(autoScrollTimer.value);
   }
+  cancelPendingLyricCenter();
+  disconnectLandscapeObserver();
   finishProgressDrag(false);
 });
 
@@ -1505,32 +1562,29 @@ onMounted(() => {
   }
 
   // 等待DOM元素渲染完成后初始化歌词滚动
-  nextTick(() => {
-    if (isVisible.value) {
-      // 在横屏模式下
-      if (isLandscape.value) {
-        setTimeout(() => {
-          scrollToCurrentLyric(true, landscapeLyricsRef.value);
-        }, 500);
-      }
-      // 在全屏歌词模式下
-      else if (showFullLyrics.value) {
-        setTimeout(() => {
-          scrollToCurrentLyric(true);
-        }, 500);
-      }
+  if (isVisible.value) {
+    if (isLandscape.value) {
+      scheduleImmediateLyricCenter('landscape');
+    } else if (showFullLyrics.value) {
+      scheduleImmediateLyricCenter('portrait');
     }
-  });
+  }
 });
 
-// 当显示状态变化时，更新封面与背景融合效果
+// 当显示状态变化时，更新封面与背景融合效果并即时定位歌词
 watch(isVisible, (newVal) => {
   if (newVal) {
     // 播放器显示时，重新设置背景颜色
     if (targetBackground.value) {
       setTextColors(targetBackground.value);
     }
+    if (isLandscape.value) {
+      scheduleImmediateLyricCenter('landscape');
+    } else if (showFullLyrics.value) {
+      scheduleImmediateLyricCenter('portrait');
+    }
   } else {
+    cancelPendingLyricCenter();
     finishProgressDrag(false);
     closeFullLyrics();
   }
@@ -2090,29 +2144,28 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
         .landscape-lyrics-scroller {
           @apply flex-1 min-h-0 w-full overflow-y-auto;
-          scroll-behavior: smooth;
           -webkit-overflow-scrolling: touch;
           mask-image: linear-gradient(
             to bottom,
             transparent 0%,
-            black 12%,
-            black 86%,
+            black 10%,
+            black 88%,
             transparent 100%
           );
           -webkit-mask-image: linear-gradient(
             to bottom,
             transparent 0%,
-            black 12%,
-            black 86%,
+            black 10%,
+            black 88%,
             transparent 100%
           );
 
           .lyrics-padding-top {
-            height: 28px;
+            height: 45%;
           }
 
           .lyrics-padding-bottom {
-            height: 48px;
+            height: 45%;
           }
 
           .lyric-line {
@@ -2709,7 +2762,6 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 
   .lyrics-scroller {
     @apply flex-1 min-h-0 overflow-y-auto px-4;
-    scroll-behavior: smooth;
     -webkit-overflow-scrolling: touch;
     mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 88%, transparent 100%);
     -webkit-mask-image: linear-gradient(
@@ -2756,6 +2808,13 @@ const getWordStyle = (lineIndex: number, _wordIndex: number, word: any) => {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+#mobile-drawer-target > .ios-layout-container.fade-leave-active,
+#mobile-drawer-target > .fullscreen-lyrics.fade-leave-active {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
 
 @keyframes styleChange {

@@ -19336,3 +19336,60 @@ test("R95-1: SimplePlayBar unifies volume state with playerStore, respects 0, an
   assert.doesNotMatch(simpleBarSrc, /localStorage\.setItem\(['"]volume['"]/);
   assert.doesNotMatch(simpleBarSrc, /audioService\.setVolume\(/);
 });
+
+test("R95-2: mobile landscape lyric centering math, instant/smooth policy, and scroller invariants", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const mod = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/mobilePlayerPresentation.ts")).href
+  );
+
+  // Middle line centers cleanly
+  const midTop = mod.computeCenteredLyricScrollTop({
+    containerTop: 60,
+    containerHeight: 240,
+    currentScrollTop: 100,
+    lineTop: 260,
+    lineHeight: 60,
+    maxScrollTop: 800,
+  });
+  assert.equal(midTop, 210);
+
+  // Clamps to 0 and maxScrollTop cleanly
+  assert.equal(
+    mod.computeCenteredLyricScrollTop({
+      containerTop: 60,
+      containerHeight: 240,
+      currentScrollTop: 0,
+      lineTop: 70,
+      lineHeight: 40,
+      maxScrollTop: 500,
+    }),
+    0
+  );
+  assert.equal(
+    mod.computeCenteredLyricScrollTop({
+      containerTop: 60,
+      containerHeight: 240,
+      currentScrollTop: 400,
+      lineTop: 500,
+      lineHeight: 60,
+      maxScrollTop: 500,
+    }),
+    500
+  );
+
+  // Scroll behavior policy
+  assert.equal(mod.resolveLyricScrollBehavior({ immediate: true, reducedMotion: false }), "instant");
+  assert.equal(mod.resolveLyricScrollBehavior({ immediate: false, reducedMotion: true }), "instant");
+  assert.equal(mod.resolveLyricScrollBehavior({ immediate: false, reducedMotion: false }), "smooth");
+
+  // Component invariants
+  const vueSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/components/lyric/MusicFullMobile.vue"),
+    "utf-8"
+  );
+  assert.match(vueSrc, /\.landscape-lyrics-scroller[\s\S]{0,600}height:\s*45%/);
+  assert.doesNotMatch(vueSrc, /\.landscape-lyrics-scroller\s*\{[\s\S]{0,160}scroll-behavior:\s*smooth/);
+  assert.match(vueSrc, /id="`landscape-lyric-line-\$\{index\}`"[\s\S]{0,240}@click\.stop="item\.startTime !== -1 \? seekToLyricLine\(index\) : null"/);
+  assert.match(vueSrc, /scheduleImmediateLyricCenter\('landscape'\)/);
+});

@@ -120,3 +120,37 @@ export function getMobilePlayerAriaLabels(state: MobilePlayerAriaState): MobileP
     miniLyrics: '展开全屏歌词'
   };
 }
+
+export interface LyricCenterScrollInput {
+  containerTop: number;
+  containerHeight: number;
+  currentScrollTop: number;
+  lineTop: number;
+  lineHeight: number;
+  maxScrollTop: number;
+}
+
+/**
+ * 计算将当前歌词行（含译文）置于可视滚动容器正中的目标 scrollTop，并钳制在合法范围。
+ */
+export function computeCenteredLyricScrollTop(input: LyricCenterScrollInput): number {
+  const safeMax = Math.max(0, Number.isFinite(input.maxScrollTop) ? input.maxScrollTop : 0);
+  if (!Number.isFinite(input.containerHeight) || input.containerHeight <= 0) return 0;
+  const raw =
+    input.currentScrollTop +
+    (input.lineTop - input.containerTop) -
+    input.containerHeight / 2 +
+    input.lineHeight / 2;
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(safeMax, Math.round(raw)));
+}
+
+/**
+ * 解析歌词滚动动画策略：首次打开/旋转/拖动/跳转或开启减少动态时即时定位，正常播放平滑跟随。
+ */
+export function resolveLyricScrollBehavior(input: {
+  immediate: boolean;
+  reducedMotion: boolean;
+}): 'instant' | 'smooth' {
+  return input.immediate || input.reducedMotion ? 'instant' : 'smooth';
+}
