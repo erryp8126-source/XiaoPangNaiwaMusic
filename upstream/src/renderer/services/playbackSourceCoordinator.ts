@@ -75,6 +75,8 @@ const PENDING_START_TAKEOVER_DELAY_MS = 2500;
 const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
 export const SOLE_ROTATING_TAIL_EXTENSION_MS = 450;
+export const EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS = 200;
+export const MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS = 800;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS = 1500;
 const BUDGET_STALL_RECORD_MS = 2500;
@@ -276,7 +278,7 @@ export function shouldEnableAndroidEarlyOfficialRetry(params: {
   );
 }
 
-export function shouldEnableAndroidPostNeutralGdWindow(params: {
+interface AndroidAutoFirstRoundParams {
   isAndroid: boolean;
   preserveSourceOrder: boolean;
   hasSongCustomConfig: boolean;
@@ -285,7 +287,9 @@ export function shouldEnableAndroidPostNeutralGdWindow(params: {
   unblockEnabled: boolean;
   isOffline: boolean;
   forceRefresh: boolean;
-}): boolean {
+}
+
+function isAndroidAutoFirstRoundEligible(params: AndroidAutoFirstRoundParams): boolean {
   return Boolean(
     params.isAndroid &&
     !params.preserveSourceOrder &&
@@ -298,25 +302,27 @@ export function shouldEnableAndroidPostNeutralGdWindow(params: {
   );
 }
 
-export function shouldEnableAndroidSoleRotatingTailExtension(params: {
-  isAndroid: boolean;
-  preserveSourceOrder: boolean;
-  hasSongCustomConfig: boolean;
-  isExternalTrack: boolean;
-  useCustomApi: boolean;
-  unblockEnabled: boolean;
-  isOffline: boolean;
-  forceRefresh: boolean;
-}): boolean {
+export function shouldEnableAndroidPostNeutralGdWindow(params: AndroidAutoFirstRoundParams): boolean {
+  return isAndroidAutoFirstRoundEligible(params);
+}
+
+export function shouldEnableAndroidSoleRotatingTailExtension(
+  params: AndroidAutoFirstRoundParams
+): boolean {
+  return isAndroidAutoFirstRoundEligible(params);
+}
+
+export function shouldEnableAndroidExhaustedPyncmdHandoff(
+  params: AndroidAutoFirstRoundParams & {
+    isNumericNetease: boolean;
+    fallbackProviderKeys: string[];
+  }
+): boolean {
   return Boolean(
-    params.isAndroid &&
-    !params.preserveSourceOrder &&
-    !params.hasSongCustomConfig &&
-    !params.isExternalTrack &&
-    !params.useCustomApi &&
-    params.unblockEnabled &&
-    !params.isOffline &&
-    !params.forceRefresh
+    isAndroidAutoFirstRoundEligible(params) &&
+    params.isNumericNetease &&
+    params.fallbackProviderKeys.length > 1 &&
+    params.fallbackProviderKeys.includes('pyncmd')
   );
 }
 
@@ -389,6 +395,10 @@ export interface PlayWithCoordinatorOptions {
   allowEarlyOfficialRetry?: boolean;
   allowPostNeutralGdWindow?: boolean;
   allowSoleRotatingTailExtension?: boolean;
+  consumeExhaustedPrefetchFallback?: (ctx: {
+    signal: AbortSignal;
+    timeoutMs: number;
+  }) => Promise<ResolvedCandidateAudio | null>;
   officialTimeoutRetryDowngradeQuality?: string | null;
   externalSignal?: AbortSignal;
   officialProvider?: SourceProviderDescriptor | null;
@@ -692,6 +702,9 @@ export class PlaybackSourceCoordinator {
   private postNeutralGdWindowWins = 0;
   private soleRotatingTailExtensions = 0;
   private soleRotatingTailExtensionWins = 0;
+  private exhaustedPrefetchChecks = 0;
+  private exhaustedPrefetchHits = 0;
+  private exhaustedPrefetchWins = 0;
 
   // Read-only counters for QA/diagnostics (no URLs, track IDs, or user data).
   public getPendingStartTakeoverCount(): number {
@@ -712,6 +725,18 @@ export class PlaybackSourceCoordinator {
 
   public getSoleRotatingTailExtensionWinCount(): number {
     return this.soleRotatingTailExtensionWins;
+  }
+
+  public getExhaustedPrefetchCheckCount(): number {
+    return this.exhaustedPrefetchChecks;
+  }
+
+  public getExhaustedPrefetchHitCount(): number {
+    return this.exhaustedPrefetchHits;
+  }
+
+  public getExhaustedPrefetchWinCount(): number {
+    return this.exhaustedPrefetchWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
@@ -1296,6 +1321,9 @@ export class PlaybackSourceCoordinator {
         let patientNeutralSkippedGd = false;
         let postNeutralGdWindowUsed = false;
         let soleRotatingTailExtensionUsed = false;
+        let exhaustedPrefetchAttempted = false;
+        let pyncmdNormallyAttempted = false;
+        let anyNormalCandidateProduced = false;
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -1307,7 +1335,13 @@ export class PlaybackSourceCoordinator {
         const retriedServerProbeKeys = new Set<string>();
         const sourceStarts = new Map<
           ResolvedCandidateAudio,
-          { key: string; at: number; postNeutralWindow?: boolean; soleRotatingTailExtended?: boolean }
+          {
+            key: string;
+            at: number;
+            postNeutralWindow?: boolean;
+            soleRotatingTailExtended?: boolean;
+            skipHealthObserve?: boolean;
+          }
         >();
         const resolvingWorkers = new Map<
           AbortController,
@@ -1429,8 +1463,10 @@ export class PlaybackSourceCoordinator {
             if (source.soleRotatingTailExtended) {
               this.soleRotatingTailExtensionWins += 1;
             }
-            this.observe(source.key, true, this.nowFn() - source.at);
-            this.recordService(source.key, true);
+            if (!source.skipHealthObserve) {
+              this.observe(source.key, true, this.nowFn() - source.at);
+              this.recordService(source.key, true);
+            }
           }
           abortOtherWorkers(keepCtrl);
           const finalWinner: ResolvedCandidateAudio = {
@@ -1579,6 +1615,142 @@ export class PlaybackSourceCoordinator {
             remainingMs >= EARLY_OFFICIAL_RETRY_MIN_REMAINING_MS
           );
         };
+        const tryExhaustedPrefetchFallbackOrFinish = () => {
+          const liveRemainingMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+          if (
+            !opts.consumeExhaustedPrefetchFallback ||
+            exhaustedPrefetchAttempted ||
+            retry ||
+            forceRefresh ||
+            opts.preserveSourceOrder ||
+            settled ||
+            masterAbort.signal.aborted ||
+            externallyCancelled ||
+            budgetTimedOut ||
+            !pyncmdNormallyAttempted ||
+            anyNormalCandidateProduced ||
+            optimisticClaimed ||
+            optimisticFailed ||
+            delivered.size > 0 ||
+            liveRemainingMs <
+              EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS + MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS
+          ) {
+            finishAllFailed();
+            return;
+          }
+          exhaustedPrefetchAttempted = true;
+          this.exhaustedPrefetchChecks += 1;
+          const lookupAt = this.nowFn();
+          const lookupCtrl = new AbortController();
+          activeWorkerControllers.add(lookupCtrl);
+          let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+          const clearLookupTimer = () => {
+            if (lookupTimer !== undefined) {
+              clearTimeout(lookupTimer);
+              lookupTimer = undefined;
+            }
+          };
+          lookupCtrl.signal.addEventListener('abort', clearLookupTimer, { once: true });
+          lookupTimer = setTimeout(() => {
+            lookupTimer = undefined;
+            if (!lookupCtrl.signal.aborted) {
+              lookupCtrl.abort();
+            }
+          }, EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS);
+
+          void (async () => {
+            try {
+              const rawCand = await opts
+                .consumeExhaustedPrefetchFallback!({
+                  signal: lookupCtrl.signal,
+                  timeoutMs: EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS
+                })
+                .catch(() => null);
+              clearLookupTimer();
+              if (
+                settled ||
+                masterAbort.signal.aborted ||
+                lookupCtrl.signal.aborted ||
+                !rawCand?.url ||
+                !rawCand.url.startsWith('http') ||
+                rawCand.verified !== true ||
+                String(rawCand.platform || rawCand.source || '').trim().toLowerCase() !== 'pyncmd'
+              ) {
+                finishAllFailed();
+                return;
+              }
+              if (
+                isSuspiciousTrialAudioUrl(rawCand.url) ||
+                isRestrictedAudioPreview(rawCand, expectedDurationMs)
+              ) {
+                finishAllFailed();
+                return;
+              }
+              this.exhaustedPrefetchHits += 1;
+              optimisticClaimed = true;
+              const cand: ResolvedCandidateAudio = {
+                ...rawCand,
+                source: 'pyncmd',
+                platform: 'pyncmd',
+                fromOfficial: false
+              };
+              sourceStarts.set(cand, { key: 'pyncmd', at: lookupAt, skipHealthObserve: true });
+              const initialSeekSec = captureCurrentPosition();
+              const startAttemptAt = this.nowFn();
+              let playErrorOccurred = false;
+              const probeAbort = new AbortController();
+              const forwardAbort = () => probeAbort.abort();
+              lookupCtrl.signal.addEventListener('abort', forwardAbort, { once: true });
+              const playPromise = Promise.resolve()
+                .then(() => startCandidate(cand, initialSeekSec, lookupCtrl.signal))
+                .catch((err) => {
+                  playErrorOccurred = true;
+                  probeAbort.abort();
+                  throw err;
+                });
+              void playPromise.catch(() => {});
+              const probePassed = await opts
+                .probeUrl(cand.url, {
+                  expectedDurationMs,
+                  bitrateBps: cand.br,
+                  timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                  signal: probeAbort.signal
+                })
+                .catch(() => false);
+              lookupCtrl.signal.removeEventListener('abort', forwardAbort);
+              if (settled || masterAbort.signal.aborted || lookupCtrl.signal.aborted) {
+                finishAllFailed();
+                return;
+              }
+              if (!probePassed || playErrorOccurred) {
+                if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
+                finishAllFailed();
+                return;
+              }
+              optimisticVerifiedAndFinishing = true;
+              const ready = await awaitPendingStartWithStandby(
+                cand,
+                lookupCtrl,
+                playPromise,
+                initialSeekSec,
+                startAttemptAt
+              );
+              if (!ready || settled || masterAbort.signal.aborted || lookupCtrl.signal.aborted) {
+                finishAllFailed();
+                return;
+              }
+              this.exhaustedPrefetchWins += 1;
+              finishWithWinner(cand, lookupCtrl, false, false);
+            } catch {
+              finishAllFailed();
+            } finally {
+              lookupCtrl.signal.removeEventListener('abort', clearLookupTimer);
+              clearLookupTimer();
+              activeWorkerControllers.delete(lookupCtrl);
+            }
+          })();
+        };
+
         const pumpWorkers = () => {
           if (settled || masterAbort.signal.aborted) return;
 
@@ -1631,6 +1803,9 @@ export class PlaybackSourceCoordinator {
             void (async () => {
               const at = this.nowFn();
               const key = provider.key.replace(/#verified$/, '');
+              if (!provider.isOfficial && !provider.key.endsWith('#verified') && key === 'pyncmd') {
+                pyncmdNormallyAttempted = true;
+              }
               // Keep one full-length fallback request while the other slot rotates.
               // Never shorten a manual choice, a retry, or the only remaining source.
               const patient = !provider.isOfficial && !patientAssigned;
@@ -1856,6 +2031,9 @@ export class PlaybackSourceCoordinator {
                   clearRotateTimers();
                 }
 
+                if (rawCand?.url) {
+                  anyNormalCandidateProduced = true;
+                }
                 if (
                   settled ||
                   workerCtrl.signal.aborted ||
@@ -2098,7 +2276,7 @@ export class PlaybackSourceCoordinator {
                   ) {
                     pumpWorkers();
                   } else if (inFlight === 0 && standbyVerifiedQueue.length === 0 && !switchingInProgress) {
-                    finishAllFailed();
+                    tryExhaustedPrefetchFallbackOrFinish();
                   }
                 }
               }
@@ -2112,7 +2290,7 @@ export class PlaybackSourceCoordinator {
             standbyVerifiedQueue.length === 0 &&
             !switchingInProgress
           ) {
-            finishAllFailed();
+            tryExhaustedPrefetchFallbackOrFinish();
           }
         };
 

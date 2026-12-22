@@ -4,7 +4,11 @@ import { computed, ref, watch } from 'vue';
 
 import i18n from '@/../i18n/renderer';
 import { getMusicUrl } from '@/api/music';
-import { probeAudioUrlViaBackend, resolveSingleUnblockSource } from '@/api/musicParser';
+import {
+  consumeAndroidExhaustedPyncmdPrefetch,
+  probeAudioUrlViaBackend,
+  resolveSingleUnblockSource
+} from '@/api/musicParser';
 import { useLyrics, useSongDetail } from '@/hooks/usePlayerHooks';
 import { audioService, isPlaybackCancelledError } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
@@ -20,6 +24,7 @@ import {
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
   shouldEnableAndroidEarlyOfficialRetry,
+  shouldEnableAndroidExhaustedPyncmdHandoff,
   shouldEnableAndroidPostNeutralGdWindow,
   shouldEnableAndroidSoleRotatingTailExtension,
   shouldEnableAndroidWeakNetOfficialRetryDowngrade,
@@ -1498,6 +1503,21 @@ export const usePlayerCoreStore = defineStore(
             (expiredUrl &&
               !playbackSourceCoordinator.hasNewerPreparation(cacheKey, Number(originalMusic.expiredAt)))
           );
+          const authGenAtStart = playbackSourceCoordinator.getAuthContextGeneration();
+          const cacheEpochAtStart = playbackSourceCoordinator.getCacheEpoch();
+          const qualityAtStart = currentQuality;
+          const allowExhaustedPyncmdHandoff = shouldEnableAndroidExhaustedPyncmdHandoff({
+            isAndroid: isAndroid(),
+            preserveSourceOrder,
+            hasSongCustomConfig,
+            isExternalTrack: isExtTrack,
+            useCustomApi,
+            unblockEnabled,
+            isOffline: isOfflineNow(),
+            forceRefresh: effectiveForceRefresh,
+            isNumericNetease,
+            fallbackProviderKeys: fallbackProviders.map((p) => p.key)
+          });
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
@@ -1540,6 +1560,32 @@ export const usePlayerCoreStore = defineStore(
               isOffline: isOfflineNow(),
               forceRefresh: effectiveForceRefresh
             }),
+            consumeExhaustedPrefetchFallback: allowExhaustedPyncmdHandoff
+              ? ({ signal, timeoutMs }) => {
+                  const liveQuality = settingsStore.setData?.musicQuality || 'higher';
+                  const liveSources = settingsStore.setData?.enabledMusicSources;
+                  const pyncmdStillEnabled =
+                    settingsStore.setData?.enableMusicUnblock !== false &&
+                    (!Array.isArray(liveSources) ||
+                      liveSources.length === 0 ||
+                      liveSources.includes('pyncmd'));
+                  if (
+                    !playbackRequestManager.isRequestValid(requestId) ||
+                    isOfflineNow() ||
+                    playbackSourceCoordinator.getAuthContextGeneration() !== authGenAtStart ||
+                    playbackSourceCoordinator.getQqBindingGeneration() !== qqGenAtStart ||
+                    playbackSourceCoordinator.getCacheEpoch() !== cacheEpochAtStart ||
+                    liveQuality !== qualityAtStart ||
+                    !pyncmdStillEnabled
+                  ) {
+                    return Promise.resolve(null);
+                  }
+                  return consumeAndroidExhaustedPyncmdPrefetch(originalMusic.id, originalMusic, {
+                    signal,
+                    timeoutMs
+                  });
+                }
+              : undefined,
             officialTimeoutRetryDowngradeQuality,
             onProviderFailure:
               trackPrefIdentity && !preserveSourceOrder && !useCustomApi

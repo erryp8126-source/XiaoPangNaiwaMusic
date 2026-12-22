@@ -4807,3 +4807,323 @@ test('R101 切歌取消清理尾延定时器，排除非 Android/R49/R98/弱网/
     assert.equal(miguCalls[1].forceRefresh, true, badCase.name);
   }
 });
+
+test('R102 前台全部未取到候选时仅单次读取本机已验证 pyncmd 预取，正常成功路径零额外调用', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_200_000 });
+  const {
+    PlaybackSourceCoordinator,
+    EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS
+  } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  assert.equal(EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS, 200);
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const http429 = () => {
+    const err = new Error('Request failed with status code 429');
+    err.response = { status: 429 };
+    return err;
+  };
+  const makeProvider = (key, planFn, log) => ({
+    key,
+    isOfficial: false,
+    resolve: ({ signal, forceRefresh, timeoutMs }) =>
+      new Promise((resolve, reject) => {
+        const entry = { key, forceRefresh: Boolean(forceRefresh), timeoutMs, aborted: false };
+        log.push(entry);
+        const spec = planFn(entry);
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(id);
+            entry.aborted = true;
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 20000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R102 test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) 108134 sequence: all foreground sources fail/empty -> local cache hit wins via normal probe + startPlayer without polluting health
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    let lookupCalls = 0;
+    let probeCalls = 0;
+    let startCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-108134',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 699, error: http429() }), log),
+        makeProvider('kuwo', () => ({ delayMs: 1258 }), log),
+        makeProvider('gdmusic', () => ({ delayMs: 912, error: http429() }), log),
+        makeProvider('kugou', () => ({ delayMs: 1160 }), log),
+        makeProvider('migu', () => ({ delayMs: 1800 }), log)
+      ],
+      consumeExhaustedPrefetchFallback: async ({ signal, timeoutMs }) => {
+        lookupCalls += 1;
+        assert.equal(timeoutMs, 200);
+        assert.equal(signal.aborted, false);
+        return {
+          url: 'https://cdn.example.org/pyncmd_108134.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          br: 320000,
+          size: 9100000,
+          verified: true
+        };
+      },
+      probeUrl: async () => { probeCalls += 1; return true; },
+      startPlayer: async () => { startCalls += 1; }
+    });
+    const res = await advanceToDone(job, '108134-hit');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.equal(lookupCalls, 1);
+    assert.equal(probeCalls, 1);
+    assert.equal(startCalls, 1);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 1);
+    assert.deepEqual(Object.keys(pc.recentTimings()[0]).sort(), [
+      'elapsedMs',
+      'firstStartMs',
+      'fromCache',
+      'outcome',
+      'retry',
+      'rotations'
+    ]);
+  }
+
+  // 2) Normal success path makes ZERO exhausted prefetch calls
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    let lookupCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-normal-ok',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({
+          delayMs: 120,
+          candidate: { url: 'https://cdn.example.org/ok.mp3', source: 'pyncmd', platform: 'pyncmd', time: 229500 }
+        }), log),
+        makeProvider('migu', () => ({ delayMs: 500 }), log)
+      ],
+      consumeExhaustedPrefetchFallback: async () => { lookupCalls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'normal-ok');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(lookupCalls, 0);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // 3) Cache miss returns no-source cleanly without retries or extra remote calls
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    let lookupCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-miss',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 200 }), log),
+        makeProvider('migu', () => ({ delayMs: 200 }), log)
+      ],
+      consumeExhaustedPrefetchFallback: async () => { lookupCalls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'miss');
+    assert.equal(res.outcome, 'no-source');
+    assert.equal(lookupCalls, 1);
+    assert.equal(log.length, 2);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 0);
+  }
+});
+
+test('R102 耗尽兜底排除强刷/固定顺序/未试 pyncmd/候选已拒/预算不足/超时取消且不触发 #verified 循环', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_250_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeProvider = (key, planFn, log) => ({
+    key,
+    isOfficial: false,
+    resolve: ({ signal, timeoutMs }) =>
+      new Promise((resolve) => {
+        log.push({ key, timeoutMs });
+        const spec = planFn();
+        const id = setTimeout(() => {
+          if (!signal.aborted) resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 20000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R102 excl timed out: ${label}`);
+    return await job;
+  };
+
+  // Exclusions: forceRefresh, preserveSourceOrder, pyncmd never attempted, tight remaining budget, candidate already produced & rejected
+  for (const tc of [
+    { name: 'force_refresh', opts: { forceRefresh: true, budgetMs: 8000 }, fb: ['pyncmd', 'migu'] },
+    { name: 'preserve_source_order', opts: { preserveSourceOrder: true, budgetMs: 8000 }, fb: ['pyncmd', 'migu'] },
+    { name: 'pyncmd_not_attempted', opts: { budgetMs: 8000 }, fb: ['kuwo', 'migu'] },
+    { name: 'insufficient_remaining_budget', opts: { budgetMs: 900 }, fb: ['pyncmd', 'migu'], delayMs: 100 },
+    {
+      name: 'candidate_produced_and_rejected',
+      opts: { budgetMs: 8000 },
+      fb: ['pyncmd', 'migu'],
+      miguCand: { url: 'https://kwcdn.example/audition/108134.mp3', source: 'migu', platform: 'migu', time: 229500 }
+    }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    let lookupCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r102-excl-${tc.name}`,
+      expectedDurationMs: 229500,
+      canRetryTimeout: () => false,
+      ...tc.opts,
+      fallbackProviders: tc.fb.map((k) =>
+        makeProvider(k, () => ({ delayMs: tc.delayMs ?? 100, candidate: k === 'migu' ? tc.miguCand : null }), log)
+      ),
+      consumeExhaustedPrefetchFallback: async () => { lookupCalls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, tc.name);
+    assert.equal(lookupCalls, 0, tc.name);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0, tc.name);
+  }
+
+  // Probe failure on cache candidate strictly rejects and NEVER enqueues #verified remote retry
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const log = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-cache-probe-fail',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 100 }), log),
+        makeProvider('migu', () => ({ delayMs: 100 }), log)
+      ],
+      consumeExhaustedPrefetchFallback: async () => ({
+        url: 'https://cdn.example.org/bad-probe.mp3',
+        source: 'pyncmd',
+        platform: 'pyncmd',
+        verified: true
+      }),
+      probeUrl: async () => false,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'cache-probe-fail');
+    assert.equal(res.outcome, 'no-source');
+    assert.equal(log.length, 2);
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 0);
+  }
+
+  // Slow lookup (> 200ms) is aborted promptly at 200ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let aborted = false;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-lookup-timeout',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 100 }), []),
+        makeProvider('migu', () => ({ delayMs: 100 }), [])
+      ],
+      consumeExhaustedPrefetchFallback: ({ signal }) =>
+        new Promise((resolve) => {
+          const id = setTimeout(() => resolve({
+            url: 'https://cdn.example.org/too-late.mp3',
+            source: 'pyncmd',
+            platform: 'pyncmd',
+            verified: true
+          }), 500);
+          signal.addEventListener('abort', () => { aborted = true; clearTimeout(id); resolve(null); }, { once: true });
+        }),
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'lookup-timeout');
+    assert.equal(res.outcome, 'no-source');
+    assert.equal(aborted, true);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 0);
+  }
+
+  // Track switch / cancel during lookup immediately aborts and never starts player
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    const started = [];
+    let lookupAborted = false;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r102-cancel-lookup',
+      expectedDurationMs: 229500,
+      budgetMs: 8000,
+      externalSignal: ac.signal,
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 100 }), []),
+        makeProvider('migu', () => ({ delayMs: 100 }), [])
+      ],
+      consumeExhaustedPrefetchFallback: ({ signal }) =>
+        new Promise((resolve) => {
+          signal.addEventListener('abort', () => { lookupAborted = true; resolve(null); }, { once: true });
+        }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    await flush();
+    t.mock.timers.tick(120);
+    await flush();
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    ac.abort();
+    const res = await advanceToDone(job, 'cancel-lookup');
+    assert.equal(res.outcome, 'cancelled');
+    assert.equal(lookupAborted, true);
+    assert.deepEqual(started, []);
+  }
+});

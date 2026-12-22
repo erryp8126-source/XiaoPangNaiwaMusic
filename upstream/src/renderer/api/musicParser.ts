@@ -444,6 +444,63 @@ export async function resolveSingleUnblockSource(
   }
 }
 
+export async function consumeAndroidExhaustedPyncmdPrefetch(
+  id: number | string,
+  data: SongResult,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
+): Promise<ResolvedCandidateAudio | null> {
+  if (options.signal?.aborted) return null;
+  const cleanId = String(id ?? '').trim();
+  if (!cleanId || !/^\d+$/.test(cleanId)) return null;
+  try {
+    const baseParams = buildUnblockQueryParams(cleanId, data);
+    const name = String(baseParams?.name ?? '').trim();
+    const artist = String(baseParams?.artist ?? '').trim();
+    const dt = Number(baseParams?.dt ?? 0);
+    if (!name || !artist || !Number.isFinite(dt) || dt <= 0) {
+      return null;
+    }
+    const resp = await requestMusic.get<any>('/music', {
+      params: {
+        ...baseParams,
+        sources: 'pyncmd',
+        exhaustedPrefetchCacheOnly: '1'
+      },
+      signal: options.signal,
+      timeout: Math.min(250, Math.max(50, options.timeoutMs ?? 200))
+    });
+    if (options.signal?.aborted || resp?.data?.code !== 200) {
+      return null;
+    }
+    const resolved = resp?.data?.data;
+    const platform = String(resolved?.platform || resolved?.source || '').trim().toLowerCase();
+    if (
+      !resolved?.url ||
+      typeof resolved.url !== 'string' ||
+      !resolved.url.startsWith('http') ||
+      resolved.verified !== true ||
+      resolved.fromCache !== true ||
+      platform !== 'pyncmd'
+    ) {
+      return null;
+    }
+    return {
+      url: resolved.url,
+      source: 'pyncmd',
+      strategy: 'unblockMusic',
+      platform: 'pyncmd',
+      br: Number(resolved.br) || 320000,
+      size: Number(resolved.size) || 0,
+      verified: true
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 自定义API解析策略
  */

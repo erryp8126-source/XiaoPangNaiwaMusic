@@ -13497,7 +13497,8 @@ test("playback coordinator & playerCore behavioral spec: play-then-verify, posit
          if (typeof fn === 'function') return fn(srcKey, _id, _data, _opts);
          if (srcKey === 'pyncmd') return { url: 'https://cdn.example.net/404.mp3', source: 'pyncmd', br: 320000 };
          return null;
-       };`,
+       };
+       export const consumeAndroidExhaustedPyncmdPrefetch = async () => null;`,
     ],
     [
       "virtual:pc-player-hooks",
@@ -17018,7 +17019,8 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     [
       "virtual:r82-parser",
       `export const probeAudioUrlViaBackend = async () => true;
-       export const resolveSingleUnblockSource = async () => null;`,
+       export const resolveSingleUnblockSource = async () => null;
+       export const consumeAndroidExhaustedPyncmdPrefetch = async () => null;`,
     ],
     [
       "virtual:r82-hooks",
@@ -18817,7 +18819,8 @@ test("R87-2: real playerCore direct confirmation, clear-to-auto playlist scrub, 
     [
       "virtual:r87p-parser",
       `export const probeAudioUrlViaBackend = async () => true;
-       export const resolveSingleUnblockSource = async () => null;`,
+       export const resolveSingleUnblockSource = async () => null;
+       export const consumeAndroidExhaustedPyncmdPrefetch = async () => null;`,
     ],
     [
       "virtual:r87p-hooks",
@@ -19480,4 +19483,60 @@ test("R101 Android sole rotating tail extension gate scopes strictly to auto fir
     playerCoreSrc,
     /allowSoleRotatingTailExtension:\s*shouldEnableAndroidSoleRotatingTailExtension\(\{[\s\S]{0,360}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
   );
+});
+
+test("R102 Android exhausted pyncmd prefetch handoff gate and playerCore/musicParser wiring are strict", async () => {
+  const { shouldEnableAndroidExhaustedPyncmdHandoff } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  const eligible = {
+    isAndroid: true,
+    preserveSourceOrder: false,
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    unblockEnabled: true,
+    isOffline: false,
+    forceRefresh: false,
+    isNumericNetease: true,
+    fallbackProviderKeys: ["pyncmd", "migu", "kuwo"]
+  };
+  assert.equal(shouldEnableAndroidExhaustedPyncmdHandoff(eligible), true);
+
+  for (const denied of [
+    { ...eligible, isAndroid: false },
+    { ...eligible, preserveSourceOrder: true },
+    { ...eligible, hasSongCustomConfig: true },
+    { ...eligible, isExternalTrack: true },
+    { ...eligible, useCustomApi: true },
+    { ...eligible, unblockEnabled: false },
+    { ...eligible, isOffline: true },
+    { ...eligible, forceRefresh: true },
+    { ...eligible, isNumericNetease: false },
+    { ...eligible, fallbackProviderKeys: ["pyncmd"] },
+    { ...eligible, fallbackProviderKeys: ["migu", "kuwo"] }
+  ]) {
+    assert.equal(shouldEnableAndroidExhaustedPyncmdHandoff(denied), false);
+  }
+
+  const playerCoreSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts"),
+    "utf-8"
+  );
+  assert.match(playerCoreSrc, /consumeExhaustedPrefetchFallback:\s*allowExhaustedPyncmdHandoff/);
+  assert.match(playerCoreSrc, /getAuthContextGeneration\(\)\s*!==\s*authGenAtStart/);
+  assert.match(playerCoreSrc, /getQqBindingGeneration\(\)\s*!==\s*qqGenAtStart/);
+  assert.match(playerCoreSrc, /getCacheEpoch\(\)\s*!==\s*cacheEpochAtStart/);
+
+  const musicParserSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/api/musicParser.ts"),
+    "utf-8"
+  );
+  assert.match(musicParserSrc, /export async function consumeAndroidExhaustedPyncmdPrefetch/);
+  assert.match(musicParserSrc, /exhaustedPrefetchCacheOnly:\s*'1'/);
+  assert.match(musicParserSrc, /resolved\.verified\s*!==\s*true/);
+  assert.match(musicParserSrc, /resolved\.fromCache\s*!==\s*true/);
+  assert.match(musicParserSrc, /platform\s*!==\s*'pyncmd'/);
 });
