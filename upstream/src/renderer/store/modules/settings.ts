@@ -74,7 +74,10 @@ export const useSettingsStore = defineStore('settings', () => {
     nextPrefs: Record<string, any>,
     remoteUpdatedAt: number
   ) => {
-    setSetData(nextPrefs, {
+    const safePrefs = nextPrefs && typeof nextPrefs === 'object' ? { ...nextPrefs } : {};
+    // AMLL 逐字歌词优选为本机隐私开关，禁止通过云同步意外开启
+    delete safePrefs.enableAmllLyrics;
+    setSetData(safePrefs, {
       source: 'remote',
       remoteUpdatedAt
     });

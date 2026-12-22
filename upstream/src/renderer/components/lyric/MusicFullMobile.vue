@@ -142,6 +142,11 @@
             <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
+            <div v-if="activeLyricSourceLabel" class="version-diff-hint-row is-lyric-top" role="status">
+              <span class="version-diff-hint-pill is-static">
+                <span>{{ activeLyricSourceLabel }}</span>
+              </span>
+            </div>
             <div v-if="playbackVersionDiffHint.visible" class="version-diff-hint-row is-lyric-top" role="status">
               <button
                 v-if="supportAutoScroll"
@@ -444,6 +449,11 @@
             <div v-if="!supportAutoScroll" class="lyric-line no-scroll-tip">
               <span>{{ t('player.lrc.noAutoScroll') }}</span>
             </div>
+            <div v-if="activeLyricSourceLabel" class="version-diff-hint-row is-lyric-top" role="status">
+              <span class="version-diff-hint-pill is-static">
+                <span>{{ activeLyricSourceLabel }}</span>
+              </span>
+            </div>
             <div v-if="playbackVersionDiffHint.visible" class="version-diff-hint-row is-lyric-top" role="status">
               <button
                 v-if="supportAutoScroll"
@@ -610,6 +620,7 @@ import { useI18n } from 'vue-i18n';
 import MobilePlayerSettings from '@/components/player/MobilePlayerSettings.vue';
 import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import {
+  activeLyricSourceLabel,
   adjustCorrectionTime,
   allTime,
   artistList,

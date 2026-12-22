@@ -40,6 +40,7 @@
   "powerSavingMode": false,
   "enableDiskCache": true,
   "enableDynamicBackground": true,
+  "enableAmllLyrics": false,
   "crossfadeEnabled": false,
   "crossfadeDurationSec": 1.5,
   "volumeNormalizationEnabled": false,

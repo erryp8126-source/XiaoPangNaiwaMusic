@@ -2,11 +2,19 @@ import { cloneDeep } from 'lodash';
 import { computed, type ComputedRef, nextTick, onUnmounted, ref, watch } from 'vue';
 
 import { audioService } from '@/services/audioService';
+import {
+  type ActiveLyricSource,
+  amllLyricsService,
+  evaluateAmllLyricUpgrade
+} from '@/services/amllLyricsService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
-import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
+import {
+  isWeakOrDataSaverNetwork,
+  playbackSourceCoordinator
+} from '@/services/playbackSourceCoordinator';
 import type { usePlayerStore } from '@/store';
 import { useFavoriteStore } from '@/store/modules/favorite';
-import type { Artist, ILyricText, SongResult } from '@/types/music';
+import type { Artist, ILyric, ILyricText, SongResult } from '@/types/music';
 import { getImgUrl, isAndroid, isElectron } from '@/utils';
 import {
   isAndroidAudioCached,
@@ -564,6 +572,14 @@ export const syncCurrentMediaFavorite = () => {
 };
 export const lrcArray = ref<ILyricText[]>([]); // 歌词数组
 export const lrcTimeArray = ref<number[]>([]); // 歌词时间数组
+export const activeLyricSource = ref<ActiveLyricSource>('default'); // 当前展示歌词来源
+export const activeLyricSourceLabel = computed(() =>
+  activeLyricSource.value === 'amll'
+    ? 'AMLL 逐字歌词'
+    : activeLyricSource.value === 'local-ttml'
+      ? '本地 TTML 歌词'
+      : ''
+);
 export const nowTime = ref(0); // 当前播放时间
 export const allTime = ref(0); // 总播放时间
 export const measuredTrackDurationSec = ref(0); // 当前音轨真实解码/原生上报时长（秒）
@@ -722,13 +738,218 @@ const parseLyricsString = async (
   }
 };
 
+let baseLyricSnapshot: { songId: string; source: string; lyric: ILyric } | null = null;
+let localTtmlOverride: { songId: string; source: string; raw: string } | null = null;
+let amllOverlaySeq = 0;
+let activeAmllController: AbortController | null = null;
+const amllEnabledRef = ref(false);
+let amllSettingsWatcherBound = false;
+
+function readAmllEnabledSafe(): boolean {
+  return amllEnabledRef.value;
+}
+
+function bindAmllSettingsStoreLazy(): void {
+  if (amllSettingsWatcherBound) return;
+  amllSettingsWatcherBound = true;
+  void import('@/store/modules/settings')
+    .then(({ useSettingsStore }) => {
+      const settingsStore = useSettingsStore();
+      amllEnabledRef.value = Boolean(settingsStore?.setData?.enableAmllLyrics);
+      watch(
+        () => Boolean(settingsStore?.setData?.enableAmllLyrics),
+        (enabled) => {
+          amllEnabledRef.value = enabled;
+        }
+      );
+    })
+    .catch(() => {
+      amllSettingsWatcherBound = false;
+    });
+}
+
+function readOfflineSafe(): boolean {
+  try {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  } catch {
+    return false;
+  }
+}
+
+function readConnectionSafe():
+  | { saveData?: boolean; rtt?: number; effectiveType?: string; downlink?: number }
+  | undefined {
+  try {
+    if (typeof navigator === 'undefined') return undefined;
+    return (navigator as Navigator & {
+      connection?: { saveData?: boolean; rtt?: number; effectiveType?: string; downlink?: number };
+    }).connection;
+  } catch {
+    return undefined;
+  }
+}
+
+function cancelActiveAmllRequest(): void {
+  amllOverlaySeq += 1;
+  activeAmllController?.abort();
+  activeAmllController = null;
+}
+
+async function renderLyricOverlayToDisplay(
+  lyric: ILyric,
+  sourceTag: ActiveLyricSource,
+  targetId: string | number,
+  expectedSeq?: number
+): Promise<boolean> {
+  const store = getPlayerStore();
+  if (String(store.playMusic?.id ?? '') !== String(targetId)) return false;
+  if (expectedSeq !== undefined && expectedSeq !== amllOverlaySeq) return false;
+  const rawLrc = lyric.lrcArray || [];
+  const nextTimeArray = lyric.lrcTimeArray || [];
+  try {
+    const { translateLyrics } = await import('@/services/lyricTranslation');
+    const translated = await translateLyrics(rawLrc as any);
+    if (String(store.playMusic?.id ?? '') !== String(targetId)) return false;
+    if (expectedSeq !== undefined && expectedSeq !== amllOverlaySeq) return false;
+    lrcTimeArray.value = nextTimeArray;
+    lrcArray.value = translated;
+  } catch (e) {
+    if (String(store.playMusic?.id ?? '') !== String(targetId)) return false;
+    if (expectedSeq !== undefined && expectedSeq !== amllOverlaySeq) return false;
+    console.error('翻译歌词失败，使用原始歌词：', e);
+    lrcTimeArray.value = nextTimeArray;
+    lrcArray.value = rawLrc as any;
+  }
+  activeLyricSource.value = sourceTag;
+  nowIndex.value = getLrcIndex(nowTime.value);
+  if (isElectron && isLyricWindowOpen.value) {
+    sendLyricToWin();
+    setTimeout(() => {
+      if (String(store.playMusic?.id ?? '') === String(targetId)) sendLyricToWin();
+    }, 500);
+  }
+  return true;
+}
+
+export const applyLocalTtmlForCurrentSong = (rawTtml: string): boolean => {
+  try {
+    const store = getPlayerStore();
+    const song = store.playMusic;
+    if (!song?.id) return false;
+    const songIdStr = String(song.id);
+    const sourceStr = String(song.source || '');
+    const baseForTrack =
+      baseLyricSnapshot &&
+      baseLyricSnapshot.songId === songIdStr &&
+      baseLyricSnapshot.source === sourceStr
+        ? baseLyricSnapshot.lyric
+        : null;
+    const durationMs = Number(song.dt || song.duration || song.song?.duration || 0);
+    const upgrade = evaluateAmllLyricUpgrade(rawTtml, baseForTrack, { songDurationMs: durationMs });
+    if (!upgrade.upgraded || !upgrade.lyric) return false;
+    cancelActiveAmllRequest();
+    localTtmlOverride = { songId: songIdStr, source: sourceStr, raw: rawTtml };
+    void renderLyricOverlayToDisplay(upgrade.lyric, 'local-ttml', song.id, amllOverlaySeq);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const clearCustomLyricOverlay = (): void => {
+  cancelActiveAmllRequest();
+  localTtmlOverride = null;
+  try {
+    const store = getPlayerStore();
+    const song = store.playMusic;
+    const songIdStr = String(song?.id ?? '');
+    const sourceStr = String(song?.source || '');
+    if (
+      baseLyricSnapshot &&
+      baseLyricSnapshot.songId === songIdStr &&
+      baseLyricSnapshot.source === sourceStr
+    ) {
+      void renderLyricOverlayToDisplay(baseLyricSnapshot.lyric, 'default', song.id, amllOverlaySeq);
+    } else {
+      activeLyricSource.value = 'default';
+    }
+  } catch {
+    activeLyricSource.value = 'default';
+  }
+};
+
+const scheduleAmllUpgradeForCurrentTrack = (): void => {
+  let store: ReturnType<typeof usePlayerStore>;
+  try {
+    store = getPlayerStore();
+  } catch {
+    return;
+  }
+  if (!readAmllEnabledSafe()) return;
+  const song = store.playMusic;
+  if (!song?.id || !store.isPlay || store.isBuffering) return;
+  const songIdStr = String(song.id);
+  const sourceStr = String(song.source || '');
+  if (
+    localTtmlOverride &&
+    localTtmlOverride.songId === songIdStr &&
+    localTtmlOverride.source === sourceStr
+  ) {
+    return;
+  }
+
+  cancelActiveAmllRequest();
+  const seq = amllOverlaySeq;
+  const controller = new AbortController();
+  activeAmllController = controller;
+  const baseForTrack =
+    baseLyricSnapshot &&
+    baseLyricSnapshot.songId === songIdStr &&
+    baseLyricSnapshot.source === sourceStr
+      ? baseLyricSnapshot.lyric
+      : null;
+
+  void amllLyricsService
+    .resolveForActiveTrack({
+      enabled: readAmllEnabledSafe(),
+      song,
+      baseLyric: baseForTrack,
+      isOffline: readOfflineSafe(),
+      isWeakOrDataSaver: isWeakOrDataSaverNetwork(
+        readConnectionSafe(),
+        playbackSourceCoordinator.isInSlowWindow()
+      ),
+      signal: controller.signal
+    })
+    .then(async (res) => {
+      if (seq !== amllOverlaySeq || controller.signal.aborted) return;
+      if (!readAmllEnabledSafe()) return;
+      if (String(store.playMusic?.id ?? '') !== songIdStr) return;
+      if (!res.upgraded || !res.lyric) return;
+      await renderLyricOverlayToDisplay(res.lyric, 'amll', song.id, seq);
+    })
+    .catch(() => {
+      // AMLL 优选失败静默回退默认歌词
+    })
+    .finally(() => {
+      if (activeAmllController === controller) {
+        activeAmllController = null;
+      }
+    });
+};
+
 // 设置音乐相关的监听器
 const setupMusicWatchers = () => {
   const store = getPlayerStore();
+  bindAmllSettingsStoreLazy();
 
   watch(
     [() => String(store.playMusic?.id ?? ''), () => store.playMusic?.source],
     () => {
+      cancelActiveAmllRequest();
+      localTtmlOverride = null;
+      baseLyricSnapshot = null;
+      activeLyricSource.value = 'default';
       previousTrackSound = audioService.getCurrentSound();
       nowTime.value = 0;
       const track = store.playMusic;
@@ -743,6 +964,41 @@ const setupMusicWatchers = () => {
     { flush: 'sync' }
   );
 
+  watch(
+    () => readAmllEnabledSafe(),
+    (enabled) => {
+      if (!enabled) {
+        cancelActiveAmllRequest();
+        amllLyricsService.cancelAllAndClear();
+        if (activeLyricSource.value === 'amll') {
+          const song = store.playMusic;
+          const songIdStr = String(song?.id ?? '');
+          const sourceStr = String(song?.source || '');
+          if (
+            baseLyricSnapshot &&
+            baseLyricSnapshot.songId === songIdStr &&
+            baseLyricSnapshot.source === sourceStr
+          ) {
+            void renderLyricOverlayToDisplay(baseLyricSnapshot.lyric, 'default', song.id, amllOverlaySeq);
+          } else {
+            activeLyricSource.value = 'default';
+          }
+        }
+        return;
+      }
+      scheduleAmllUpgradeForCurrentTrack();
+    }
+  );
+
+  watch(
+    () => [String(store.playMusic?.id ?? ''), Boolean(store.isPlay), Boolean(store.isBuffering)] as const,
+    ([id, playing, buffering]) => {
+      if (id && playing && !buffering && readAmllEnabledSafe()) {
+        scheduleAmllUpgradeForCurrentTrack();
+      }
+    }
+  );
+
   // 监听 playerStore.playMusic 的 ID 与异步回填歌词变化以更新歌词数据
   watch(
     () => [store.playMusic.id, store.playMusic.lyric] as const,
@@ -751,6 +1007,10 @@ const setupMusicWatchers = () => {
       const oldLyric = prev?.[1];
       // 如果没有歌曲ID，清空歌词
       if (!newId) {
+        cancelActiveAmllRequest();
+        baseLyricSnapshot = null;
+        localTtmlOverride = null;
+        activeLyricSource.value = 'default';
         lrcArray.value = [];
         lrcTimeArray.value = [];
         nowIndex.value = 0;
@@ -768,8 +1028,14 @@ const setupMusicWatchers = () => {
           : Boolean(newLyric && Array.isArray(newLyric.lrcArray) && newLyric.lrcArray.length > 0);
       if (!hasUsableLyric) {
         if (newId !== oldId || newLyric !== oldLyric) {
-          lrcArray.value = [];
-          lrcTimeArray.value = [];
+          baseLyricSnapshot = null;
+          if (activeLyricSource.value === 'default') {
+            lrcArray.value = [];
+            lrcTimeArray.value = [];
+          }
+        }
+        if (readAmllEnabledSafe() && store.isPlay && !store.isBuffering) {
+          scheduleAmllUpgradeForCurrentTrack();
         }
         return;
       }
@@ -778,57 +1044,55 @@ const setupMusicWatchers = () => {
       if (newId === oldId && newLyric === oldLyric && lrcArray.value.length > 0) return;
 
       const targetId = newId;
+      const targetIdStr = String(targetId);
+      const targetSourceStr = String(store.playMusic?.source || '');
       await nextTick(async () => {
         if (store.playMusic.id !== targetId) return;
         console.log('歌曲切换，更新歌词数据');
 
         // 检查是否有原始歌词字符串需要解析
         const lyricData = playMusic.value.lyric;
+        let normalizedBase: ILyric;
         if (lyricData && typeof lyricData === 'string') {
-          // 如果歌词是字符串格式，使用新的解析器
-          const {
-            lrcArray: parsedLrcArray,
-            lrcTimeArray: parsedTimeArray,
-            hasWordByWord
-          } = await parseLyricsString(lyricData);
+          const parsed = await parseLyricsString(lyricData);
           if (store.playMusic.id !== targetId) return;
-          lrcArray.value = parsedLrcArray;
-          lrcTimeArray.value = parsedTimeArray;
-
-          // 更新歌曲的歌词数据结构
-          if (playMusic.value.lyric && typeof playMusic.value.lyric === 'object') {
-            playMusic.value.lyric.hasWordByWord = hasWordByWord;
-          }
+          normalizedBase = parsed;
         } else {
-          // 使用现有的歌词数据结构
-          const rawLrc = lyricData?.lrcArray || [];
-          const nextTimeArray = lyricData?.lrcTimeArray || [];
+          normalizedBase = {
+            lrcArray: lyricData?.lrcArray || [],
+            lrcTimeArray: lyricData?.lrcTimeArray || [],
+            hasWordByWord: Boolean(lyricData?.hasWordByWord)
+          };
+        }
 
-          try {
-            const { translateLyrics } = await import('@/services/lyricTranslation');
-            const translated = await translateLyrics(rawLrc as any);
-            if (store.playMusic.id !== targetId) return;
-            lrcTimeArray.value = nextTimeArray;
-            lrcArray.value = translated;
-          } catch (e) {
-            if (store.playMusic.id !== targetId) return;
-            console.error('翻译歌词失败，使用原始歌词：', e);
-            lrcTimeArray.value = nextTimeArray;
-            lrcArray.value = rawLrc as any;
+        baseLyricSnapshot = { songId: targetIdStr, source: targetSourceStr, lyric: normalizedBase };
+
+        // 若本地 TTML 已激活，合并新到达的基础译文而不被原词覆盖
+        if (
+          localTtmlOverride &&
+          localTtmlOverride.songId === targetIdStr &&
+          localTtmlOverride.source === targetSourceStr
+        ) {
+          const durationMs = Number(
+            store.playMusic?.dt || store.playMusic?.duration || store.playMusic?.song?.duration || 0
+          );
+          const mergedLocal = evaluateAmllLyricUpgrade(localTtmlOverride.raw, normalizedBase, {
+            songDurationMs: durationMs
+          });
+          if (mergedLocal.upgraded && mergedLocal.lyric) {
+            await renderLyricOverlayToDisplay(mergedLocal.lyric, 'local-ttml', targetId);
+            return;
           }
         }
-        nowIndex.value = getLrcIndex(nowTime.value);
 
-        // 当歌词数据更新时，如果歌词窗口打开，则发送数据
-        if (isElectron && isLyricWindowOpen.value) {
-          console.log('歌词窗口已打开，同步最新歌词数据');
-          // 不管歌词数组是否为空，都发送最新数据
-          sendLyricToWin();
+        // 若当前尚未展示 AMLL 覆盖，先即时渲染基础歌词（不阻塞起播）
+        if (activeLyricSource.value !== 'amll') {
+          await renderLyricOverlayToDisplay(normalizedBase, 'default', targetId);
+        }
 
-          // 再次延迟发送，确保歌词窗口已完全加载
-          setTimeout(() => {
-            sendLyricToWin();
-          }, 500);
+        // 若 AMLL 已开启且已起播，则在后台重新评估/合并最新到达的基础译文
+        if (readAmllEnabledSafe() && store.isPlay && !store.isBuffering) {
+          scheduleAmllUpgradeForCurrentTrack();
         }
       });
     },

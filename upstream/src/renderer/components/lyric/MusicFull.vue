@@ -137,6 +137,13 @@
                 <span>{{ t('player.lrc.noAutoScroll') }}</span>
               </div>
               <div
+                v-if="activeLyricSourceLabel"
+                class="music-lrc-text version-diff-tip"
+                role="status"
+              >
+                <span>{{ activeLyricSourceLabel }}</span>
+              </div>
+              <div
                 v-if="playbackVersionDiffHint.visible"
                 class="music-lrc-text version-diff-tip"
                 role="status"
@@ -201,6 +208,7 @@ import LyricSettings from '@/components/lyric/LyricSettings.vue';
 import PlaybackUnavailableNotice from '@/components/player/PlaybackUnavailableNotice.vue';
 import SimplePlayBar from '@/components/player/SimplePlayBar.vue';
 import {
+  activeLyricSourceLabel,
   adjustCorrectionTime,
   artistList,
   correctionTime,

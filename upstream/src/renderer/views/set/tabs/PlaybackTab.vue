@@ -69,6 +69,17 @@
       </setting-item>
 
       <setting-item
+        inline
+        title="AMLL 逐字歌词优选"
+        description="默认关闭（仅本机生效，不会通过云同步开启）。开启后仅在歌曲起播后按网易云歌曲 ID 向 GitHub 上的 AMLL 公开歌词库查询逐字歌词，不附带登录态、Cookie 或代理，失败静默回退且不影响原歌词与起播速度"
+      >
+        <n-switch v-model:value="amllLyricsEnabled">
+          <template #checked>{{ t('common.on') }}</template>
+          <template #unchecked>{{ t('common.off') }}</template>
+        </n-switch>
+      </setting-item>
+
+      <setting-item
         v-if="platform === 'darwin'"
         inline
         :title="t('settings.playback.showStatusBar')"
@@ -705,6 +716,13 @@ const dynamicBackgroundEnabled = computed({
   get: () => setData.value.enableDynamicBackground !== false,
   set: (val: boolean) => {
     setData.value = { ...setData.value, enableDynamicBackground: val };
+  }
+});
+
+const amllLyricsEnabled = computed({
+  get: () => Boolean(setData.value.enableAmllLyrics),
+  set: (val: boolean) => {
+    setData.value = { ...setData.value, enableAmllLyrics: Boolean(val) };
   }
 });
 
