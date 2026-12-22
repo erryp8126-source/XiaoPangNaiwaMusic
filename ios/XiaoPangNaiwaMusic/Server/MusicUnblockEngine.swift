@@ -623,6 +623,18 @@ final class MusicUnblockEngine {
         )
     }
 
+    private struct RankedEntry<E> {
+        let item: E
+        let score: Int
+        let index: Int
+        let hasVersionPenalty: Bool
+        let coreAndArtistReliable: Bool
+        let durationTrustTier: Int
+        let artistMatchTier: Int
+        let albumMatched: Bool
+        let durationDiffMs: Int64
+    }
+
     static func rankCandidateInfos<T>(
         _ items: [T],
         targetTitle: String,
@@ -631,17 +643,6 @@ final class MusicUnblockEngine {
         targetAlbum: String = "",
         extractor: (T) -> TrackCandidateInfo
     ) -> [T] {
-        struct RankedEntry<E> {
-            let item: E
-            let score: Int
-            let index: Int
-            let hasVersionPenalty: Bool
-            let coreAndArtistReliable: Bool
-            let durationTrustTier: Int
-            let artistMatchTier: Int
-            let albumMatched: Bool
-            let durationDiffMs: Int64
-        }
         let scored: [RankedEntry<T>] = items.prefix(maxSearchCandidates).enumerated().compactMap { idx, item in
             let info = extractor(item)
             let s = scoreCandidateMatch(
