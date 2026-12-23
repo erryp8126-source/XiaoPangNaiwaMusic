@@ -216,6 +216,7 @@ class MusicUnblockEngine internal constructor(
         val workerTimeoutSeen: AtomicBoolean = AtomicBoolean(false),
         val outcomeRef: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
         val lastHttpOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
+        val lastHttpCode: AtomicInteger = AtomicInteger(0),
         val lastProbeOutcome: AtomicReference<SourceOutcomeCategory?> = AtomicReference(null),
         val lastProbeHttpCode: AtomicInteger = AtomicInteger(0),
         val secondarySearchAttempted: AtomicBoolean = AtomicBoolean(false),
@@ -471,14 +472,21 @@ class MusicUnblockEngine internal constructor(
             songName: String,
             artists: String,
             expectedDurationMs: Long,
-            candidates: List<String>
+            candidates: List<String>,
+            allowKugouStdHashDowngrade: Boolean = false
         ): String {
             val normalizedOrigin = TrackIdentity.normalizeOriginalSource(originalSource, songId)
                 ?: originalSource?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val durationBucket = TrackIdentity.durationBucket(expectedDurationMs)
             val normArtists = TrackIdentity.normalizeArtistsForKey(artists)
-            val orderedSources = candidates.joinToString(",") { SourceHealthTracker.normalizeSourceKey(it) }
-            return "$normalizedOrigin|${songId.trim()}|${normalizeTrackText(songName)}|$normArtists|$durationBucket|$orderedSources"
+            val normalizedCandidates = candidates.map { SourceHealthTracker.normalizeSourceKey(it) }
+            val orderedSources = normalizedCandidates.joinToString(",")
+            val base = "$normalizedOrigin|${songId.trim()}|${normalizeTrackText(songName)}|$normArtists|$durationBucket|$orderedSources"
+            return if (allowKugouStdHashDowngrade && "kugou" in normalizedCandidates) {
+                "$base|kgstd=1"
+            } else {
+                base
+            }
         }
         internal const val SOURCE_FAILURE_THRESHOLD = 2
         internal const val SOURCE_COOLDOWN_MS = 5L * 60L * 1000L
@@ -2346,6 +2354,7 @@ class MusicUnblockEngine internal constructor(
         yieldCooledSharedGd: Boolean = false,
         speculativePrefetchHandoffEpoch: Long? = null,
         allowPrefetchHandoff: Boolean = false,
+        allowKugouStdHashDowngrade: Boolean = false,
         onRequestDiagnostics: ((RequestDiagnostics) -> Unit)? = null
     ): UnblockResult? {
         val keyword = "$songName $artists".trim()
@@ -2365,13 +2374,31 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs
         )
         val clearGen = crossPlatformClearGeneration()
+        val normalizedOriginForDowngrade = TrackIdentity.normalizeOriginalSource(originalSource, songId)
+        val isExternalOriginForDowngrade = decodeExternalTrackId(songId) != null ||
+            (normalizedOriginForDowngrade != null && normalizedOriginForDowngrade != "netease")
+        val effectiveAllowKugouStdHashDowngrade =
+            allowKugouStdHashDowngrade &&
+                !forceRefresh &&
+                speculativePrefetchHandoffEpoch == null &&
+                !isExternalOriginForDowngrade
+        val baseCacheKey = buildVerifiedCacheKey(
+            originalSource = originalSource,
+            songId = songId,
+            songName = songName,
+            artists = artists,
+            expectedDurationMs = expectedDurationMs,
+            candidates = allCandidates,
+            allowKugouStdHashDowngrade = false
+        )
         val cacheKey = buildVerifiedCacheKey(
             originalSource = originalSource,
             songId = songId,
             songName = songName,
             artists = artists,
             expectedDurationMs = expectedDurationMs,
-            candidates = allCandidates
+            candidates = allCandidates,
+            allowKugouStdHashDowngrade = effectiveAllowKugouStdHashDowngrade
         )
 
         val requestOutcomes = ConcurrentHashMap<String, SourceAttemptRecord>()
@@ -2382,7 +2409,22 @@ class MusicUnblockEngine internal constructor(
             crossPlatformIdStore?.discardPendingByUrl(rejectedUrl)
         }
         if (forceRefresh || !rejectedUrl.isNullOrBlank()) {
-            verifiedUrlCache.remove(cacheKey)
+            verifiedUrlCache.remove(baseCacheKey)
+            if (cacheKey != baseCacheKey) {
+                verifiedUrlCache.remove(cacheKey)
+            } else if ("kugou" in allCandidates) {
+                verifiedUrlCache.remove(
+                    buildVerifiedCacheKey(
+                        originalSource = originalSource,
+                        songId = songId,
+                        songName = songName,
+                        artists = artists,
+                        expectedDurationMs = expectedDurationMs,
+                        candidates = allCandidates,
+                        allowKugouStdHashDowngrade = true
+                    )
+                )
+            }
             invalidateSpeculativePrefetchHandoffForRequest(
                 originalSource = originalSource,
                 songId = songId,
@@ -2505,6 +2547,7 @@ class MusicUnblockEngine internal constructor(
                     forceRefresh = forceRefresh,
                     allowHardRejectExtension = allowHardRejectExtension,
                     allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                    allowKugouStdHashDowngrade = effectiveAllowKugouStdHashDowngrade,
                     fastAbortGdRateLimit = isSingleSharedGdAutoMode,
                     shouldYieldSpeculativeSource = speculativeYieldCheck
                 )
@@ -2647,7 +2690,8 @@ class MusicUnblockEngine internal constructor(
         identity: TrackIdentity? = null,
         clearGen: Long = crossPlatformClearGeneration(),
         forceRefresh: Boolean = false,
-        allowHardRejectExtension: Boolean = false
+        allowHardRejectExtension: Boolean = false,
+        allowKugouStdHashDowngrade: Boolean = false
     ): UnblockResult? {
         if (isCurrentWorkerCancelled()) throw InterruptedException()
         customSourceRunner?.let { runner ->
@@ -2656,7 +2700,7 @@ class MusicUnblockEngine internal constructor(
         return when (sourceKey) {
             "pyncmd" -> if (songId.isNotBlank()) searchPyncmd(songId, expectedDurationMs) else null
             "kuwo" -> if (keyword.isNotBlank()) searchKuwo(keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension) else null
-            "kugou" -> if (keyword.isNotBlank()) searchKugou(keyword, songName, artists, expectedDurationMs, rejectedUrl) else null
+            "kugou" -> if (keyword.isNotBlank()) searchKugou(keyword, songName, artists, expectedDurationMs, rejectedUrl, allowKugouStdHashDowngrade) else null
             "migu" -> if (keyword.isNotBlank()) searchMigu(keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen) else null
             "gdmusic" -> {
                 // Direct Joox resolution shares the GD service and its cancellation/deadline.
@@ -2696,6 +2740,7 @@ class MusicUnblockEngine internal constructor(
         forceRefresh: Boolean = false,
         allowHardRejectExtension: Boolean = false,
         allowKuwoCooledTailSearch: Boolean = false,
+        allowKugouStdHashDowngrade: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null,
         shouldYieldSpeculativeSource: ((String) -> Boolean)? = null
@@ -2718,6 +2763,7 @@ class MusicUnblockEngine internal constructor(
                 isCancelled, skipProbe, timeoutSeen, rejectedUrl, identity, clearGen, requestOutcomes, forceRefresh,
                 allowHardRejectExtension,
                 allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                allowKugouStdHashDowngrade = allowKugouStdHashDowngrade,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
                 gdTransportFaultObservedOut = gdTransportFaultObservedOut
             )
@@ -2774,7 +2820,7 @@ class MusicUnblockEngine internal constructor(
                             val res = runInterruptible {
                                 activeWorkerContext.set(ctx)
                                 try {
-                                    executeSourceSearch(src, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension)
+                                    executeSourceSearch(src, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension, allowKugouStdHashDowngrade)
                                 } finally {
                                     activeWorkerContext.remove()
                                 }
@@ -2911,6 +2957,7 @@ class MusicUnblockEngine internal constructor(
         forceRefresh: Boolean = false,
         allowHardRejectExtension: Boolean = false,
         allowKuwoCooledTailSearch: Boolean = false,
+        allowKugouStdHashDowngrade: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null
     ): UnblockResult? {
@@ -2938,7 +2985,7 @@ class MusicUnblockEngine internal constructor(
                     val out = runInterruptible {
                         activeWorkerContext.set(ctx)
                         try {
-                            executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension)
+                            executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension, allowKugouStdHashDowngrade)
                         } finally {
                             activeWorkerContext.remove()
                         }
@@ -3607,7 +3654,8 @@ class MusicUnblockEngine internal constructor(
         songName: String,
         artists: String,
         expectedDurationMs: Long = 0L,
-        rejectedUrl: String? = null
+        rejectedUrl: String? = null,
+        allowKugouStdHashDowngrade: Boolean = false
     ): UnblockResult? {
         fun safeStr(obj: JsonObject?, key: String): String {
             val el = obj?.get(key) ?: return ""
@@ -3667,6 +3715,72 @@ class MusicUnblockEngine internal constructor(
                 }
             }
             return out.toList()
+        }
+
+        fun isExplicitEmptyUrlField(el: JsonElement?): Boolean {
+            if (el == null || el.isJsonNull) return true
+            if (el.isJsonPrimitive && el.asJsonPrimitive.isString) {
+                return runCatching { el.asString.isBlank() }.getOrDefault(false)
+            }
+            if (el.isJsonArray) {
+                return el.asJsonArray.all { item ->
+                    item == null || item.isJsonNull ||
+                        (item.isJsonPrimitive && item.asJsonPrimitive.isString &&
+                            runCatching { item.asString.isBlank() }.getOrDefault(false))
+                }
+            }
+            return false
+        }
+
+        fun isUnrestrictedIntFlag(obj: JsonObject?, key: String): Boolean {
+            val el = obj?.get(key)
+            if (el == null || el.isJsonNull) return true
+            val parsed = safeInt(obj, key) ?: return false
+            return parsed == 0
+        }
+
+        fun isUnrestrictedBoolFalseFlag(obj: JsonObject?, key: String): Boolean {
+            val el = obj?.get(key)
+            if (el == null || el.isJsonNull) return true
+            if (!el.isJsonPrimitive) return false
+            val prim = el.asJsonPrimitive
+            return when {
+                prim.isBoolean -> !runCatching { prim.asBoolean }.getOrDefault(true)
+                prim.isNumber -> runCatching { prim.asInt == 0 }.getOrDefault(false)
+                prim.isString -> {
+                    val s = runCatching { prim.asString.trim() }.getOrDefault("")
+                    s.isEmpty() || s == "0" || s.equals("false", ignoreCase = true)
+                }
+                else -> false
+            }
+        }
+
+        fun isTransParamUnrestricted(obj: JsonObject?): Boolean {
+            val el = obj?.get("trans_param") ?: return true
+            if (el.isJsonNull) return true
+            if (!el.isJsonObject) return false
+            val tp = el.asJsonObject
+            return isUnrestrictedIntFlag(tp, "pay_block_tpl") &&
+                isUnrestrictedIntFlag(tp, "musicpack_advance")
+        }
+
+        fun isKugouObjUnrestrictedForDowngrade(obj: JsonObject): Boolean {
+            val hasPrivEl = obj.get("has_privilege")
+            if (hasPrivEl != null && !hasPrivEl.isJsonNull && !safeBoolFlag(obj, "has_privilege")) {
+                return false
+            }
+            return isUnrestrictedIntFlag(obj, "privilege") &&
+                isUnrestrictedIntFlag(obj, "pay_type") &&
+                isUnrestrictedIntFlag(obj, "pay_type_320") &&
+                isUnrestrictedIntFlag(obj, "fail_process") &&
+                isUnrestrictedIntFlag(obj, "fail_process_320") &&
+                isUnrestrictedIntFlag(obj, "price") &&
+                isUnrestrictedIntFlag(obj, "price_320") &&
+                isUnrestrictedIntFlag(obj, "pkg_price") &&
+                isUnrestrictedIntFlag(obj, "pkg_price_320") &&
+                isUnrestrictedBoolFalseFlag(obj, "is_free_part") &&
+                isUnrestrictedBoolFalseFlag(obj, "forbid_seek") &&
+                isTransParamUnrestricted(obj)
         }
 
         fun sanitizeHash(raw: String): String {
@@ -3747,7 +3861,9 @@ class MusicUnblockEngine internal constructor(
             if (secondaryQuery != null && activeWorkerContext.get()?.secondarySearchAttempted?.compareAndSet(false, true) == true) {
                 val (secErr, secItems) = fetchKugouItems(secondaryQuery, MAX_SECONDARY_SEARCH_CANDIDATES)
                 if (secErr != null && secErr != SourceOutcomeCategory.SEARCH_EMPTY) {
-                    setWorkerOutcome(round1Outcome)
+                    setWorkerOutcome(
+                        if (secErr == SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR) secErr else round1Outcome
+                    )
                     return null
                 }
                 val deduped = secItems.filter { obj ->
@@ -3779,12 +3895,14 @@ class MusicUnblockEngine internal constructor(
         )
         data class KugouHashResolveAttempt(
             val result: UnblockResult?,
-            val allowDeferredStdHash: Boolean
+            val allowDeferredStdHash: Boolean,
+            val abortSourceSearch: Boolean = false
         )
 
         val observed = ArrayList<SourceOutcomeCategory>()
         val probedHashes = LinkedHashSet<String>()
         var deferredStdHash: DeferredStdHashFallback? = null
+        var rateLimitedAborted = false
         val rejectedNormalized = rejectedUrl?.trim()?.takeIf { it.isNotEmpty() }
 
         fun resolveKugouHash(
@@ -3809,8 +3927,10 @@ class MusicUnblockEngine internal constructor(
                     "Cookie" to "kg_mid=2333; kg_dfid=2333"
                 )
             ) ?: run {
-                observed.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
-                return KugouHashResolveAttempt(null, false)
+                val httpErr = activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY
+                val httpCode = activeWorkerContext.get()?.lastHttpCode?.get() ?: 0
+                observed.add(httpErr)
+                return KugouHashResolveAttempt(null, false, abortSourceSearch = (httpCode == 429))
             }
             val playJson = runCatching { JsonParser.parseString(playBody).asJsonObject }.getOrNull() ?: run {
                 observed.add(SourceOutcomeCategory.PARSE_ERROR)
@@ -3819,13 +3939,14 @@ class MusicUnblockEngine internal constructor(
             val status = safeInt(playJson, "status")
             val errCode = safeInt(playJson, "err_code")
             if ((status != null && status != 1) || (errCode != null && errCode != 0)) {
-                val cat = if (errCode == 429) {
+                val isRateLimited = errCode == 429
+                val cat = if (isRateLimited) {
                     SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR
                 } else {
                     SourceOutcomeCategory.URL_EMPTY_OR_INVALID
                 }
                 observed.add(cat)
-                return KugouHashResolveAttempt(null, false)
+                return KugouHashResolveAttempt(null, false, abortSourceSearch = isRateLimited)
             }
             val data = safeObj(playJson, "data") ?: run {
                 observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
@@ -3869,8 +3990,10 @@ class MusicUnblockEngine internal constructor(
                 }
             }
 
-            val primaryUrl = extractHttpUrls(data.get("play_url")).firstOrNull()
-            val backupUrls = extractHttpUrls(data.get("play_backup_url"))
+            val primaryUrlEl = data.get("play_url")
+            val backupUrlEl = data.get("play_backup_url")
+            val primaryUrl = extractHttpUrls(primaryUrlEl).firstOrNull()
+            val backupUrls = extractHttpUrls(backupUrlEl)
             val bitrate = (safeInt(data, "bitrate")?.takeIf { it in 32..2000 } ?: defaultKbps) * 1000
             val excludedUrls = LinkedHashSet<String>()
             if (rejectedNormalized != null) excludedUrls.add(rejectedNormalized)
@@ -3894,6 +4017,9 @@ class MusicUnblockEngine internal constructor(
                         ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT
                     val probeHttpCode = activeWorkerContext.get()?.lastProbeHttpCode?.get() ?: 0
                     observed.add(probeErr)
+                    if (probeHttpCode == 429) {
+                        return KugouHashResolveAttempt(null, false, abortSourceSearch = true)
+                    }
                     allowBackup = when (probeErr) {
                         SourceOutcomeCategory.AUDIO_REJECTED_CONTENT,
                         SourceOutcomeCategory.NETWORK_ERROR,
@@ -3917,11 +4043,11 @@ class MusicUnblockEngine internal constructor(
                     if (validateCandidateAudioUrl(backupUrl, expectedDurationMs, bitrate, skipProbe = false)) {
                         return KugouHashResolveAttempt(UnblockResult(url = backupUrl, br = bitrate, platform = "kugou"), false)
                     }
-                    observed.add(
-                        activeWorkerContext.get()?.lastProbeOutcome?.get()
-                            ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT
-                    )
-                    return KugouHashResolveAttempt(null, false)
+                    val backupProbeErr = activeWorkerContext.get()?.lastProbeOutcome?.get()
+                        ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT
+                    val backupProbeHttpCode = activeWorkerContext.get()?.lastProbeHttpCode?.get() ?: 0
+                    observed.add(backupProbeErr)
+                    return KugouHashResolveAttempt(null, false, abortSourceSearch = (backupProbeHttpCode == 429))
                 }
             }
 
@@ -3932,10 +4058,11 @@ class MusicUnblockEngine internal constructor(
                 canConsiderStdHashDowngrade &&
                     primaryUrl == null &&
                     backupUrls.isEmpty() &&
+                    isExplicitEmptyUrlField(primaryUrlEl) &&
+                    isExplicitEmptyUrlField(backupUrlEl) &&
                     status == 1 &&
                     errCode == 0 &&
-                    (dataPrivilege == null || dataPrivilege == 0) &&
-                    (dataPayType == null || dataPayType == 0)
+                    isKugouObjUnrestrictedForDowngrade(data)
             return KugouHashResolveAttempt(null, explicitOkEmptyLinks)
         }
 
@@ -3955,10 +4082,13 @@ class MusicUnblockEngine internal constructor(
             val candInfo = extractKugouCandidate(obj)
             val isUsing320 = hash320.isNotEmpty() && hash == hash320
             val distinctStdHash = if (isUsing320 && hashStd.isNotEmpty() && hashStd != hash320) hashStd else ""
-            val itemPriv = safeInt(obj, "privilege")
-            val itemPay = safeInt(obj, "pay_type")
-            val itemPermissionClean = (itemPriv == null || itemPriv == 0) && (itemPay == null || itemPay == 0)
-            val strictItemMatch = if (distinctStdHash.isNotEmpty() && itemPermissionClean && deferredStdHash == null) {
+            val itemUnrestricted = isKugouObjUnrestrictedForDowngrade(obj)
+            val strictItemMatch = if (
+                allowKugouStdHashDowngrade &&
+                distinctStdHash.isNotEmpty() &&
+                itemUnrestricted &&
+                deferredStdHash == null
+            ) {
                 val ev = evaluateCandidateMatch(
                     targetTitle = songName,
                     targetArtists = artists,
@@ -3989,6 +4119,10 @@ class MusicUnblockEngine internal constructor(
             if (attempt.result != null) {
                 return attempt.result
             }
+            if (attempt.abortSourceSearch) {
+                rateLimitedAborted = true
+                break
+            }
             if (attempt.allowDeferredStdHash && deferredStdHash == null && distinctStdHash.isNotEmpty()) {
                 deferredStdHash = DeferredStdHashFallback(
                     stdHash = distinctStdHash,
@@ -3999,7 +4133,8 @@ class MusicUnblockEngine internal constructor(
         }
 
         // Phase 2: at most one same-entry standard-hash fallback strictly within MAX_PROBING_CANDIDATES,
-        // after normal primary candidates have had priority, never during cooldown or after fault/rate-limit.
+        // strictly gated by opt-in automatic playback mode, after normal primary candidates have had priority,
+        // never during cooldown or after fault/rate-limit.
         val deferred = deferredStdHash
         val nonRetryableForStdHash = setOf(
             SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
@@ -4008,7 +4143,9 @@ class MusicUnblockEngine internal constructor(
             SourceOutcomeCategory.NETWORK_ERROR,
             SourceOutcomeCategory.CANCELLED
         )
-        if (deferred != null &&
+        if (allowKugouStdHashDowngrade &&
+            !rateLimitedAborted &&
+            deferred != null &&
             probed < MAX_PROBING_CANDIDATES &&
             !healthTracker.isCoolingDown("kugou") &&
             observed.none { it in nonRetryableForStdHash } &&
@@ -4031,7 +4168,10 @@ class MusicUnblockEngine internal constructor(
             }
         }
 
-        setWorkerOutcome(selectAggregatedOutcome(observed))
+        setWorkerOutcome(
+            if (rateLimitedAborted) SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR
+            else selectAggregatedOutcome(observed)
+        )
         return null
     }
 
@@ -5158,6 +5298,7 @@ class MusicUnblockEngine internal constructor(
         val headers = gdHeaders()
         val ctx = activeWorkerContext.get()
         ctx?.lastHttpOutcome?.set(null)
+        ctx?.lastHttpCode?.set(0)
         val rawExecutor = customTextHttpExecutor
         for (attempt in 0 until 3) {
             if (isCurrentWorkerCancelled()) throw InterruptedException()
@@ -5248,6 +5389,7 @@ class MusicUnblockEngine internal constructor(
     ): String? {
         val ctx = activeWorkerContext.get()
         ctx?.lastHttpOutcome?.set(null)
+        ctx?.lastHttpCode?.set(0)
         val textExecutor = customHttpTextExecutor
         if (!strict && textExecutor != null) {
             return try {
@@ -5292,6 +5434,7 @@ class MusicUnblockEngine internal constructor(
                 onCallCreated = ::registerActiveCall
             )
             resp.use { r ->
+                if (!strict) ctx?.lastHttpCode?.set(r.code)
                 if (!r.isSuccessful) {
                     if (strict) throw java.io.IOException("Catalog HTTP ${r.code}")
                     when {

@@ -79,6 +79,92 @@ class EmbeddedHttpServerTest {
     }
 
     @Test
+    fun parseAndGateKugouAutoStdFallbackIsStrictOptIn() {
+        assertTrue(EmbeddedHttpServer.parseKugouAutoStdFallback(mapOf("kugouAutoStdFallback" to "1")))
+        assertTrue(EmbeddedHttpServer.parseKugouAutoStdFallback(mapOf("kugouAutoStdFallback" to "TRUE")))
+        assertTrue(!EmbeddedHttpServer.parseKugouAutoStdFallback(emptyMap()))
+        assertTrue(!EmbeddedHttpServer.parseKugouAutoStdFallback(mapOf("kugouAutoStdFallback" to "0")))
+        assertTrue(!EmbeddedHttpServer.parseKugouAutoStdFallback(mapOf("kugouAutoStdFallback" to "false")))
+        assertTrue(!EmbeddedHttpServer.parseKugouAutoStdFallback(mapOf("skipProbe" to "1")))
+
+        val validParams = mapOf("kugouAutoStdFallback" to "1", "sources" to "kugou")
+        assertTrue(
+            EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams,
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams + ("source" to "netease"),
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+
+        // Denied when missing flag, skipProbe alone, forceRefresh, non-kugou/multi-source, external track, or non-numeric id
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = mapOf("skipProbe" to "1"),
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams,
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = true
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams,
+                sources = listOf("kugou", "kuwo"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams,
+                sources = listOf("kuwo"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams,
+                sources = listOf("kugou"),
+                songId = "ext_joox_abc",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams + ("externalSource" to "joox"),
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+        assertTrue(
+            !EmbeddedHttpServer.isKugouAutoStdFallbackAllowed(
+                params = validParams + ("source" to "joox"),
+                sources = listOf("kugou"),
+                songId = "108134",
+                forceRefresh = false
+            )
+        )
+    }
+
+    @Test
     fun parseExhaustedPrefetchCacheOnlyIsStrictOptIn() {
         assertTrue(EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "1")))
         assertTrue(EmbeddedHttpServer.parseExhaustedPrefetchCacheOnly(mapOf("exhaustedPrefetchCacheOnly" to "TRUE")))

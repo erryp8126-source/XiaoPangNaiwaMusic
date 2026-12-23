@@ -82,6 +82,30 @@ class EmbeddedHttpServer(
         internal fun parseAutoPrefetchHandoff(params: Map<String, String>): Boolean =
             params["autoPrefetchReuse"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
+        internal fun parseKugouAutoStdFallback(params: Map<String, String>): Boolean =
+            params["kugouAutoStdFallback"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+
+        internal fun isKugouAutoStdFallbackAllowed(
+            params: Map<String, String>,
+            sources: List<String>,
+            songId: String,
+            forceRefresh: Boolean
+        ): Boolean {
+            if (!parseKugouAutoStdFallback(params) || forceRefresh) return false
+            if (sources.size != 1 ||
+                MusicUnblockEngine.Companion.SourceHealthTracker.normalizeSourceKey(sources[0]) != "kugou"
+            ) {
+                return false
+            }
+            val cleanSongId = songId.trim()
+            if (cleanSongId.isEmpty() || !cleanSongId.all { it.isDigit() }) return false
+            val externalSource = params["externalSource"]?.trim()?.lowercase().orEmpty()
+            val externalId = params["externalId"]?.trim().orEmpty()
+            if (externalSource.isNotEmpty() || externalId.isNotEmpty()) return false
+            val origin = resolveUnblockOriginalSource(params)?.lowercase()
+            return origin == null || origin == "netease"
+        }
+
         internal fun parseExhaustedPrefetchCacheOnly(params: Map<String, String>): Boolean =
             params["exhaustedPrefetchCacheOnly"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
@@ -425,6 +449,12 @@ class EmbeddedHttpServer(
             !forceRefresh &&
             sources.size == 1 &&
             MusicUnblockEngine.Companion.SourceHealthTracker.normalizeSourceKey(sources[0]) in setOf("migu", "kuwo")
+        val allowKugouStdHashDowngrade = isKugouAutoStdFallbackAllowed(
+            params = params,
+            sources = sources,
+            songId = songId,
+            forceRefresh = forceRefresh
+        )
         var cooledSkipped = false
 
         val timeoutSeen = AtomicBoolean()
@@ -442,6 +472,7 @@ class EmbeddedHttpServer(
             allowHardRejectExtension = allowHardRejectExtension,
             yieldCooledSharedGd = yieldCooledSharedGd,
             allowPrefetchHandoff = allowPrefetchHandoff,
+            allowKugouStdHashDowngrade = allowKugouStdHashDowngrade,
             onRequestDiagnostics = { diag ->
                 cooledSkipped = diag.winnerSource == null &&
                     diag.outcomes.isNotEmpty() &&

@@ -357,7 +357,11 @@ class KugouBackupAndUsableIdRecoveryTest {
                 audioResp(req, 3_672_000L) // ~128kbps * 229.5s
             }
         )
-        val res1 = engine1.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, skipProbe = true)
+        val res1 = engine1.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            skipProbe = true,
+            allowKugouStdHashDowngrade = true
+        )
         assertNotNull(res1)
         assertEquals("https://cdn.example.org/kg_std_128.mp3", res1!!.url)
         assertEquals(128_000, res1.br)
@@ -392,7 +396,10 @@ class KugouBackupAndUsableIdRecoveryTest {
                 }
             }
         )
-        val res2 = engine2.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L)
+        val res2 = engine2.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            allowKugouStdHashDowngrade = true
+        )
         assertNotNull(res2)
         assertEquals("https://cdn.example.org/c2_320.mp3", res2!!.url)
         assertEquals(listOf("h320_c1", "h320_c2"), playRequests2.toList())
@@ -419,7 +426,12 @@ class KugouBackupAndUsableIdRecoveryTest {
                 }
             }
         )
-        assertNull(engine3.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(
+            engine3.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                allowKugouStdHashDowngrade = true
+            )
+        )
         assertEquals(listOf("h320_1", "h320_2", "h320_3"), playRequests3.toList())
 
         // 4) Blocked during cooldown, business error (err_code!=0), privilege!=0, duplicate hash, low budget, and param injection
@@ -442,7 +454,12 @@ class KugouBackupAndUsableIdRecoveryTest {
         )
         repeat(3) { cooledEngine.healthTracker.recordFailure("kugou") }
         assertTrue(cooledEngine.healthTracker.isCoolingDown("kugou"))
-        assertNull(cooledEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(
+            cooledEngine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                allowKugouStdHashDowngrade = true
+            )
+        )
         assertEquals(listOf("h320_cool"), playReqsCooldown.toList())
 
         // Low remaining budget (< MIN_KUGOU_STD_HASH_BUDGET_MS) blocks Phase 2
@@ -464,7 +481,12 @@ class KugouBackupAndUsableIdRecoveryTest {
             },
             raceTimeoutMs = 1_000L
         )
-        assertNull(lowBudgetEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(
+            lowBudgetEngine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                allowKugouStdHashDowngrade = true
+            )
+        )
         assertEquals(listOf("h320_low"), playReqsBudget.toList())
 
         // Parameter injection via hash / album_id is strictly blocked
@@ -627,5 +649,407 @@ class KugouBackupAndUsableIdRecoveryTest {
         )
         assertNull(negEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
         assertEquals(0, negProbes.get())
+    }
+
+    @Test
+    fun kugouStandardHashDowngradeRequiresExplicitAutoOptInAndIsolatesVerifiedCache() {
+        // 1) Default (allowKugouStdHashDowngrade=false), skipProbe=true alone, forceRefresh=true,
+        //    prefetch handoff epoch, and external tracks must NEVER trigger Phase 2 standard-hash downgrade.
+        val reqHashes = CopyOnWriteArrayList<String>()
+        val probeUrls = CopyOnWriteArrayList<String>()
+        val engine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(
+                        req, 200,
+                        """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_opt","hash":"h128_opt","album_id":"7788","privilege":0,"pay_type":0}]}}"""
+                    )
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        reqHashes.add(h)
+                        if (h == "h320_opt") {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","privilege":0,"pay_type":0,"timelength":229500}}""")
+                        } else {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/kg_opt_128.mp3","bitrate":128,"timelength":229500}}""")
+                        }
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            },
+            probeExecutor = { req ->
+                probeUrls.add(req.url.toString())
+                audioResp(req, 3_672_000L)
+            }
+        )
+
+        // Default false (skipProbe=false)
+        assertNull(engine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+        assertTrue(probeUrls.isEmpty())
+
+        // skipProbe=true alone must NOT authorize downgrade
+        reqHashes.clear()
+        assertNull(engine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, skipProbe = true))
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+
+        // forceRefresh=true blocks downgrade even if flag passed
+        reqHashes.clear()
+        assertNull(
+            engine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                forceRefresh = true,
+                allowKugouStdHashDowngrade = true
+            )
+        )
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+
+        // Prefetch (speculativePrefetchHandoffEpoch != null) blocks downgrade even if flag passed
+        reqHashes.clear()
+        assertNull(
+            engine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch(),
+                allowKugouStdHashDowngrade = true
+            )
+        )
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+
+        // External track (ext_joox_... or originalSource="joox") blocks downgrade even if flag passed
+        reqHashes.clear()
+        assertNull(
+            engine.unblock(
+                "ext_joox_MTIzNDU", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                originalSource = "joox",
+                allowKugouStdHashDowngrade = true
+            )
+        )
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+
+        // 2) Cache isolation: opt-in hit populates only the opt-in cache key;
+        //    subsequent default/manual/download caller MUST NOT read the cached downgraded URL!
+        reqHashes.clear()
+        probeUrls.clear()
+        val optInHit = engine.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            skipProbe = false,
+            allowKugouStdHashDowngrade = true
+        )
+        assertNotNull(optInHit)
+        assertEquals("https://cdn.example.org/kg_opt_128.mp3", optInHit!!.url)
+        assertEquals(128_000, optInHit.br)
+        assertTrue(optInHit.verified)
+        assertFalse(optInHit.fromCache)
+        assertEquals(listOf("h320_opt", "h128_opt"), reqHashes.toList())
+
+        // Immediately followed by non-opt-in (manual/download/default) request on the SAME engine & song:
+        reqHashes.clear()
+        val manualAfterOptIn = engine.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            skipProbe = false,
+            allowKugouStdHashDowngrade = false
+        )
+        assertNull("Non-opt-in caller must NEVER read downgraded result from verifiedUrlCache", manualAfterOptIn)
+        assertEquals(listOf("h320_opt"), reqHashes.toList())
+
+        // Another opt-in caller hits its own isolated cache cleanly
+        reqHashes.clear()
+        val optInCached = engine.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            skipProbe = false,
+            allowKugouStdHashDowngrade = true
+        )
+        assertNotNull(optInCached)
+        assertTrue(optInCached!!.fromCache)
+        assertEquals("https://cdn.example.org/kg_opt_128.mp3", optInCached.url)
+        assertTrue(reqHashes.isEmpty())
+
+        // forceRefresh invalidates BOTH base and downgraded cache partitions
+        reqHashes.clear()
+        assertNull(
+            engine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                forceRefresh = true,
+                allowKugouStdHashDowngrade = false
+            )
+        )
+        reqHashes.clear()
+        val afterRefresh = engine.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            skipProbe = false,
+            allowKugouStdHashDowngrade = true
+        )
+        assertNotNull(afterRefresh)
+        assertFalse("Cache must have been cleared by forceRefresh", afterRefresh!!.fromCache)
+        assertEquals(listOf("h320_opt", "h128_opt"), reqHashes.toList())
+
+        // 3) Cache key helper explicitly partitions kugou downgrade opt-in while keeping non-kugou keys untouched
+        val keyDefault = MusicUnblockEngine.buildVerifiedCacheKey("netease", "108134", "学不会", "林俊杰", 229_500L, listOf("kugou"), false)
+        val keyOptIn = MusicUnblockEngine.buildVerifiedCacheKey("netease", "108134", "学不会", "林俊杰", 229_500L, listOf("kugou"), true)
+        assertTrue(keyDefault != keyOptIn)
+        val kuwoDefault = MusicUnblockEngine.buildVerifiedCacheKey("netease", "108134", "学不会", "林俊杰", 229_500L, listOf("kuwo"), false)
+        val kuwoOptIn = MusicUnblockEngine.buildVerifiedCacheKey("netease", "108134", "学不会", "林俊杰", 229_500L, listOf("kuwo"), true)
+        assertEquals(kuwoDefault, kuwoOptIn)
+    }
+
+    @Test
+    fun kugouRateLimit429ImmediatelyAbortsRemainingCandidatesAndBackupsWithoutRetry() {
+        val twoCandidatesSearch = """{"data":{"info":[
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c1","hash":"h128_c1","album_id":"101"},
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c2","hash":"h128_c2","album_id":"102"}
+        ]}}"""
+
+        // Case 1: play/getdata HTTP 429 on candidate #1 -> immediately aborts; candidate #2 is NEVER requested
+        val playReqs1 = CopyOnWriteArrayList<String>()
+        val engine1 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs1.add(h)
+                        if (h == "h320_c1") jsonResp(req, 429, "too many requests")
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_should_not_run.mp3","bitrate":320}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(engine1.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_c1"), playReqs1.toList())
+        assertEquals(
+            SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+            engine1.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.category
+        )
+
+        // Case 2: play/getdata JSON err_code=429 on candidate #1 -> immediately aborts; candidate #2 is NEVER requested
+        val playReqs2 = CopyOnWriteArrayList<String>()
+        val engine2 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs2.add(h)
+                        if (h == "h320_c1") jsonResp(req, 200, """{"status":0,"err_code":429,"data":{}}""")
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_should_not_run.mp3","bitrate":320}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(engine2.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_c1"), playReqs2.toList())
+        assertEquals(
+            SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+            engine2.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.category
+        )
+
+        // Case 3: primary audio probe HTTP 429 on candidate #1 -> neither backup URL nor candidate #2 is requested
+        val playReqs3 = CopyOnWriteArrayList<String>()
+        val probeUrls3 = CopyOnWriteArrayList<String>()
+        val engine3 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs3.add(h)
+                        if (h == "h320_c1") {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c1_429.mp3","play_backup_url":"https://cdn.example.org/c1_bk.mp3","bitrate":320}}""")
+                        } else {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_ok.mp3","bitrate":320}}""")
+                        }
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            },
+            probeExecutor = { req ->
+                val u = req.url.toString()
+                probeUrls3.add(u)
+                if (u.contains("c1_429")) jsonResp(req, 429, "rate limit") else audioResp(req)
+            }
+        )
+        assertNull(engine3.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_c1"), playReqs3.toList())
+        assertEquals(listOf("https://cdn.example.org/c1_429.mp3"), probeUrls3.toList())
+        assertEquals(
+            SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+            engine3.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.category
+        )
+
+        // Case 4: backup audio probe HTTP 429 on candidate #1 -> immediately aborts; candidate #2 is NEVER requested
+        val playReqs4 = CopyOnWriteArrayList<String>()
+        val probeUrls4 = CopyOnWriteArrayList<String>()
+        val engine4 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs4.add(h)
+                        if (h == "h320_c1") {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c1_404.mp3","play_backup_url":"https://cdn.example.org/c1_bk_429.mp3","bitrate":320}}""")
+                        } else {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_ok.mp3","bitrate":320}}""")
+                        }
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            },
+            probeExecutor = { req ->
+                val u = req.url.toString()
+                probeUrls4.add(u)
+                when {
+                    u.contains("c1_404") -> jsonResp(req, 404, "not found")
+                    u.contains("c1_bk_429") -> jsonResp(req, 429, "rate limit")
+                    else -> audioResp(req)
+                }
+            }
+        )
+        assertNull(engine4.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_c1"), playReqs4.toList())
+        assertEquals(
+            listOf("https://cdn.example.org/c1_404.mp3", "https://cdn.example.org/c1_bk_429.mp3"),
+            probeUrls4.toList()
+        )
+        assertEquals(
+            SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+            engine4.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.category
+        )
+
+        // Case 5 (contrast): genuine audio content failure on candidate #1 is NOT confused with 429 -> candidate #2 still succeeds
+        val playReqs5 = CopyOnWriteArrayList<String>()
+        val engine5 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs5.add(h)
+                        if (h == "h320_c1") {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c1_html.mp3","bitrate":320}}""")
+                        } else {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_ok.mp3","bitrate":320}}""")
+                        }
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            },
+            probeExecutor = { req ->
+                if (req.url.toString().contains("c1_html")) htmlResp(req, 200) else audioResp(req)
+            }
+        )
+        val res5 = engine5.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L)
+        assertNotNull(res5)
+        assertEquals("https://cdn.example.org/c2_ok.mp3", res5!!.url)
+        assertEquals(listOf("h320_c1", "h320_c2"), playReqs5.toList())
+    }
+
+    @Test
+    fun kugouStandardHashDowngradeRejectsMalformedNonEmptyLinksAndRestrictedMetadata() {
+        data class RejectCase(
+            val name: String,
+            val searchItemJson: String,
+            val playBody320: String
+        )
+
+        val baseSearchItem =
+            """{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_bad","hash":"h128_never","album_id":"7001"}"""
+        val emptyOkPlayBody =
+            """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","privilege":0,"pay_type":0,"timelength":229500}}"""
+
+        val cases = listOf(
+            RejectCase(
+                "malformed_object_play_url",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":{"nested":true},"play_backup_url":"","privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "non_http_non_empty_play_url",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"invalid_non_http_url","play_backup_url":"","privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "numeric_play_url",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":12345,"play_backup_url":"","privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "malformed_backup_url_array_item",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":["ftp://bad.example/a.mp3"],"privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "malformed_backup_url_object",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":{"oops":1},"privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "malformed_privilege_string_in_data",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","privilege":"vip","pay_type":0}}"""
+            ),
+            RejectCase(
+                "nonzero_fail_process_in_data",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","fail_process":4,"privilege":0,"pay_type":0}}"""
+            ),
+            RejectCase(
+                "trans_param_pay_block_in_data",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","trans_param":{"pay_block_tpl":1}}}"""
+            ),
+            RejectCase(
+                "has_privilege_false_in_data",
+                baseSearchItem,
+                """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":"","has_privilege":false}}"""
+            ),
+            RejectCase(
+                "search_item_pay_type_320_restricted",
+                """{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_bad","hash":"h128_never","album_id":"7001","pay_type_320":3}""",
+                emptyOkPlayBody
+            ),
+            RejectCase(
+                "search_item_fail_process_320_restricted",
+                """{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_bad","hash":"h128_never","album_id":"7001","fail_process_320":4}""",
+                emptyOkPlayBody
+            ),
+            RejectCase(
+                "search_item_malformed_privilege",
+                """{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_bad","hash":"h128_never","album_id":"7001","privilege":{"vip":true}}""",
+                emptyOkPlayBody
+            )
+        )
+
+        for (c in cases) {
+            val reqHashes = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                textHttpExecutor = { req ->
+                    val u = req.url.toString()
+                    when {
+                        u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, """{"data":{"info":[${c.searchItemJson}]}}""")
+                        u.contains("wwwapi.kugou.com") -> {
+                            val h = req.url.queryParameter("hash") ?: ""
+                            reqHashes.add(h)
+                            if (h == "h320_bad") jsonResp(req, 200, c.playBody320)
+                            else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/should_never_hit.mp3","bitrate":128}}""")
+                        }
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                }
+            )
+            val res = engine.unblock(
+                "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                allowKugouStdHashDowngrade = true
+            )
+            assertNull("Must NOT downgrade for case=${c.name}", res)
+            assertEquals("Must NOT request h128_never for case=${c.name}", listOf("h320_bad"), reqHashes.toList())
+        }
     }
 }

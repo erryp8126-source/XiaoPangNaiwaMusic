@@ -394,6 +394,7 @@ export async function resolveSingleUnblockSource(
     allowHardRejectExtension?: boolean;
     gdAutoYield?: boolean;
     autoPrefetchReuse?: boolean;
+    kugouAutoStdFallback?: boolean;
     markNeutralSkip?: () => void;
   } = {}
 ): Promise<ResolvedCandidateAudio | null> {
@@ -414,6 +415,11 @@ export async function resolveSingleUnblockSource(
         !options.forceRefresh &&
         (sourceKey === 'migu' || sourceKey === 'kuwo')
           ? { autoPrefetchReuse: '1' }
+          : {}),
+        ...(options.kugouAutoStdFallback &&
+        !options.forceRefresh &&
+        sourceKey === 'kugou'
+          ? { kugouAutoStdFallback: '1' }
           : {})
       },
       signal: options.signal,

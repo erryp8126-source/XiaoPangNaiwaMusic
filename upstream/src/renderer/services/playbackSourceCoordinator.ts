@@ -260,6 +260,41 @@ export function shouldEnableAndroidAutoPrefetchReuse(params: {
   return params.sourceKey === 'migu' || params.sourceKey === 'kuwo';
 }
 
+export function shouldEnableAndroidKugouAutoStdFallback(params: {
+  isAndroid: boolean;
+  sourceKey: string;
+  effectiveSources: string[];
+  hasSongCustomConfig: boolean;
+  isExternalTrack: boolean;
+  useCustomApi: boolean;
+  unblockEnabled: boolean;
+  isNumericNetease: boolean;
+  isOffline?: boolean;
+  isLocal?: boolean;
+  isPodcast?: boolean;
+  isDownloaded?: boolean;
+  disallowQualityDowngrade?: boolean;
+}): boolean {
+  if (
+    !params.isAndroid ||
+    params.sourceKey !== 'kugou' ||
+    params.hasSongCustomConfig ||
+    params.isExternalTrack ||
+    params.useCustomApi ||
+    !params.unblockEnabled ||
+    !params.isNumericNetease ||
+    params.isOffline ||
+    params.isLocal ||
+    params.isPodcast ||
+    params.isDownloaded ||
+    params.disallowQualityDowngrade
+  ) {
+    return false;
+  }
+  const uniqueSources = Array.from(new Set(params.effectiveSources.filter(Boolean)));
+  return uniqueSources.length > 1 && uniqueSources.includes('kugou');
+}
+
 export function shouldEnableAndroidEarlyOfficialRetry(params: {
   isAndroid: boolean;
   hasOfficialProvider: boolean;
@@ -355,6 +390,7 @@ export interface SourceProviderDescriptor {
     timeoutMs?: number;
     allowHardRejectExtension?: boolean;
     allowAutoPrefetchReuse?: boolean;
+    allowKugouAutoStdFallback?: boolean;
     temporaryDowngrade?: boolean;
     downgradeQuality?: string;
     markNeutralSkip?: () => void;
@@ -2430,7 +2466,8 @@ export class PlaybackSourceCoordinator {
                       skipProbe: false,
                       forceRefresh: true,
                       allowHardRejectExtension: false,
-                      allowAutoPrefetchReuse: false
+                      allowAutoPrefetchReuse: false,
+                      allowKugouAutoStdFallback: false
                     })
                 };
                 (retryProvider as any).__forceServerProbe = true;
@@ -2504,6 +2541,13 @@ export class PlaybackSourceCoordinator {
                   !opts.preserveSourceOrder &&
                   !(provider as any).__forceServerProbe
                 );
+                const allowKugouAutoStdFallback = Boolean(
+                  !retry &&
+                  !isEarlyOfficialRetry &&
+                  !forceRefresh &&
+                  !opts.preserveSourceOrder &&
+                  !(provider as any).__forceServerProbe
+                );
                 const useOfficialTimeoutDowngrade = Boolean(
                   provider.isOfficial &&
                   opts.officialTimeoutRetryDowngradeQuality &&
@@ -2527,6 +2571,7 @@ export class PlaybackSourceCoordinator {
                       neutralSkipped = true;
                     },
                     ...(allowAutoPrefetchReuse ? { allowAutoPrefetchReuse: true } : {}),
+                    ...(allowKugouAutoStdFallback ? { allowKugouAutoStdFallback: true } : {}),
                     ...(allowHardRejectExtension ? { allowHardRejectExtension: true } : {}),
                     ...(useOfficialTimeoutDowngrade
                       ? { temporaryDowngrade: true, downgradeQuality: opts.officialTimeoutRetryDowngradeQuality! }

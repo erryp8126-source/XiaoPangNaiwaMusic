@@ -24,6 +24,7 @@ import {
   playbackSourceCoordinator,
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
+  shouldEnableAndroidKugouAutoStdFallback,
   shouldEnableAndroidEarlyOfficialPendingTakeover,
   shouldEnableAndroidEarlyOfficialRetry,
   shouldEnableAndroidExhaustedPyncmdHandoff,
@@ -863,6 +864,7 @@ export const usePlayerCoreStore = defineStore(
           effectiveUnblockSources.unshift('gdmusic');
         }
 
+        const isAndroidDeviceForBuild = isAndroid() && !isIOSNativeEnv();
         for (const srcKey of effectiveUnblockSources) {
           const gdAutoYield = singleOverride
             ? false
@@ -886,6 +888,22 @@ export const usePlayerCoreStore = defineStore(
                 unblockEnabled,
                 isNumericNetease
               });
+          const kugouAutoStdFallbackEligible = singleOverride
+            ? false
+            : shouldEnableAndroidKugouAutoStdFallback({
+                isAndroid: isAndroidDeviceForBuild,
+                sourceKey: srcKey,
+                effectiveSources: effectiveUnblockSources,
+                hasSongCustomConfig: Boolean(songCustomConfig),
+                isExternalTrack: isExtTrack,
+                useCustomApi,
+                unblockEnabled,
+                isNumericNetease,
+                isOffline: isOfflineNow(),
+                isLocal: originalMusic.source === 'local' || /^(local_|dl_)/.test(idStr),
+                isPodcast: Boolean(originalMusic.isPodcast),
+                isDownloaded: Boolean(originalMusic.isDownloadedTrack)
+              });
           fallbackProviders.push({
             key: srcKey,
             resolve: options =>
@@ -897,6 +915,11 @@ export const usePlayerCoreStore = defineStore(
                 options.allowAutoPrefetchReuse &&
                 !options.forceRefresh
                   ? { autoPrefetchReuse: true }
+                  : {}),
+                ...(kugouAutoStdFallbackEligible &&
+                options.allowKugouAutoStdFallback &&
+                !options.forceRefresh
+                  ? { kugouAutoStdFallback: true }
                   : {})
               })
           });

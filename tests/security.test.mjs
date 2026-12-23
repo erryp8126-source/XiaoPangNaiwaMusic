@@ -20623,3 +20623,155 @@ test("R109 pendingPreparedHandoff TTL/queue/pause/auto isolation and iOS exclusi
   assert.match(playerCoreSrc, /if \(!allowExhaustedPyncmdHandoff \|\| isIOSNativeEnv\(\)\) return false;/);
   assert.match(playerCoreSrc, /shouldEnableAndroidEarlyOfficialPendingTakeover\(\{\s*isAndroid:\s*isAndroidDevice,/);
 });
+
+test("R120 Android Kugou std-hash downgrade opt-in excludes manual/single-source/forceRefresh/prefetch/external/iOS/desktop", async () => {
+  const { PlaybackSourceCoordinator, shouldEnableAndroidKugouAutoStdFallback } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+
+  // 1. Positive strictly limited to Android foreground automatic multi-source mode with kugou configured
+  const baseEligible = {
+    isAndroid: true,
+    sourceKey: "kugou",
+    effectiveSources: ["pyncmd", "gdmusic", "migu", "kugou", "kuwo"],
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    unblockEnabled: true,
+    isNumericNetease: true,
+    isOffline: false,
+    isLocal: false,
+    isPodcast: false,
+    isDownloaded: false,
+    disallowQualityDowngrade: false
+  };
+  assert.equal(shouldEnableAndroidKugouAutoStdFallback(baseEligible), true);
+
+  for (const denied of [
+    { ...baseEligible, isAndroid: false },
+    { ...baseEligible, sourceKey: "kuwo" },
+    { ...baseEligible, sourceKey: "migu" },
+    { ...baseEligible, sourceKey: "pyncmd" },
+    { ...baseEligible, sourceKey: "gdmusic" },
+    { ...baseEligible, effectiveSources: ["kugou"] },
+    { ...baseEligible, effectiveSources: ["kugou", "kugou"] },
+    { ...baseEligible, effectiveSources: ["pyncmd", "migu", "kuwo"] },
+    { ...baseEligible, hasSongCustomConfig: true },
+    { ...baseEligible, isExternalTrack: true },
+    { ...baseEligible, useCustomApi: true },
+    { ...baseEligible, unblockEnabled: false },
+    { ...baseEligible, isNumericNetease: false },
+    { ...baseEligible, isOffline: true },
+    { ...baseEligible, isLocal: true },
+    { ...baseEligible, isPodcast: true },
+    { ...baseEligible, isDownloaded: true },
+    { ...baseEligible, disallowQualityDowngrade: true }
+  ]) {
+    assert.equal(shouldEnableAndroidKugouAutoStdFallback(denied), false);
+  }
+
+  // 2. Coordinator passes allowKugouAutoStdFallback=true ONLY on first automatic attempt,
+  //    NEVER on #verified retry, forceRefresh, preserveSourceOrder (manual), or prepareNext (prefetch)
+  const observedAuto = [];
+  const coordinator = new PlaybackSourceCoordinator();
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r120-auto-first-vs-retry",
+    expectedDurationMs: 229_500,
+    fallbackProviders: [
+      {
+        key: "kugou",
+        resolve: async ({ skipProbe, forceRefresh, allowKugouAutoStdFallback }) => {
+          observedAuto.push({
+            skipProbe,
+            forceRefresh: Boolean(forceRefresh),
+            allow: Boolean(allowKugouAutoStdFallback)
+          });
+          return {
+            url: "https://cdn.example.org/r120_fail_probe.mp3",
+            source: "kugou",
+            verified: false
+          };
+        }
+      }
+    ],
+    probeUrl: async () => false,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.equal(observedAuto.length, 2, "Expected initial skipProbe attempt + #verified retry");
+  assert.deepEqual(observedAuto[0], { skipProbe: true, forceRefresh: false, allow: true });
+  assert.deepEqual(observedAuto[1], { skipProbe: false, forceRefresh: true, allow: false });
+
+  const observedForced = [];
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r120-force-refresh",
+    expectedDurationMs: 229_500,
+    forceRefresh: true,
+    fallbackProviders: [
+      {
+        key: "kugou",
+        resolve: async ({ allowKugouAutoStdFallback }) => {
+          observedForced.push(Boolean(allowKugouAutoStdFallback));
+          return null;
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.deepEqual(observedForced, [false]);
+
+  const observedManual = [];
+  await coordinator.playWithVerificationAndFallback({
+    cacheKey: "r120-manual-order",
+    expectedDurationMs: 229_500,
+    preserveSourceOrder: true,
+    fallbackProviders: [
+      {
+        key: "kugou",
+        resolve: async ({ allowKugouAutoStdFallback }) => {
+          observedManual.push(Boolean(allowKugouAutoStdFallback));
+          return null;
+        }
+      }
+    ],
+    probeUrl: async () => true,
+    startPlayer: async () => {},
+    stopPlayer: () => {}
+  });
+  assert.deepEqual(observedManual, [false]);
+
+  // 3. prepareNext (prefetch) passes skipProbe=true but MUST NOT pass allowKugouAutoStdFallback
+  const observedPrefetch = [];
+  const ac = new AbortController();
+  await coordinator.prepareNext({
+    cacheKey: "r120-prefetch",
+    expectedDurationMs: 229_500,
+    officialProvider: null,
+    fallbackProviders: [
+      {
+        key: "kugou",
+        resolve: async ({ skipProbe, allowKugouAutoStdFallback }) => {
+          observedPrefetch.push({ skipProbe: Boolean(skipProbe), allow: Boolean(allowKugouAutoStdFallback) });
+          return null;
+        }
+      }
+    ],
+    preserveSourceOrder: false,
+    signal: ac.signal,
+    valid: () => true,
+    probe: async () => true
+  });
+  assert.deepEqual(observedPrefetch, [{ skipProbe: true, allow: false }]);
+
+  // 4. Verify playerCore excludes iOS shell & singleOverride, and musicParser gates query param strictly to kugou & !forceRefresh
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const playerCoreSrc = fs.readFileSync(path.join(rendererRoot, "store/modules/playerCore.ts"), "utf-8");
+  const musicParserSrc = fs.readFileSync(path.join(rendererRoot, "api/musicParser.ts"), "utf-8");
+  assert.match(playerCoreSrc, /const isAndroidDeviceForBuild = isAndroid\(\) && !isIOSNativeEnv\(\);/);
+  assert.match(playerCoreSrc, /kugouAutoStdFallbackEligible[\s\S]{0,400}isAndroid:\s*isAndroidDeviceForBuild/);
+  assert.match(musicParserSrc, /options\.kugouAutoStdFallback\s*&&\s*!options\.forceRefresh\s*&&\s*sourceKey === 'kugou'/);
+});
