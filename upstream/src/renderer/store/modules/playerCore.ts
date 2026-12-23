@@ -70,7 +70,8 @@ import {
   getNativeCapabilities,
   isAndroid,
   isAndroidAudioCached,
-  isExternalAudioOutputConnected
+  isExternalAudioOutputConnected,
+  isIOSNativeEnv
 } from '@/utils/androidBridge';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import {
@@ -1521,8 +1522,9 @@ export const usePlayerCoreStore = defineStore(
             ? settingsStore.setData.enabledMusicSources.join(',')
             : null;
           const customApiPluginAtStart = Boolean(settingsStore.setData?.customApiPlugin);
+          const isAndroidDevice = isAndroid() && !isIOSNativeEnv();
           const allowExhaustedPyncmdHandoff = shouldEnableAndroidExhaustedPyncmdHandoff({
-            isAndroid: isAndroid(),
+            isAndroid: isAndroidDevice,
             preserveSourceOrder,
             hasSongCustomConfig,
             isExternalTrack: isExtTrack,
@@ -1534,7 +1536,7 @@ export const usePlayerCoreStore = defineStore(
             fallbackProviderKeys: fallbackProviders.map((p) => p.key)
           });
           const isExhaustedPrefetchContextStillValid = (): boolean => {
-            if (!allowExhaustedPyncmdHandoff) return false;
+            if (!allowExhaustedPyncmdHandoff || isIOSNativeEnv()) return false;
             try {
               if (
                 !playbackRequestManager.isRequestValid(requestId) ||
@@ -1621,7 +1623,7 @@ export const usePlayerCoreStore = defineStore(
               forceRefresh: effectiveForceRefresh
             }),
             allowEarlyOfficialPendingTakeover: shouldEnableAndroidEarlyOfficialPendingTakeover({
-              isAndroid: isAndroid(),
+              isAndroid: isAndroidDevice,
               hasOfficialProvider: Boolean(officialProvider),
               isNumericNetease,
               initialPositionSec: sameTrackPosition,

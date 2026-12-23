@@ -35,8 +35,10 @@ import { useSettingsStore } from './settings';
 import { useSleepTimerStore } from './sleepTimer';
 
 export const ANDROID_MANUAL_SWITCH_GUARD_MS = 110;
+export const ANDROID_MANUAL_PREPARED_HANDOFF_TTL_MS = 750;
 
 const isAndroidAppOnly = (): boolean => isAndroid() && !isIOSNativeEnv();
+const trackSourceKey = (song?: SongResult | null): string => String(song?.source || '');
 
 const isOfflineNow = (): boolean => {
   try {
@@ -134,24 +136,78 @@ export const usePlaylistStore = defineStore(
     let lastManualNextAt = -Infinity;
     let lastManualPrevAt = -Infinity;
     let pendingPreparedHandoff: {
-      fromId: string | number;
-      targetSong: SongResult;
+      listRef: SongResult[];
+      listLength: number;
+      fromId: string;
+      fromSource: string;
+      fromIndex: number;
+      targetId: string;
+      targetSource: string;
       targetIndex: number;
+      gen: number;
+      createdAt: number;
     } | null = null;
 
+    const recordPendingPreparedHandoff = (
+      fromTrack: SongResult | null | undefined,
+      fromIndex: number,
+      targetTrack: SongResult,
+      targetIndex: number,
+      gen: number
+    ) => {
+      pendingPreparedHandoff = {
+        listRef: playList.value,
+        listLength: playList.value.length,
+        fromId: String(fromTrack?.id ?? ''),
+        fromSource: trackSourceKey(fromTrack),
+        fromIndex,
+        targetId: String(targetTrack.id ?? ''),
+        targetSource: trackSourceKey(targetTrack),
+        targetIndex,
+        gen,
+        createdAt: Date.now()
+      };
+    };
+
     const consumePendingPreparedHandoff = (
-      currentTrack?: SongResult | null
-    ): { baseTrack?: SongResult | null; superseded: boolean } => {
+      playerCore: ReturnType<typeof usePlayerCoreStore>,
+      gen: number,
+      allowConsume: boolean
+    ): { targetIndex: number; superseded: boolean } => {
       const pending = pendingPreparedHandoff;
       pendingPreparedHandoff = null;
-      if (
-        pending &&
-        String(currentTrack?.id ?? '') === String(pending.fromId) &&
-        String(pending.fromId) !== String(pending.targetSong.id)
-      ) {
-        return { baseTrack: pending.targetSong, superseded: true };
+      if (!allowConsume || !pending || !isAndroidAppOnly()) {
+        return { targetIndex: -1, superseded: false };
       }
-      return { baseTrack: currentTrack, superseded: false };
+      const age = Date.now() - pending.createdAt;
+      if (
+        !playerCore.userPlayIntent ||
+        !playerCore.isPlay ||
+        age < 0 ||
+        age > ANDROID_MANUAL_PREPARED_HANDOFF_TTL_MS ||
+        pending.gen !== gen - 1 ||
+        playList.value !== pending.listRef ||
+        playList.value.length !== pending.listLength ||
+        (pending.fromId === pending.targetId && pending.fromSource === pending.targetSource)
+      ) {
+        return { targetIndex: -1, superseded: false };
+      }
+      const current = playerCore.playMusic;
+      const fromItem = playList.value[pending.fromIndex];
+      const targetItem = playList.value[pending.targetIndex];
+      if (
+        !fromItem ||
+        !targetItem ||
+        String(current?.id ?? '') !== pending.fromId ||
+        trackSourceKey(current) !== pending.fromSource ||
+        String(fromItem.id ?? '') !== pending.fromId ||
+        trackSourceKey(fromItem) !== pending.fromSource ||
+        String(targetItem.id ?? '') !== pending.targetId ||
+        trackSourceKey(targetItem) !== pending.targetSource
+      ) {
+        return { targetIndex: -1, superseded: false };
+      }
+      return { targetIndex: pending.targetIndex, superseded: true };
     };
 
     const clearPendingSwitchTimer = () => {
@@ -252,6 +308,7 @@ export const usePlaylistStore = defineStore(
      * 应用随机播放
      */
     const shufflePlayList = () => {
+      pendingPreparedHandoff = null;
       console.log('[PlaylistStore] shufflePlayList called');
       if (playList.value.length === 0) return;
 
@@ -278,6 +335,7 @@ export const usePlaylistStore = defineStore(
      * 恢复原始播放列表顺序
      */
     const restoreOriginalOrder = () => {
+      pendingPreparedHandoff = null;
       console.log('[PlaylistStore] restoreOriginalOrder called');
       if (originalPlayList.value.length === 0) return;
 
@@ -305,6 +363,7 @@ export const usePlaylistStore = defineStore(
       keepIndex: boolean = false,
       fromIntelligenceMode: boolean = false
     ) => {
+      pendingPreparedHandoff = null;
       // 如果不是从心动模式调用，清除心动模式状态并切换播放模式
       if (!fromIntelligenceMode) {
         const intelligenceStore = useIntelligenceModeStore();
@@ -393,6 +452,7 @@ export const usePlaylistStore = defineStore(
      * 添加到下一首播放（随机模式下直接在当前队列局部插入，绝不重新洗牌或破坏 originalPlayList）
      */
     const addToNextPlay = (song: SongResult) => {
+      pendingPreparedHandoff = null;
       const list = [...playList.value];
       if (list.length === 0) {
         playList.value = [song];
@@ -437,6 +497,7 @@ export const usePlaylistStore = defineStore(
      * 拖拽重排播放队列（保持当前播放歌曲索引精确对齐）
      */
     const reorderPlayList = (fromIndex: number, toIndex: number) => {
+      pendingPreparedHandoff = null;
       const list = [...playList.value];
       if (
         fromIndex === toIndex ||
@@ -561,6 +622,7 @@ export const usePlaylistStore = defineStore(
      * 从播放列表移除歌曲
      */
     const removeFromPlayList = (id: number | string) => {
+      pendingPreparedHandoff = null;
       const index = playList.value.findIndex((item) => item.id === id);
       if (index === -1) return;
 
@@ -610,6 +672,7 @@ export const usePlaylistStore = defineStore(
      * 仅清空后续队列（保留当前正在播放的曲目）
      */
     const clearUpcomingQueue = (): { removedCount: number; keptSong: SongResult | null } => {
+      pendingPreparedHandoff = null;
       if (playList.value.length <= 1) {
         return { removedCount: 0, keptSong: playList.value[0] || null };
       }
@@ -710,7 +773,11 @@ export const usePlaylistStore = defineStore(
      * 下一首
      * @param singleTrackRetryCount 单曲重试次数（同一首歌的重试）
      */
-    const _nextPlay = async (singleTrackRetryCount: number = 0, expectedGen?: number) => {
+    const _nextPlay = async (
+      singleTrackRetryCount: number = 0,
+      expectedGen?: number,
+      fromAndroidManual: boolean = false
+    ) => {
       const gen =
         singleTrackRetryCount === 0 && expectedGen === undefined
           ? advanceSwitchGeneration()
@@ -742,13 +809,17 @@ export const usePlaylistStore = defineStore(
           return;
         }
 
-        // 正常切歌（非单曲重试）前，先以当前正在播放的曲目（或尚未回调的 prepared 目标）校准真实索引
+        // 正常切歌（非单曲重试）前，先以当前正在播放的曲目（或极短窗口内仍存在于同队列的手动 prepared 目标）校准索引
         let supersededPendingPrepared = false;
         if (singleTrackRetryCount === 0 && expectedGen === undefined) {
-          const handoffBase = consumePendingPreparedHandoff(playerCore.playMusic);
+          const handoffBase = consumePendingPreparedHandoff(
+            playerCore,
+            gen,
+            fromAndroidManual
+          );
           supersededPendingPrepared = handoffBase.superseded;
           if (supersededPendingPrepared) {
-            alignQueueIndexWithCurrentTrack(handoffBase.baseTrack);
+            playListIndex.value = handoffBase.targetIndex;
           } else {
             alignQueueIndexWithCurrentTrack(playerCore.playMusic);
           }
@@ -781,7 +852,7 @@ export const usePlaylistStore = defineStore(
         localStorage.removeItem('playProgress');
 
         if (singleTrackRetryCount === 0 && expectedGen === undefined) {
-          const fromId = playerCore.playMusic?.id ?? '';
+          const fromTrack = playerCore.playMusic;
           const handoff = resolvePreparedAdjacentHandoff({
             targetSongId: nextSong.id,
             tryPrepared: () =>
@@ -792,7 +863,9 @@ export const usePlaylistStore = defineStore(
             isStillCurrent: () => gen === switchGeneration
           });
           if (handoff) {
-            pendingPreparedHandoff = { fromId, targetSong: nextSong, targetIndex: nowPlayListIndex };
+            if (fromAndroidManual && isAndroidAppOnly()) {
+              recordPendingPreparedHandoff(fromTrack, currentIndex, nextSong, nowPlayListIndex, gen);
+            }
             return;
           }
         }
@@ -811,7 +884,7 @@ export const usePlaylistStore = defineStore(
         const outcome = await playerCore.handlePlayMusicWithOutcome(nextSong, true);
         if (
           gen !== switchGeneration ||
-          !playerCore.userPlayIntent ||
+          (isAndroidAppOnly() && !playerCore.userPlayIntent) ||
           outcome === 'cancelled' ||
           outcome === 'autoplay-blocked'
         ) {
@@ -836,7 +909,7 @@ export const usePlaylistStore = defineStore(
             clearPendingSwitchTimer();
             pendingSwitchTimer = setTimeout(() => {
               pendingSwitchTimer = null;
-              if (gen !== switchGeneration || !usePlayerCoreStore().userPlayIntent) return;
+              if (gen !== switchGeneration || (isAndroidAppOnly() && !usePlayerCoreStore().userPlayIntent)) return;
               void _nextPlay(singleTrackRetryCount + 1, gen);
             }, 1000);
           } else {
@@ -863,7 +936,7 @@ export const usePlaylistStore = defineStore(
               clearPendingSwitchTimer();
               pendingSwitchTimer = setTimeout(() => {
                 pendingSwitchTimer = null;
-                if (gen !== switchGeneration || !usePlayerCoreStore().userPlayIntent) return;
+                if (gen !== switchGeneration || (isAndroidAppOnly() && !usePlayerCoreStore().userPlayIntent)) return;
                 void _nextPlay(0, gen);
               }, 500);
             } else {
@@ -888,17 +961,22 @@ export const usePlaylistStore = defineStore(
         return nextPlay();
       }
       const now = Date.now();
-      if (now - lastManualNextAt < ANDROID_MANUAL_SWITCH_GUARD_MS) {
+      const elapsed = now - lastManualNextAt;
+      if (elapsed >= 0 && elapsed < ANDROID_MANUAL_SWITCH_GUARD_MS) {
         return;
       }
       lastManualNextAt = now;
-      return _nextPlay();
+      return _nextPlay(0, undefined, true);
     };
 
     /**
      * 上一首（绝不因快切取消或单曲失败而 splice 删除队列歌曲）
      */
-    const _prevPlay = async (singleTrackRetryCount: number = 0, expectedGen?: number) => {
+    const _prevPlay = async (
+      singleTrackRetryCount: number = 0,
+      expectedGen?: number,
+      fromAndroidManual: boolean = false
+    ) => {
       const gen =
         singleTrackRetryCount === 0 && expectedGen === undefined
           ? advanceSwitchGeneration()
@@ -923,13 +1001,17 @@ export const usePlaylistStore = defineStore(
           return;
         }
 
-        // 切换上一首前，先根据当前正在播放的曲目（或尚未回调的 prepared 目标）校准真实索引（缺失则插入当前索引位）
+        // 切换上一首前，先根据当前正在播放的曲目（或极短窗口内仍存在于同队列的手动 prepared 目标）校准索引
         let supersededPendingPrepared = false;
         if (singleTrackRetryCount === 0 && expectedGen === undefined) {
-          const handoffBase = consumePendingPreparedHandoff(playerCore.playMusic);
+          const handoffBase = consumePendingPreparedHandoff(
+            playerCore,
+            gen,
+            fromAndroidManual
+          );
           supersededPendingPrepared = handoffBase.superseded;
           if (supersededPendingPrepared) {
-            alignQueueIndexWithCurrentTrack(handoffBase.baseTrack);
+            playListIndex.value = handoffBase.targetIndex;
           } else {
             alignQueueIndexWithCurrentTrack(playerCore.playMusic);
           }
@@ -942,7 +1024,7 @@ export const usePlaylistStore = defineStore(
         const prevSong = { ...playList.value[nowPlayListIndex] };
         localStorage.removeItem('playProgress');
         if (singleTrackRetryCount === 0 && expectedGen === undefined) {
-          const fromId = playerCore.playMusic?.id ?? '';
+          const fromTrack = playerCore.playMusic;
           const handoff = resolvePreparedAdjacentHandoff({
             targetSongId: prevSong.id,
             tryPrepared: () =>
@@ -953,7 +1035,9 @@ export const usePlaylistStore = defineStore(
             isStillCurrent: () => gen === switchGeneration
           });
           if (handoff) {
-            pendingPreparedHandoff = { fromId, targetSong: prevSong, targetIndex: nowPlayListIndex };
+            if (fromAndroidManual && isAndroidAppOnly()) {
+              recordPendingPreparedHandoff(fromTrack, currentIndex, prevSong, nowPlayListIndex, gen);
+            }
             return;
           }
         }
@@ -970,7 +1054,7 @@ export const usePlaylistStore = defineStore(
         const outcome = await playerCore.handlePlayMusicWithOutcome(prevSong, true);
         if (
           gen !== switchGeneration ||
-          !playerCore.userPlayIntent ||
+          (isAndroidAppOnly() && !playerCore.userPlayIntent) ||
           outcome === 'cancelled' ||
           outcome === 'autoplay-blocked'
         ) {
@@ -990,7 +1074,7 @@ export const usePlaylistStore = defineStore(
           clearPendingSwitchTimer();
           pendingSwitchTimer = setTimeout(() => {
             pendingSwitchTimer = null;
-            if (gen !== switchGeneration || !usePlayerCoreStore().userPlayIntent) return;
+            if (gen !== switchGeneration || (isAndroidAppOnly() && !usePlayerCoreStore().userPlayIntent)) return;
             void _prevPlay(singleTrackRetryCount + 1, gen);
           }, 1000);
           return;
@@ -1012,7 +1096,7 @@ export const usePlaylistStore = defineStore(
           clearPendingSwitchTimer();
           pendingSwitchTimer = setTimeout(() => {
             pendingSwitchTimer = null;
-            if (gen !== switchGeneration || !usePlayerCoreStore().userPlayIntent) return;
+            if (gen !== switchGeneration || (isAndroidAppOnly() && !usePlayerCoreStore().userPlayIntent)) return;
             void _prevPlay(0, gen);
           }, 500);
         } else {
@@ -1030,11 +1114,12 @@ export const usePlaylistStore = defineStore(
         return prevPlay();
       }
       const now = Date.now();
-      if (now - lastManualPrevAt < ANDROID_MANUAL_SWITCH_GUARD_MS) {
+      const elapsed = now - lastManualPrevAt;
+      if (elapsed >= 0 && elapsed < ANDROID_MANUAL_SWITCH_GUARD_MS) {
         return;
       }
       lastManualPrevAt = now;
-      return _prevPlay();
+      return _prevPlay(0, undefined, true);
     };
 
     /**
@@ -1153,7 +1238,6 @@ export const usePlaylistStore = defineStore(
 
         // Try prepared handoff synchronously; on miss, cancel any superseded prepared start
         // on the same JS tick (no dynamic import await window before cancellation).
-        const fromId = playerCore.playMusic?.id ?? '';
         const canTryAdjacent =
           Boolean(window.AlgerAndroid?.audioTryPreparedNext) &&
           canReuseQueuedNext(playList.value, playListIndex.value, playerCore.playMusic, songIndex, song);
@@ -1164,7 +1248,6 @@ export const usePlaylistStore = defineStore(
           isStillCurrent: () => gen === switchGeneration
         });
         if (handoff) {
-          pendingPreparedHandoff = { fromId, targetSong: song, targetIndex: songIndex };
           localStorage.removeItem('playProgress');
           return true;
         }
