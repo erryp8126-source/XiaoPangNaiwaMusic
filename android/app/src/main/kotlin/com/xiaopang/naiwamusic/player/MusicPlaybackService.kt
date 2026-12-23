@@ -669,7 +669,8 @@ class MusicPlaybackService : MediaSessionService() {
             onRevisionBump: () -> Unit,
             clearLinks: () -> Unit,
             discardNext: () -> Unit,
-            schedule: (Boolean) -> Unit
+            schedule: (Boolean) -> Unit,
+            hasActiveInFlightPreparation: Boolean = inFlightNextId.isNotBlank()
         ): SyncQueueReconcileResult<T> {
             var nextQueue = previousQueue
             var nextIndex = previousIndex
@@ -714,7 +715,9 @@ class MusicPlaybackService : MediaSessionService() {
                 discardNext = discardNext,
                 schedule = schedule,
                 deferScheduleForIncomingSelection = deferForIncoming,
-                inFlightNextId = inFlightNextId
+                inFlightNextId = inFlightNextId,
+                incomingSelectedId = incomingSelectedId,
+                hasActiveInFlightPreparation = hasActiveInFlightPreparation
             )
             return SyncQueueReconcileResult(
                 queue = nextQueue,
@@ -736,12 +739,28 @@ class MusicPlaybackService : MediaSessionService() {
             discardNext: () -> Unit,
             schedule: (Boolean) -> Unit,
             deferScheduleForIncomingSelection: Boolean = false,
-            inFlightNextId: String = ""
+            inFlightNextId: String = "",
+            incomingSelectedId: String? = null,
+            hasActiveInFlightPreparation: Boolean = inFlightNextId.isNotBlank()
         ) {
             // FM has no fixed next ID. An empty non-FM queue does invalidate a prepared or in-flight item.
             val preparedTargetChanged = nextId != null && preparedId.isNotBlank() && nextId != preparedId
             val inFlightTargetChanged = nextId != null && inFlightNextId.isNotBlank() && nextId != inFlightNextId
-            val stale = sourceChanged || settingsChanged || preparedTargetChanged || inFlightTargetChanged
+            val incomingTarget = if (deferScheduleForIncomingSelection) {
+                incomingSelectedId?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val preparedMismatchesIncoming =
+                incomingTarget != null && preparedId.isNotBlank() && preparedId != incomingTarget
+            val inFlightMismatchesIncoming =
+                incomingTarget != null && hasActiveInFlightPreparation && inFlightNextId != incomingTarget
+            val stale = sourceChanged ||
+                settingsChanged ||
+                preparedTargetChanged ||
+                inFlightTargetChanged ||
+                preparedMismatchesIncoming ||
+                inFlightMismatchesIncoming
             if (stale) discardNext()
             if (sourceChanged) clearLinks()
             if (!paused && !deferScheduleForIncomingSelection) schedule(stale)
@@ -4181,7 +4200,8 @@ class MusicPlaybackService : MediaSessionService() {
                     backgroundPrefetchFailureCache.clear()
                     invalidateEnginePrefetchHandoff()
                 }
-                val inFlightNextId = if (prebufferJob?.isActive == true) pendingPreparation?.target.orEmpty() else ""
+                val hasActiveInFlightPreparation = prebufferJob?.isActive == true
+                val inFlightNextId = if (hasActiveInFlightPreparation) pendingPreparation?.target.orEmpty() else ""
                 val pendingNativeSync = pendingTrackSyncJson != null && isNativeManagedTrack && currentSongId.isNotBlank()
                 reconcileSyncedQueue(
                     previousQueue = previousQueue,
@@ -4211,7 +4231,8 @@ class MusicPlaybackService : MediaSessionService() {
                     discardNext = ::discardPreparedNext,
                     schedule = { force ->
                         scheduleGaplessNextTrack(forceRefresh = force)
-                    }
+                    },
+                    hasActiveInFlightPreparation = hasActiveInFlightPreparation
                 )
             }.onFailure {
                 Log.w(TAG, "syncQueue parse error: ${it.message}")
