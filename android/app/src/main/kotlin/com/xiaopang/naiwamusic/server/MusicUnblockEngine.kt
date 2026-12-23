@@ -226,7 +226,8 @@ class MusicUnblockEngine internal constructor(
         val gdRateLimitedInWorker: AtomicBoolean = AtomicBoolean(false),
         val gdTransportFaultRecordedInWorker: AtomicBoolean = AtomicBoolean(false),
         val gdTransportFaultObserved: AtomicBoolean = AtomicBoolean(false),
-        val isExternallyCancelled: (() -> Boolean)? = null
+        val isExternallyCancelled: (() -> Boolean)? = null,
+        val allowKuwoCooledTailSearch: Boolean = false
     )
 
     private fun setWorkerOutcome(category: SourceOutcomeCategory) {
@@ -488,6 +489,8 @@ class MusicUnblockEngine internal constructor(
         internal const val MAX_KUWO_DEMOTION_RIDS_PER_TRACK = 16
         internal const val MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES = 2
         internal const val MIN_KUWO_EXTENSION_BUDGET_MS = 1_400L
+        internal const val MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES = 20
+        internal const val MIN_KUWO_COOLED_TAIL_SEARCH_BUDGET_MS = 2_200L
         private val HARD_AUDIO_REJECT_CATEGORIES = setOf(
             SourceOutcomeCategory.AUDIO_REJECTED_DURATION,
             SourceOutcomeCategory.AUDIO_REJECTED_NOTICE
@@ -1645,6 +1648,23 @@ class MusicUnblockEngine internal constructor(
             )
         }
 
+        internal fun hasExplicitTargetForKuwoCooledTail(
+            songName: String,
+            artists: String,
+            expectedDurationMs: Long
+        ): Boolean {
+            if (expectedDurationMs < KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS) return false
+            val targetRawNorm = normalizeTrackText(songName)
+            val targetCore = compactTrackText(stripBracketSuffixes(targetRawNorm))
+                .ifEmpty { compactTrackText(targetRawNorm) }
+            if (targetCore.isEmpty()) return false
+            if (artists.isBlank()) return false
+            val artistCompactWhole = compactTrackText(normalizeTrackText(artists))
+            if (artistCompactWhole.isEmpty() || artistCompactWhole in UNKNOWN_ARTIST_PLACEHOLDERS) return false
+            val targetSet = extractArtistTokenSets(artists)
+            return (targetSet.primary + targetSet.aliases).any { it.isNotEmpty() && it !in UNKNOWN_ARTIST_PLACEHOLDERS }
+        }
+
         internal fun scoreCandidateMatch(
             targetTitle: String,
             targetArtists: String,
@@ -2204,8 +2224,14 @@ class MusicUnblockEngine internal constructor(
     private val kuwoDemotionLock = Any()
     private val kuwoDemotionGeneration = AtomicLong(0L)
     private val kuwoHardRejectExtensionTotal = AtomicLong(0L)
+    private val kuwoCooledTailSearchExpandTotal = AtomicLong(0L)
+    private val kuwoCooledTailProbeTotal = AtomicLong(0L)
+    private val kuwoCooledTailWinTotal = AtomicLong(0L)
 
     fun getKuwoHardRejectExtensionCount(): Long = kuwoHardRejectExtensionTotal.get()
+    fun getKuwoCooledTailSearchExpandCount(): Long = kuwoCooledTailSearchExpandTotal.get()
+    fun getKuwoCooledTailProbeCount(): Long = kuwoCooledTailProbeTotal.get()
+    fun getKuwoCooledTailWinCount(): Long = kuwoCooledTailWinTotal.get()
     private val kuwoHardRejectedRids = object : LinkedHashMap<String, KuwoDemotionEntry>(
         MAX_KUWO_DEMOTION_TRACKS,
         0.75f,
@@ -2463,6 +2489,7 @@ class MusicUnblockEngine internal constructor(
                     requestOutcomes,
                     forceRefresh = forceRefresh,
                     allowHardRejectExtension = allowHardRejectExtension,
+                    allowKuwoCooledTailSearch = allowHardRejectExtension && !forceRefresh && !skipProbe && speculativePrefetchHandoffEpoch == null,
                     fastAbortGdRateLimit = isSingleSharedGdAutoMode,
                     shouldYieldSpeculativeSource = speculativeYieldCheck
                 )
@@ -2653,6 +2680,7 @@ class MusicUnblockEngine internal constructor(
         requestOutcomes: ConcurrentHashMap<String, SourceAttemptRecord>? = null,
         forceRefresh: Boolean = false,
         allowHardRejectExtension: Boolean = false,
+        allowKuwoCooledTailSearch: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null,
         shouldYieldSpeculativeSource: ((String) -> Boolean)? = null
@@ -2674,6 +2702,7 @@ class MusicUnblockEngine internal constructor(
                 sources[0], songId, keyword, songName, artists, expectedDurationMs, timeoutMs,
                 isCancelled, skipProbe, timeoutSeen, rejectedUrl, identity, clearGen, requestOutcomes, forceRefresh,
                 allowHardRejectExtension,
+                allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
                 gdTransportFaultObservedOut = gdTransportFaultObservedOut
             )
@@ -2721,7 +2750,8 @@ class MusicUnblockEngine internal constructor(
                         startedAtMs = startedAt,
                         deadlineMs = startedAt + timeoutMs,
                         fastAbortGdRateLimit = fastAbortGdRateLimit,
-                        isExternallyCancelled = isCancelled
+                        isExternallyCancelled = isCancelled,
+                        allowKuwoCooledTailSearch = allowKuwoCooledTailSearch
                     )
                     pendingContexts[src] = ctx
                     val job = raceWorkerScope.launch(start = CoroutineStart.LAZY) {
@@ -2865,6 +2895,7 @@ class MusicUnblockEngine internal constructor(
         requestOutcomes: ConcurrentHashMap<String, SourceAttemptRecord>? = null,
         forceRefresh: Boolean = false,
         allowHardRejectExtension: Boolean = false,
+        allowKuwoCooledTailSearch: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null
     ): UnblockResult? {
@@ -2884,7 +2915,8 @@ class MusicUnblockEngine internal constructor(
                 startedAtMs = startedAt,
                 deadlineMs = startedAt + timeoutMs,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
-                isExternallyCancelled = isCancelled
+                isExternallyCancelled = isCancelled,
+                allowKuwoCooledTailSearch = allowKuwoCooledTailSearch
             )
             val workerJob = raceWorkerScope.launch {
                 try {
@@ -3179,10 +3211,42 @@ class MusicUnblockEngine internal constructor(
             return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
 
-        val (round1Err, round1Items) = fetchKuwoItems(keyword, MAX_SEARCH_CANDIDATES)
+        val workerCtxBeforeSearch = activeWorkerContext.get()
+        val remainingBeforeSearchMs = if (workerCtxBeforeSearch != null) {
+            workerCtxBeforeSearch.deadlineMs - clockMs()
+        } else {
+            Long.MAX_VALUE
+        }
+        val expandRound1ForCooledSharedGd =
+            workerCtxBeforeSearch?.allowKuwoCooledTailSearch == true &&
+                allowHardRejectExtension &&
+                !forceRefresh &&
+                !isCurrentWorkerCancelled() &&
+                workerCtxBeforeSearch.isExternallyCancelled?.invoke() != true &&
+                healthTracker.isCoolingDown("pyncmd") &&
+                healthTracker.isCoolingDown("gdmusic") &&
+                hasExplicitTargetForKuwoCooledTail(songName, artists, expectedDurationMs) &&
+                remainingBeforeSearchMs >= MIN_KUWO_COOLED_TAIL_SEARCH_BUDGET_MS
+        if (expandRound1ForCooledSharedGd) {
+            kuwoCooledTailSearchExpandTotal.incrementAndGet()
+        }
+        val round1PageSize = if (expandRound1ForCooledSharedGd) {
+            MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES
+        } else {
+            MAX_SEARCH_CANDIDATES
+        }
+        val (round1Err, round1RawItems) = fetchKuwoItems(keyword, round1PageSize)
         if (round1Err != null && round1Err != SourceOutcomeCategory.SEARCH_EMPTY) {
             setWorkerOutcome(round1Err)
             return null
+        }
+
+        // Keep head 1..8 ranking and secondary-search seenKeys unchanged; 9..20 stay strictly as backup tail.
+        val round1Items = round1RawItems.take(MAX_SEARCH_CANDIDATES)
+        val cooledTailItems = if (expandRound1ForCooledSharedGd && round1RawItems.size > MAX_SEARCH_CANDIDATES) {
+            round1RawItems.drop(MAX_SEARCH_CANDIDATES)
+        } else {
+            emptyList()
         }
 
         val seenKeys = LinkedHashSet<String>()
@@ -3313,10 +3377,117 @@ class MusicUnblockEngine internal constructor(
             return res
         }
         val workerCtx = activeWorkerContext.get()
+        fun collectStrictTailCandidates(excludeRids: Set<String>): List<KuwoTrackId> {
+            if (!expandRound1ForCooledSharedGd || cooledTailItems.isEmpty()) return emptyList()
+            data class TailEntry(
+                val trackId: KuwoTrackId,
+                val artistMatchTier: Int,
+                val durationTrustTier: Int,
+                val score: Int,
+                val originalIndex: Int
+            )
+            val seenTailRids = LinkedHashSet<String>()
+            val survivors = ArrayList<TailEntry>()
+            for ((idx, obj) in cooledTailItems.withIndex()) {
+                val trackId = KuwoTrackId.parse(
+                    obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString
+                ) ?: continue
+                if (trackId.rid in seenKeys || trackId.rid in excludeRids || !seenTailRids.add(trackId.rid)) continue
+                val info = extractKuwoCandidate(obj)
+                if (info.durationMs <= 0L) continue
+                if (isKuwoPrimaryDurationMismatch(expectedDurationMs, info.durationMs)) continue
+                if (info.artists.isBlank()) continue
+                val eval = evaluateCandidateMatch(
+                    targetTitle = songName,
+                    targetArtists = artists,
+                    expectedDurationMs = expectedDurationMs,
+                    candidateTitle = info.title,
+                    candidateArtists = info.artists,
+                    candidateDurationMs = info.durationMs,
+                    allowVersionFallback = false,
+                    strictSecondaryMatch = true
+                )
+                if (
+                    eval.score >= MIN_CANDIDATE_PASS_SCORE &&
+                    !eval.hasVersionPenalty &&
+                    eval.titleCoreReliable &&
+                    eval.artistReliable &&
+                    eval.durationWithinTolerance
+                ) {
+                    survivors.add(
+                        TailEntry(
+                            trackId = trackId,
+                            artistMatchTier = eval.artistMatchTier,
+                            durationTrustTier = eval.durationTrustTier,
+                            score = eval.score,
+                            originalIndex = idx
+                        )
+                    )
+                }
+            }
+            return survivors
+                .sortedWith(
+                    compareByDescending<TailEntry> { it.artistMatchTier }
+                        .thenByDescending { it.durationTrustTier }
+                        .thenByDescending { it.score }
+                        .thenBy { it.originalIndex }
+                )
+                .map { it.trackId }
+        }
+
+        // Phase 2a: when 1..2 head candidates were all hard-rejected (no transient faults),
+        // use remaining normal probe slots (up to MAX_PROBING_CANDIDATES) on strict tail 9..20.
+        var tailAbortedOnNonHardReject = false
+        val canUseNormalSlotsForCooledTail =
+            expandRound1ForCooledSharedGd &&
+                cooledTailItems.isNotEmpty() &&
+                !forceRefresh &&
+                !usedDemotion &&
+                round1HasUsableId &&
+                probed in 1 until MAX_PROBING_CANDIDATES &&
+                hardRejectedRids.size == probed &&
+                observed.none { it in TRANSIENT_OR_NON_DEMOTABLE_CATEGORIES } &&
+                !isCurrentWorkerCancelled() &&
+                workerCtx?.isExternallyCancelled?.invoke() != true
+        if (canUseNormalSlotsForCooledTail) {
+            for (trackId in collectStrictTailCandidates(probedRids)) {
+                if (probed >= MAX_PROBING_CANDIDATES) break
+                if (isCurrentWorkerCancelled() || workerCtx?.isExternallyCancelled?.invoke() == true) {
+                    throw InterruptedException()
+                }
+                val remainingMs = if (workerCtx != null) workerCtx.deadlineMs - clockMs() else Long.MAX_VALUE
+                if (remainingMs < MIN_KUWO_EXTENSION_BUDGET_MS) break
+                if (!probedRids.add(trackId.rid)) continue
+                probed++
+                kuwoCooledTailProbeTotal.incrementAndGet()
+                val candOutcomes = ArrayList<SourceOutcomeCategory>()
+                val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes)
+                observed.addAll(candOutcomes)
+                if (res == null) {
+                    if (isEligibleForKuwoHardRejectDemotion(candOutcomes)) {
+                        hardRejectedRids.add(trackId.rid)
+                        continue
+                    }
+                    tailAbortedOnNonHardReject = true
+                    break
+                }
+                if (isCurrentWorkerCancelled()) throw InterruptedException()
+                clearKuwoDemotionForTrack(identity)
+                if (identity != null) {
+                    crossPlatformIdStore?.recordPendingCandidate(res.url, identity, trackId, expectedDurationMs, clearGen)
+                }
+                recordIdMappingEvent(TargetPlatform.KUWO.key, IdMappingHitType.KEYWORD_SEARCH)
+                kuwoCooledTailWinTotal.incrementAndGet()
+                return res
+            }
+        }
+
+        // Phase 2b: existing R44 extension (strictly capped at MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES = 2, total <= 3 + 2).
         val canAttemptHardRejectExtension =
             allowHardRejectExtension &&
                 !forceRefresh &&
                 !usedDemotion &&
+                !tailAbortedOnNonHardReject &&
                 round1HasUsableId &&
                 probed == MAX_PROBING_CANDIDATES &&
                 hardRejectedRids.size == MAX_PROBING_CANDIDATES &&
@@ -3324,7 +3495,7 @@ class MusicUnblockEngine internal constructor(
                 !isCurrentWorkerCancelled() &&
                 workerCtx?.isExternallyCancelled?.invoke() != true
         if (canAttemptHardRejectExtension) {
-            val extensionCandidates = ArrayList<KuwoTrackId>(MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES)
+            val extensionCandidates = ArrayList<Pair<KuwoTrackId, Boolean>>(MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES)
             val seenExtRids = LinkedHashSet<String>()
             for (cand in round1Ranked) {
                 val trackId = KuwoTrackId.parse(
@@ -3344,11 +3515,21 @@ class MusicUnblockEngine internal constructor(
                     strictSecondaryMatch = true
                 )
                 if (eval.score >= MIN_CANDIDATE_PASS_SCORE && !eval.hasVersionPenalty) {
-                    extensionCandidates.add(trackId)
+                    extensionCandidates.add(trackId to false)
                     if (extensionCandidates.size >= MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES) break
                 }
             }
-            for (trackId in extensionCandidates) {
+            if (expandRound1ForCooledSharedGd &&
+                cooledTailItems.isNotEmpty() &&
+                extensionCandidates.size < MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES
+            ) {
+                for (trackId in collectStrictTailCandidates(probedRids)) {
+                    if (!seenExtRids.add(trackId.rid)) continue
+                    extensionCandidates.add(trackId to true)
+                    if (extensionCandidates.size >= MAX_KUWO_HARD_REJECT_EXTENSION_CANDIDATES) break
+                }
+            }
+            for ((trackId, isTail) in extensionCandidates) {
                 if (isCurrentWorkerCancelled() || workerCtx?.isExternallyCancelled?.invoke() == true) {
                     throw InterruptedException()
                 }
@@ -3357,6 +3538,9 @@ class MusicUnblockEngine internal constructor(
                 if (!probedRids.add(trackId.rid)) continue
                 workerCtx?.hardRejectExtensionProbes?.incrementAndGet()
                 kuwoHardRejectExtensionTotal.incrementAndGet()
+                if (isTail) {
+                    kuwoCooledTailProbeTotal.incrementAndGet()
+                }
                 val candOutcomes = ArrayList<SourceOutcomeCategory>()
                 val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes)
                 observed.addAll(candOutcomes)
@@ -3373,6 +3557,9 @@ class MusicUnblockEngine internal constructor(
                     crossPlatformIdStore?.recordPendingCandidate(res.url, identity, trackId, expectedDurationMs, clearGen)
                 }
                 recordIdMappingEvent(TargetPlatform.KUWO.key, IdMappingHitType.KEYWORD_SEARCH)
+                if (isTail) {
+                    kuwoCooledTailWinTotal.incrementAndGet()
+                }
                 return res
             }
         }
