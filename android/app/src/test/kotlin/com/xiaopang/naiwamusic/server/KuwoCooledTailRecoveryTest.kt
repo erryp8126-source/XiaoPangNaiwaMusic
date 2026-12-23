@@ -728,4 +728,386 @@ class KuwoCooledTailRecoveryTest {
             assertEquals(1L, engine.getKuwoCooledTailWinCount())
         }
     }
+
+    @Test
+    fun r114ProductionRound1SkipProbeComboRecoversStrictRank9AndPreservesUnverifiedNoCacheSemantics() {
+        val items = listOf(kuwoItem("1001", "Canon in D", "Johann Pachelbel", 245)) +
+            noiseItems("3", 7) +
+            listOf(kuwoItem("1009", "Canon in D", "Johann Pachelbel", 245))
+        assertEquals(9, items.size)
+
+        // Contrast: skipProbe=true WITHOUT allowPrefetchHandoff must stay rn=8 and fail
+        run {
+            val rnSeen = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_000_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> {
+                            rnSeen.add(req.url.queryParameter("rn").orEmpty())
+                            jsonResp(req, 200, kuwoSearchJson(items))
+                        }
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/kw_$rid.mp3"}""")
+                        }
+                        else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                    }
+                },
+                probeExecutor = { req ->
+                    if (req.url.toString().contains("kw_1009.mp3")) audioResp(req, 10_240_000L)
+                    else audioResp(req, 181_521L)
+                }
+            )
+            coolSharedGdTransport(engine)
+            assertNull(
+                engine.unblock(
+                    songId = "560780790",
+                    songName = "Canon in D",
+                    artists = "Johann Pachelbel",
+                    enabledSources = listOf("kuwo"),
+                    expectedDurationMs = 245_000L,
+                    skipProbe = true,
+                    forceRefresh = false,
+                    originalSource = "netease",
+                    allowHardRejectExtension = true,
+                    allowPrefetchHandoff = false
+                )
+            )
+            assertEquals(listOf("8"), rnSeen.toList())
+            assertEquals(0L, engine.getKuwoCooledTailSearchExpandCount())
+            assertEquals(0L, engine.getKuwoCooledTailProbeCount())
+        }
+
+        // Exact production round-1 combo: sources=kuwo, kuwoAutoExtend=1, autoPrefetchReuse=1, skipProbe=1, refresh=0
+        run {
+            val rnSeen = CopyOnWriteArrayList<String>()
+            val probedRids = CopyOnWriteArrayList<String>()
+            val probedUrls = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_100_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> {
+                            rnSeen.add(req.url.queryParameter("rn").orEmpty())
+                            jsonResp(req, 200, kuwoSearchJson(items))
+                        }
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            probedRids.add(rid)
+                            jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/kw_$rid.mp3"}""")
+                        }
+                        else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                    }
+                },
+                probeExecutor = { req ->
+                    probedUrls.add(req.url.toString())
+                    if (req.url.toString().contains("kw_1009.mp3")) audioResp(req, 10_240_000L)
+                    else audioResp(req, 181_521L)
+                }
+            )
+            coolSharedGdTransport(engine)
+            val res = engine.unblock(
+                songId = "560780790",
+                songName = "Canon in D",
+                artists = "Johann Pachelbel",
+                enabledSources = listOf("kuwo"),
+                expectedDurationMs = 245_000L,
+                skipProbe = true,
+                forceRefresh = false,
+                originalSource = "netease",
+                allowHardRejectExtension = true,
+                allowPrefetchHandoff = true
+            )
+            assertNotNull(res)
+            assertEquals("https://sycdn.kuwo.cn/kw_1009.mp3", res!!.url)
+            assertEquals("skipProbe result must stay unverified for frontend post-probe", false, res.verified)
+            assertEquals(listOf("20"), rnSeen.toList())
+            assertEquals(listOf("1001", "1009"), probedRids.toList())
+            assertTrue(probedUrls.any { it.contains("kw_1009.mp3") })
+            assertEquals(1L, engine.getKuwoCooledTailSearchExpandCount())
+            assertEquals(1L, engine.getKuwoCooledTailProbeCount())
+            assertEquals(1L, engine.getKuwoCooledTailWinCount())
+
+            // Must NOT have populated verifiedUrlCache during skipProbe=true
+            val searchesBefore = rnSeen.size
+            val second = engine.unblock(
+                songId = "560780790",
+                songName = "Canon in D",
+                artists = "Johann Pachelbel",
+                enabledSources = listOf("kuwo"),
+                expectedDurationMs = 245_000L,
+                skipProbe = false,
+                forceRefresh = false,
+                originalSource = "netease",
+                allowHardRejectExtension = true,
+                allowPrefetchHandoff = true
+            )
+            assertNotNull(second)
+            assertTrue("Expected cache miss after skipProbe=true", rnSeen.size > searchesBefore)
+        }
+    }
+
+    @Test
+    fun r114TailAlwaysForcesRealAudioProbeOnNonTypicalCdnForPrimaryAndBackupEndpoints() {
+        val items = listOf(kuwoItem("1101", "Canon in D", "Johann Pachelbel", 245)) +
+            noiseItems("4", 7) +
+            listOf(kuwoItem("1109", "Canon in D", "Johann Pachelbel", 245))
+
+        // A) Primary non-typical CDN short 181KB AND backup non-typical CDN text/html -> BOTH actively probed & rejected
+        run {
+            val probedUrls = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_200_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            if (rid == "1101") jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/head_1101.mp3"}""")
+                            else jsonResp(req, 200, """{"url":"https://other-cdn.example.net/kw_bad_short.mp3"}""")
+                        }
+                        url.contains("playUrl") -> {
+                            val mid = req.url.queryParameter("mid").orEmpty()
+                            if (mid == "1109") jsonResp(req, 200, """{"data":{"url":"https://other-cdn.example.net/kw_bad_html.mp3"}}""")
+                            else jsonResp(req, 200, """{"data":{"url":""}}""")
+                        }
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                },
+                probeExecutor = { req ->
+                    val u = req.url.toString()
+                    probedUrls.add(u)
+                    when {
+                        u.contains("kw_bad_html.mp3") -> htmlResp(req)
+                        else -> audioResp(req, 181_521L)
+                    }
+                }
+            )
+            coolSharedGdTransport(engine)
+            assertNull(
+                engine.unblock(
+                    songId = "560780790", songName = "Canon in D", artists = "Johann Pachelbel",
+                    enabledSources = listOf("kuwo"), expectedDurationMs = 245_000L,
+                    skipProbe = true, originalSource = "netease",
+                    allowHardRejectExtension = true, allowPrefetchHandoff = true
+                )
+            )
+            assertTrue("primary non-typical CDN must be probed", probedUrls.any { it.contains("kw_bad_short.mp3") })
+            assertTrue("backup non-typical CDN must be probed", probedUrls.any { it.contains("kw_bad_html.mp3") })
+            assertEquals(1L, engine.getKuwoCooledTailProbeCount())
+            assertEquals(0L, engine.getKuwoCooledTailWinCount())
+        }
+
+        // B) Primary non-typical CDN invalid (181KB), backup non-typical CDN valid (10MB) -> backup wins with verified=false
+        run {
+            val probedUrls = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_300_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            if (rid == "1101") jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/head_1101.mp3"}""")
+                            else jsonResp(req, 200, """{"url":"https://other-cdn.example.net/kw_bad_short.mp3"}""")
+                        }
+                        url.contains("playUrl") -> {
+                            val mid = req.url.queryParameter("mid").orEmpty()
+                            if (mid == "1109") jsonResp(req, 200, """{"data":{"url":"https://other-cdn.example.net/kw_good_alt.mp3"}}""")
+                            else jsonResp(req, 200, """{"data":{"url":""}}""")
+                        }
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                },
+                probeExecutor = { req ->
+                    val u = req.url.toString()
+                    probedUrls.add(u)
+                    if (u.contains("kw_good_alt.mp3")) audioResp(req, 10_240_000L)
+                    else audioResp(req, 181_521L)
+                }
+            )
+            coolSharedGdTransport(engine)
+            val res = engine.unblock(
+                songId = "560780790", songName = "Canon in D", artists = "Johann Pachelbel",
+                enabledSources = listOf("kuwo"), expectedDurationMs = 245_000L,
+                skipProbe = true, originalSource = "netease",
+                allowHardRejectExtension = true, allowPrefetchHandoff = true
+            )
+            assertNotNull(res)
+            assertEquals("https://other-cdn.example.net/kw_good_alt.mp3", res!!.url)
+            assertEquals(false, res.verified)
+            assertTrue(probedUrls.any { it.contains("kw_bad_short.mp3") })
+            assertTrue(probedUrls.any { it.contains("kw_good_alt.mp3") })
+            assertEquals(1L, engine.getKuwoCooledTailWinCount())
+        }
+
+        // C) Suspicious Kuwo notice/audition URL on #9 primary with empty backup -> rejected
+        run {
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_400_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            if (rid == "1101") jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/head_1101.mp3"}""")
+                            else jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/audition/notice.mp3"}""")
+                        }
+                        else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                    }
+                },
+                probeExecutor = { req -> audioResp(req, 181_521L) }
+            )
+            coolSharedGdTransport(engine)
+            assertNull(
+                engine.unblock(
+                    songId = "560780790", songName = "Canon in D", artists = "Johann Pachelbel",
+                    enabledSources = listOf("kuwo"), expectedDurationMs = 245_000L,
+                    skipProbe = true, originalSource = "netease",
+                    allowHardRejectExtension = true, allowPrefetchHandoff = true
+                )
+            )
+            assertEquals(0L, engine.getKuwoCooledTailWinCount())
+        }
+
+        // D) skipProbe=false with rejectedUrl matching BOTH #9 primary and backup -> rejected
+        run {
+            val badUrl = "https://other-cdn.example.net/kw_rejected.mp3"
+            val engine = makeEngine(
+                nowMs = AtomicLong(8_500_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            if (rid == "1101") jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/head_1101.mp3"}""")
+                            else jsonResp(req, 200, """{"url":"$badUrl"}""")
+                        }
+                        url.contains("playUrl") -> jsonResp(req, 200, """{"data":{"url":"$badUrl"}}""")
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                },
+                probeExecutor = { req ->
+                    if (req.url.toString().contains("kw_rejected.mp3")) audioResp(req, 10_240_000L)
+                    else audioResp(req, 181_521L)
+                }
+            )
+            coolSharedGdTransport(engine)
+            assertNull(
+                engine.unblock(
+                    songId = "560780790", songName = "Canon in D", artists = "Johann Pachelbel",
+                    enabledSources = listOf("kuwo"), expectedDurationMs = 245_000L,
+                    skipProbe = false, rejectedUrl = badUrl, originalSource = "netease",
+                    allowHardRejectExtension = true, allowPrefetchHandoff = true
+                )
+            )
+            assertEquals(0L, engine.getKuwoCooledTailWinCount())
+        }
+    }
+
+    @Test
+    fun r114SkipProbeComboNegativeControlsAndCancelIsolation() {
+        val items = listOf(kuwoItem("1201", "Canon in D", "Johann Pachelbel", 245)) +
+            noiseItems("5", 7) +
+            listOf(kuwoItem("1209", "Canon in D", "Johann Pachelbel", 245))
+        data class NegCase(
+            val name: String,
+            val songId: String = "560780790",
+            val sources: List<String> = listOf("kuwo"),
+            val originalSource: String = "netease",
+            val forceRefresh: Boolean = false,
+            val handoffEpoch: Long? = null,
+            val rejectedUrl: String? = null,
+            val allowExt: Boolean = true
+        )
+        val cases = listOf(
+            NegCase("multi_source", sources = listOf("kuwo", "migu")),
+            NegCase("force_refresh", forceRefresh = true),
+            NegCase("speculative_epoch", handoffEpoch = 42L),
+            NegCase("rejected_url", rejectedUrl = "https://other-cdn.example.net/old.mp3"),
+            NegCase("external_origin", originalSource = "external"),
+            NegCase("non_numeric_id", songId = "ext_qq_abc"),
+            NegCase("no_allow_ext", allowExt = false)
+        )
+        for (c in cases) {
+            val kuwoRns = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                nowMs = AtomicLong(9_000_000L),
+                textHttpExecutor = { req ->
+                    val url = req.url.toString()
+                    when {
+                        url.contains("search.kuwo.cn") -> {
+                            kuwoRns.add(req.url.queryParameter("rn").orEmpty())
+                            jsonResp(req, 200, kuwoSearchJson(items))
+                        }
+                        url.contains("antiserver.kuwo.cn") -> {
+                            val rid = req.url.queryParameter("rid").orEmpty()
+                            jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/kw_$rid.mp3"}""")
+                        }
+                        url.contains("migu.cn") -> jsonResp(req, 200, """{"songResultData":{"result":[]}}""")
+                        else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                    }
+                },
+                probeExecutor = { req -> audioResp(req, 181_521L) }
+            )
+            coolSharedGdTransport(engine)
+            engine.unblock(
+                songId = c.songId,
+                songName = "Canon in D",
+                artists = "Johann Pachelbel",
+                enabledSources = c.sources,
+                expectedDurationMs = 245_000L,
+                skipProbe = true,
+                forceRefresh = c.forceRefresh,
+                rejectedUrl = c.rejectedUrl,
+                originalSource = c.originalSource,
+                allowHardRejectExtension = c.allowExt,
+                speculativePrefetchHandoffEpoch = c.handoffEpoch,
+                allowPrefetchHandoff = true
+            )
+            assertEquals("case=${c.name} rn=$kuwoRns", listOf("8"), kuwoRns.toList())
+            assertEquals("case=${c.name} expand", 0L, engine.getKuwoCooledTailSearchExpandCount())
+            assertEquals("case=${c.name} tailProbe", 0L, engine.getKuwoCooledTailProbeCount())
+        }
+
+        // External cancel after head #1201 under skipProbe=true + allowPrefetchHandoff=true stops before tail
+        val cancelled = AtomicBoolean(false)
+        val probed = CopyOnWriteArrayList<String>()
+        val cancelEngine = makeEngine(
+            nowMs = AtomicLong(9_100_000L),
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("search.kuwo.cn") -> jsonResp(req, 200, kuwoSearchJson(items))
+                    url.contains("antiserver.kuwo.cn") -> {
+                        val rid = req.url.queryParameter("rid").orEmpty()
+                        probed.add(rid)
+                        if (rid == "1201") cancelled.set(true)
+                        jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/kw_$rid.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, """{"data":{"url":""}}""")
+                }
+            },
+            probeExecutor = { req -> audioResp(req, 181_521L) }
+        )
+        coolSharedGdTransport(cancelEngine)
+        assertNull(
+            cancelEngine.unblock(
+                songId = "560780790", songName = "Canon in D", artists = "Johann Pachelbel",
+                enabledSources = listOf("kuwo"), expectedDurationMs = 245_000L,
+                skipProbe = true, isCancelled = { cancelled.get() },
+                originalSource = "netease",
+                allowHardRejectExtension = true, allowPrefetchHandoff = true
+            )
+        )
+        assertEquals(listOf("1201"), probed.toList())
+        assertEquals(0L, cancelEngine.getKuwoCooledTailProbeCount())
+    }
 }

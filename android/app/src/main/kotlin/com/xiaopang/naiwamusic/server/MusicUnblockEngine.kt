@@ -2472,6 +2472,16 @@ class MusicUnblockEngine internal constructor(
                 val orderedHealthy = healthySources.filter { it in PRIMARY_TIER_SOURCES } +
                     healthySources.filter { it !in PRIMARY_TIER_SOURCES }
                 val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
+                val isExactSingleKuwoForegroundSkipProbe =
+                    skipProbe &&
+                        foregroundInFlightKey != null &&
+                        allCandidates.size == 1 &&
+                        allCandidates[0] == "kuwo"
+                val allowKuwoCooledTailSearch =
+                    allowHardRejectExtension &&
+                        !forceRefresh &&
+                        speculativePrefetchHandoffEpoch == null &&
+                        (!skipProbe || isExactSingleKuwoForegroundSkipProbe)
                 val racedWinner = raceConcurrentSources(
                     independentFirst(orderedHealthy),
                     songId,
@@ -2489,7 +2499,7 @@ class MusicUnblockEngine internal constructor(
                     requestOutcomes,
                     forceRefresh = forceRefresh,
                     allowHardRejectExtension = allowHardRejectExtension,
-                    allowKuwoCooledTailSearch = allowHardRejectExtension && !forceRefresh && !skipProbe && speculativePrefetchHandoffEpoch == null,
+                    allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
                     fastAbortGdRateLimit = isSingleSharedGdAutoMode,
                     shouldYieldSpeculativeSource = speculativeYieldCheck
                 )
@@ -3077,8 +3087,10 @@ class MusicUnblockEngine internal constructor(
         fastIdBudget: Boolean = false,
         lookupDeadlineMs: Long = Long.MAX_VALUE,
         timeoutOverride: AtomicBoolean? = null,
-        observedOutcomes: MutableList<SourceOutcomeCategory>? = null
+        observedOutcomes: MutableList<SourceOutcomeCategory>? = null,
+        forceAudioProbe: Boolean = false
     ): UnblockResult? {
+        val effectiveSkipProbe = if (forceAudioProbe) false else (activeWorkerContext.get()?.skipProbe == true)
         val valid = KuwoTrackId.parse(trackId.rid) ?: run {
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             return null
@@ -3102,7 +3114,7 @@ class MusicUnblockEngine internal constructor(
                 val playUrl = urlJson.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
                 if (playUrl.isNullOrBlank() || !playUrl.startsWith("http") || playUrl == rejectedUrl) {
                     observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, 320_000)) {
+                } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, 320_000, skipProbe = effectiveSkipProbe)) {
                     return UnblockResult(url = playUrl, br = 320000, platform = "kuwo")
                 } else {
                     observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
@@ -3134,7 +3146,7 @@ class MusicUnblockEngine internal constructor(
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             return null
         }
-        if (validateCandidateAudioUrl(altUrl, expectedDurationMs, 320_000)) {
+        if (validateCandidateAudioUrl(altUrl, expectedDurationMs, 320_000, skipProbe = effectiveSkipProbe)) {
             return UnblockResult(url = altUrl, br = 320000, platform = "kuwo")
         }
         observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
@@ -3461,7 +3473,13 @@ class MusicUnblockEngine internal constructor(
                 probed++
                 kuwoCooledTailProbeTotal.incrementAndGet()
                 val candOutcomes = ArrayList<SourceOutcomeCategory>()
-                val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes)
+                val res = resolveKuwoById(
+                    trackId,
+                    expectedDurationMs,
+                    rejectedUrl,
+                    observedOutcomes = candOutcomes,
+                    forceAudioProbe = true
+                )
                 observed.addAll(candOutcomes)
                 if (res == null) {
                     if (isEligibleForKuwoHardRejectDemotion(candOutcomes)) {
@@ -3542,7 +3560,13 @@ class MusicUnblockEngine internal constructor(
                     kuwoCooledTailProbeTotal.incrementAndGet()
                 }
                 val candOutcomes = ArrayList<SourceOutcomeCategory>()
-                val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes)
+                val res = resolveKuwoById(
+                    trackId,
+                    expectedDurationMs,
+                    rejectedUrl,
+                    observedOutcomes = candOutcomes,
+                    forceAudioProbe = isTail
+                )
                 observed.addAll(candOutcomes)
                 if (res == null) {
                     if (isEligibleForKuwoHardRejectDemotion(candOutcomes)) {
