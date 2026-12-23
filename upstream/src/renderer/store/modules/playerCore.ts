@@ -77,7 +77,9 @@ import {
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import {
   decodeExternalTrackId,
+  extractTrackDurationMs,
   extractVerifiedQqMidFromTrack,
+  formatTrackArtistsForSearch,
   isExternalSong,
   isExternalTrackId,
   isValidQqSongMid
@@ -594,13 +596,7 @@ export const usePlayerCoreStore = defineStore(
       const isExtTrack = isExternalSong(originalMusic) || isExternalTrackId(originalMusic.id);
       const isNumericNetease = /^\d+$/.test(idStr) && !isExtTrack;
       const numericId = isNumericNetease ? parseInt(idStr, 10) : NaN;
-      const expectedDurationMs =
-        Number(
-          originalMusic.dt ||
-            originalMusic.duration ||
-            originalMusic.song?.duration ||
-            0
-        ) || 0;
+      const expectedDurationMs = extractTrackDurationMs(originalMusic);
 
       const singleOverride = options?.singleSourceOverride;
       const songCustomConfig = singleOverride
@@ -794,11 +790,7 @@ export const usePlayerCoreStore = defineStore(
               if (!stillSameQq()) return null;
               const { resolveQqBoundUnblockUrl } = await import('@/api/platformBind');
               if (!stillSameQq()) return null;
-              const artistStr = Array.isArray((originalMusic as any)?.ar)
-                ? (originalMusic as any).ar.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-                : Array.isArray((originalMusic as any)?.song?.artists)
-                  ? (originalMusic as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-                  : '';
+              const artistStr = formatTrackArtistsForSearch(originalMusic);
               let qqRes: any;
               try {
                 qqRes = await resolveQqBoundUnblockUrl(

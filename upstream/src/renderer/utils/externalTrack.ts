@@ -23,6 +23,90 @@ export function isValidQqSongMid(raw: unknown): raw is string {
   return QQ_SONG_MID_RE.test(trimmed) && /[A-Za-z]/.test(trimmed);
 }
 
+function collectValidArtistNames(rawList: unknown): string[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const names: string[] = [];
+  for (const item of rawList) {
+    let candidate = '';
+    if (typeof item === 'string') {
+      candidate = item.trim();
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rawName = (item as { name?: unknown }).name;
+      if (typeof rawName === 'string') {
+        candidate = rawName.trim();
+      }
+    }
+    if (candidate) {
+      names.push(candidate);
+    }
+  }
+  return names;
+}
+
+/**
+ * 提取曲目有效歌手名列表：
+ * - 按 `ar` -> `artists` -> `song.artists` -> `song.ar` 优先级选取第一组确有有效名字的歌手
+ * - 避免空数组或全无效占位（null / {} / 空串 / 非字符串）遮蔽后续可用字段
+ * - 保留原有顺序、去空，绝不输出 `[object Object]`
+ */
+export function extractTrackArtistNames(track: any): string[] {
+  if (!track || typeof track !== 'object') return [];
+  const candidateGroups: unknown[] = [
+    track.ar,
+    track.artists,
+    track.song?.artists,
+    track.song?.ar
+  ];
+  for (const group of candidateGroups) {
+    const names = collectValidArtistNames(group);
+    if (names.length > 0) return names;
+  }
+  if (Array.isArray(track.artist)) {
+    const names = collectValidArtistNames(track.artist);
+    if (names.length > 0) return names;
+  } else if (typeof track.artist === 'string') {
+    const trimmed = track.artist.trim();
+    if (trimmed) return [trimmed];
+  }
+  return [];
+}
+
+/**
+ * 格式化曲目歌手检索串：
+ * - 单歌手原样保留内部空格（如 `Noble Music Project`、`Johann Pachelbel`）
+ * - 多歌手使用 ` / ` 分隔，保留多歌手边界并兼容 Android `PlatformAuthProxy` / `MusicUnblockEngine` 的歌手分隔语义
+ */
+export function formatTrackArtistsForSearch(track: any): string {
+  return extractTrackArtistNames(track).join(' / ');
+}
+
+function parsePositiveFiniteMs(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean' || typeof raw === 'object') {
+    return 0;
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+/**
+ * 对齐曲目时长（毫秒）：按 `dt` -> `duration` -> `song.duration` -> `song.dt`
+ * 取首个有效正有限毫秒数，避免 0 / NaN / 空值遮蔽后续有效时长。
+ */
+export function extractTrackDurationMs(track: any): number {
+  if (!track || typeof track !== 'object') return 0;
+  const candidates: unknown[] = [
+    track.dt,
+    track.duration,
+    track.song?.duration,
+    track.song?.dt
+  ];
+  for (const val of candidates) {
+    const ms = parsePositiveFiniteMs(val);
+    if (ms > 0) return ms;
+  }
+  return 0;
+}
+
 /**
  * 仅从明确的 QQ 音乐外部曲目来源提取可验证的精确 songmid：
  * - 拒绝非 QQ 曲目（netease/local/bilibili/migu/joox/generic 等）

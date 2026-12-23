@@ -12,7 +12,13 @@ import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useSettingsStore } from '@/store';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
-import { decodeExternalTrackId, isExternalSong } from '@/utils/externalTrack';
+import {
+  decodeExternalTrackId,
+  extractTrackDurationMs,
+  extractVerifiedQqMidFromTrack,
+  formatTrackArtistsForSearch,
+  isExternalSong
+} from '@/utils/externalTrack';
 import type { SongResult } from '@/types/music';
 import { isNative } from '@/utils';
 import requestMusic from '@/utils/request_music';
@@ -22,7 +28,6 @@ import { parseFromGDMusic } from './gdmusic';
 import { LxMusicStrategy } from './lxMusicStrategy';
 import { parseFromCustomApi } from './parseFromCustomApi';
 import { resolveQqBoundUnblockUrl } from './platformBind';
-import { extractVerifiedQqMidFromTrack } from '@/utils/externalTrack';
 
 const { saveData, getData, deleteData } = musicDB;
 
@@ -320,15 +325,11 @@ interface MusicSourceStrategy {
 }
 
 export const buildUnblockQueryParams = (id: number | string, data: SongResult) => {
-  const artistName = Array.isArray((data as any)?.ar)
-    ? (data as any).ar.map((a: any) => a?.name).filter(Boolean).join(' ')
-    : Array.isArray((data as any)?.song?.artists)
-      ? (data as any).song.artists.map((a: any) => a?.name).filter(Boolean).join(' ')
-      : '';
+  const artistName = formatTrackArtistsForSearch(data);
   const decoded = decodeExternalTrackId(id);
   const externalSource = data?.externalTrack?.provider || decoded?.provider || '';
   const externalId = data?.externalTrack?.trackId || decoded?.rawId || '';
-  const dt = Number(data?.dt || data?.duration || data?.song?.duration || 0) || 0;
+  const dt = extractTrackDurationMs(data);
   return {
     id: String(id),
     name: (data as any)?.name || '',
@@ -647,18 +648,14 @@ class BoundQqMusicStrategy implements MusicSourceStrategy {
     try {
       const store = usePlatformAccountsStore();
       const cookie = store.getQqCookie();
-      if (!cookie || !data?.name) return null;
-
-      const artist = Array.isArray((data as any)?.ar)
-        ? (data as any).ar.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-        : Array.isArray((data as any)?.song?.artists)
-          ? (data as any).song.artists.map((a: any) => a?.name || '').filter(Boolean).join(' ')
-          : '';
+      const artist = formatTrackArtistsForSearch(data);
       const qqMid = extractVerifiedQqMidFromTrack(data);
+      const dt = extractTrackDurationMs(data);
+      if (!cookie || (!data?.name && !qqMid)) return null;
       const resp = await resolveQqBoundUnblockUrl({
-        name: String(data.name),
+        name: String(data?.name || ''),
         artist,
-        dt: Number((data as any)?.dt || (data as any)?.duration || 0),
+        dt,
         ...(qqMid ? { mid: qqMid } : {}),
         cookie
       });
@@ -757,7 +754,7 @@ export class MusicParser {
    */
   static async parseMusic(id: number | string, data: SongResult): Promise<MusicParseResult> {
     const startTime = performance.now();
-    const expectedMs = Number(data?.dt || data?.duration || data?.song?.duration || 0);
+    const expectedMs = extractTrackDurationMs(data);
     const unblockParams = buildUnblockQueryParams(id, data);
     const isNumericNeteaseId = /^\d+$/.test(String(id || '').trim());
     const isPreview = (result: MusicParseResult) =>
