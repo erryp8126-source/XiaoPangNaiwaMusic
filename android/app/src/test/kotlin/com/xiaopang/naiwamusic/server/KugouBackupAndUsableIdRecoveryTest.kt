@@ -1052,4 +1052,202 @@ class KugouBackupAndUsableIdRecoveryTest {
             assertEquals("Must NOT request h128_never for case=${c.name}", listOf("h320_bad"), reqHashes.toList())
         }
     }
+
+    @Test
+    fun kugouEndpointBusinessRejection30020AbortsRemainingCandidatesWithoutGlobalCooldownOrDowngrade() {
+        val threeCandidatesSearch = """{"data":{"info":[
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c1","hash":"h128_c1","album_id":"101"},
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c2","hash":"h128_c2","album_id":"102"},
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c3","hash":"h128_c3","album_id":"103"}
+        ]}}"""
+
+        val endpointRejectBodies = listOf(
+            "err_code_30020" to """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1","is_publish":1,"privilege":0,"SSA-CODE":"placeholder_code"}}""",
+            "err_code_20010" to """{"status":0,"err_code":20010,"data":{}}""",
+            "ssa_marker" to """{"status":0,"err_code":999,"data":{"SSA-CODE":"placeholder_code"}}"""
+        )
+
+        for ((label, rejectBody) in endpointRejectBodies) {
+            val playReqs = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(
+                textHttpExecutor = { req ->
+                    val u = req.url.toString()
+                    when {
+                        u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, threeCandidatesSearch)
+                        u.contains("wwwapi.kugou.com") -> {
+                            val h = req.url.queryParameter("hash") ?: ""
+                            playReqs.add(h)
+                            if (h == "h320_c1") jsonResp(req, 200, rejectBody)
+                            else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_should_not_run.mp3","bitrate":320}}""")
+                        }
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                }
+            )
+            // Repeat 3 tracks to prove endpoint business rejection NEVER triggers global source cooldown
+            for (idx in 1..3) {
+                playReqs.clear()
+                val res = engine.unblock(
+                    "10813$idx", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                    allowKugouStdHashDowngrade = true
+                )
+                assertNull("Must fail cleanly on $label", res)
+                assertEquals("Must abort after candidate #1 on $label (no c2/c3, no Phase 2)", listOf("h320_c1"), playReqs.toList())
+                val rec = engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")
+                assertNotNull(rec)
+                assertEquals(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND, rec!!.category)
+                assertFalse("Must NOT penalize health on $label", rec.penalizedHealth)
+                assertEquals(1, rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.API_BUSINESS_REJECTED.code])
+                assertNull(rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.VALID_EMPTY_LINK.code])
+                assertFalse("Must NOT cool down kugou globally on $label", engine.healthTracker.isCoolingDown("kugou"))
+            }
+        }
+    }
+
+    @Test
+    fun kugouTrackLevelBusinessRejectionContinuesToNextValidCandidateAndNeverDowngrades() {
+        val twoCandidatesSearch = """{"data":{"info":[
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_t1","hash":"h128_t1","album_id":"101"},
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_t2","hash":"h128_t2","album_id":"102"}
+        ]}}"""
+
+        // 1) Candidate #1 returns non-endpoint track business rejection (status=0, err_code=1001) -> candidate #2 still tried & wins
+        val playReqsWin = CopyOnWriteArrayList<String>()
+        val winEngine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqsWin.add(h)
+                        if (h == "h320_t1") jsonResp(req, 200, """{"status":0,"err_code":1001,"data":{}}""")
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/t2_ok.mp3","bitrate":320}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        val winRes = winEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true)
+        assertNotNull(winRes)
+        assertEquals("https://cdn.example.org/t2_ok.mp3", winRes!!.url)
+        assertEquals(listOf("h320_t1", "h320_t2"), playReqsWin.toList())
+        assertEquals(
+            1,
+            winEngine.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.failureDetailCounts?.get(
+                MusicUnblockEngine.Companion.KugouFailureDetail.BUSINESS_REJECTED.code
+            )
+        )
+
+        // 2) Both candidates return track business rejection -> NO Phase 2 downgrade, UNAUTHORIZED_OR_NOT_FOUND, no cooldown
+        val playReqsFail = CopyOnWriteArrayList<String>()
+        val failEngine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        playReqsFail.add(req.url.queryParameter("hash") ?: "")
+                        jsonResp(req, 200, """{"status":0,"err_code":1001,"data":{}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(failEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_t1", "h320_t2"), playReqsFail.toList())
+        val rec = failEngine.getLastRequestDiagnostics()?.outcomes?.get("kugou")!!
+        assertEquals(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND, rec.category)
+        assertFalse(rec.penalizedHealth)
+        assertEquals(2, rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.BUSINESS_REJECTED.code])
+        assertFalse(failEngine.healthTracker.isCoolingDown("kugou"))
+    }
+
+    @Test
+    fun kugouDiagnosticsPreciselyDistinguishesAllFailureCategoriesAndValidControlWins() {
+        val singleSearch = """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_d","hash":"h128_d","album_id":"101"}]}}"""
+
+        fun runCase(
+            searchBody: String = singleSearch,
+            playBody: String = """{"status":1,"err_code":0,"data":{"play_url":"","play_backup_url":""}}""",
+            allowDowngrade: Boolean = false
+        ): Pair<MusicUnblockEngine.UnblockResult?, MusicUnblockEngine.Companion.SourceAttemptRecord?> {
+            val engine = makeEngine(
+                textHttpExecutor = { req ->
+                    val u = req.url.toString()
+                    when {
+                        u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, searchBody)
+                        u.contains("wwwapi.kugou.com") -> {
+                            val h = req.url.queryParameter("hash") ?: ""
+                            if (h == "h128_d") {
+                                jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/std_ok.mp3","bitrate":128}}""")
+                            } else {
+                                jsonResp(req, 200, playBody)
+                            }
+                        }
+                        else -> jsonResp(req, 200, "{}")
+                    }
+                }
+            )
+            val res = engine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = allowDowngrade)
+            return res to engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")
+        }
+
+        // 1) Valid empty link (opt-in=false) -> URL_EMPTY_OR_INVALID + valid_empty_link=1
+        val (rEmpty, dEmpty) = runCase(allowDowngrade = false)
+        assertNull(rEmpty)
+        assertEquals(SourceOutcomeCategory.URL_EMPTY_OR_INVALID, dEmpty?.category)
+        assertEquals(1, dEmpty?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.VALID_EMPTY_LINK.code))
+
+        // 2) Missing data object -> URL_EMPTY_OR_INVALID + missing_or_malformed_data=1, never downgraded even with opt-in=true
+        val (rNoData, dNoData) = runCase(playBody = """{"status":1,"err_code":0}""", allowDowngrade = true)
+        assertNull(rNoData)
+        assertEquals(SourceOutcomeCategory.URL_EMPTY_OR_INVALID, dNoData?.category)
+        assertEquals(1, dNoData?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.MISSING_OR_MALFORMED_DATA.code))
+
+        // 3) Malformed non-empty play_url -> missing_or_malformed_data=1, never valid_empty_link
+        val (rMalUrl, dMalUrl) = runCase(playBody = """{"status":1,"err_code":0,"data":{"play_url":{"bad":1},"play_backup_url":""}}""", allowDowngrade = true)
+        assertNull(rMalUrl)
+        assertEquals(1, dMalUrl?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.MISSING_OR_MALFORMED_DATA.code))
+        assertNull(dMalUrl?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.VALID_EMPTY_LINK.code))
+
+        // 4) Invalid/missing hash identifier -> invalid_identifier=1
+        val (rNoHash, dNoHash) = runCase(
+            searchBody = """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"hash":"bad&inject"}]}}"""
+        )
+        assertNull(rNoHash)
+        assertEquals(SourceOutcomeCategory.URL_EMPTY_OR_INVALID, dNoHash?.category)
+        assertEquals(1, dNoHash?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.INVALID_IDENTIFIER.code))
+
+        // 5) Trial is_free_part -> AUDIO_REJECTED_DURATION + trial_or_duration_rejected=1
+        val (rTrial, dTrial) = runCase(
+            playBody = """{"status":1,"err_code":0,"data":{"is_free_part":1,"play_url":"https://cdn.example.org/t.mp3"}}"""
+        )
+        assertNull(rTrial)
+        assertEquals(SourceOutcomeCategory.AUDIO_REJECTED_DURATION, dTrial?.category)
+        assertEquals(1, dTrial?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.TRIAL_OR_DURATION_REJECTED.code))
+
+        // 6) Permission restricted privilege=10 -> UNAUTHORIZED_OR_NOT_FOUND + permission_restricted=1
+        val (rPriv, dPriv) = runCase(
+            playBody = """{"status":1,"err_code":0,"data":{"privilege":10,"play_url":"https://cdn.example.org/p.mp3"}}"""
+        )
+        assertNull(rPriv)
+        assertEquals(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND, dPriv?.category)
+        assertEquals(1, dPriv?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.PERMISSION_RESTRICTED.code))
+
+        // 7) Rate limit err_code=429 -> RATE_LIMITED_OR_SERVICE_ERROR + rate_limited=1
+        val (r429, d429) = runCase(playBody = """{"status":0,"err_code":429,"data":{}}""")
+        assertNull(r429)
+        assertEquals(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR, d429?.category)
+        assertEquals(1, d429?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.RATE_LIMITED.code))
+
+        // 8) Valid control track -> OK with empty failureDetailCounts
+        val (rOk, dOk) = runCase(
+            playBody = """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/control_ok.mp3","bitrate":320}}"""
+        )
+        assertNotNull(rOk)
+        assertEquals("https://cdn.example.org/control_ok.mp3", rOk!!.url)
+        assertEquals(SourceOutcomeCategory.OK, dOk?.category)
+        assertTrue(dOk?.failureDetailCounts?.isEmpty() == true)
+    }
 }
