@@ -2600,10 +2600,14 @@ class MusicUnblockEngine internal constructor(
                 val isValidSpeculativePrefetch =
                     effectiveHandoffEpoch != null &&
                         effectiveHandoffEpoch == currentPrefetchHandoffEpoch()
-                val effectiveHealthySources = if (
+                val hasOtherSchedulableHealthySource =
                     isValidSpeculativePrefetch &&
-                    "kugou" in healthySources &&
-                    healthySources.size > 1 &&
+                        "kugou" in healthySources &&
+                        healthySources.any { src ->
+                            src != "kugou" && speculativeYieldCheck?.invoke(src) != true
+                        }
+                val effectiveHealthySources = if (
+                    hasOtherSchedulableHealthySource &&
                     isKugouPrefetchYieldActive()
                 ) {
                     kugouPrefetchYieldSkips.incrementAndGet()
@@ -3783,10 +3787,18 @@ class MusicUnblockEngine internal constructor(
             if (el.isJsonNull || !el.isJsonPrimitive) return null
             val prim = el.asJsonPrimitive
             return when {
-                prim.isNumber -> runCatching { prim.asInt }.getOrNull()
+                prim.isNumber -> runCatching { prim.asString.trim().toIntOrNull() }.getOrNull()
                 prim.isString -> runCatching { prim.asString.trim().toIntOrNull() }.getOrNull()
                 else -> null
             }
+        }
+
+        fun strictNonEmptyString(obj: JsonObject?, key: String): String? {
+            val el = obj?.get(key) ?: return null
+            if (el.isJsonNull || !el.isJsonPrimitive) return null
+            val prim = el.asJsonPrimitive
+            if (!prim.isString) return null
+            return runCatching { prim.asString.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
         }
 
         fun safeBoolFlag(obj: JsonObject?, key: String): Boolean {
@@ -4022,9 +4034,14 @@ class MusicUnblockEngine internal constructor(
         )
 
         fun isEndpointLevelKugouBusinessRejection(status: Int?, errCode: Int?, playJson: JsonObject): Boolean {
+            val statusEl = playJson.get("status")
+            val errCodeEl = playJson.get("err_code")
+            if (statusEl == null || !statusEl.isJsonPrimitive || !statusEl.asJsonPrimitive.isNumber) return false
+            if (errCodeEl == null || !errCodeEl.isJsonPrimitive || !errCodeEl.asJsonPrimitive.isNumber) return false
             if (status != 0 || errCode != 30020) return false
             val dataObj = safeObj(playJson, "data") ?: return false
-            return safeStr(dataObj, "SSA-CODE").isNotEmpty() && safeStr(dataObj, "SSA-HMID").isNotEmpty()
+            return strictNonEmptyString(dataObj, "SSA-CODE") != null &&
+                strictNonEmptyString(dataObj, "SSA-HMID") != null
         }
 
         fun recordProbeFailureDetail(probeErr: SourceOutcomeCategory, probeHttpCode: Int) {
@@ -4085,14 +4102,23 @@ class MusicUnblockEngine internal constructor(
                 observed.add(SourceOutcomeCategory.PARSE_ERROR)
                 return KugouHashResolveAttempt(null, false)
             }
+            val statusEl = playJson.get("status")
+            val errCodeEl = playJson.get("err_code")
             val status = safeInt(playJson, "status")
             val errCode = safeInt(playJson, "err_code")
+            val statusMalformed = statusEl != null && !statusEl.isJsonNull && status == null
+            val errCodeMalformed = errCodeEl != null && !errCodeEl.isJsonNull && errCode == null
+            if (errCode == 429) {
+                recordWorkerFailureDetail(KugouFailureDetail.RATE_LIMITED)
+                observed.add(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
+                return KugouHashResolveAttempt(null, false, abortRateLimit = true)
+            }
+            if (statusMalformed || errCodeMalformed) {
+                recordWorkerFailureDetail(KugouFailureDetail.MISSING_OR_MALFORMED_DATA)
+                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                return KugouHashResolveAttempt(null, false)
+            }
             if ((status != null && status != 1) || (errCode != null && errCode != 0)) {
-                if (errCode == 429) {
-                    recordWorkerFailureDetail(KugouFailureDetail.RATE_LIMITED)
-                    observed.add(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
-                    return KugouHashResolveAttempt(null, false, abortRateLimit = true)
-                }
                 val isEndpointReject = isEndpointLevelKugouBusinessRejection(status, errCode, playJson)
                 if (isEndpointReject) {
                     recordKugouEndpointBusinessRejectionForPrefetchYield(

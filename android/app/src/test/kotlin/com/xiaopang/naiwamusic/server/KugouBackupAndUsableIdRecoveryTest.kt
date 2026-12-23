@@ -13,6 +13,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -1113,7 +1115,14 @@ class KugouBackupAndUsableIdRecoveryTest {
             "blank_ssa_code" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":"   ","SSA-HMID":"1"}}""",
             "malformed_ssa_code_obj" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":{"nested":true},"SSA-HMID":"1"}}""",
             "status_1_with_30020" to """{"status":1,"err_code":30020,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
-            "err_999_with_ssa_pair" to """{"status":0,"err_code":999,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}"""
+            "err_999_with_ssa_pair" to """{"status":0,"err_code":999,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "numeric_ssa_hmid" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":"abc","SSA-HMID":1}}""",
+            "numeric_ssa_code" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":12345,"SSA-HMID":"1"}}""",
+            "float_status_0_5" to """{"status":0.5,"err_code":30020,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "float_err_30020_9" to """{"status":0,"err_code":30020.9,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "float_err_30020_0" to """{"status":0,"err_code":30020.0,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "overflow_err_code" to """{"status":0,"err_code":4294997316,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "string_status_and_err" to """{"status":"0","err_code":"30020","data":{"SSA-CODE":"abc","SSA-HMID":"1"}}"""
         )
 
         for ((label, cand1Body) in nonEndpointCases) {
@@ -1163,6 +1172,52 @@ class KugouBackupAndUsableIdRecoveryTest {
         assertEquals(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR, rec429.category)
         assertEquals(1, rec429.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.RATE_LIMITED.code])
         assertFalse(engine429.isKugouPrefetchYieldActive())
+
+        // Malformed fractional status=1.9 / err_code=0.1 must NEVER truncate to 1/0 or enter Phase 2 downgrade,
+        // and err_code=429 still wins priority even when status is malformed (0.5).
+        val floatDowngradeReqs = CopyOnWriteArrayList<String>()
+        val floatEngine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(
+                        req, 200,
+                        """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_flt","hash":"h128_flt","album_id":"101"}]}}"""
+                    )
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        floatDowngradeReqs.add(h)
+                        if (h == "h320_flt") jsonResp(req, 200, """{"status":1.9,"err_code":0.1,"data":{"play_url":"","play_backup_url":""}}""")
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/should_never_downgrade.mp3","bitrate":128}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(floatEngine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_flt"), floatDowngradeReqs.toList())
+        assertEquals(
+            1,
+            floatEngine.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.failureDetailCounts?.get(
+                MusicUnblockEngine.Companion.KugouFailureDetail.MISSING_OR_MALFORMED_DATA.code
+            )
+        )
+
+        val malformed429Engine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> jsonResp(req, 200, """{"status":0.5,"err_code":429,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(malformed429Engine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertEquals(
+            SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR,
+            malformed429Engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")?.category
+        )
     }
 
     @Test
@@ -1368,6 +1423,197 @@ class KugouBackupAndUsableIdRecoveryTest {
         // With R123 early-abort + R124 prefetch-yield: 2 tracks * 2 = 4 kugou HTTP calls (3 tracks skipped cleanly)!
         assertEquals(3L, batchEngine.getKugouPrefetchYieldSkipCount())
         assertEquals(4, kugouHttpCount.get())
+    }
+
+    @Test
+    fun kugouPrefetchYieldChecksR70ForegroundInFlightSoSoleSchedulableKugouIsNotSkipped() {
+        val nowMs = AtomicLong(70_000_000L)
+        val proven30020Body =
+            """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1","is_publish":1,"privilege":0,"SSA-CODE":"placeholder_code"}}"""
+        val fgKuwoEntered = CountDownLatch(1)
+        val fgKuwoRelease = CountDownLatch(1)
+        val fgMiguEntered = CountDownLatch(1)
+        val fgMiguRelease = CountDownLatch(1)
+        val kugouHttpCount = AtomicInteger(0)
+        val kugouShouldSucceed = AtomicBoolean(false)
+
+        val engine = makeEngine(
+            nowMs = nowMs,
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        jsonResp(
+                            req, 200,
+                            """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_r70","hash":"h128_r70","album_id":"101"}]}}"""
+                        )
+                    }
+                    u.contains("wwwapi.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        if (kugouShouldSucceed.get()) {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/kg_sole_ok.mp3","bitrate":320}}""")
+                        } else {
+                            jsonResp(req, 200, proven30020Body)
+                        }
+                    }
+                    u.contains("search.kuwo.cn") -> {
+                        if (req.url.toString().contains("%E9%A2%84%E5%8F%96%E5%85%9C%E5%BA%95")) {
+                            fgKuwoEntered.countDown()
+                            fgKuwoRelease.await(3, TimeUnit.SECONDS)
+                        }
+                        jsonResp(req, 200, """{"abslist":[{"SONGNAME":"学不会","ARTIST":"林俊杰","DURATION":"230","MUSICRID":"MUSIC_701"},{"SONGNAME":"预取兜底","ARTIST":"林俊杰","DURATION":"230","MUSICRID":"MUSIC_702"}]}""")
+                    }
+                    u.contains("antiserver.kuwo.cn") -> jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_r70_ok.mp3"}""")
+                    u.contains("pd.musicapp.migu.cn") -> {
+                        fgMiguEntered.countDown()
+                        fgMiguRelease.await(3, TimeUnit.SECONDS)
+                        jsonResp(req, 200, """{"songResultData":{"result":[]}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        // Trigger active R124 kugou prefetch yield via 2 distinct tracks
+        assertNull(engine.unblock("8001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(engine.unblock("8002", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertTrue(engine.isKugouPrefetchYieldActive())
+
+        val epoch = engine.currentPrefetchHandoffEpoch()
+
+        // Case 1: Foreground is currently resolving "kuwo" for song 8003 ("预取兜底").
+        // Speculative prefetch for 8003 has [kugou, kuwo]: kuwo will yield to R70, leaving kugou as the SOLE schedulable source.
+        // Kugou MUST NOT be skipped by R124 prefetch yield, and R70 foreground yield count must increment exactly once!
+        val fgKuwoThread = Thread {
+            engine.unblock(
+                songId = "8003",
+                songName = "预取兜底",
+                artists = "林俊杰",
+                enabledSources = listOf("kuwo"),
+                expectedDurationMs = 229_500L,
+                originalSource = "netease",
+                allowPrefetchHandoff = true
+            )
+        }
+        fgKuwoThread.start()
+        assertTrue("Foreground kuwo should start", fgKuwoEntered.await(2, TimeUnit.SECONDS))
+        try {
+            kugouHttpCount.set(0)
+            val pfRes = engine.unblock(
+                songId = "8003",
+                songName = "预取兜底",
+                artists = "林俊杰",
+                enabledSources = listOf("kugou", "kuwo"),
+                expectedDurationMs = 229_500L,
+                originalSource = "netease",
+                speculativePrefetchHandoffEpoch = epoch
+            )
+            assertNull(pfRes)
+            assertTrue("Sole schedulable kugou must NOT be skipped when kuwo is R70 foreground-in-flight", kugouHttpCount.get() > 0)
+            assertEquals("R124 prefetch yield skip count must stay 0", 0L, engine.getKugouPrefetchYieldSkipCount())
+            assertEquals("R70 foreground yield count must increment exactly once without duplicate counting", 1L, engine.getPrefetchForegroundYieldCount())
+            assertEquals(
+                SourceOutcomeCategory.FOREGROUND_IN_FLIGHT_SKIPPED,
+                engine.getLastRequestDiagnostics()?.outcomes?.get("kuwo")?.category
+            )
+        } finally {
+            fgKuwoRelease.countDown()
+            fgKuwoThread.join(3_000L)
+        }
+
+        // Case 2: Foreground is resolving "migu" for song 8004 ("学不会"), while speculative prefetch has [migu, kugou, kuwo].
+        // "kuwo" IS genuinely schedulable -> R124 DOES yield kugou (0 kugou HTTP), R70 yields migu once, and kuwo succeeds!
+        val fgMiguThread = Thread {
+            engine.unblock(
+                songId = "8004",
+                songName = "学不会",
+                artists = "林俊杰",
+                enabledSources = listOf("migu"),
+                expectedDurationMs = 229_500L,
+                originalSource = "netease",
+                allowPrefetchHandoff = true
+            )
+        }
+        fgMiguThread.start()
+        assertTrue("Foreground migu should start", fgMiguEntered.await(2, TimeUnit.SECONDS))
+        try {
+            kugouHttpCount.set(0)
+            val pfRes2 = engine.unblock(
+                songId = "8004",
+                songName = "学不会",
+                artists = "林俊杰",
+                enabledSources = listOf("migu", "kugou", "kuwo"),
+                expectedDurationMs = 229_500L,
+                originalSource = "netease",
+                speculativePrefetchHandoffEpoch = epoch
+            )
+            assertNotNull(pfRes2)
+            assertEquals("kuwo", pfRes2!!.platform)
+            assertEquals("Kugou must be yielded with 0 HTTP when kuwo is genuinely schedulable", 0, kugouHttpCount.get())
+            assertEquals(1L, engine.getKugouPrefetchYieldSkipCount())
+            assertEquals(2L, engine.getPrefetchForegroundYieldCount())
+            val diag2 = engine.getLastRequestDiagnostics()!!
+            assertEquals(SourceOutcomeCategory.COOLED_SKIPPED, diag2.outcomes["kugou"]?.category)
+            assertEquals(1, diag2.outcomes["kugou"]?.failureDetailCounts?.get(MusicUnblockEngine.Companion.KugouFailureDetail.PREFETCH_YIELDED.code))
+            assertEquals(SourceOutcomeCategory.FOREGROUND_IN_FLIGHT_SKIPPED, diag2.outcomes["migu"]?.category)
+        } finally {
+            fgMiguRelease.countDown()
+            fgMiguThread.join(3_000L)
+        }
+    }
+
+    @Test
+    fun miguProductionParsingAndMatchingReplayRejectsUgcCoversAndOtherSingersWithoutFalsePositives() {
+        fun parseJsonItems(raw: String): List<com.google.gson.JsonObject> =
+            com.google.gson.JsonParser.parseString(raw).asJsonArray.map { it.asJsonObject }
+
+        // 1) Replay observed Migu catalog items for 3467083068 ("该怎么写我" / "程响"):
+        //    includes title-prefixed UGC cover "程响-该怎么写我LP" by "音乐人H" and other singers -> ALL rejected as ARTIST_MISMATCH
+        val miguChengXiangSamples = parseJsonItems(
+            """[
+                {"name":"程响-该怎么写我LP","singers":[{"name":"音乐人H"}],"copyrightId":"C1","contentId":"K1"},
+                {"name":"该怎么写我","singers":[{"name":"天空"}],"copyrightId":"C2","contentId":"K2"},
+                {"name":"该怎么写我（烟嗓版）","singers":[{"name":"呆呆酱"}],"copyrightId":"C3","contentId":"K3"},
+                {"name":"该怎么写我","singers":[{"name":"璟言"}],"copyrightId":"C4","contentId":"K4"}
+            ]"""
+        )
+        for (obj in miguChengXiangSamples) {
+            val parsed = MusicUnblockEngine.parseMiguTrackCandidate(obj)
+            assertTrue("Singer must be parsed non-empty", parsed.artists.isNotBlank())
+        }
+        val cxRanked = MusicUnblockEngine.rankCandidatesWithDiagnostics(
+            miguChengXiangSamples, "该怎么写我", "程响", 229_328L,
+            extractor = MusicUnblockEngine::parseMiguTrackCandidate
+        )
+        assertTrue("Must reject third-party/UGC covers for 程响", cxRanked.ranked.isEmpty())
+        assertEquals(4, cxRanked.rejectionCounts[CandidateRejectionReason.ARTIST_MISMATCH])
+
+        // 2) Replay observed Migu catalog items for 108134 ("学不会" / "林俊杰"):
+        //    different songs/covers by 潘玮柏/白鲨JAWS/香香 -> ALL rejected as ARTIST_MISMATCH
+        val miguJjSamples = parseJsonItems(
+            """[
+                {"name":"学不会","singers":[{"name":"潘玮柏"}],"copyrightId":"C5","contentId":"K5"},
+                {"name":"学不会","singers":[{"name":"白鲨JAWS"}],"copyrightId":"C6","contentId":"K6"},
+                {"name":"学不会 (电视剧《楚乔传》插曲)","singers":[{"name":"香香"}],"copyrightId":"C7","contentId":"K7"}
+            ]"""
+        )
+        val jjRanked = MusicUnblockEngine.rankCandidatesWithDiagnostics(
+            miguJjSamples, "学不会", "林俊杰", 229_500L,
+            extractor = MusicUnblockEngine::parseMiguTrackCandidate
+        )
+        assertTrue("Must reject other-artist same-title tracks for 林俊杰", jjRanked.ranked.isEmpty())
+        assertEquals(3, jjRanked.rejectionCounts[CandidateRejectionReason.ARTIST_MISMATCH])
+
+        // 3) Positive control: authentic singers array passes cleanly without loosening rules
+        val authenticControl = parseJsonItems(
+            """[{"name":"学不会","singers":[{"name":"林俊杰"}],"copyrightId":"C8","contentId":"K8"}]"""
+        )
+        val ctrlRanked = MusicUnblockEngine.rankCandidatesWithDiagnostics(
+            authenticControl, "学不会", "林俊杰", 229_500L,
+            extractor = MusicUnblockEngine::parseMiguTrackCandidate
+        )
+        assertEquals(1, ctrlRanked.ranked.size)
     }
 
     @Test
