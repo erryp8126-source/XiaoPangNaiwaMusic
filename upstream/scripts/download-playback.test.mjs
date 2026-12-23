@@ -6999,3 +6999,669 @@ test('R112 早查在途期间常规源耗尽直接收尾不重复查询，保留
     assert.deepEqual(out.started, []);
   }
 });
+
+test('R118 排队中未启动 pyncmd 于 3.5s 复查接住 R102 已验证预取，不重复发同源请求且兼容 R106/R112', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 4_500_000 });
+  const {
+    PlaybackSourceCoordinator,
+    EARLY_PREFETCH_LOOKUP_DELAY_MS,
+    EARLY_QUEUED_PYNCMD_PREFETCH_LOOKUP_DELAY_MS
+  } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  assert.equal(EARLY_PREFETCH_LOOKUP_DELAY_MS, 1800);
+  assert.equal(EARLY_QUEUED_PYNCMD_PREFETCH_LOOKUP_DELAY_MS, 3500);
+
+  const flush = async (rounds = 20) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+  const sleepWithAbort = (ms, signal) =>
+    new Promise((resolve) => {
+      const id = setTimeout(resolve, ms);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(id);
+          resolve();
+        },
+        { once: true }
+      );
+    });
+  const makeProvider = (key, planFn, isOfficial = false, onStart) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        onStart?.(key);
+        const spec = planFn();
+        if (!spec || spec.delayMs === 0) {
+          if (signal?.aborted) return resolve(null);
+          if (spec?.error) return reject(spec.error);
+          return resolve(spec?.candidate ?? null);
+        }
+        const id = setTimeout(() => {
+          if (signal?.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(id);
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 20000) => {
+    let settled = false;
+    job.finally(() => {
+      settled = true;
+    });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 10) {
+      t.mock.timers.tick(10);
+      await flush(20);
+    }
+    if (!settled) throw new Error(`R118 test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) R117 #65 (3399777345) equivalent timeline:
+  //    kuwo/migu fail, gdmusic/kugou still running, pyncmd queued at tail;
+  //    background R102 pyncmd publishes at +3359ms -> R118 checks at +3500ms, hits & wins,
+  //    queued normal pyncmd is NEVER started (0 duplicate remote calls) & concurrency <= 2.
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    const startedProviders = [];
+    const pfCalls = [];
+    const startedUrls = [];
+    let cacheReady = false;
+    setTimeout(() => {
+      cacheReady = true;
+    }, 3359);
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-3399777345-hit',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 845, candidate: null }), true, (k) => startedProviders.push(k)),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2680, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider('migu', () => ({ delayMs: 2010, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider('gdmusic', () => ({ delayMs: 3720, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider('kugou', () => ({ delayMs: 2360, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider(
+          'pyncmd',
+          () => ({
+            delayMs: 800,
+            candidate: { url: 'https://cdn.example.org/r118_remote_pyncmd.mp3', source: 'pyncmd', platform: 'pyncmd', time: 213281 }
+          }),
+          false,
+          (k) => startedProviders.push(k)
+        )
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        pfCalls.push(Date.now() - t0);
+        await sleepWithAbort(20, signal);
+        if (!cacheReady || signal.aborted) return null;
+        return {
+          url: 'https://cdn.example.org/r118_prefetched_pyncmd.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true,
+          time: 213281
+        };
+      },
+      probeUrl: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return true;
+      },
+      startPlayer: async (cand) => {
+        startedUrls.push(cand.url);
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    });
+    const res = await advanceToDone(job, '3399777345-hit');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.deepEqual(pfCalls, [3500]);
+    assert.ok(res.elapsedMs <= 3600, `expected <=3600ms, got ${res.elapsedMs}`);
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(startedUrls, ['https://cdn.example.org/r118_prefetched_pyncmd.mp3']);
+    assert.equal(startedProviders.includes('pyncmd'), false, 'queued normal pyncmd must not start when prefetch wins');
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchHitCount(), 1);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // 2) Mid-probe slot-free race: kugou exits at +3540ms while R118 hit is probing (3520..3600ms)
+  //    a) Hit passes probe -> queued pyncmd deferred and NEVER launched.
+  //    b) Hit fails probe -> deferred queued pyncmd IS launched in finally and wins (no swallowed backup).
+  for (const probePass of [true, false]) {
+    const pc = new PlaybackSourceCoordinator();
+    const startedProviders = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r118-defer-pyncmd-${probePass}`,
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider('gdmusic', () => ({ delayMs: 3000, candidate: null }), false, (k) => startedProviders.push(k)),
+        // kugou starts at 2800ms, exits at 3540ms (right in middle of 3520..3600ms probe)
+        makeProvider('kugou', () => ({ delayMs: 740, candidate: null }), false, (k) => startedProviders.push(k)),
+        makeProvider(
+          'pyncmd',
+          () => ({
+            delayMs: 300,
+            candidate: { url: 'https://cdn.example.org/r118_fallback_pyncmd.mp3', source: 'pyncmd', platform: 'pyncmd', time: 213281 }
+          }),
+          false,
+          (k) => startedProviders.push(k)
+        )
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        await sleepWithAbort(20, signal);
+        return {
+          url: 'https://cdn.example.org/r118_prefetch_candidate.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true,
+          time: 213281
+        };
+      },
+      probeUrl: async (url) => {
+        await new Promise((r) => setTimeout(r, 80));
+        if (url.includes('r118_prefetch_candidate')) return probePass;
+        return true;
+      },
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, `defer-pyncmd-${probePass}`);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    if (probePass) {
+      assert.equal(startedProviders.includes('pyncmd'), false, 'queued pyncmd must remain deferred on hit win');
+      assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+    } else {
+      assert.equal(startedProviders.includes('pyncmd'), true, 'queued pyncmd must rescue after prefetch probe failure');
+      assert.equal(pc.getEarlyPrefetchHitCount(), 1);
+      assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+      assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+    }
+  }
+
+  // 3) Miss at +3500ms does not slow normal winner; and if all fail after normal pyncmd runs,
+  //    no second early check occurs, while R102 exhausted fallback still catches a late publish.
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    const pfCalls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-miss-normal-win',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({
+          delayMs: 1300, // 2600 + 1300 = 3900ms
+          candidate: { url: 'https://cdn.example.org/r118_gd_win.mp3', source: 'gdmusic', platform: 'gdmusic', time: 213281 }
+        })),
+        makeProvider('kugou', () => ({ delayMs: 2200, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 500, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        pfCalls.push(Date.now() - t0);
+        await sleepWithAbort(30, signal);
+        return null;
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'miss-normal-win');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'gdmusic');
+    assert.equal(res.elapsedMs, 3900);
+    assert.deepEqual(pfCalls, [3500]);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchHitCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    const pfCalls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-miss-then-r102',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({ delayMs: 1400, candidate: null })), // 4000ms
+        makeProvider('kugou', () => ({ delayMs: 1400, candidate: null })),   // 4200ms
+        makeProvider('pyncmd', () => ({ delayMs: 400, candidate: null }))    // 4400ms
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        const idx = pfCalls.length;
+        pfCalls.push(Date.now() - t0);
+        await sleepWithAbort(20, signal);
+        if (idx === 0) return null;
+        return {
+          url: 'https://cdn.example.org/r118_late_r102.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true,
+          time: 213281
+        };
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'miss-then-r102');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.deepEqual(pfCalls, [3500, 4400]);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 1);
+  }
+
+  // 4) Normal provider wins BEFORE 3500ms -> timer cleared, zero lookup;
+  //    Normal provider claims DURING in-flight 3500ms lookup -> single startPlayer (no double play).
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let lookups = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-normal-before-3500',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 600, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 3200, candidate: null })),
+        makeProvider('migu', () => ({
+          delayMs: 2300, // 600 + 2300 = 2900ms < 3500ms (pyncmd still queued)
+          candidate: { url: 'https://cdn.example.org/r118_migu_2900.mp3', source: 'migu', platform: 'migu', time: 213281 }
+        })),
+        makeProvider('pyncmd', () => ({ delayMs: 500, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => { lookups += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'normal-before-3500');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'migu');
+    assert.equal(lookups, 0);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const startedUrls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-race-during-lookup',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({
+          delayMs: 930, // 2600 + 930 = 3530ms (during 3500..3580ms lookup)
+          candidate: { url: 'https://cdn.example.org/r118_gd_race.mp3', source: 'gdmusic', platform: 'gdmusic', time: 213281 }
+        })),
+        makeProvider('kugou', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 500, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        await sleepWithAbort(80, signal);
+        return {
+          url: 'https://cdn.example.org/r118_late_prefetch.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true,
+          time: 213281
+        };
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { startedUrls.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'race-during-lookup');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'gdmusic');
+    assert.deepEqual(startedUrls, ['https://cdn.example.org/r118_gd_race.mp3']);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+  }
+
+  // 5) Cancel before 3.5s, cancel during 3.5s lookup + A->B->A switch with late response -> zero leak
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const ac = new AbortController();
+    let lookups = 0;
+    setTimeout(() => ac.abort(), 2000);
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-cancel-before-3500',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      externalSignal: ac.signal,
+      officialProvider: makeProvider('official', () => ({ delayMs: 600, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 600, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => { lookups += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'cancel-before-3500');
+    assert.equal(res.outcome, 'cancelled');
+    t.mock.timers.tick(2000);
+    await flush();
+    assert.equal(lookups, 0);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const startedUrls = [];
+    const acA1 = new AbortController();
+    let resolveStaleA1;
+    const jobA1 = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-switch-A',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      externalSignal: acA1.signal,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({ delayMs: 3000, candidate: null })),
+        makeProvider('kugou', () => ({ delayMs: 3000, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 500, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: () => new Promise((r) => { resolveStaleA1 = r; }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { startedUrls.push(cand.url); }
+    });
+    await flush();
+    for (let ms = 0; ms < 3520; ms += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    acA1.abort();
+    const resA1 = await advanceToDone(jobA1, 'r118-switch-A1', 500);
+    assert.equal(resA1.outcome, 'cancelled');
+
+    const jobB = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-switch-B',
+      expectedDurationMs: 200000,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200, candidate: { url: 'https://cdn.example.org/r118_B.mp3', source: 'official', time: 200000 } }), true),
+      fallbackProviders: [makeProvider('pyncmd', () => ({ delayMs: 1000 }))],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { startedUrls.push(cand.url); }
+    });
+    assert.equal((await advanceToDone(jobB, 'r118-switch-B', 1000)).outcome, 'playing');
+
+    const jobA2 = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-switch-A',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200, candidate: { url: 'https://cdn.example.org/r118_A2.mp3', source: 'official', time: 213281 } }), true),
+      fallbackProviders: [makeProvider('pyncmd', () => ({ delayMs: 1000 }))],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { startedUrls.push(cand.url); }
+    });
+    assert.equal((await advanceToDone(jobA2, 'r118-switch-A2', 1000)).outcome, 'playing');
+    resolveStaleA1?.({ url: 'https://cdn.example.org/r118_stale_A1.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true });
+    await flush();
+    assert.equal(startedUrls.includes('https://cdn.example.org/r118_stale_A1.mp3'), false);
+  }
+
+  // 6) Exclusions: pyncmd unconfigured, no independent fallback attempted, manual order, resume,
+  //    forceRefresh, tight budget, invalid context, no official provider, disabled callback, trial candidate
+  for (const tc of [
+    { name: 'pyncmd_unconfigured', fb: ['kuwo', 'migu', 'gdmusic', 'kugou'], opts: {} },
+    { name: 'no_independent_fallback', fb: ['gdmusic', 'joox', 'qq', 'pyncmd'], opts: { winKey: 'gdmusic', winDelayMs: 4000, delayMs: 2000 } },
+    { name: 'preserve_source_order', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { preserveSourceOrder: true } },
+    { name: 'resume_pos', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { initialPositionSec: 30 } },
+    { name: 'force_refresh', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { forceRefresh: true } },
+    { name: 'tight_budget', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { budgetMs: 4200 } },
+    { name: 'invalid_ctx', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { isExhaustedPrefetchStillValid: () => false } },
+    { name: 'no_official', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { noOfficial: true } },
+    { name: 'disabled_callback', fb: ['kuwo', 'migu', 'gdmusic', 'kugou', 'pyncmd'], opts: { disableCb: true } }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    let calls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r118-excl-${tc.name}`,
+      expectedDurationMs: 213281,
+      budgetMs: tc.opts.budgetMs ?? 8000,
+      canRetryTimeout: () => false,
+      preserveSourceOrder: tc.opts.preserveSourceOrder,
+      initialPositionSec: tc.opts.initialPositionSec,
+      forceRefresh: tc.opts.forceRefresh,
+      officialProvider: tc.opts.noOfficial ? null : makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: tc.fb.map((k) =>
+        makeProvider(k, () => ({
+          delayMs: tc.opts.winKey === k ? (tc.opts.winDelayMs ?? 2500) : (tc.opts.delayMs ?? 2500),
+          candidate:
+            tc.opts.winKey === k
+              ? { url: `https://cdn.example.org/r118_excl_${k}.mp3`, source: k, platform: k, time: 213281 }
+              : null
+        }))
+      ),
+      isExhaustedPrefetchStillValid: tc.opts.isExhaustedPrefetchStillValid ?? (() => true),
+      consumeExhaustedPrefetchFallback: tc.opts.disableCb
+        ? undefined
+        : async () => { calls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, tc.name);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0, tc.name);
+    if (tc.name !== 'resume_pos' && tc.name !== 'tight_budget') {
+      assert.equal(calls, 0, tc.name);
+    }
+  }
+
+  // 7) Compatibility with existing R106 & R112:
+  //    a) Queued pyncmd starts at 2000ms (cancels 3.5s timer) and stays running past 3500ms -> NO check at 3500ms.
+  //    b) Queued pyncmd starts at 2000ms and exits null at 2400ms -> R106 fires immediately at 2400ms (not delayed to 3500ms).
+  //    c) R112 invariant under R118: all normal sources exhaust during 3500..3680ms lookup -> finishes at 3680ms without duplicate R102.
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let lookups = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-pyncmd-starts-before-3500-wins',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 4000, candidate: null })),
+        makeProvider('pyncmd', () => ({
+          delayMs: 2000, // starts at 2000ms, finishes at 4000ms (crossing 3500ms while active!)
+          candidate: { url: 'https://cdn.example.org/r118_running_pyncmd.mp3', source: 'pyncmd', platform: 'pyncmd', time: 213281 }
+        }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => { lookups += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'pyncmd-running-past-3500');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.equal(lookups, 0);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    const pfCalls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-fallback-to-r106-at-2400',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 4000, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 400, candidate: null })), // starts 2000ms, exits 2400ms
+        makeProvider('kugou', () => ({ delayMs: 3000, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        pfCalls.push(Date.now() - t0);
+        return { url: 'https://cdn.example.org/r118_r106_2400.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true, time: 213281 };
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'fallback-to-r106-2400');
+    assert.equal(res.outcome, 'playing');
+    assert.deepEqual(pfCalls, [2400]);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    const pfCalls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-r112-exhaust-during-3500',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({ delayMs: 950, candidate: null })),  // 2600 + 950 = 3550ms
+        makeProvider('kugou', () => ({ delayMs: 760, candidate: null })),    // 2800 + 760 = 3560ms
+        makeProvider('pyncmd', () => ({ delayMs: 0, candidate: null }))      // cooled 0ms at 3550ms -> exhausts at 3560ms during 3500..3680ms lookup!
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        pfCalls.push(Date.now() - t0);
+        await sleepWithAbort(180, signal);
+        return null;
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'r112-exhaust-during-3500');
+    assert.equal(res.outcome, 'no-source');
+    assert.equal(res.elapsedMs, 3680);
+    assert.deepEqual(pfCalls, [3500]);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // 8) Trial prefetch URL rejected + earlier rejected normal candidate suppresses 3.5s check + retry round excluded
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const startedUrls = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-trial-prefetch-rejected',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 2600, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('gdmusic', () => ({
+          delayMs: 1400, // 4000ms
+          candidate: { url: 'https://cdn.example.org/r118_real_gd.mp3', source: 'gdmusic', platform: 'gdmusic', time: 213281 }
+        })),
+        makeProvider('kugou', () => ({ delayMs: 2000, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 500, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => ({
+        url: 'https://cdn.example.org/r118_trial_30s.mp3',
+        source: 'pyncmd',
+        platform: 'pyncmd',
+        verified: true,
+        freeTrialInfo: { start: 0, end: 30 },
+        time: 30000
+      }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { startedUrls.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'trial-prefetch-rejected');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'gdmusic');
+    assert.deepEqual(startedUrls, ['https://cdn.example.org/r118_real_gd.mp3']);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchHitCount(), 0);
+  }
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let lookups = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-rejected-normal-clears-timer',
+      expectedDurationMs: 213281,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 600, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({
+          delayMs: 1500,
+          candidate: { url: 'https://cdn.example.org/r118_kuwo_trial.mp3', source: 'kuwo', platform: 'kuwo', freeTrialInfo: { start: 0, end: 30 }, time: 30000 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 3600, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 1000, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => { lookups += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, 'rejected-normal-clears-timer');
+    assert.equal(lookups, 0);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+  }
+  {
+    // Round 1 times out (no pyncmd prefetch during round 1) -> Round 2 (retry=true) must NOT trigger early check
+    const pc = new PlaybackSourceCoordinator();
+    let calls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r118-retry-round-excluded',
+      expectedDurationMs: 213281,
+      budgetMs: 4200, // round 1 tight -> no early check; times out -> round 2 has retry=true
+      canRetryTimeout: () => true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 800, candidate: null }), true),
+      fallbackProviders: [
+        makeProvider('kuwo', () => ({ delayMs: 6000, candidate: null })),
+        makeProvider('migu', () => ({ delayMs: 6000, candidate: null })),
+        makeProvider('pyncmd', () => ({ delayMs: 6000, candidate: null }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => { calls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, 'retry-round-excluded', 30000);
+    assert.equal(calls, 0);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+  }
+});

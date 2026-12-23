@@ -79,6 +79,7 @@ export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
 export const SOLE_ROTATING_TAIL_EXTENSION_MS = 450;
 export const EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS = 200;
 export const EARLY_PREFETCH_LOOKUP_DELAY_MS = 1800;
+export const EARLY_QUEUED_PYNCMD_PREFETCH_LOOKUP_DELAY_MS = 3500;
 export const MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS = 800;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS = 1500;
@@ -1373,6 +1374,7 @@ export class PlaybackSourceCoordinator {
         let earlyPrefetchHitConsumed = false;
         let prefetchLookupInFlight = false;
         let earlyPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+        let earlyPrefetchTimerTargetMs: number | null = null;
         let pyncmdNormallyAttempted = false;
         let pyncmdFirstAttemptExited = false;
         let anyNormalCandidateProduced = false;
@@ -1381,6 +1383,7 @@ export class PlaybackSourceCoordinator {
             clearTimeout(earlyPrefetchTimer);
             earlyPrefetchTimer = undefined;
           }
+          earlyPrefetchTimerTargetMs = null;
         };
         let inFlight = 0;
         let optimisticClaimed = false;
@@ -1765,8 +1768,26 @@ export class PlaybackSourceCoordinator {
             remainingMs >= EARLY_OFFICIAL_RETRY_MIN_REMAINING_MS
           );
         };
-        const canRunEarlyPrefetchCheck = (): boolean => {
-          if (
+        const isNormalPyncmdProvider = (provider: SourceProviderDescriptor): boolean =>
+          !provider.isOfficial && !provider.key.endsWith('#verified') && provider.key === 'pyncmd';
+        const hasQueuedNormalPyncmd = (): boolean => {
+          for (let i = nextIdx; i < fallbackList.length; i += 1) {
+            if (isNormalPyncmdProvider(fallbackList[i]!)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const hasAttemptedIndependentFallback = (): boolean => {
+          for (const svc of attemptedFallbackServices) {
+            if (svc !== 'gdstudio' && !['custom', 'lxMusic', 'qq-bound'].includes(svc)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const isEarlyPrefetchBaseEligible = (): boolean =>
+          !(
             !opts.consumeExhaustedPrefetchFallback ||
             earlyPrefetchAttempted ||
             exhaustedPrefetchAttempted ||
@@ -1782,8 +1803,6 @@ export class PlaybackSourceCoordinator {
             budgetTimedOut ||
             !opts.officialProvider ||
             !officialFirstAttemptExited ||
-            !pyncmdNormallyAttempted ||
-            !pyncmdFirstAttemptExited ||
             anyNormalCandidateProduced ||
             optimisticClaimed ||
             optimisticVerifiedAndFinishing ||
@@ -1792,11 +1811,33 @@ export class PlaybackSourceCoordinator {
             standbyVerifiedQueue.length > 0 ||
             switchingInProgress ||
             (inFlight === 0 && nextIdx >= fallbackList.length)
-          ) {
+          );
+        const resolveEarlyPrefetchTargetDelayMs = (): number | null => {
+          if (!isEarlyPrefetchBaseEligible()) {
+            return null;
+          }
+          // Mutually exclusive early-lookup branches:
+          // 1) R106: normal pyncmd already started and exited -> check at 1.8s.
+          // 2) R118: normal pyncmd is configured/enabled, still queued and unstarted,
+          //    and at least one independent fallback has been attempted -> check at 3.5s.
+          if (pyncmdNormallyAttempted) {
+            if (!pyncmdFirstAttemptExited || settled) {
+              return null;
+            }
+            return EARLY_PREFETCH_LOOKUP_DELAY_MS;
+          }
+          if (hasAttemptedIndependentFallback() && hasQueuedNormalPyncmd()) {
+            return EARLY_QUEUED_PYNCMD_PREFETCH_LOOKUP_DELAY_MS;
+          }
+          return null;
+        };
+        const canRunEarlyPrefetchCheck = (): boolean => {
+          const targetDelayMs = resolveEarlyPrefetchTargetDelayMs();
+          if (targetDelayMs === null) {
             return false;
           }
           const now = this.nowFn();
-          const delayMs = Math.max(0, EARLY_PREFETCH_LOOKUP_DELAY_MS - (now - startedAt));
+          const delayMs = Math.max(0, targetDelayMs - (now - startedAt));
           const remainingAtCheck = Math.max(0, startedAt + budgetMs - (now + delayMs));
           return (
             remainingAtCheck >=
@@ -1805,7 +1846,10 @@ export class PlaybackSourceCoordinator {
         };
 
         const runEarlyPrefetchCheck = () => {
+          const targetDelayMs = resolveEarlyPrefetchTargetDelayMs();
           if (
+            targetDelayMs === null ||
+            this.nowFn() - startedAt < targetDelayMs ||
             !canRunEarlyPrefetchCheck() ||
             opts.isExhaustedPrefetchStillValid?.() === false
           ) {
@@ -2010,15 +2054,28 @@ export class PlaybackSourceCoordinator {
         };
 
         const maybeScheduleEarlyPrefetch = () => {
-          if (earlyPrefetchTimer !== undefined || !canRunEarlyPrefetchCheck()) {
+          const targetDelayMs = resolveEarlyPrefetchTargetDelayMs();
+          if (targetDelayMs === null) {
             return;
           }
-          const delayMs = Math.max(0, EARLY_PREFETCH_LOOKUP_DELAY_MS - (this.nowFn() - startedAt));
+          if (earlyPrefetchTimer !== undefined) {
+            if (earlyPrefetchTimerTargetMs !== null && targetDelayMs < earlyPrefetchTimerTargetMs) {
+              clearEarlyPrefetchTimer();
+            } else {
+              return;
+            }
+          }
+          if (!canRunEarlyPrefetchCheck()) {
+            return;
+          }
+          const delayMs = Math.max(0, targetDelayMs - (this.nowFn() - startedAt));
           if (delayMs === 0) {
             runEarlyPrefetchCheck();
           } else {
+            earlyPrefetchTimerTargetMs = targetDelayMs;
             earlyPrefetchTimer = setTimeout(() => {
               earlyPrefetchTimer = undefined;
+              earlyPrefetchTimerTargetMs = null;
               if (canRunEarlyPrefetchCheck()) {
                 runEarlyPrefetchCheck();
               }
@@ -2222,6 +2279,24 @@ export class PlaybackSourceCoordinator {
                   !['gdstudio', 'custom', 'lxMusic', 'qq-bound'].includes(this.service(p.key)));
                 if (other > nextIdx) fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
               }
+              // Defer queued normal pyncmd while an already-hit early pyncmd prefetch is actively
+              // probing/starting so we never launch a duplicate remote pyncmd request; if the hit
+              // fails probe/start, earlyPrefetchActive clears and finally pumps queued fallback.
+              if (
+                !opts.preserveSourceOrder &&
+                earlyPrefetchActive &&
+                earlyPrefetchHitConsumed &&
+                isNormalPyncmdProvider(fallbackList[nextIdx]!)
+              ) {
+                const other = fallbackList.findIndex(
+                  (p, i) => i > nextIdx && !isNormalPyncmdProvider(p)
+                );
+                if (other > nextIdx) {
+                  fallbackList.splice(nextIdx, 0, ...fallbackList.splice(other, 1));
+                } else {
+                  break;
+                }
+              }
               if (
                 !opts.preserveSourceOrder &&
                 retry &&
@@ -2237,6 +2312,10 @@ export class PlaybackSourceCoordinator {
             if (!provider.isOfficial && !provider.key.endsWith('#verified')) {
               attemptedFallbackServices.add(service);
             }
+            if (isNormalPyncmdProvider(provider)) {
+              pyncmdNormallyAttempted = true;
+              clearEarlyPrefetchTimer();
+            }
             incRunning(service);
             const workerCtrl = new AbortController();
             activeWorkerControllers.add(workerCtrl);
@@ -2248,9 +2327,6 @@ export class PlaybackSourceCoordinator {
             void (async () => {
               const at = this.nowFn();
               const key = provider.key.replace(/#verified$/, '');
-              if (!provider.isOfficial && !provider.key.endsWith('#verified') && key === 'pyncmd') {
-                pyncmdNormallyAttempted = true;
-              }
               // Keep one full-length fallback request while the other slot rotates.
               // Never shorten a manual choice, a retry, or the only remaining source.
               const patient = !provider.isOfficial && !patientAssigned;
