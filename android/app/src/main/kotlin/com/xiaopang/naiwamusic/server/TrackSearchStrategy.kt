@@ -19,6 +19,14 @@ internal object TrackSearchStrategy {
     private val CN_MOVEMENT_REGEX = Regex("""第\s*([一二三四五六七八九十百\d]{1,3})\s*乐章""")
     private val EN_MOVEMENT_REGEX = Regex("""\b(?:mov\.?|movement)\s*(1[0-2]|[1-9]|i{1,3}|iv|vi{0,3}|v|ix|x)\b""", RegexOption.IGNORE_CASE)
     private val ORDINAL_MOVEMENT_REGEX = Regex("""\b(1st|2nd|3rd|[4-9]th|1[0-2]th)\s+movement\b""", RegexOption.IGNORE_CASE)
+    private val OPUS_REGEX = Regex(
+        """(?:作品|(?<![a-z])op\.?)\s*(\d{1,4})(?:\s*(?:[-/]|[,，]?\s*(?:no\.?|第))\s*(\d{1,3}))?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CATALOG_OPUS_REGEX = Regex(
+        """(?<![a-z])(bwv|kv|k\.|rv|woo)\s*(\d{1,4})(?:\s*[-/]\s*(\d{1,3}))?""",
+        RegexOption.IGNORE_CASE
+    )
     private val TRAILING_OPUS_REGEX = Regex(
         """[\s,，;；\-–—]+(?:作品|op\.?|bwv|k\.?|l\.?|woo|rv)\s*[a-z0-9.\-–—/]*\s*$""",
         RegexOption.IGNORE_CASE
@@ -81,6 +89,78 @@ internal object TrackSearchStrategy {
         val targetMov = extractMovementNumber(targetNorm) ?: return false
         val candMov = extractMovementNumber(candNorm) ?: return false
         return targetMov != candMov
+    }
+
+    internal fun extractOpusSignature(normalizedLower: String): Pair<String, String>? {
+        if (normalizedLower.isBlank()) return null
+        OPUS_REGEX.find(normalizedLower)?.let { m ->
+            val major = m.groupValues[1].trimStart('0').ifEmpty { "0" }
+            val minorRaw = m.groupValues[2]
+            val minor = if (minorRaw.isNotEmpty()) minorRaw.trimStart('0').ifEmpty { "0" } else ""
+            val value = if (minor.isNotEmpty()) "$major-$minor" else major
+            return "op" to value
+        }
+        CATALOG_OPUS_REGEX.find(normalizedLower)?.let { m ->
+            val rawScheme = m.groupValues[1].lowercase()
+            val scheme = if (rawScheme == "kv" || rawScheme == "k.") "k" else rawScheme
+            val major = m.groupValues[2].trimStart('0').ifEmpty { "0" }
+            val minorRaw = m.groupValues[3]
+            val minor = if (minorRaw.isNotEmpty()) minorRaw.trimStart('0').ifEmpty { "0" } else ""
+            val value = if (minor.isNotEmpty()) "$major-$minor" else major
+            return scheme to value
+        }
+        return null
+    }
+
+    internal fun hasOpusMismatch(candNorm: String, targetNorm: String): Boolean {
+        val targetOpus = extractOpusSignature(targetNorm) ?: return false
+        val candOpus = extractOpusSignature(candNorm) ?: return false
+        if (targetOpus.first != candOpus.first) return true
+        val tParts = targetOpus.second.split('-')
+        val cParts = candOpus.second.split('-')
+        if (tParts[0] != cParts[0]) return true
+        if (tParts.size > 1 && cParts.size > 1 && tParts[1] != cParts[1]) return true
+        return false
+    }
+
+    internal fun canonicalizeClassicalTitleForCompare(normalizedLower: String): String {
+        if (normalizedLower.isBlank()) return ""
+        var result = normalizedLower
+        result = CN_MOVEMENT_REGEX.replace(result) { m ->
+            val n = parseMovementToken(m.groupValues[1])
+            if (n != null) " mov$n " else m.value
+        }
+        result = EN_MOVEMENT_REGEX.replace(result) { m ->
+            val n = parseMovementToken(m.groupValues[1])
+            if (n != null) " mov$n " else m.value
+        }
+        result = ORDINAL_MOVEMENT_REGEX.replace(result) { m ->
+            val n = parseMovementToken(m.groupValues[1])
+            if (n != null) " mov$n " else m.value
+        }
+        result = OPUS_REGEX.replace(result) { m ->
+            val major = m.groupValues[1].trimStart('0').ifEmpty { "0" }
+            val minorRaw = m.groupValues[2]
+            if (minorRaw.isNotEmpty()) {
+                val minor = minorRaw.trimStart('0').ifEmpty { "0" }
+                " op${major}no${minor} "
+            } else {
+                " op${major} "
+            }
+        }
+        result = CATALOG_OPUS_REGEX.replace(result) { m ->
+            val rawScheme = m.groupValues[1].lowercase()
+            val scheme = if (rawScheme == "kv" || rawScheme == "k.") "k" else rawScheme
+            val major = m.groupValues[2].trimStart('0').ifEmpty { "0" }
+            val minorRaw = m.groupValues[3]
+            if (minorRaw.isNotEmpty()) {
+                val minor = minorRaw.trimStart('0').ifEmpty { "0" }
+                " ${scheme}${major}no${minor} "
+            } else {
+                " ${scheme}${major} "
+            }
+        }
+        return result.replace(WHITESPACE_REGEX, " ").trim()
     }
 
     private fun cleanTitleForQuery(songName: String): String {

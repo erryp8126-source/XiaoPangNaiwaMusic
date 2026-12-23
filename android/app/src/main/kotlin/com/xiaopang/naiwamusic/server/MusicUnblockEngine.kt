@@ -1326,22 +1326,95 @@ class MusicUnblockEngine internal constructor(
             }
         }
 
+        private val HALFWIDTH_KATAKANA_MAP = charArrayOf(
+            '。', '[', ']', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ',
+            'ー', 'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ',
+            'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ',
+            'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '\u3099', '\u309A'
+        )
+
+        private fun composeKanaDakuten(base: Char): Char? = when (base) {
+            'う' -> 'ゔ'
+            'か' -> 'が'; 'き' -> 'ぎ'; 'く' -> 'ぐ'; 'け' -> 'げ'; 'こ' -> 'ご'
+            'さ' -> 'ざ'; 'し' -> 'じ'; 'す' -> 'ず'; 'せ' -> 'ぜ'; 'そ' -> 'ぞ'
+            'た' -> 'だ'; 'ち' -> 'ぢ'; 'つ' -> 'づ'; 'て' -> 'で'; 'と' -> 'ど'
+            'は' -> 'ば'; 'ひ' -> 'び'; 'ふ' -> 'ぶ'; 'へ' -> 'べ'; 'ほ' -> 'ぼ'
+            'ウ' -> 'ヴ'; 'ワ' -> 'ヷ'; 'ヰ' -> 'ヸ'; 'ヱ' -> 'ヹ'; 'ヲ' -> 'ヺ'
+            'カ' -> 'ガ'; 'キ' -> 'ギ'; 'ク' -> 'グ'; 'ケ' -> 'ゲ'; 'コ' -> 'ゴ'
+            'サ' -> 'ザ'; 'シ' -> 'ジ'; 'ス' -> 'ズ'; 'セ' -> 'ゼ'; 'ソ' -> 'ゾ'
+            'タ' -> 'ダ'; 'チ' -> 'ヂ'; 'ツ' -> 'ヅ'; 'テ' -> 'デ'; 'ト' -> 'ド'
+            'ハ' -> 'バ'; 'ヒ' -> 'ビ'; 'フ' -> 'ブ'; 'ヘ' -> 'ベ'; 'ホ' -> 'ボ'
+            else -> null
+        }
+
+        private fun composeKanaHandakuten(base: Char): Char? = when (base) {
+            'は' -> 'ぱ'; 'ひ' -> 'ぴ'; 'ふ' -> 'ぷ'; 'へ' -> 'ぺ'; 'ほ' -> 'ぽ'
+            'ハ' -> 'パ'; 'ヒ' -> 'ピ'; 'フ' -> 'プ'; 'ヘ' -> 'ペ'; 'ホ' -> 'ポ'
+            else -> null
+        }
+
+        /**
+         * Conservative Japanese kana canonicalization without broad NFKC:
+         * folds half-width katakana (\uFF61..\uFF9F) to full-width equivalents and composes
+         * kana + dakuten/handakuten combining or spacing marks into canonical NFC kana,
+         * leaving superscripts, fractions, Roman numerals, and circled numbers untouched.
+         */
+        internal fun normalizeJapaneseKana(raw: String): String {
+            if (raw.isEmpty()) return raw
+            var needsWork = false
+            for (ch in raw) {
+                if (ch in '\uFF61'..'\uFF9F' || ch == '\u3099' || ch == '\u309A' || ch == '\u309B' || ch == '\u309C') {
+                    needsWork = true
+                    break
+                }
+            }
+            if (!needsWork) return raw
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                val mapped = if (ch in '\uFF61'..'\uFF9F') {
+                    HALFWIDTH_KATAKANA_MAP[ch.code - 0xFF61]
+                } else {
+                    ch
+                }
+                if ((mapped == '\u3099' || mapped == '\u309B') && sb.isNotEmpty()) {
+                    val composed = composeKanaDakuten(sb[sb.length - 1])
+                    if (composed != null) {
+                        sb.setCharAt(sb.length - 1, composed)
+                        continue
+                    }
+                } else if ((mapped == '\u309A' || mapped == '\u309C') && sb.isNotEmpty()) {
+                    val composed = composeKanaHandakuten(sb[sb.length - 1])
+                    if (composed != null) {
+                        sb.setCharAt(sb.length - 1, composed)
+                        continue
+                    }
+                }
+                sb.append(mapped)
+            }
+            return sb.toString()
+        }
+
         internal fun normalizeTrackText(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
             val decoded = raw
                 .replace("&amp;", "&", ignoreCase = true)
                 .replace("&apos;", "'", ignoreCase = true)
                 .replace("&#39;", "'")
+                .replace("&#x27;", "'", ignoreCase = true)
                 .replace("&quot;", "\"", ignoreCase = true)
                 .replace("&nbsp;", " ", ignoreCase = true)
-            val sb = StringBuilder(decoded.length)
-            for (ch in foldTraditionalChinese(decoded)) {
+            val canonicalKana = normalizeJapaneseKana(foldTraditionalChinese(decoded))
+            val sb = StringBuilder(canonicalKana.length)
+            for (ch in canonicalKana) {
                 val mapped = when {
                     ch in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar()
                     ch == '\u3000' -> ' '
                     ch == '【' || ch == '「' -> '['
                     ch == '】' || ch == '」' -> ']'
                     ch == '《' || ch == '》' -> ' '
+                    ch == '\u2018' || ch == '\u2019' || ch == '\u02BC' || ch == '\u2032' -> '\''
+                    ch == '\u201C' || ch == '\u201D' -> '"'
+                    ch == '\u2010' || ch == '\u2011' || ch == '\u2012' || ch == '\u2013' || ch == '\u2014' || ch == '\u2212' -> '-'
                     else -> ch
                 }
                 sb.append(mapped)
@@ -1514,9 +1587,12 @@ class MusicUnblockEngine internal constructor(
                 if (candCore.isEmpty()) {
                     return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.BLANK_TITLE, false, false)
                 }
-                // 1a. 古典乐章防串门（优先归因乐章不符，避免被宽泛 title_mismatch 掩盖）
+                // 1a. 古典乐章与作品号防串门（优先归因乐章/作品号不符，避免被宽泛 title_mismatch 掩盖或放行错乐章/错作品）
                 if (TrackSearchStrategy.hasMovementMismatch(candRawNorm, targetRawNorm)) {
                     return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.MOVEMENT_MISMATCH, false, false)
+                }
+                if (TrackSearchStrategy.hasOpusMismatch(candRawNorm, targetRawNorm)) {
+                    return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
                 }
                 val targetAliases = extractTitleAliases(targetRawNorm)
                 val candAliases = extractTitleAliases(candRawNorm)
@@ -1535,7 +1611,20 @@ class MusicUnblockEngine internal constructor(
                         if (targetTokens.size >= 2 && targetTokens.all { candCore.contains(it) }) {
                             30
                         } else {
-                            return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
+                            val targetClassicalStr = TrackSearchStrategy.canonicalizeClassicalTitleForCompare(targetCoreStr)
+                            val candClassicalStr = TrackSearchStrategy.canonicalizeClassicalTitleForCompare(candCoreStr)
+                            val targetClassicalCore = compactTrackText(targetClassicalStr)
+                            val candClassicalCore = compactTrackText(candClassicalStr)
+                            val classicalChanged = targetClassicalCore != targetCore || candClassicalCore != candCore
+                            val classicalTokens = if (classicalChanged) extractWordTokens(targetClassicalStr) else emptyList()
+                            when {
+                                classicalChanged && targetClassicalCore.length >= 2 && candClassicalCore == targetClassicalCore -> 58
+                                classicalChanged && targetClassicalCore.length >= 2 && candClassicalCore.contains(targetClassicalCore) -> 40
+                                classicalChanged && candClassicalCore.length >= 2 && targetClassicalCore.contains(candClassicalCore) &&
+                                    candClassicalCore.length.toDouble() / targetClassicalCore.length.toDouble() >= 0.5 -> 32
+                                classicalChanged && classicalTokens.size >= 2 && classicalTokens.all { candClassicalCore.contains(it) } -> 30
+                                else -> return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
+                            }
                         }
                     }
                 }
