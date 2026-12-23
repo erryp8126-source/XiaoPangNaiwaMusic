@@ -19788,3 +19788,60 @@ test("R106 early prefetch lookup preserves cold-start, isolation, and single-loo
   assert.match(coordSrc, /!pyncmdFirstAttemptExited \|\|/);
   assert.match(coordSrc, /opts\.isExhaustedPrefetchStillValid\?\.\(\) === false/);
 });
+
+test("R107 early official pending takeover eligibility matrix and playerCore wiring", async () => {
+  const {
+    EARLY_OFFICIAL_PENDING_READY_WINDOW_MS,
+    EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS,
+    PlaybackSourceCoordinator,
+    shouldEnableAndroidEarlyOfficialPendingTakeover
+  } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  assert.equal(EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS, 1600);
+  assert.equal(EARLY_OFFICIAL_PENDING_READY_WINDOW_MS, 1000);
+  const pc = new PlaybackSourceCoordinator();
+  assert.equal(pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  assert.equal(pc.getEarlyOfficialPendingTakeoverWinCount(), 0);
+
+  const eligible = {
+    isAndroid: true,
+    hasOfficialProvider: true,
+    isNumericNetease: true,
+    initialPositionSec: 0,
+    preserveSourceOrder: false,
+    hasSongCustomConfig: false,
+    isExternalTrack: false,
+    useCustomApi: false,
+    unblockEnabled: true,
+    isOffline: false,
+    forceRefresh: false
+  };
+  assert.equal(shouldEnableAndroidEarlyOfficialPendingTakeover(eligible), true);
+  for (const denied of [
+    { ...eligible, isAndroid: false },
+    { ...eligible, hasOfficialProvider: false },
+    { ...eligible, isNumericNetease: false },
+    { ...eligible, initialPositionSec: 15 },
+    { ...eligible, preserveSourceOrder: true },
+    { ...eligible, hasSongCustomConfig: true },
+    { ...eligible, isExternalTrack: true },
+    { ...eligible, useCustomApi: true },
+    { ...eligible, unblockEnabled: false },
+    { ...eligible, isOffline: true },
+    { ...eligible, forceRefresh: true }
+  ]) {
+    assert.equal(shouldEnableAndroidEarlyOfficialPendingTakeover(denied), false);
+  }
+
+  const playerCoreSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/store/modules/playerCore.ts"),
+    "utf-8"
+  );
+  assert.match(
+    playerCoreSrc,
+    /allowEarlyOfficialPendingTakeover:\s*shouldEnableAndroidEarlyOfficialPendingTakeover\(\{[\s\S]{0,420}initialPositionSec:\s*sameTrackPosition[\s\S]{0,420}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
+  );
+});

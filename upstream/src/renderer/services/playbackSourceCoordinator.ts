@@ -72,6 +72,8 @@ export const TOTAL_PLAYBACK_BUDGET_MS = 8000;
 export const NATIVE_STARTUP_WINDOW_MS = 10_000;
 export const OFFICIAL_STABILITY_COOLDOWN_MS = 3 * 60 * 1000;
 const PENDING_START_TAKEOVER_DELAY_MS = 2500;
+export const EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS = 1600;
+export const EARLY_OFFICIAL_PENDING_READY_WINDOW_MS = 1000;
 const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
 export const SOLE_ROTATING_TAIL_EXTENSION_MS = 450;
@@ -327,6 +329,21 @@ export function shouldEnableAndroidExhaustedPyncmdHandoff(
   );
 }
 
+export function shouldEnableAndroidEarlyOfficialPendingTakeover(
+  params: AndroidAutoFirstRoundParams & {
+    hasOfficialProvider: boolean;
+    isNumericNetease: boolean;
+    initialPositionSec: number;
+  }
+): boolean {
+  return Boolean(
+    isAndroidAutoFirstRoundEligible(params) &&
+    params.hasOfficialProvider &&
+    params.isNumericNetease &&
+    !(params.initialPositionSec > 0)
+  );
+}
+
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
@@ -396,6 +413,7 @@ export interface PlayWithCoordinatorOptions {
   allowEarlyOfficialRetry?: boolean;
   allowPostNeutralGdWindow?: boolean;
   allowSoleRotatingTailExtension?: boolean;
+  allowEarlyOfficialPendingTakeover?: boolean;
   isExhaustedPrefetchStillValid?: () => boolean;
   consumeExhaustedPrefetchFallback?: (ctx: {
     signal: AbortSignal;
@@ -710,6 +728,8 @@ export class PlaybackSourceCoordinator {
   private earlyPrefetchChecks = 0;
   private earlyPrefetchHits = 0;
   private earlyPrefetchWins = 0;
+  private earlyOfficialPendingTakeovers = 0;
+  private earlyOfficialPendingTakeoverWins = 0;
 
   // Read-only counters for QA/diagnostics (no URLs, track IDs, or user data).
   public getPendingStartTakeoverCount(): number {
@@ -754,6 +774,14 @@ export class PlaybackSourceCoordinator {
 
   public getEarlyPrefetchWinCount(): number {
     return this.earlyPrefetchWins;
+  }
+
+  public getEarlyOfficialPendingTakeoverCount(): number {
+    return this.earlyOfficialPendingTakeovers;
+  }
+
+  public getEarlyOfficialPendingTakeoverWinCount(): number {
+    return this.earlyOfficialPendingTakeoverWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
@@ -1338,6 +1366,7 @@ export class PlaybackSourceCoordinator {
         let patientNeutralSkippedGd = false;
         let postNeutralGdWindowUsed = false;
         let soleRotatingTailExtensionUsed = false;
+        let earlyOfficialPendingTakeoverUsed = false;
         let exhaustedPrefetchAttempted = false;
         let earlyPrefetchAttempted = false;
         let earlyPrefetchActive = false;
@@ -1370,6 +1399,8 @@ export class PlaybackSourceCoordinator {
             postNeutralWindow?: boolean;
             soleRotatingTailExtended?: boolean;
             skipHealthObserve?: boolean;
+            earlyPrefetch?: boolean;
+            earlyOfficialPendingTakeoverTarget?: boolean;
           }
         >();
         const resolvingWorkers = new Map<
@@ -1380,8 +1411,14 @@ export class PlaybackSourceCoordinator {
 
         const activeWorkerControllers = new Set<AbortController>();
         const standbyVerifiedQueue: ResolvedCandidateAudio[] = [];
+        const standbyReadyAt = new Map<ResolvedCandidateAudio, number>();
         const abandonedPendingStartUrls = new Set<string>();
         let onStandbyReady: (() => void) | undefined;
+        const enqueueStandbyVerified = (cand: ResolvedCandidateAudio) => {
+          standbyReadyAt.set(cand, this.nowFn());
+          standbyVerifiedQueue.push(cand);
+          onStandbyReady?.();
+        };
 
         // Only abandon a slow pending start when another distinct URL already passed
         // verification and the device confirms that playback hasn't started.
@@ -1403,45 +1440,108 @@ export class PlaybackSourceCoordinator {
             return true;
           }
           const deadline = startedLoadAt + PENDING_START_TAKEOVER_DELAY_MS;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const cancelTimer = () => {
-            clearTimeout(timer);
-            timer = undefined;
+          const earlyDeadline = startedLoadAt + EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS;
+          const currentSource = sourceStarts.get(cand);
+          const canUseEarlyOfficialTakeover = Boolean(
+            opts.allowEarlyOfficialPendingTakeover &&
+            !retry &&
+            !forceRefresh &&
+            !opts.preserveSourceOrder &&
+            initialPositionSec <= 0 &&
+            preservedPosSec <= 0 &&
+            !earlyOfficialPendingTakeoverUsed &&
+            currentSource?.key === 'pyncmd' &&
+            !currentSource.skipHealthObserve &&
+            !currentSource.earlyPrefetch &&
+            !cand.fromOfficial
+          );
+          const isQualifyingEarlyOfficialStandby = (other: ResolvedCandidateAudio): boolean => {
+            if (
+              other.fromOfficial !== true ||
+              other.temporaryDowngrade ||
+              other.url === cand.url ||
+              abandonedPendingStartUrls.has(other.url) ||
+              sourceStarts.get(other)?.skipHealthObserve
+            ) {
+              return false;
+            }
+            const readyAt = standbyReadyAt.get(other);
+            if (readyAt === undefined) return false;
+            const readyDelay = readyAt - startedLoadAt;
+            return readyDelay >= 0 && readyDelay <= EARLY_OFFICIAL_PENDING_READY_WINDOW_MS;
+          };
+          let generalTimer: ReturnType<typeof setTimeout> | undefined;
+          let earlyTimer: ReturnType<typeof setTimeout> | undefined;
+          let tookOverViaEarlyOfficial = false;
+          const cancelTimers = () => {
+            clearTimeout(generalTimer);
+            clearTimeout(earlyTimer);
+            generalTimer = undefined;
+            earlyTimer = undefined;
           };
           const onControllerAbort = () => {
-            cancelTimer();
+            cancelTimers();
             onStandbyReady = undefined;
           };
           controller.signal.addEventListener('abort', onControllerAbort, { once: true });
           const standby = new Promise<false>((resolve) => {
             onStandbyReady = () => {
+              if (controller.signal.aborted) return;
               if (
-                timer ||
-                controller.signal.aborted ||
-                !standbyVerifiedQueue.some(
+                !generalTimer &&
+                standbyVerifiedQueue.some(
                   (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
                 )
               ) {
-                return;
+                generalTimer = setTimeout(() => {
+                  if (
+                    settled ||
+                    masterAbort.signal.aborted ||
+                    controller.signal.aborted ||
+                    captureCurrentPosition() > 0 ||
+                    !opts.canReplacePendingStart?.(cand.url)
+                  ) {
+                    return;
+                  }
+                  const index = standbyVerifiedQueue.findIndex(
+                    (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
+                  );
+                  if (index < 0) return;
+                  if (index > 0) standbyVerifiedQueue.unshift(...standbyVerifiedQueue.splice(index, 1));
+                  resolve(false);
+                }, Math.max(0, deadline - this.nowFn()));
+                (generalTimer as any).unref?.();
               }
-              timer = setTimeout(() => {
-                if (
-                  settled ||
-                  masterAbort.signal.aborted ||
-                  controller.signal.aborted ||
-                  captureCurrentPosition() > 0 ||
-                  !opts.canReplacePendingStart?.(cand.url)
-                ) {
-                  return;
-                }
-                const index = standbyVerifiedQueue.findIndex(
-                  (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
-                );
-                if (index < 0) return;
-                if (index > 0) standbyVerifiedQueue.unshift(...standbyVerifiedQueue.splice(index, 1));
-                resolve(false);
-              }, Math.max(0, deadline - this.nowFn()));
-              (timer as any).unref?.();
+              if (
+                canUseEarlyOfficialTakeover &&
+                !earlyTimer &&
+                standbyVerifiedQueue.some(isQualifyingEarlyOfficialStandby)
+              ) {
+                earlyTimer = setTimeout(() => {
+                  if (
+                    settled ||
+                    masterAbort.signal.aborted ||
+                    controller.signal.aborted ||
+                    captureCurrentPosition() > 0 ||
+                    !opts.canReplacePendingStart?.(cand.url)
+                  ) {
+                    return;
+                  }
+                  const earlyIdx = standbyVerifiedQueue.findIndex(isQualifyingEarlyOfficialStandby);
+                  if (earlyIdx < 0) return;
+                  const target = standbyVerifiedQueue[earlyIdx];
+                  if (earlyIdx > 0) {
+                    standbyVerifiedQueue.unshift(...standbyVerifiedQueue.splice(earlyIdx, 1));
+                  }
+                  const targetSource = sourceStarts.get(target);
+                  if (targetSource) {
+                    targetSource.earlyOfficialPendingTakeoverTarget = true;
+                  }
+                  tookOverViaEarlyOfficial = true;
+                  resolve(false);
+                }, Math.max(0, earlyDeadline - this.nowFn()));
+                (earlyTimer as any).unref?.();
+              }
             };
             onStandbyReady();
           });
@@ -1449,13 +1549,17 @@ export class PlaybackSourceCoordinator {
             const ready = await Promise.race([play.then(() => true), standby]);
             if (!ready) {
               this.pendingStartTakeovers += 1;
+              if (tookOverViaEarlyOfficial) {
+                earlyOfficialPendingTakeoverUsed = true;
+                this.earlyOfficialPendingTakeovers += 1;
+              }
               abandonedPendingStartUrls.add(cand.url);
               controller.abort();
               opts.onPhase?.('switching');
             }
             return ready;
           } finally {
-            cancelTimer();
+            cancelTimers();
             controller.signal.removeEventListener('abort', onControllerAbort);
             onStandbyReady = undefined;
           }
@@ -1492,6 +1596,12 @@ export class PlaybackSourceCoordinator {
             }
             if (source.soleRotatingTailExtended) {
               this.soleRotatingTailExtensionWins += 1;
+            }
+            if (source.earlyPrefetch) {
+              this.earlyPrefetchWins += 1;
+            }
+            if (source.earlyOfficialPendingTakeoverTarget) {
+              this.earlyOfficialPendingTakeoverWins += 1;
             }
             if (!source.skipHealthObserve) {
               this.observe(source.key, true, this.nowFn() - source.at);
@@ -1576,6 +1686,12 @@ export class PlaybackSourceCoordinator {
               if (abandonedPendingStartUrls.has(nextCand.url)) {
                 continue;
               }
+              if (
+                sourceStarts.get(nextCand)?.earlyPrefetch &&
+                opts.isExhaustedPrefetchStillValid?.() === false
+              ) {
+                continue;
+              }
               const seekSec = captureCurrentPosition();
               const switchCtrl = new AbortController();
               activeWorkerControllers.add(switchCtrl);
@@ -1598,7 +1714,9 @@ export class PlaybackSourceCoordinator {
               if (nextIdx < fallbackList.length) {
                 pumpWorkers();
               } else if (inFlight === 0 && standbyVerifiedQueue.length === 0) {
-                finishAllFailed();
+                if (!earlyPrefetchActive) {
+                  tryExhaustedPrefetchFallbackOrFinish();
+                }
               }
             }
           }
@@ -1762,7 +1880,12 @@ export class PlaybackSourceCoordinator {
                 platform: 'pyncmd',
                 fromOfficial: false
               };
-              sourceStarts.set(cand, { key: 'pyncmd', at: lookupAt, skipHealthObserve: true });
+              sourceStarts.set(cand, {
+                key: 'pyncmd',
+                at: lookupAt,
+                skipHealthObserve: true,
+                earlyPrefetch: true
+              });
 
               // Strictly single-player arbitration with racing normal providers.
               if (!optimisticClaimed) {
@@ -1834,7 +1957,6 @@ export class PlaybackSourceCoordinator {
                     }
                     return;
                   }
-                  this.earlyPrefetchWins += 1;
                   finishWithWinner(cand, lookupCtrl, false, false);
                 } catch {
                   optimisticVerifiedAndFinishing = false;
@@ -1845,29 +1967,26 @@ export class PlaybackSourceCoordinator {
                 return;
               }
 
-              if (!optimisticVerifiedAndFinishing) {
-                const probePassed = await opts
-                  .probeUrl(cand.url, {
-                    expectedDurationMs,
-                    bitrateBps: cand.br,
-                    timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
-                    signal: lookupCtrl.signal
-                  })
-                  .catch(() => false);
-                if (
-                  !probePassed ||
-                  settled ||
-                  masterAbort.signal.aborted ||
-                  lookupCtrl.signal.aborted ||
-                  opts.isExhaustedPrefetchStillValid?.() === false
-                ) {
-                  return;
-                }
-                standbyVerifiedQueue.push(cand);
-                onStandbyReady?.();
-                if (optimisticFailed) {
-                  await tryConsumeStandbyVerified();
-                }
+              const probePassed = await opts
+                .probeUrl(cand.url, {
+                  expectedDurationMs,
+                  bitrateBps: cand.br,
+                  timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                  signal: lookupCtrl.signal
+                })
+                .catch(() => false);
+              if (
+                !probePassed ||
+                settled ||
+                masterAbort.signal.aborted ||
+                lookupCtrl.signal.aborted ||
+                opts.isExhaustedPrefetchStillValid?.() === false
+              ) {
+                return;
+              }
+              enqueueStandbyVerified(cand);
+              if (optimisticFailed) {
+                await tryConsumeStandbyVerified();
               }
             } finally {
               if (onLookupAbort) {
@@ -2539,8 +2658,7 @@ export class PlaybackSourceCoordinator {
                   return;
                 }
 
-                standbyVerifiedQueue.push(cand);
-                onStandbyReady?.();
+                enqueueStandbyVerified(cand);
                 if (optimisticFailed) {
                   await tryConsumeStandbyVerified();
                 }

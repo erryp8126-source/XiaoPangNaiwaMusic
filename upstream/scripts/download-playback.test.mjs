@@ -58,7 +58,11 @@ import {
   isNativeActiveTrackDifferent,
   resolvePreparedAdjacentHandoff
 } from '../src/renderer/utils/playlistIndexSync.ts';
-import { PlaybackSourceCoordinator } from '../src/renderer/services/playbackSourceCoordinator.ts';
+import {
+  EARLY_OFFICIAL_PENDING_READY_WINDOW_MS,
+  EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS,
+  PlaybackSourceCoordinator
+} from '../src/renderer/services/playbackSourceCoordinator.ts';
 import {
   buildTrackPreferenceIdentity,
   createTrackSourceLearner,
@@ -5995,5 +5999,695 @@ test('R106 早查竞争单播放仲裁、失败不吞备用源、取消/A→B→
     if (tc.name === 'invalid_ctx' || tc.name === 'force_refresh' || tc.name === 'preserve_source_order') {
       assert.equal(calls, 0, tc.name);
     }
+  }
+});
+
+test('R107 安卓冷起播 pyncmd 卡住且真官方 1s 内就绪时 1600ms 精确接管，快歌零延迟并保留 2500ms 一般接管', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2_000_000 });
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeProvider = (key, planFn, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        const spec = planFn();
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener('abort', () => {
+          clearTimeout(id);
+          resolve(null);
+        }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 1) {
+      t.mock.timers.tick(1);
+      await flush(20);
+    }
+    if (!settled) throw new Error(`R107 test timed out: ${label}`);
+    return await job;
+  };
+  const runDualScenario = async (name, cfg) => {
+    const t0 = Date.now();
+    const pc = new PlaybackSourceCoordinator();
+    const events = [];
+    let pyncmdStartAt = null;
+    let pyncmdCancelAt = null;
+    let secondStartAt = null;
+    let secondSource = null;
+    let state = { loading: false, playing: false, position: 0 };
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r107-${name}`,
+      expectedDurationMs: 220466,
+      budgetMs: cfg.budgetMs ?? 8000,
+      startupWindowMs: 10000,
+      initialPositionSec: cfg.initialPositionSec ?? 0,
+      forceRefresh: cfg.forceRefresh ?? false,
+      preserveSourceOrder: cfg.preserveSourceOrder ?? false,
+      canRetryTimeout: cfg.canRetryTimeout ?? (() => false),
+      allowEarlyOfficialPendingTakeover: cfg.allowEarly ?? true,
+      externalSignal: cfg.externalSignal,
+      getPlayerPositionSec: cfg.getPlayerPositionSec,
+      canReplacePendingStart: (url) => {
+        if (cfg.canReplacePendingStart) {
+          return cfg.canReplacePendingStart(Date.now() - t0, url, state);
+        }
+        return state.loading && !state.playing && state.position === 0;
+      },
+      officialProvider: cfg.omitOfficial
+        ? null
+        : makeProvider(
+            'official',
+            () => ({
+              delayMs: cfg.officialResolveAtMs ?? 1409,
+              candidate: {
+                url: cfg.officialUrl ?? 'https://cdn.example.org/official_3398362045.mp3',
+                source: 'official',
+                platform: 'official',
+                fromOfficial: true,
+                temporaryDowngrade: cfg.officialTemporaryDowngrade ?? false,
+                time: 220466,
+                br: 320000
+              }
+            }),
+            true
+          ),
+      fallbackProviders: cfg.fallbackProviders ?? [
+        makeProvider(cfg.firstKey ?? 'pyncmd', () => ({
+          delayMs: cfg.firstResolveAtMs ?? 1371,
+          candidate: {
+            url: cfg.firstUrl ?? 'https://cdn.example.org/pyncmd_3398362045.mp3',
+            source: cfg.firstKey ?? 'pyncmd',
+            platform: cfg.firstKey ?? 'pyncmd',
+            time: 220466,
+            br: 320000
+          }
+        })),
+        ...(cfg.extraFallbacks ?? [])
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand, _seek, signal) => {
+        const nowRel = Date.now() - t0;
+        const label = cand.fromOfficial ? 'official' : cand.source;
+        if (pyncmdStartAt === null) {
+          pyncmdStartAt = nowRel;
+          state = { loading: true, playing: false, position: 0 };
+          events.push(`start:${label}@${nowRel}`);
+          if (cfg.firstCompletesInMs != null) {
+            await new Promise((resolve, reject) => {
+              const id = setTimeout(() => {
+                if (signal.aborted) return;
+                state = { loading: false, playing: true, position: 0.05 };
+                events.push(`load:${label}@${Date.now() - t0}`);
+                resolve();
+              }, cfg.firstCompletesInMs);
+              signal.addEventListener('abort', () => {
+                clearTimeout(id);
+                pyncmdCancelAt = Date.now() - t0;
+                events.push(`cancel:${label}@${pyncmdCancelAt}`);
+                reject(new Error('aborted'));
+              }, { once: true });
+            });
+            return;
+          }
+          await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              pyncmdCancelAt = Date.now() - t0;
+              events.push(`cancel:${label}@${pyncmdCancelAt}`);
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+          return;
+        }
+        secondStartAt = nowRel;
+        secondSource = label;
+        state = { loading: true, playing: false, position: 0 };
+        events.push(`start:${label}@${nowRel}`);
+        await new Promise((resolve, reject) => {
+          const id = setTimeout(() => {
+            if (signal.aborted) return;
+            state = { loading: false, playing: true, position: 0.02 };
+            events.push(`load:${label}@${Date.now() - t0}`);
+            resolve();
+          }, cfg.secondLoadMs ?? 200);
+          signal.addEventListener('abort', () => {
+            clearTimeout(id);
+            reject(new Error('aborted'));
+          }, { once: true });
+        });
+      }
+    });
+    const res = await advanceToDone(job, name);
+    return { pc, res, events, pyncmdStartAt, pyncmdCancelAt, secondStartAt, secondSource };
+  };
+
+  assert.equal(EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS, 1600);
+  assert.equal(EARLY_OFFICIAL_PENDING_READY_WINDOW_MS, 1000);
+
+  // 1) #87 3398362045 before (allowEarly=false -> 2500ms) vs after (allowEarly=true -> 1600ms, saving 900ms)
+  const before = await runDualScenario('87-before', { allowEarly: false, secondLoadMs: 2926 });
+  assert.equal(before.res.outcome, 'playing');
+  assert.equal(before.res.winnerProviderKey, 'official');
+  assert.equal(before.pyncmdCancelAt - before.pyncmdStartAt, 2500);
+  assert.equal(before.pc.getPendingStartTakeoverCount(), 1);
+  assert.equal(before.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  assert.equal(before.pc.getEarlyOfficialPendingTakeoverWinCount(), 0);
+
+  const after = await runDualScenario('87-after', { allowEarly: true, secondLoadMs: 2926 });
+  assert.equal(after.res.outcome, 'playing');
+  assert.equal(after.res.winnerProviderKey, 'official');
+  assert.equal(after.pyncmdCancelAt - after.pyncmdStartAt, 1600);
+  assert.equal(before.res.elapsedMs - after.res.elapsedMs, 900);
+  assert.deepEqual(after.events.slice(0, 3), [
+    'start:pyncmd@1371',
+    'cancel:pyncmd@2971',
+    'start:official@2971'
+  ]);
+  assert.equal(after.pc.getPendingStartTakeoverCount(), 1);
+  assert.equal(after.pc.getEarlyOfficialPendingTakeoverCount(), 1);
+  assert.equal(after.pc.getEarlyOfficialPendingTakeoverWinCount(), 1);
+  assert.deepEqual(
+    Object.keys(after.pc.recentTimings()[0]).sort(),
+    ['elapsedMs', 'firstStartMs', 'fromCache', 'outcome', 'retry', 'rotations']
+  );
+
+  // 2) Fast song zero delay
+  const fast = await runDualScenario('fast-song', { firstCompletesInMs: 180 });
+  assert.equal(fast.res.outcome, 'playing');
+  assert.equal(fast.res.winnerProviderKey, 'pyncmd');
+  assert.equal(fast.pyncmdCancelAt, null);
+  assert.equal(fast.res.elapsedMs, 1371 + 180);
+  assert.equal(fast.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(fast.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  // 3) Exact official pinning: kuwo standby arrives before official, 1600ms MUST choose official
+  const pinned = await runDualScenario('pin-official', {
+    officialResolveAtMs: 1430,
+    extraFallbacks: [
+      makeProvider('kuwo', () => ({
+        delayMs: 1390,
+        candidate: {
+          url: 'https://cdn.example.org/kuwo_early.mp3',
+          source: 'kuwo',
+          platform: 'kuwo',
+          time: 220466,
+          br: 320000
+        }
+      }))
+    ]
+  });
+  assert.equal(pinned.res.outcome, 'playing');
+  assert.equal(pinned.secondSource, 'official');
+  assert.equal(pinned.pyncmdCancelAt - pinned.pyncmdStartAt, 1600);
+  assert.equal(pinned.pc.getEarlyOfficialPendingTakeoverWinCount(), 1);
+
+  // 4) Exclusions: same URL, resume position (>0), live position (>0), paused/offline, cancelled, manual
+  const sameUrl = await runDualScenario('same-url', {
+    officialUrl: 'https://cdn.example.org/pyncmd_3398362045.mp3',
+    firstCompletesInMs: 3200
+  });
+  assert.equal(sameUrl.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(sameUrl.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  const resume = await runDualScenario('resume-pos', { initialPositionSec: 12, firstCompletesInMs: 3200 });
+  assert.equal(resume.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(resume.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  const livePos = await runDualScenario('live-pos', {
+    getPlayerPositionSec: () => 0.4,
+    firstCompletesInMs: 3200
+  });
+  assert.equal(livePos.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(livePos.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  const paused = await runDualScenario('paused', {
+    canReplacePendingStart: () => false,
+    firstCompletesInMs: 3200
+  });
+  assert.equal(paused.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(paused.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  const manual = await runDualScenario('manual', {
+    preserveSourceOrder: true,
+    firstCompletesInMs: 3200
+  });
+  assert.equal(manual.pc.getPendingStartTakeoverCount(), 0);
+  assert.equal(manual.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+
+  const cancelCtrl = new AbortController();
+  setTimeout(() => cancelCtrl.abort(), 2000);
+  const cancelled = await runDualScenario('cancelled', { externalSignal: cancelCtrl.signal });
+  assert.equal(cancelled.res.outcome, 'cancelled');
+  assert.equal(cancelled.pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  assert.equal(cancelled.secondStartAt, null);
+
+  // 5) Non-target scenes MUST preserve original 2500ms general takeover
+  for (const tc of [
+    { name: 'force-refresh', cfg: { forceRefresh: true } },
+    { name: 'non-pyncmd-first', cfg: { firstKey: 'kuwo' } },
+    { name: 'official-after-1s', cfg: { officialResolveAtMs: 1371 + 1001 } },
+    { name: 'official-temp-downgrade', cfg: { officialTemporaryDowngrade: true } },
+    {
+      name: 'non-official-only',
+      cfg: {
+        omitOfficial: true,
+        extraFallbacks: [
+          makeProvider('kuwo', () => ({
+            delayMs: 1409,
+            candidate: {
+              url: 'https://cdn.example.org/kuwo_standby.mp3',
+              source: 'kuwo',
+              platform: 'kuwo',
+              time: 220466,
+              br: 320000
+            }
+          }))
+        ]
+      }
+    },
+    {
+      name: 'guard-false-at-1600-true-at-2500',
+      cfg: {
+        canReplacePendingStart: (ms, _url, st) =>
+          ms >= 3500 && st.loading && !st.playing && st.position === 0
+      }
+    }
+  ]) {
+    const out = await runDualScenario(tc.name, tc.cfg);
+    assert.equal(out.res.outcome, 'playing', tc.name);
+    assert.equal(out.pyncmdCancelAt - out.pyncmdStartAt, 2500, tc.name);
+    assert.equal(out.pc.getPendingStartTakeoverCount(), 1, tc.name);
+    assert.equal(out.pc.getEarlyOfficialPendingTakeoverCount(), 0, tc.name);
+  }
+
+  // 6) R106 early prefetch starting as pyncmd (skipHealthObserve) stays independent -> 2500ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    let pfStart = null;
+    let pfCancel = null;
+    let state = { loading: false, playing: false, position: 0 };
+    let officialCalls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r107-r106-independent',
+      expectedDurationMs: 220466,
+      budgetMs: 8000,
+      startupWindowMs: 10000,
+      canRetryTimeout: () => false,
+      allowEarlyOfficialPendingTakeover: true,
+      canReplacePendingStart: () => state.loading && !state.playing && state.position === 0,
+      officialProvider: makeProvider('official', () => {
+        officialCalls += 1;
+        return { delayMs: 200 };
+      }, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 400, error: new Error('429') })),
+        makeProvider('kuwo', () => ({
+          delayMs: 1650,
+          candidate: { url: 'https://cdn.example.org/kuwo_1850.mp3', source: 'kuwo', platform: 'kuwo', time: 220466 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 5000 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => ({
+        url: 'https://cdn.example.org/early_pf.mp3',
+        source: 'pyncmd',
+        platform: 'pyncmd',
+        verified: true
+      }),
+      probeUrl: async () => true,
+      startPlayer: async (cand, _seek, signal) => {
+        if (cand.url.includes('early_pf')) {
+          pfStart = Date.now() - t0;
+          state = { loading: true, playing: false, position: 0 };
+          await new Promise((_r, rej) => {
+            signal.addEventListener('abort', () => {
+              pfCancel = Date.now() - t0;
+              rej(new Error('aborted'));
+            }, { once: true });
+          });
+        } else {
+          state = { loading: false, playing: true, position: 0.05 };
+        }
+      }
+    });
+    const res = await advanceToDone(job, 'r106-independent');
+    assert.equal(officialCalls, 1);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(pfCancel - pfStart, 2500);
+    assert.equal(pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  }
+
+  // 7) Second attempt (retry round after timeout) MUST NOT use 1600ms early takeover -> 2500ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const t0 = Date.now();
+    let round = 0;
+    let pyncmdStart = null;
+    let pyncmdCancel = null;
+    let state = { loading: false, playing: false, position: 0 };
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r107-retry-round-2500',
+      expectedDurationMs: 220466,
+      budgetMs: 8000,
+      startupWindowMs: 10000,
+      canRetryTimeout: () => true,
+      allowEarlyOfficialPendingTakeover: true,
+      canReplacePendingStart: () => state.loading && !state.playing && state.position === 0,
+      officialProvider: makeProvider('official', () => {
+        round += 1;
+        if (round === 1) return { delayMs: 9000 };
+        return {
+          delayMs: 1409,
+          candidate: { url: 'https://cdn.example.org/off_retry.mp3', source: 'official', platform: 'official', fromOfficial: true, time: 220466 }
+        };
+      }, true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => {
+          if (round === 1) return { delayMs: 9000 };
+          return {
+            delayMs: 1371,
+            candidate: { url: 'https://cdn.example.org/py_retry.mp3', source: 'pyncmd', platform: 'pyncmd', time: 220466 }
+          };
+        })
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand, _seek, signal) => {
+        if (!cand.fromOfficial) {
+          pyncmdStart = Date.now() - t0;
+          state = { loading: true, playing: false, position: 0 };
+          await new Promise((_r, rej) => {
+            signal.addEventListener('abort', () => {
+              pyncmdCancel = Date.now() - t0;
+              rej(new Error('aborted'));
+            }, { once: true });
+          });
+        } else {
+          state = { loading: false, playing: true, position: 0.02 };
+        }
+      }
+    });
+    const res = await advanceToDone(job, 'retry-round-2500', 25000);
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'official');
+    assert.equal(pyncmdCancel - pyncmdStart, 2500);
+    assert.equal(pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  }
+});
+
+test('R107 迟到事件隔离、连续快切 A→B→C / A→B→A、上下文失效与 R106 早查竞争修复', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 3_000_000 });
+  const flush = async (rounds = 10) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const makeProvider = (key, planFn, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        const spec = planFn();
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener('abort', () => {
+          clearTimeout(id);
+          resolve(null);
+        }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 1) {
+      t.mock.timers.tick(1);
+      await flush(20);
+    }
+    if (!settled) throw new Error(`R107 race test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) Late resolve from cancelled first pyncmd instance is completely ignored
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const winners = [];
+    let lateResolve;
+    let state = { loading: false, playing: false, position: 0 };
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r107-late-event',
+      expectedDurationMs: 220466,
+      budgetMs: 8000,
+      startupWindowMs: 10000,
+      canRetryTimeout: () => false,
+      allowEarlyOfficialPendingTakeover: true,
+      canReplacePendingStart: () => state.loading && !state.playing && state.position === 0,
+      officialProvider: makeProvider('official', () => ({
+        delayMs: 1409,
+        candidate: {
+          url: 'https://cdn.example.org/official_late.mp3',
+          source: 'official',
+          platform: 'official',
+          fromOfficial: true,
+          time: 220466
+        }
+      }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({
+          delayMs: 1371,
+          candidate: { url: 'https://cdn.example.org/pyncmd_late.mp3', source: 'pyncmd', platform: 'pyncmd', time: 220466 }
+        }))
+      ],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        winners.push(cand.url);
+        if (!cand.fromOfficial) {
+          state = { loading: true, playing: false, position: 0 };
+          await new Promise((resolve) => { lateResolve = resolve; });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        state = { loading: false, playing: true, position: 0.02 };
+      }
+    });
+    const res = await advanceToDone(job, 'late-event');
+    lateResolve?.();
+    await flush();
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'official');
+    assert.deepEqual(winners, [
+      'https://cdn.example.org/pyncmd_late.mp3',
+      'https://cdn.example.org/official_late.mp3'
+    ]);
+    assert.equal(pc.getEarlyOfficialPendingTakeoverWinCount(), 1);
+  }
+
+  // 2) Rapid A -> B -> C and A -> B -> A latest-request exclusive playback + listener cleanup
+  for (const seq of [['A', 'B', 'C'], ['A', 'B', 'A']]) {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    const ctrls = [];
+    const jobs = [];
+    for (let i = 0; i < seq.length; i++) {
+      const label = `${seq[i]}${i}`;
+      const ac = new AbortController();
+      if (ctrls.length > 0) ctrls[ctrls.length - 1].abort();
+      ctrls.push(ac);
+      const isLast = i === seq.length - 1;
+      jobs.push(pc.playWithVerificationAndFallback({
+        cacheKey: `r107-rapid-${seq[i]}`,
+        expectedDurationMs: 220466,
+        budgetMs: 8000,
+        startupWindowMs: 10000,
+        externalSignal: ac.signal,
+        allowEarlyOfficialPendingTakeover: true,
+        canReplacePendingStart: () => true,
+        officialProvider: makeProvider('official', () => ({
+          delayMs: isLast ? 120 : 1409,
+          candidate: { url: `https://cdn.example.org/${label}_off.mp3`, source: 'official', platform: 'official', fromOfficial: true, time: 220466 }
+        }), true),
+        fallbackProviders: [
+          makeProvider('pyncmd', () => ({
+            delayMs: isLast ? 400 : 1371,
+            candidate: { url: `https://cdn.example.org/${label}_py.mp3`, source: 'pyncmd', platform: 'pyncmd', time: 220466 }
+          }))
+        ],
+        probeUrl: async () => true,
+        startPlayer: async (cand) => {
+          started.push(cand.url);
+          if (!isLast) await new Promise(() => {});
+        }
+      }));
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    const results = [];
+    for (let i = 0; i < jobs.length; i++) {
+      results.push(await advanceToDone(jobs[i], `rapid-${seq.join('')}-${i}`, 3000));
+    }
+    for (let i = 0; i < results.length - 1; i++) {
+      assert.equal(results[i].outcome, 'cancelled');
+    }
+    assert.equal(results[results.length - 1].outcome, 'playing');
+    assert.deepEqual(started, [`https://cdn.example.org/${seq[seq.length - 1]}${seq.length - 1}_off.mp3`]);
+    assert.equal(pc.getEarlyOfficialPendingTakeoverCount(), 0);
+  }
+
+  // 3) Context changes invalidate cached entries cleanly
+  {
+    const pc = new PlaybackSourceCoordinator();
+    pc.setCachedVerifiedUrl('r107-ctx', { url: 'https://cdn.example.org/c1.mp3', source: 'official', verified: true });
+    assert.ok(pc.getCachedVerifiedUrl('r107-ctx'));
+    pc.bumpAuthContext();
+    assert.equal(pc.getCachedVerifiedUrl('r107-ctx'), null);
+    pc.setCachedVerifiedUrl('r107-ctx', { url: 'https://cdn.example.org/c2.mp3', source: 'official', verified: true });
+    pc.bumpQqBindingContext();
+    assert.equal(pc.getCachedVerifiedUrl('r107-ctx'), null);
+  }
+
+  // 4) R106 race: early lookup in flight while kuwo claims & fails and migu standby fails -> NO false finishAllFailed!
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const starts = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r107-r106-inflight-all-fail',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: new Error('429') })),
+        // kuwo resolves at 1810ms (during R106 lookup at 1800ms..1920ms), fails start at 1840ms
+        makeProvider('kuwo', () => ({
+          delayMs: 1510,
+          candidate: { url: 'https://cdn.example.org/kuwo_fail.mp3', source: 'kuwo', platform: 'kuwo', time: 247507 }
+        })),
+        // migu resolves at 1820ms as standby, fails start at 1860ms -> inFlight=0 while early lookup still in flight!
+        makeProvider('migu', () => ({
+          delayMs: 1320,
+          candidate: { url: 'https://cdn.example.org/migu_fail.mp3', source: 'migu', platform: 'migu', time: 247507 }
+        }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { url: 'https://cdn.example.org/early_rescue.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        starts.push(cand.url);
+        if (cand.url.includes('fail')) {
+          await new Promise((_r, rej) => setTimeout(() => rej(new Error('decode error')), 20));
+        }
+      }
+    });
+    const res = await advanceToDone(job, 'r106-inflight-all-fail');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.equal(res.winner?.url, 'https://cdn.example.org/early_rescue.mp3');
+    assert.equal(pc.getEarlyPrefetchHitCount(), 1);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+    assert.equal(starts.filter((u) => u.includes('early_rescue')).length, 1);
+  }
+
+  // 5) R106 race: early hit returns during optimisticVerifiedAndFinishing, then kuwo fails -> rescues from standby (and respects ctx invalidation)
+  for (const ctxValid of [true, false]) {
+    const pc = new PlaybackSourceCoordinator();
+    let valid = true;
+    const started = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r107-r106-finishing-${ctxValid}`,
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: new Error('429') })),
+        makeProvider('kuwo', () => ({
+          delayMs: 1510, // 300 + 1510 = 1810ms -> starts during R106 lookup (1800..1840ms)
+          candidate: { url: 'https://cdn.example.org/kuwo_throw.mp3', source: 'kuwo', platform: 'kuwo', time: 247507 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 3000 }))
+      ],
+      isExhaustedPrefetchStillValid: () => valid,
+      consumeExhaustedPrefetchFallback: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return { url: 'https://cdn.example.org/early_standby.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        started.push(cand.url);
+        if (cand.url.includes('kuwo_throw')) {
+          await new Promise((_r, rej) => setTimeout(() => {
+            if (!ctxValid) valid = false;
+            rej(new Error('late decode fail'));
+          }, 120));
+        }
+      }
+    });
+    const res = await advanceToDone(job, `r106-finishing-${ctxValid}`);
+    if (ctxValid) {
+      assert.equal(res.outcome, 'playing');
+      assert.equal(res.winner?.url, 'https://cdn.example.org/early_standby.mp3');
+      assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+    } else {
+      assert.notEqual(res.winner?.url, 'https://cdn.example.org/early_standby.mp3');
+      assert.equal(started.includes('https://cdn.example.org/early_standby.mp3'), false);
+      assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+    }
+  }
+
+  // 6) R106 race: early lookup in flight while kuwo succeeds -> R106 aborted, zero double playback
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    let earlyAborted = false;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r107-r106-inflight-kuwo-win',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: new Error('429') })),
+        makeProvider('kuwo', () => ({
+          delayMs: 1515,
+          candidate: { url: 'https://cdn.example.org/kuwo_ok.mp3', source: 'kuwo', platform: 'kuwo', time: 247507 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 3000 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: ({ signal }) =>
+        new Promise((resolve) => {
+          const id = setTimeout(() => {
+            resolve({ url: 'https://cdn.example.org/early_loser.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true });
+          }, 120);
+          signal.addEventListener('abort', () => {
+            earlyAborted = true;
+            clearTimeout(id);
+            resolve(null);
+          }, { once: true });
+        }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        started.push(cand.url);
+      }
+    });
+    const res = await advanceToDone(job, 'r106-inflight-kuwo-win');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(earlyAborted, true);
+    assert.deepEqual(started, ['https://cdn.example.org/kuwo_ok.mp3']);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 0);
   }
 });

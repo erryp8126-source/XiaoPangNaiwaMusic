@@ -24,6 +24,7 @@ import {
   playbackSourceCoordinator,
   shouldEnableAndroidAutoGdYield,
   shouldEnableAndroidAutoPrefetchReuse,
+  shouldEnableAndroidEarlyOfficialPendingTakeover,
   shouldEnableAndroidEarlyOfficialRetry,
   shouldEnableAndroidExhaustedPyncmdHandoff,
   shouldEnableAndroidPostNeutralGdWindow,
@@ -1611,6 +1612,19 @@ export const usePlayerCoreStore = defineStore(
             }),
             allowSoleRotatingTailExtension: shouldEnableAndroidSoleRotatingTailExtension({
               isAndroid: isAndroid(),
+              preserveSourceOrder,
+              hasSongCustomConfig,
+              isExternalTrack: isExtTrack,
+              useCustomApi,
+              unblockEnabled,
+              isOffline: isOfflineNow(),
+              forceRefresh: effectiveForceRefresh
+            }),
+            allowEarlyOfficialPendingTakeover: shouldEnableAndroidEarlyOfficialPendingTakeover({
+              isAndroid: isAndroid(),
+              hasOfficialProvider: Boolean(officialProvider),
+              isNumericNetease,
+              initialPositionSec: sameTrackPosition,
               preserveSourceOrder,
               hasSongCustomConfig,
               isExternalTrack: isExtTrack,
