@@ -5,6 +5,7 @@ import { fetchAndroidExhaustedPyncmdPrefetch } from '@/services/androidLocalPref
 import {
   PLAYBACK_MAX_CONCURRENT_SOURCES,
   PLAYBACK_PROBE_TIMEOUT_MS,
+  playbackSourceCoordinator,
   type ResolvedCandidateAudio,
   VERIFIED_PLAYBACK_URL_TTL_MS
 } from '@/services/playbackSourceCoordinator';
@@ -66,6 +67,76 @@ const CACHE_CONFIG = {
  */
 const failedCacheMap = new Map<string, number>();
 
+const QQ_BOUND_FAILED_PREFIX = 'qq-bound:g';
+
+function isNonCacheableQqBoundResult(result: MusicParseResult | null | undefined): boolean {
+  const payload = result?.data?.data;
+  if (!payload || typeof payload !== 'object') return false;
+  return (
+    payload.platform === 'qq-bound' ||
+    payload._strategy === 'qq-bound' ||
+    payload.source === 'qq-bound'
+  );
+}
+
+function readQqStoreGeneration(store: any): number {
+  const raw = store?.qqBindGeneration;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw === 'object' && typeof raw.value === 'number' && Number.isFinite(raw.value)) {
+    return raw.value;
+  }
+  return 0;
+}
+
+/**
+ * 区分已绑定 QQ 解析的暂时性故障（超时/取消/401 失效/网络/429/5xx）与真实无源未命中。
+ * 暂时性故障不得写入歌曲级负缓存，避免阻断同账号或切换账号后的正常重试。
+ */
+export function isTransientQqBoundFailure(errorOrResp: unknown): boolean {
+  if (!errorOrResp || typeof errorOrResp !== 'object') return false;
+  const obj = errorOrResp as any;
+  const respData = obj.response?.data ?? obj.data;
+  const status = Number(obj.response?.status ?? obj.status ?? 0);
+  const dataCode = Number(respData?.code ?? 0);
+
+  if (
+    Boolean(obj.isCancelled) ||
+    Boolean(respData?.cancelled) ||
+    Boolean(respData?.authExpired) ||
+    status === 401 ||
+    status === 408 ||
+    status === 429 ||
+    status === 499 ||
+    status >= 500 ||
+    dataCode === 401 ||
+    dataCode === 408 ||
+    dataCode === 429 ||
+    dataCode === 499 ||
+    dataCode >= 500
+  ) {
+    return true;
+  }
+
+  const name = typeof obj.name === 'string' ? obj.name : '';
+  const code = typeof obj.code === 'string' ? obj.code : '';
+  if (
+    name === 'AbortError' ||
+    name === 'CanceledError' ||
+    name === 'PlaybackCancelledError' ||
+    name === 'TimeoutError' ||
+    /^(?:ERR_CANCELED|ABORT_ERR|ETIMEDOUT|ECONNABORTED|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ERR_NETWORK|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i.test(
+      code
+    )
+  ) {
+    return true;
+  }
+
+  const msg = typeof obj.message === 'string' ? obj.message : '';
+  return /timeout|timed out|network error|aborted|canceled|cancelled|ECONN|ENOTFOUND|status code (401|408|429|5\d\d)/i.test(
+    msg
+  );
+}
+
 /**
  * 缓存管理器
  */
@@ -80,6 +151,10 @@ export class CacheManager {
     if (typeof id === 'number' && !Number.isFinite(id)) return null;
     try {
       const cached = await getData('music_url_cache', id as any);
+      if (isNonCacheableQqBoundResult(cached?.data)) {
+        await deleteData('music_url_cache', id as any);
+        return null;
+      }
       if (
         cached?.createTime &&
         Date.now() - cached.createTime < CACHE_CONFIG.MUSIC_URL_CACHE_TIME
@@ -117,6 +192,8 @@ export class CacheManager {
     musicSources?: string[]
   ): Promise<void> {
     if (typeof id === 'number' && !Number.isFinite(id)) return;
+    // 私有绑定账号解析地址严禁持久化写入 IndexedDB，防止解绑/换号后跨账号串用或 URL 泄露
+    if (isNonCacheableQqBoundResult(result)) return;
     try {
       // 深度克隆数据，确保可以被 IndexedDB 存储
       await saveData('music_url_cache', {
@@ -157,6 +234,20 @@ export class CacheManager {
     console.log(
       `添加失败缓存成功: ${strategyName} (缓存时间: ${CACHE_CONFIG.FAILED_CACHE_TIME / 1000}秒)`
     );
+  }
+
+  /**
+   * 清理过期绑定代次的 qq-bound 内存失败缓存（仅含数字代次键，不含凭据/账号/URL）
+   */
+  static pruneStaleQqBoundFailedCache(activeStrategyKey: string): void {
+    const activeSuffix = `_${activeStrategyKey}`;
+    const keysToDelete: string[] = [];
+    failedCacheMap.forEach((_, key) => {
+      if (key.includes(`_${QQ_BOUND_FAILED_PREFIX}`) && !key.endsWith(activeSuffix)) {
+        keysToDelete.push(key);
+      }
+    });
+    keysToDelete.forEach((key) => failedCacheMap.delete(key));
   }
 
   /**
@@ -628,45 +719,80 @@ class UnblockMusicStrategy implements MusicSourceStrategy {
 /**
  * 已绑定 QQ 音乐账号优先解析策略（仅使用 SecureCredentialStore/Keychain 或会话内存托管凭据）
  */
-class BoundQqMusicStrategy implements MusicSourceStrategy {
+export class BoundQqMusicStrategy implements MusicSourceStrategy {
   name = 'qq-bound';
   priority = 1.5;
 
   canHandle(): boolean {
     try {
       const store = usePlatformAccountsStore();
-      return Boolean(store.isQqBound && store.getQqCookie());
+      return Boolean(store.isQqBound && String(store.getQqCookie?.() || '').trim());
     } catch {
       return false;
     }
   }
 
   async parse(id: number | string, data: SongResult): Promise<MusicParseResult | null> {
-    if (CacheManager.isInFailedCache(id, this.name)) {
+    let store: any;
+    let cookieAtStart = '';
+    try {
+      store = usePlatformAccountsStore();
+      cookieAtStart = String(store?.getQqCookie?.() || '').trim();
+    } catch {
       return null;
     }
+    if (!store?.isQqBound || !cookieAtStart) return null;
+
+    const coordGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
+    const storeGenAtStart = readQqStoreGeneration(store);
+    const failedScopeKey = `${QQ_BOUND_FAILED_PREFIX}${coordGenAtStart}_${storeGenAtStart}`;
+    CacheManager.pruneStaleQqBoundFailedCache(failedScopeKey);
+    if (CacheManager.isInFailedCache(id, failedScopeKey)) {
+      return null;
+    }
+
+    const isSameActiveQqBinding = (): boolean => {
+      try {
+        const currentStore = usePlatformAccountsStore();
+        if (!currentStore?.isQqBound) return false;
+        const currentCookie = String(currentStore.getQqCookie?.() || '').trim();
+        if (!currentCookie || currentCookie !== cookieAtStart) return false;
+        if (readQqStoreGeneration(currentStore) !== storeGenAtStart) return false;
+        if (playbackSourceCoordinator.getQqBindingGeneration() !== coordGenAtStart) return false;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     try {
-      const store = usePlatformAccountsStore();
-      const cookie = store.getQqCookie();
       const artist = formatTrackArtistsForSearch(data);
       const qqMid = extractVerifiedQqMidFromTrack(data);
       const dt = extractTrackDurationMs(data);
-      if (!cookie || (!data?.name && !qqMid)) return null;
+      if (!data?.name && !qqMid) return null;
       const resp = await resolveQqBoundUnblockUrl({
         name: String(data?.name || ''),
         artist,
         dt,
         ...(qqMid ? { mid: qqMid } : {}),
-        cookie
+        cookie: cookieAtStart
       });
-      const resolvedUrl = resp?.data?.data?.url;
-      if (resolvedUrl) {
+      // await 之后强制重检当前绑定状态与代次，防止解绑/换号/再绑后旧结果晚到污染播放或缓存
+      if (!isSameActiveQqBinding()) {
+        return null;
+      }
+      if (isTransientQqBoundFailure(resp)) {
+        return null;
+      }
+      const qData = resp?.data?.data;
+      const resolvedUrl = qData?.url;
+      if (resolvedUrl && !isRestrictedAudioPreview(qData, dt)) {
         return {
           data: {
             code: 200,
             message: 'success',
             data: {
-              ...resp.data.data,
+              ...qData,
               url: resolvedUrl,
               platform: 'qq-bound',
               _strategy: 'qq-bound'
@@ -674,10 +800,20 @@ class BoundQqMusicStrategy implements MusicSourceStrategy {
           }
         };
       }
-      CacheManager.addFailedCache(id, this.name);
+      if (resolvedUrl) {
+        // 试听/预览片段直接拒绝，不作为有效播放源也不误写入持久化
+        return null;
+      }
+      CacheManager.addFailedCache(id, failedScopeKey);
       return null;
-    } catch {
-      CacheManager.addFailedCache(id, this.name);
+    } catch (error) {
+      if (!isSameActiveQqBinding()) {
+        return null;
+      }
+      if (isTransientQqBoundFailure(error)) {
+        return null;
+      }
+      CacheManager.addFailedCache(id, failedScopeKey);
       return null;
     }
   }
@@ -892,7 +1028,9 @@ export class MusicParser {
         console.log(
           `解析成功，使用策略: ${winner.strategyName}，耗时: ${(endTime - startTime).toFixed(2)}ms`
         );
-        await CacheManager.setCachedMusicUrl(id, winner.result, musicSources);
+        if (winner.strategyName !== 'qq-bound' && !isNonCacheableQqBoundResult(winner.result)) {
+          await CacheManager.setCachedMusicUrl(id, winner.result, musicSources);
+        }
         return winner.result;
       }
 

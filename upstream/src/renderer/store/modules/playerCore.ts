@@ -768,6 +768,16 @@ export const usePlayerCoreStore = defineStore(
         const ctx = syncPlaybackContextGenerations(qqBoundAtStart, qqCookieAtStart);
         ctxForUnblock = ctx;
         qqGenAtStart = playbackSourceCoordinator.getQqBindingGeneration();
+        const readQqStoreGen = (store: any): number => {
+          const raw = store?.qqBindGeneration;
+          if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+          if (raw && typeof raw === 'object' && typeof raw.value === 'number' && Number.isFinite(raw.value)) {
+            return raw.value;
+          }
+          return 0;
+        };
+        const qqStoreGenAtStart = readQqStoreGen(acctStoreRef);
+        const qqCookieTrimmedAtStart = String(qqCookieAtStart || '').trim();
         exactQqMid = extractVerifiedQqMidFromTrack(originalMusic);
         const crossPlatformIdentityForQq =
           !singleOverride && !exactQqMid && !songCustomConfig && !useCustomApi && unblockEnabled
@@ -779,13 +789,16 @@ export const usePlayerCoreStore = defineStore(
             : null;
         const qqMidToUse = exactQqMid || learnedQqMid || undefined;
 
-        if (!singleOverride && qqBoundAtStart && qqCookieAtStart && (originalMusic.name || exactQqMid)) {
+        if (!singleOverride && qqBoundAtStart && qqCookieTrimmedAtStart && (originalMusic.name || exactQqMid)) {
           fallbackProviders.push({
             key: 'qq-bound',
             resolve: async ({ signal, timeoutMs }) => {
               const stillSameQq = () =>
                 !signal.aborted &&
                 Boolean(acctStoreRef?.isQqBound) &&
+                (typeof acctStoreRef?.getQqCookie !== 'function' ||
+                  String(acctStoreRef.getQqCookie() || '').trim() === qqCookieTrimmedAtStart) &&
+                readQqStoreGen(acctStoreRef) === qqStoreGenAtStart &&
                 playbackSourceCoordinator.getQqBindingGeneration() === qqGenAtStart;
               if (!stillSameQq()) return null;
               const { resolveQqBoundUnblockUrl } = await import('@/api/platformBind');
@@ -799,11 +812,12 @@ export const usePlayerCoreStore = defineStore(
                     artist: artistStr,
                     dt: expectedDurationMs,
                     ...(qqMidToUse ? { mid: qqMidToUse } : {}),
-                    cookie: qqCookieAtStart
+                    cookie: qqCookieTrimmedAtStart
                   },
                   { signal, timeoutMs }
                 );
               } catch (err: any) {
+                if (!stillSameQq()) return null;
                 if (
                   err?.response?.status === 401 ||
                   err?.response?.data?.authExpired ||
@@ -818,13 +832,15 @@ export const usePlayerCoreStore = defineStore(
                 return null;
               }
               const qData = qqRes?.data?.data;
-              if (!qData?.url) return null;
+              if (!qData?.url || isRestrictedAudioPreview(qData, expectedDurationMs)) return null;
               return {
                 url: String(qData.url),
                 source: 'qq-bound',
                 strategy: 'qq-bound',
                 platform: 'qq-bound',
                 br: qData.br,
+                ...(qData.time !== undefined ? { time: qData.time } : {}),
+                ...(qData.freeTrialInfo !== undefined ? { freeTrialInfo: qData.freeTrialInfo } : {}),
                 ...(isValidQqSongMid(qData.mid) ? { qqMid: String(qData.mid).trim() } : {})
               };
             }

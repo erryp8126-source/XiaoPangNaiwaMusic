@@ -132,13 +132,14 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
 
   const bindQq = (profile: Omit<BoundPlatformProfile, 'boundAt'>, cookie: string) => {
     const cleanCookie = String(cookie || '').trim();
-    if (!cleanCookie) return;
+    const cleanUid = String(profile?.uid || '').trim();
+    if (!cleanCookie || !cleanUid) return;
     qqSessionCookie.value = cleanCookie;
     if (isAndroid()) {
       nativeSecureSetSecret(QQMUSIC_SECRET_KEY, cleanCookie);
     }
     qqProfile.value = {
-      uid: String(profile.uid || ''),
+      uid: cleanUid,
       nickname: String(profile.nickname || 'QQ 音乐用户'),
       avatar: String(profile.avatar || ''),
       isVip: Boolean(profile.isVip),
