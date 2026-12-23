@@ -579,16 +579,172 @@ class MusicPlaybackService : MediaSessionService() {
             inProgress: Boolean, sameTarget: Boolean, force: Boolean
         ): Boolean = force || !inProgress || !sameTarget
 
+        internal data class SyncQueueAlignment(
+            val queueIndex: Int,
+            val shouldReplaceQueue: Boolean,
+            val incomingSelectedId: String?,
+            val deferPrefetchForIncomingSelection: Boolean
+        )
+
+        internal fun alignSyncedQueue(
+            incomingItemIds: List<String>,
+            explicitIncomingIndex: Int?,
+            previousIndex: Int,
+            currentSongId: String,
+            pendingNativeSync: Boolean
+        ): SyncQueueAlignment {
+            if (pendingNativeSync && currentSongId.isNotBlank()) {
+                val idxInIncoming = incomingItemIds.indexOfFirst { it == currentSongId }
+                return if (idxInIncoming != -1) {
+                    SyncQueueAlignment(
+                        queueIndex = idxInIncoming,
+                        shouldReplaceQueue = true,
+                        incomingSelectedId = null,
+                        deferPrefetchForIncomingSelection = false
+                    )
+                } else {
+                    SyncQueueAlignment(
+                        queueIndex = previousIndex,
+                        shouldReplaceQueue = false,
+                        incomingSelectedId = null,
+                        deferPrefetchForIncomingSelection = false
+                    )
+                }
+            }
+
+            val effectiveIncomingIndex = explicitIncomingIndex ?: previousIndex
+            if (currentSongId.isNotBlank() && incomingItemIds.isNotEmpty()) {
+                val safeIdx = effectiveIncomingIndex.coerceIn(0, incomingItemIds.size - 1)
+                val alignedIdx = if (incomingItemIds[safeIdx] == currentSongId) {
+                    safeIdx
+                } else {
+                    val matchedIdx = incomingItemIds.indexOfFirst { it == currentSongId }
+                    if (matchedIdx != -1) matchedIdx else safeIdx
+                }
+                val explicitSelectedId = explicitIncomingIndex
+                    ?.takeIf { it in incomingItemIds.indices }
+                    ?.let { incomingItemIds[it].trim() }
+                    ?.takeIf { it.isNotEmpty() }
+                val deferForIncoming = explicitSelectedId != null && explicitSelectedId != currentSongId
+                return SyncQueueAlignment(
+                    queueIndex = alignedIdx,
+                    shouldReplaceQueue = true,
+                    incomingSelectedId = explicitSelectedId,
+                    deferPrefetchForIncomingSelection = deferForIncoming
+                )
+            }
+
+            return SyncQueueAlignment(
+                queueIndex = effectiveIncomingIndex.coerceAtLeast(0),
+                shouldReplaceQueue = true,
+                incomingSelectedId = null,
+                deferPrefetchForIncomingSelection = false
+            )
+        }
+
+        internal data class SyncQueueReconcileResult<T>(
+            val queue: List<T>,
+            val queueIndex: Int,
+            val queueChanged: Boolean,
+            val nextId: String?,
+            val incomingSelectedId: String?,
+            val deferredScheduleForIncomingSelection: Boolean
+        )
+
+        internal fun <T> reconcileSyncedQueue(
+            previousQueue: List<T>,
+            previousIndex: Int,
+            incomingItems: List<T>?,
+            itemId: (T) -> String,
+            explicitIncomingIndex: Int?,
+            currentSongId: String,
+            pendingNativeSync: Boolean,
+            isFm: Boolean,
+            sourceChanged: Boolean,
+            settingsChanged: Boolean,
+            preparedId: String,
+            inFlightNextId: String,
+            paused: Boolean,
+            applyQueue: (List<T>, Int) -> Unit,
+            onRevisionBump: () -> Unit,
+            clearLinks: () -> Unit,
+            discardNext: () -> Unit,
+            schedule: (Boolean) -> Unit
+        ): SyncQueueReconcileResult<T> {
+            var nextQueue = previousQueue
+            var nextIndex = previousIndex
+            var incomingSelectedId: String? = null
+            var deferForIncoming = false
+
+            if (incomingItems != null) {
+                val alignment = alignSyncedQueue(
+                    incomingItemIds = incomingItems.map(itemId),
+                    explicitIncomingIndex = explicitIncomingIndex,
+                    previousIndex = previousIndex,
+                    currentSongId = currentSongId,
+                    pendingNativeSync = pendingNativeSync
+                )
+                if (alignment.shouldReplaceQueue) {
+                    nextQueue = incomingItems
+                    nextIndex = alignment.queueIndex
+                }
+                incomingSelectedId = alignment.incomingSelectedId
+                deferForIncoming = alignment.deferPrefetchForIncomingSelection
+            }
+
+            applyQueue(nextQueue, nextIndex)
+
+            // 暂停期间也要移除已经失效的下一首，但等用户恢复播放再预取。
+            val nextId = when {
+                isFm -> null
+                nextQueue.size <= 1 -> ""
+                else -> itemId(nextQueue[(nextIndex.coerceIn(0, nextQueue.size - 1) + 1) % nextQueue.size])
+            }
+            val queueChanged = previousQueue != nextQueue || previousIndex != nextIndex
+            if (sourceChanged || settingsChanged || queueChanged) {
+                onRevisionBump()
+            }
+            reconcileNextTrack(
+                sourceChanged = sourceChanged,
+                settingsChanged = settingsChanged,
+                preparedId = preparedId,
+                nextId = nextId,
+                paused = paused,
+                clearLinks = clearLinks,
+                discardNext = discardNext,
+                schedule = schedule,
+                deferScheduleForIncomingSelection = deferForIncoming,
+                inFlightNextId = inFlightNextId
+            )
+            return SyncQueueReconcileResult(
+                queue = nextQueue,
+                queueIndex = nextIndex,
+                queueChanged = queueChanged,
+                nextId = nextId,
+                incomingSelectedId = incomingSelectedId,
+                deferredScheduleForIncomingSelection = deferForIncoming
+            )
+        }
+
         internal fun reconcileNextTrack(
-            sourceChanged: Boolean, settingsChanged: Boolean, preparedId: String, nextId: String?,
-            paused: Boolean, clearLinks: () -> Unit, discardNext: () -> Unit, schedule: (Boolean) -> Unit
+            sourceChanged: Boolean,
+            settingsChanged: Boolean,
+            preparedId: String,
+            nextId: String?,
+            paused: Boolean,
+            clearLinks: () -> Unit,
+            discardNext: () -> Unit,
+            schedule: (Boolean) -> Unit,
+            deferScheduleForIncomingSelection: Boolean = false,
+            inFlightNextId: String = ""
         ) {
-            // FM has no fixed next ID. An empty non-FM queue does invalidate a prepared item.
-            val stale = sourceChanged || settingsChanged ||
-                (nextId != null && preparedId.isNotBlank() && nextId != preparedId)
+            // FM has no fixed next ID. An empty non-FM queue does invalidate a prepared or in-flight item.
+            val preparedTargetChanged = nextId != null && preparedId.isNotBlank() && nextId != preparedId
+            val inFlightTargetChanged = nextId != null && inFlightNextId.isNotBlank() && nextId != inFlightNextId
+            val stale = sourceChanged || settingsChanged || preparedTargetChanged || inFlightTargetChanged
             if (stale) discardNext()
             if (sourceChanged) clearLinks()
-            if (!paused) schedule(stale)
+            if (!paused && !deferScheduleForIncomingSelection) schedule(stale)
         }
 
         internal data class SpeculativePrefetchResolution(
@@ -3976,7 +4132,9 @@ class MusicPlaybackService : MediaSessionService() {
                 val previousQueue = nativeQueue
                 val previousIndex = nativeQueueIndex
                 nativePlayMode = payload.get("playMode")?.asInt ?: nativePlayMode
-                val incomingIndex = payload.get("currentIndex")?.asInt ?: nativeQueueIndex
+                val explicitIncomingIndex = payload.get("currentIndex")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { el -> runCatching { el.asInt }.getOrNull() }
                 nativeMusicQuality = payload.get("musicQuality")?.asString?.ifBlank { "higher" } ?: "higher"
                 nativeIsFm = payload.get("isFm")?.asBoolean ?: false
                 stopAfterCurrent = payload.get("stopAfterCurrent")?.asBoolean ?: false
@@ -3993,7 +4151,7 @@ class MusicPlaybackService : MediaSessionService() {
                         .filter { it.isNotEmpty() }
                     if (srcs.isNotEmpty()) nativeUnblockSources = srcs
                 }
-                payload.getAsJsonArray("items")?.let { arr ->
+                val parsedItems = payload.getAsJsonArray("items")?.let { arr ->
                     val parsed = ArrayList<NativeQueueItem>(arr.size())
                     arr.forEach { el ->
                         if (el.isJsonObject) {
@@ -4013,52 +4171,37 @@ class MusicPlaybackService : MediaSessionService() {
                             )
                         }
                     }
-                    // 若后台原生刚切完歌且尚未回传 WebView，切勿被延迟的旧队列覆盖导致索引倒退
-                    if (pendingTrackSyncJson != null && isNativeManagedTrack && currentSongId.isNotBlank()) {
-                        val idxInIncoming = parsed.indexOfFirst { it.id == currentSongId }
-                        if (idxInIncoming != -1) {
-                            nativeQueue = parsed
-                            nativeQueueIndex = idxInIncoming
-                        }
-                    } else {
-                        nativeQueue = parsed
-                        if (currentSongId.isNotBlank() && parsed.isNotEmpty()) {
-                            val safeIdx = incomingIndex.coerceIn(0, parsed.size - 1)
-                            if (parsed[safeIdx].id == currentSongId) {
-                                nativeQueueIndex = safeIdx
-                            } else {
-                                val matchedIdx = parsed.indexOfFirst { it.id == currentSongId }
-                                nativeQueueIndex = if (matchedIdx != -1) matchedIdx else safeIdx
-                            }
-                        } else {
-                            nativeQueueIndex = incomingIndex.coerceAtLeast(0)
-                        }
-                    }
+                    parsed
                 }
 
-                // 暂停期间也要移除已经失效的下一首，但等用户恢复播放再预取。
-                val nextId = when {
-                    nativeIsFm -> null
-                    nativeQueue.size <= 1 -> ""
-                    else -> nativeQueue[(nativeQueueIndex.coerceIn(0, nativeQueue.size - 1) + 1) % nativeQueue.size].id
-                }
                 val sourceChanged = previousAccount != nativeUserCookie || previousSources != nativeUnblockSources
                 val settingsChanged = previousFm != nativeIsFm || prevQuality != nativeMusicQuality ||
                     prevMode != nativePlayMode || prevStopAfter != stopAfterCurrent
-                val queueChanged = previousQueue != nativeQueue || previousIndex != nativeQueueIndex
                 if (prevQuality != nativeMusicQuality) {
                     backgroundPrefetchFailureCache.clear()
                     invalidateEnginePrefetchHandoff()
                 }
-                if (sourceChanged || settingsChanged || queueChanged) {
-                    queueRevision += 1L
-                }
-                reconcileNextTrack(
+                val inFlightNextId = if (prebufferJob?.isActive == true) pendingPreparation?.target.orEmpty() else ""
+                val pendingNativeSync = pendingTrackSyncJson != null && isNativeManagedTrack && currentSongId.isNotBlank()
+                reconcileSyncedQueue(
+                    previousQueue = previousQueue,
+                    previousIndex = previousIndex,
+                    incomingItems = parsedItems,
+                    itemId = { it.id },
+                    explicitIncomingIndex = explicitIncomingIndex,
+                    currentSongId = currentSongId,
+                    pendingNativeSync = pendingNativeSync,
+                    isFm = nativeIsFm,
                     sourceChanged = sourceChanged,
                     settingsChanged = settingsChanged,
                     preparedId = prevNextId,
-                    nextId = nextId,
+                    inFlightNextId = inFlightNextId,
                     paused = userPaused,
+                    applyQueue = { updatedQueue, updatedIndex ->
+                        nativeQueue = updatedQueue
+                        nativeQueueIndex = updatedIndex
+                    },
+                    onRevisionBump = { queueRevision += 1L },
                     clearLinks = {
                         resolvedUrlCache.clear()
                         invalidateEnginePrefetchHandoff()
@@ -4066,7 +4209,9 @@ class MusicPlaybackService : MediaSessionService() {
                         backgroundPrefetchFailureCache.clear()
                     },
                     discardNext = ::discardPreparedNext,
-                    schedule = ::scheduleGaplessNextTrack
+                    schedule = { force ->
+                        scheduleGaplessNextTrack(forceRefresh = force)
+                    }
                 )
             }.onFailure {
                 Log.w(TAG, "syncQueue parse error: ${it.message}")
