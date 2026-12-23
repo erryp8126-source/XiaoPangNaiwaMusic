@@ -19762,3 +19762,29 @@ test("R104 androidLocalPrefetch rejects target switch across pre-send and post-f
     null
   );
 });
+
+test("R106 early prefetch lookup preserves cold-start, isolation, and single-lookup guards", async () => {
+  const {
+    EARLY_PREFETCH_LOOKUP_DELAY_MS,
+    PlaybackSourceCoordinator
+  } = await import(
+    pathToFileURL(
+      path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")
+    ).href
+  );
+  assert.equal(EARLY_PREFETCH_LOOKUP_DELAY_MS, 1800);
+  const pc = new PlaybackSourceCoordinator();
+  assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+  assert.equal(pc.getEarlyPrefetchHitCount(), 0);
+  assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+
+  const coordSrc = fs.readFileSync(
+    path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts"),
+    "utf-8"
+  );
+  assert.match(coordSrc, /\(opts\.initialPositionSec \?\? 0\) > 0 \|\|/);
+  assert.match(coordSrc, /!opts\.officialProvider \|\|/);
+  assert.match(coordSrc, /!officialFirstAttemptExited \|\|/);
+  assert.match(coordSrc, /!pyncmdFirstAttemptExited \|\|/);
+  assert.match(coordSrc, /opts\.isExhaustedPrefetchStillValid\?\.\(\) === false/);
+});

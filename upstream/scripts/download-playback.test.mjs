@@ -5605,3 +5605,395 @@ test('R104 目标切换（发出前/返回后/解析 JSON 后）均拒绝发送�
     assert.equal(consumeCalls, 0);
   }
 });
+
+test('R106 安卓冷起播前台 official/pyncmd 退出后 1.8s 提前查本机预取，保留耗尽兜底与单播放器仲裁', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_500_000 });
+  const {
+    PlaybackSourceCoordinator,
+    EARLY_PREFETCH_LOOKUP_DELAY_MS
+  } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  assert.equal(EARLY_PREFETCH_LOOKUP_DELAY_MS, 1800);
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const http429 = () => {
+    const err = new Error('Request failed with status code 429');
+    err.response = { status: 429 };
+    return err;
+  };
+  const makeProvider = (key, planFn, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        const spec = planFn();
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R106 test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) 108493 early hit at ~1800ms (saves ~3500ms vs exhausted 5380ms)
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const startMs = Date.now();
+    let cacheReady = false;
+    let consumed = false;
+    let lookupAt = null;
+    let startCalls = 0;
+    setTimeout(() => { cacheReady = true; }, 1622);
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-108493-early',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 350 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 665, error: http429() })),
+        makeProvider('kuwo', () => ({ delayMs: 3300 })),
+        makeProvider('migu', () => ({ delayMs: 2742 })),
+        makeProvider('gdmusic', () => ({ delayMs: 1769, error: http429() })),
+        makeProvider('kugou', () => ({ delayMs: 1804 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        lookupAt = Date.now() - startMs;
+        if (!cacheReady || consumed) return null;
+        consumed = true;
+        return { url: 'https://cdn.example.org/early_108493.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => { startCalls += 1; }
+    });
+    const res = await advanceToDone(job, '108493-early');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'pyncmd');
+    assert.equal(lookupAt, 1800);
+    assert.ok(res.elapsedMs <= 1840, `expected <=1840ms, got ${res.elapsedMs}`);
+    assert.equal(startCalls, 1);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchHitCount(), 1);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+    assert.deepEqual(Object.keys(pc.recentTimings()[0]).sort(), [
+      'elapsedMs',
+      'firstStartMs',
+      'fromCache',
+      'outcome',
+      'retry',
+      'rotations'
+    ]);
+  }
+
+  // 2) Preconditions met late (official exits at 2200ms) -> early check waits until 2200ms
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const startMs = Date.now();
+    let lookupAt = null;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-late-precond',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 2200 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 600, error: http429() })),
+        makeProvider('kuwo', () => ({ delayMs: 3500 })),
+        makeProvider('migu', () => ({ delayMs: 3500 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        lookupAt = Date.now() - startMs;
+        return { url: 'https://cdn.example.org/late_precond.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'late-precond');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(lookupAt, 2200);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 1);
+  }
+
+  // 3) Early miss at 1800ms + late publish at 2400ms -> exhausted fallback still catches it, never concurrent
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let cacheReady = false;
+    let inFlightLookup = 0;
+    let maxInFlightLookup = 0;
+    setTimeout(() => { cacheReady = true; }, 2400);
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-late-publish',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 350 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 665, error: http429() })),
+        makeProvider('kuwo', () => ({ delayMs: 3300 })),
+        makeProvider('migu', () => ({ delayMs: 2742 })),
+        makeProvider('gdmusic', () => ({ delayMs: 1769, error: http429() })),
+        makeProvider('kugou', () => ({ delayMs: 1804 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        inFlightLookup += 1;
+        maxInFlightLookup = Math.max(maxInFlightLookup, inFlightLookup);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlightLookup -= 1;
+        if (!cacheReady) return null;
+        return { url: 'https://cdn.example.org/late_pub.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'late-publish');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(maxInFlightLookup, 1);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(pc.getEarlyPrefetchHitCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchHitCount(), 1);
+    assert.equal(pc.getExhaustedPrefetchWinCount(), 1);
+  }
+
+  // 4) Normal fast path before 1800ms -> zero lookup calls, zero delay
+  {
+    const pc = new PlaybackSourceCoordinator();
+    let lookups = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-fast-path',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 350 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({
+          delayMs: 517,
+          candidate: { url: 'https://cdn.example.org/fast.mp3', source: 'pyncmd', platform: 'pyncmd', time: 247507 }
+        })),
+        makeProvider('kuwo', () => ({ delayMs: 3000 }))
+      ],
+      consumeExhaustedPrefetchFallback: async () => { lookups += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'fast-path');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.elapsedMs, 520);
+    assert.equal(lookups, 0);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+});
+
+test('R106 早查竞争单播放仲裁、失败不吞备用源、取消/A→B→A 隔离及冷起播/预算排除', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_550_000 });
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const http429 = () => {
+    const err = new Error('Request failed with status code 429');
+    err.response = { status: 429 };
+    return err;
+  };
+  const makeProvider = (key, planFn, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        const spec = planFn();
+        const id = setTimeout(() => {
+          if (signal.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal.addEventListener('abort', () => { clearTimeout(id); resolve(null); }, { once: true });
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.finally(() => { settled = true; });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 20) {
+      t.mock.timers.tick(20);
+      await flush();
+    }
+    if (!settled) throw new Error(`R106 arb test timed out: ${label}`);
+    return await job;
+  };
+
+  // 1) Racing normal provider claims playback while early lookup is in flight -> strictly ONE startPlayer call
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-race-single-player',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: http429() })),
+        // kuwo starts at 300ms and resolves at 1820ms (while early lookup at 1800ms takes 80ms -> returns at 1880ms)
+        makeProvider('kuwo', () => ({
+          delayMs: 1520,
+          candidate: { url: 'https://cdn.example.org/kuwo_win.mp3', source: 'kuwo', platform: 'kuwo', time: 247507 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 3000 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        return { url: 'https://cdn.example.org/early_late.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true };
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const res = await advanceToDone(job, 'race-single-player');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.deepEqual(started, ['https://cdn.example.org/kuwo_win.mp3']);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+  }
+
+  // 2) Early hit fails probeUrl -> normal standby candidate continues and wins (does not swallow backup!)
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-early-probe-fail',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      canRetryTimeout: () => false,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: http429() })),
+        makeProvider('kuwo', () => ({
+          delayMs: 1900,
+          candidate: { url: 'https://cdn.example.org/kuwo_backup.mp3', source: 'kuwo', platform: 'kuwo', time: 247507 }
+        })),
+        makeProvider('migu', () => ({ delayMs: 3000 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async () => ({
+        url: 'https://cdn.example.org/early_bad_probe.mp3',
+        source: 'pyncmd',
+        platform: 'pyncmd',
+        verified: true
+      }),
+      probeUrl: async (url) => !url.includes('early_bad_probe'),
+      startPlayer: async () => {}
+    });
+    const res = await advanceToDone(job, 'early-probe-fail');
+    assert.equal(res.outcome, 'playing');
+    assert.equal(res.winnerProviderKey, 'kuwo');
+    assert.equal(pc.getEarlyPrefetchHitCount(), 1);
+    assert.equal(pc.getEarlyPrefetchWinCount(), 0);
+    assert.equal(pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // 3) Fast A -> B -> A switch during early lookup cancels old A and never starts stale candidate
+  {
+    const pc = new PlaybackSourceCoordinator();
+    const started = [];
+    const acA1 = new AbortController();
+    let resolveStaleA1;
+    const jobA1 = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-switch-A',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      externalSignal: acA1.signal,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: http429() })),
+        makeProvider('kuwo', () => ({ delayMs: 3500 }))
+      ],
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: () => new Promise((r) => { resolveStaleA1 = r; }),
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    await flush();
+    for (let ms = 0; ms < 1820; ms += 20) { t.mock.timers.tick(20); await flush(); }
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 1);
+    acA1.abort();
+    const resA1 = await advanceToDone(jobA1, 'switch-A1', 500);
+    assert.equal(resA1.outcome, 'cancelled');
+
+    const acB = new AbortController();
+    const jobB = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-switch-B',
+      expectedDurationMs: 200000,
+      budgetMs: 8000,
+      externalSignal: acB.signal,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200, candidate: { url: 'https://cdn.example.org/B.mp3', source: 'official', time: 200000 } }), true),
+      fallbackProviders: [makeProvider('pyncmd', () => ({ delayMs: 1000 }))],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const resB = await advanceToDone(jobB, 'switch-B', 1000);
+    assert.equal(resB.outcome, 'playing');
+
+    const jobA2 = pc.playWithVerificationAndFallback({
+      cacheKey: 'r106-switch-A',
+      expectedDurationMs: 247507,
+      budgetMs: 8000,
+      officialProvider: makeProvider('official', () => ({ delayMs: 200, candidate: { url: 'https://cdn.example.org/A2.mp3', source: 'official', time: 247507 } }), true),
+      fallbackProviders: [makeProvider('pyncmd', () => ({ delayMs: 1000 }))],
+      probeUrl: async () => true,
+      startPlayer: async (cand) => { started.push(cand.url); }
+    });
+    const resA2 = await advanceToDone(jobA2, 'switch-A2', 1000);
+    assert.equal(resA2.outcome, 'playing');
+    resolveStaleA1?.({ url: 'https://cdn.example.org/stale_A1.mp3', source: 'pyncmd', platform: 'pyncmd', verified: true });
+    await flush();
+    assert.equal(started.includes('https://cdn.example.org/stale_A1.mp3'), false);
+  }
+
+  // 4) Exclusions: resume position (>0), forceRefresh, preserveSourceOrder, tight budget (2500ms), context invalid
+  for (const tc of [
+    { name: 'resume_pos', opts: { initialPositionSec: 42, budgetMs: 8000 } },
+    { name: 'force_refresh', opts: { forceRefresh: true, budgetMs: 8000 } },
+    { name: 'preserve_source_order', opts: { preserveSourceOrder: true, budgetMs: 8000 } },
+    { name: 'tight_budget', opts: { budgetMs: 2500 } },
+    { name: 'invalid_ctx', opts: { budgetMs: 8000, isExhaustedPrefetchStillValid: () => false } }
+  ]) {
+    const pc = new PlaybackSourceCoordinator();
+    let calls = 0;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r106-excl-${tc.name}`,
+      expectedDurationMs: 247507,
+      canRetryTimeout: () => false,
+      ...tc.opts,
+      officialProvider: makeProvider('official', () => ({ delayMs: 300 }), true),
+      fallbackProviders: [
+        makeProvider('pyncmd', () => ({ delayMs: 500, error: http429() })),
+        makeProvider('kuwo', () => ({ delayMs: 3500 }))
+      ],
+      consumeExhaustedPrefetchFallback: async () => { calls += 1; return null; },
+      probeUrl: async () => true,
+      startPlayer: async () => {}
+    });
+    await advanceToDone(job, tc.name);
+    assert.equal(pc.getEarlyPrefetchCheckCount(), 0, tc.name);
+    if (tc.name === 'invalid_ctx' || tc.name === 'force_refresh' || tc.name === 'preserve_source_order') {
+      assert.equal(calls, 0, tc.name);
+    }
+  }
+});

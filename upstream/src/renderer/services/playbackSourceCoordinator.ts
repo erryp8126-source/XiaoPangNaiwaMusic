@@ -76,6 +76,7 @@ const INDEPENDENT_SHORT_SLOT_GRACE_MS = 700;
 export const POST_NEUTRAL_GD_INDEPENDENT_WINDOW_MS = 4300;
 export const SOLE_ROTATING_TAIL_EXTENSION_MS = 450;
 export const EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS = 200;
+export const EARLY_PREFETCH_LOOKUP_DELAY_MS = 1800;
 export const MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS = 800;
 const MIN_REMAINING_BUDGET_AFTER_GRACE_MS = 2500;
 const MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS = 1500;
@@ -706,6 +707,9 @@ export class PlaybackSourceCoordinator {
   private exhaustedPrefetchChecks = 0;
   private exhaustedPrefetchHits = 0;
   private exhaustedPrefetchWins = 0;
+  private earlyPrefetchChecks = 0;
+  private earlyPrefetchHits = 0;
+  private earlyPrefetchWins = 0;
 
   // Read-only counters for QA/diagnostics (no URLs, track IDs, or user data).
   public getPendingStartTakeoverCount(): number {
@@ -738,6 +742,18 @@ export class PlaybackSourceCoordinator {
 
   public getExhaustedPrefetchWinCount(): number {
     return this.exhaustedPrefetchWins;
+  }
+
+  public getEarlyPrefetchCheckCount(): number {
+    return this.earlyPrefetchChecks;
+  }
+
+  public getEarlyPrefetchHitCount(): number {
+    return this.earlyPrefetchHits;
+  }
+
+  public getEarlyPrefetchWinCount(): number {
+    return this.earlyPrefetchWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
   private readonly health = new Map<string, { score: number; at: number }>();
@@ -1323,8 +1339,20 @@ export class PlaybackSourceCoordinator {
         let postNeutralGdWindowUsed = false;
         let soleRotatingTailExtensionUsed = false;
         let exhaustedPrefetchAttempted = false;
+        let earlyPrefetchAttempted = false;
+        let earlyPrefetchActive = false;
+        let earlyPrefetchHitConsumed = false;
+        let prefetchLookupInFlight = false;
+        let earlyPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
         let pyncmdNormallyAttempted = false;
+        let pyncmdFirstAttemptExited = false;
         let anyNormalCandidateProduced = false;
+        const clearEarlyPrefetchTimer = () => {
+          if (earlyPrefetchTimer !== undefined) {
+            clearTimeout(earlyPrefetchTimer);
+            earlyPrefetchTimer = undefined;
+          }
+        };
         let inFlight = 0;
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
@@ -1456,6 +1484,7 @@ export class PlaybackSourceCoordinator {
         ) => {
           if (settled) return;
           settled = true;
+          clearEarlyPrefetchTimer();
           const source = sourceStarts.get(winner);
           if (source) {
             if (source.postNeutralWindow) {
@@ -1506,6 +1535,7 @@ export class PlaybackSourceCoordinator {
         const finishAllFailed = () => {
           if (settled) return;
           settled = true;
+          clearEarlyPrefetchTimer();
           if (budgetTimedOut && !externallyCancelled) {
             const now = this.nowFn();
             for (const info of resolvingWorkers.values()) {
@@ -1528,6 +1558,7 @@ export class PlaybackSourceCoordinator {
         };
 
         const onMasterAborted = () => {
+          clearEarlyPrefetchTimer();
           finishAllFailed();
         };
         if (masterAbort.signal.aborted) {
@@ -1616,11 +1647,279 @@ export class PlaybackSourceCoordinator {
             remainingMs >= EARLY_OFFICIAL_RETRY_MIN_REMAINING_MS
           );
         };
+        const canRunEarlyPrefetchCheck = (): boolean => {
+          if (
+            !opts.consumeExhaustedPrefetchFallback ||
+            earlyPrefetchAttempted ||
+            exhaustedPrefetchAttempted ||
+            prefetchLookupInFlight ||
+            retry ||
+            forceRefresh ||
+            opts.preserveSourceOrder ||
+            (opts.initialPositionSec ?? 0) > 0 ||
+            preservedPosSec > 0 ||
+            settled ||
+            masterAbort.signal.aborted ||
+            externallyCancelled ||
+            budgetTimedOut ||
+            !opts.officialProvider ||
+            !officialFirstAttemptExited ||
+            !pyncmdNormallyAttempted ||
+            !pyncmdFirstAttemptExited ||
+            anyNormalCandidateProduced ||
+            optimisticClaimed ||
+            optimisticVerifiedAndFinishing ||
+            optimisticFailed ||
+            delivered.size > 0 ||
+            standbyVerifiedQueue.length > 0 ||
+            switchingInProgress ||
+            (inFlight === 0 && nextIdx >= fallbackList.length)
+          ) {
+            return false;
+          }
+          const now = this.nowFn();
+          const delayMs = Math.max(0, EARLY_PREFETCH_LOOKUP_DELAY_MS - (now - startedAt));
+          const remainingAtCheck = Math.max(0, startedAt + budgetMs - (now + delayMs));
+          return (
+            remainingAtCheck >=
+            EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS + MIN_REMAINING_BUDGET_FOR_EXHAUSTED_PREFETCH_MS
+          );
+        };
+
+        const runEarlyPrefetchCheck = () => {
+          if (
+            !canRunEarlyPrefetchCheck() ||
+            opts.isExhaustedPrefetchStillValid?.() === false
+          ) {
+            return;
+          }
+          earlyPrefetchAttempted = true;
+          earlyPrefetchActive = true;
+          prefetchLookupInFlight = true;
+          this.earlyPrefetchChecks += 1;
+          const lookupAt = this.nowFn();
+          const lookupCtrl = new AbortController();
+          activeWorkerControllers.add(lookupCtrl);
+          let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+          let onLookupAbort: (() => void) | undefined;
+          const clearLookupTimer = () => {
+            if (lookupTimer !== undefined) {
+              clearTimeout(lookupTimer);
+              lookupTimer = undefined;
+            }
+          };
+          const abortRace = new Promise<null>((resolve) => {
+            onLookupAbort = () => {
+              clearLookupTimer();
+              resolve(null);
+            };
+            lookupCtrl.signal.addEventListener('abort', onLookupAbort, { once: true });
+          });
+          lookupTimer = setTimeout(() => {
+            lookupTimer = undefined;
+            if (!lookupCtrl.signal.aborted) {
+              lookupCtrl.abort();
+            }
+          }, EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS);
+
+          void (async () => {
+            try {
+              const lookupWork = Promise.resolve()
+                .then(() =>
+                  opts.consumeExhaustedPrefetchFallback!({
+                    signal: lookupCtrl.signal,
+                    timeoutMs: EXHAUSTED_PREFETCH_LOOKUP_TIMEOUT_MS
+                  })
+                )
+                .catch(() => null);
+              void lookupWork.catch(() => {});
+              const rawCand = await Promise.race([lookupWork, abortRace]);
+              clearLookupTimer();
+              prefetchLookupInFlight = false;
+              if (
+                settled ||
+                masterAbort.signal.aborted ||
+                lookupCtrl.signal.aborted ||
+                opts.isExhaustedPrefetchStillValid?.() === false ||
+                !rawCand?.url ||
+                !rawCand.url.startsWith('http') ||
+                rawCand.verified !== true ||
+                String(rawCand.platform || rawCand.source || '').trim().toLowerCase() !== 'pyncmd'
+              ) {
+                return;
+              }
+              if (
+                isSuspiciousTrialAudioUrl(rawCand.url) ||
+                isRestrictedAudioPreview(rawCand, expectedDurationMs)
+              ) {
+                return;
+              }
+              earlyPrefetchHitConsumed = true;
+              this.earlyPrefetchHits += 1;
+              const cand: ResolvedCandidateAudio = {
+                ...rawCand,
+                source: 'pyncmd',
+                platform: 'pyncmd',
+                fromOfficial: false
+              };
+              sourceStarts.set(cand, { key: 'pyncmd', at: lookupAt, skipHealthObserve: true });
+
+              // Strictly single-player arbitration with racing normal providers.
+              if (!optimisticClaimed) {
+                optimisticClaimed = true;
+                const initialSeekSec = captureCurrentPosition();
+                const startAttemptAt = this.nowFn();
+                let playErrorOccurred = false;
+                const probeAbort = new AbortController();
+                const forwardAbort = () => probeAbort.abort();
+                lookupCtrl.signal.addEventListener('abort', forwardAbort, { once: true });
+                const playPromise = Promise.resolve()
+                  .then(() => startCandidate(cand, initialSeekSec, lookupCtrl.signal))
+                  .catch((err) => {
+                    playErrorOccurred = true;
+                    probeAbort.abort();
+                    throw err;
+                  });
+                void playPromise.catch(() => {});
+                const probePassed = await opts
+                  .probeUrl(cand.url, {
+                    expectedDurationMs,
+                    bitrateBps: cand.br,
+                    timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                    signal: probeAbort.signal
+                  })
+                  .catch(() => false);
+                lookupCtrl.signal.removeEventListener('abort', forwardAbort);
+                if (
+                  settled ||
+                  masterAbort.signal.aborted ||
+                  lookupCtrl.signal.aborted ||
+                  opts.isExhaustedPrefetchStillValid?.() === false
+                ) {
+                  if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
+                  if (!settled && !masterAbort.signal.aborted) {
+                    optimisticFailed = true;
+                    switchedAfterFailure = true;
+                  }
+                  return;
+                }
+                if (!probePassed || playErrorOccurred) {
+                  if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
+                  captureCurrentPosition();
+                  optimisticFailed = true;
+                  switchedAfterFailure = true;
+                  return;
+                }
+                optimisticVerifiedAndFinishing = true;
+                try {
+                  const ready = await awaitPendingStartWithStandby(
+                    cand,
+                    lookupCtrl,
+                    playPromise,
+                    initialSeekSec,
+                    startAttemptAt
+                  );
+                  if (
+                    !ready ||
+                    settled ||
+                    masterAbort.signal.aborted ||
+                    lookupCtrl.signal.aborted ||
+                    opts.isExhaustedPrefetchStillValid?.() === false
+                  ) {
+                    if (!lookupCtrl.signal.aborted) lookupCtrl.abort();
+                    optimisticVerifiedAndFinishing = false;
+                    if (!settled && !masterAbort.signal.aborted) {
+                      optimisticFailed = true;
+                      switchedAfterFailure = true;
+                    }
+                    return;
+                  }
+                  this.earlyPrefetchWins += 1;
+                  finishWithWinner(cand, lookupCtrl, false, false);
+                } catch {
+                  optimisticVerifiedAndFinishing = false;
+                  captureCurrentPosition();
+                  optimisticFailed = true;
+                  switchedAfterFailure = true;
+                }
+                return;
+              }
+
+              if (!optimisticVerifiedAndFinishing) {
+                const probePassed = await opts
+                  .probeUrl(cand.url, {
+                    expectedDurationMs,
+                    bitrateBps: cand.br,
+                    timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                    signal: lookupCtrl.signal
+                  })
+                  .catch(() => false);
+                if (
+                  !probePassed ||
+                  settled ||
+                  masterAbort.signal.aborted ||
+                  lookupCtrl.signal.aborted ||
+                  opts.isExhaustedPrefetchStillValid?.() === false
+                ) {
+                  return;
+                }
+                standbyVerifiedQueue.push(cand);
+                onStandbyReady?.();
+                if (optimisticFailed) {
+                  await tryConsumeStandbyVerified();
+                }
+              }
+            } finally {
+              if (onLookupAbort) {
+                lookupCtrl.signal.removeEventListener('abort', onLookupAbort);
+              }
+              clearLookupTimer();
+              activeWorkerControllers.delete(lookupCtrl);
+              earlyPrefetchActive = false;
+              prefetchLookupInFlight = false;
+              if (!settled && !masterAbort.signal.aborted && !switchingInProgress) {
+                if (optimisticFailed && standbyVerifiedQueue.length > 0) {
+                  void tryConsumeStandbyVerified();
+                } else if (nextIdx < fallbackList.length) {
+                  pumpWorkers();
+                } else if (inFlight === 0 && standbyVerifiedQueue.length === 0) {
+                  if (earlyPrefetchHitConsumed) {
+                    finishAllFailed();
+                  } else {
+                    tryExhaustedPrefetchFallbackOrFinish();
+                  }
+                }
+              }
+            }
+          })();
+        };
+
+        const maybeScheduleEarlyPrefetch = () => {
+          if (earlyPrefetchTimer !== undefined || !canRunEarlyPrefetchCheck()) {
+            return;
+          }
+          const delayMs = Math.max(0, EARLY_PREFETCH_LOOKUP_DELAY_MS - (this.nowFn() - startedAt));
+          if (delayMs === 0) {
+            runEarlyPrefetchCheck();
+          } else {
+            earlyPrefetchTimer = setTimeout(() => {
+              earlyPrefetchTimer = undefined;
+              if (canRunEarlyPrefetchCheck()) {
+                runEarlyPrefetchCheck();
+              }
+            }, delayMs);
+          }
+        };
+
         const tryExhaustedPrefetchFallbackOrFinish = () => {
+          clearEarlyPrefetchTimer();
           const liveRemainingMs = Math.max(0, startedAt + budgetMs - this.nowFn());
           if (
             !opts.consumeExhaustedPrefetchFallback ||
             exhaustedPrefetchAttempted ||
+            earlyPrefetchActive ||
+            earlyPrefetchHitConsumed ||
+            prefetchLookupInFlight ||
             retry ||
             forceRefresh ||
             opts.preserveSourceOrder ||
@@ -1641,6 +1940,7 @@ export class PlaybackSourceCoordinator {
             return;
           }
           exhaustedPrefetchAttempted = true;
+          prefetchLookupInFlight = true;
           this.exhaustedPrefetchChecks += 1;
           const lookupAt = this.nowFn();
           const lookupCtrl = new AbortController();
@@ -1776,6 +2076,7 @@ export class PlaybackSourceCoordinator {
               }
               clearLookupTimer();
               activeWorkerControllers.delete(lookupCtrl);
+              prefetchLookupInFlight = false;
             }
           })();
         };
@@ -2062,6 +2363,7 @@ export class PlaybackSourceCoordinator {
 
                 if (rawCand?.url) {
                   anyNormalCandidateProduced = true;
+                  clearEarlyPrefetchTimer();
                 }
                 if (
                   settled ||
@@ -2276,6 +2578,9 @@ export class PlaybackSourceCoordinator {
                 if (provider.isOfficial && !retry && !isEarlyOfficialRetry) {
                   officialFirstAttemptExited = true;
                 }
+                if (!provider.isOfficial && !retry && !provider.key.endsWith('#verified') && key === 'pyncmd') {
+                  pyncmdFirstAttemptExited = true;
+                }
                 decRunning(service);
                 if (!settled && !masterAbort.signal.aborted && !cancelledByError) {
                   if (rotated) {
@@ -2304,8 +2609,11 @@ export class PlaybackSourceCoordinator {
                     (nextIdx < fallbackList.length || inFlight > 0)
                   ) {
                     pumpWorkers();
+                    maybeScheduleEarlyPrefetch();
                   } else if (inFlight === 0 && standbyVerifiedQueue.length === 0 && !switchingInProgress) {
-                    tryExhaustedPrefetchFallbackOrFinish();
+                    if (!earlyPrefetchActive) {
+                      tryExhaustedPrefetchFallbackOrFinish();
+                    }
                   }
                 }
               }
@@ -2319,7 +2627,9 @@ export class PlaybackSourceCoordinator {
             standbyVerifiedQueue.length === 0 &&
             !switchingInProgress
           ) {
-            tryExhaustedPrefetchFallbackOrFinish();
+            if (!earlyPrefetchActive) {
+              tryExhaustedPrefetchFallbackOrFinish();
+            }
           }
         };
 
