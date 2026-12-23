@@ -170,6 +170,8 @@ export const usePlayerStore = defineStore('player', () => {
     preloadNextSongs: playlist.preloadNextSongs,
     nextPlay: playlist.nextPlay,
     prevPlay: playlist.prevPlay,
+    manualNextPlay: playlist.manualNextPlay,
+    manualPrevPlay: playlist.manualPrevPlay,
     setPlayListDrawerVisible: playlist.setPlayListDrawerVisible,
     setPlay: playlist.setPlay,
 

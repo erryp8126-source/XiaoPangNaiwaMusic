@@ -19845,3 +19845,458 @@ test("R107 early official pending takeover eligibility matrix and playerCore wir
     /allowEarlyOfficialPendingTakeover:\s*shouldEnableAndroidEarlyOfficialPendingTakeover\(\{[\s\S]{0,420}initialPositionSec:\s*sameTrackPosition[\s\S]{0,420}forceRefresh:\s*effectiveForceRefresh[\s\S]{0,40}\}\)/
   );
 });
+
+test("R108 Android manual switch entrypoints allow 0/240/480ms taps while preserving dedup, prepared safety, pause guard, and non-Android 500ms throttle", async (t) => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath } = await import("node:url");
+  const rendererRoot = path.join(repoRoot, "upstream/src/renderer");
+  const resolveTsPath = (base) => {
+    for (const cand of [base, `${base}.ts`, `${base}.mts`, path.join(base, "index.ts")]) {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return pathToFileURL(cand).href;
+    }
+    return null;
+  };
+  const lsStore = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevEnv = globalThis.__r108TestEnv;
+
+  const env = {
+    core: null,
+    offline: false,
+    settings: { enabledMusicSources: ["pyncmd", "kuwo", "migu"] },
+    sleepTimer: { type: "none", remainingSongs: 0, stopped: 0, stopPlayback() { this.stopped += 1; } },
+    recommend: [],
+    audio: {
+      paused: 0,
+      stopped: 0,
+      pause() { this.paused += 1; },
+      stop() { this.stopped += 1; },
+      getCurrentSound: () => null,
+      getCurrentTrack: () => env.core?.playMusic ?? null
+    },
+    requests: { cancelAllRequests() {} }
+  };
+  globalThis.__r108TestEnv = env;
+  globalThis.localStorage = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(String(k), String(v)); },
+    removeItem: (k) => { lsStore.delete(k); },
+    clear: () => { lsStore.clear(); }
+  };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, createElement: () => ({}) };
+
+  const virtualModules = new Map([
+    [
+      "virtual:r108t-vue",
+      `export const ref = (v) => ({ value: v });
+       export const shallowRef = (v) => ({ value: v });
+       export const reactive = (v) => v;
+       export const computed = (fn) => ({ get value() { return fn(); } });
+       export const watch = () => () => {};`
+    ],
+    [
+      "virtual:r108t-pinia",
+      `export const defineStore = (_id, setup) => () => setup();
+       export const storeToRefs = (store) => store;`
+    ],
+    ["virtual:r108t-lodash", `export const debounce = (fn) => fn;`],
+    ["virtual:r108t-audio", `export const audioService = globalThis.__r108TestEnv.audio;`],
+    ["virtual:r108t-req", `export const playbackRequestManager = globalThis.__r108TestEnv.requests;`],
+    ["virtual:r108t-song-cfg", `export const SongSourceConfigManager = { getConfig: () => null };`],
+    [
+      "virtual:r108t-diag",
+      `export const MAX_SINGLE_TRACK_RETRIES = 2;
+       export const shouldRetrySingleTrack = (count, code) => count < 2 && code !== 'offline' && code !== 'source-unavailable' && code !== 'timeout';`
+    ],
+    ["virtual:r108t-feedback", `export const notifyPlaybackBufferingRetry = () => {}; export const notifyPlaybackUnavailable = () => {};`],
+    ["virtual:r108t-notice", `export const playbackNoticeRegistry = { shouldEmitUnavailableFallbackToast: () => false };`],
+    ["virtual:r108t-player-utils", `export const performShuffle = (list) => [...list];`],
+    ["virtual:r108t-storage", `export const safeSetStorageString = (s, k, v) => s.setItem(k, v);`],
+    ["virtual:r108t-tombstones", `export const syncTombstoneStore = { recordPlaylistUpsert() {}, recordPlaylistDelete() {}, recordPlaylistTrackDelete() {} };`],
+    ["virtual:r108t-api-home", `export const getRecommendMusic = async () => ({ data: { result: globalThis.__r108TestEnv.recommend } });`],
+    [
+      "virtual:r108t-stores",
+      `export const useIntelligenceModeStore = () => ({ isIntelligenceMode: false, clearIntelligenceMode() {} });
+       export const useOfflineAvailabilityStore = () => ({ isOffline: globalThis.__r108TestEnv.offline });
+       export const usePlayerCoreStore = () => globalThis.__r108TestEnv.core;
+       export const useSettingsStore = () => ({ setData: globalThis.__r108TestEnv.settings });
+       export const useSleepTimerStore = () => ({
+         sleepTimer: globalThis.__r108TestEnv.sleepTimer,
+         stopPlayback() { globalThis.__r108TestEnv.sleepTimer.stopPlayback(); }
+       });`
+    ]
+  ]);
+  const vueuseSharedUrl = pathToFileURL(
+    path.join(repoRoot, "upstream/node_modules/@vueuse/shared/index.mjs")
+  ).href;
+
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (virtualModules.has(specifier)) return { url: specifier, shortCircuit: true };
+      const isRenderer =
+        context.parentURL?.includes("r108t=1") ||
+        context.parentURL?.includes("/upstream/src/renderer/");
+      if (isRenderer) {
+        if (specifier === "@vueuse/core") return { url: vueuseSharedUrl, shortCircuit: true };
+        if (specifier === "vue") return { url: "virtual:r108t-vue", shortCircuit: true };
+        if (specifier === "pinia") return { url: "virtual:r108t-pinia", shortCircuit: true };
+        if (specifier === "lodash") return { url: "virtual:r108t-lodash", shortCircuit: true };
+        if (specifier === "@/services/audioService") return { url: "virtual:r108t-audio", shortCircuit: true };
+        if (specifier === "@/services/playbackRequestManager") return { url: "virtual:r108t-req", shortCircuit: true };
+        if (specifier === "@/services/SongSourceConfigManager") return { url: "virtual:r108t-song-cfg", shortCircuit: true };
+        if (specifier === "@/utils/playbackDiagnostics") return { url: "virtual:r108t-diag", shortCircuit: true };
+        if (specifier === "@/utils/playbackFeedback") return { url: "virtual:r108t-feedback", shortCircuit: true };
+        if (specifier === "@/utils/playbackNoticeState") return { url: "virtual:r108t-notice", shortCircuit: true };
+        if (specifier === "@/utils/playerUtils") return { url: "virtual:r108t-player-utils", shortCircuit: true };
+        if (specifier === "@/utils/storageQuota") return { url: "virtual:r108t-storage", shortCircuit: true };
+        if (specifier === "@/utils/syncTombstones") return { url: "virtual:r108t-tombstones", shortCircuit: true };
+        if (specifier === "@/api/home") return { url: "virtual:r108t-api-home", shortCircuit: true };
+        if (["./intelligenceMode", "./offlineAvailability", "./playerCore", "./settings", "./sleepTimer"].includes(specifier)) {
+          return { url: "virtual:r108t-stores", shortCircuit: true };
+        }
+        if (specifier.startsWith("@/")) {
+          const target = resolveTsPath(path.join(rendererRoot, specifier.slice(2)));
+          if (target) return { url: `${target}?r108t=1`, shortCircuit: true };
+        }
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const parentDir = path.dirname(fileURLToPath(context.parentURL.split("?")[0]));
+          const target = resolveTsPath(path.resolve(parentDir, specifier));
+          if (target) return { url: `${target}?r108t=1`, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (virtualModules.has(url)) {
+        return { format: "module", source: virtualModules.get(url), shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    }
+  });
+
+  t.after(() => {
+    hook.deregister();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLocalStorage;
+    if (prevEnv === undefined) delete globalThis.__r108TestEnv;
+    else globalThis.__r108TestEnv = prevEnv;
+  });
+
+  const flush = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+
+  const { ANDROID_MANUAL_SWITCH_GUARD_MS, usePlaylistStore } = await import(
+    `${pathToFileURL(path.join(rendererRoot, "store/modules/playlist.ts")).href}?r108t=1`
+  );
+  assert.equal(ANDROID_MANUAL_SWITCH_GUARD_MS, 110);
+
+  const makeHarness = (platform = "android", customCore = {}) => {
+    const songs = [0, 1, 2, 3, 4].map((i) => ({ id: 200 + i, name: `S${i}`, source: "netease" }));
+    const calls = [];
+    const cancelledPrepared = [];
+    const triedPrepared = [];
+    const bridge = {
+      audioCancelPreparedStart: (id) => { cancelledPrepared.push(String(id)); },
+      audioTryPreparedNext: null,
+      audioTryPreparedPrevious: null
+    };
+    if (platform === "android") {
+      globalThis.window = { AlgerAndroid: bridge, addEventListener() {} };
+    } else if (platform === "ios") {
+      globalThis.window = { __ALGER_PLATFORM__: "ios", AlgerAndroid: bridge, addEventListener() {} };
+    } else {
+      globalThis.window = { addEventListener() {} };
+    }
+    const core = {
+      playMusic: songs[0],
+      playMusicUrl: "https://cdn.example.org/s0.mp3",
+      isPlaying: true,
+      isPlay: true,
+      play: true,
+      userPlayIntent: true,
+      lastFailureCode: "",
+      pausedCalls: 0,
+      setIsPlay(v) { this.isPlay = v; this.play = v; this.isPlaying = v; },
+      cancelPlaybackCheck() {},
+      async handlePause() { this.pausedCalls += 1; this.userPlayIntent = false; this.setIsPlay(false); },
+      async handlePlayMusicWithOutcome(song) {
+        calls.push(song.name);
+        core.playMusic = { ...song, playLoading: false };
+        return "playing";
+      },
+      ...customCore
+    };
+    env.offline = false;
+    env.recommend = [];
+    env.sleepTimer = { type: "none", remainingSongs: 0, stopped: 0, stopPlayback() { this.stopped += 1; } };
+    env.core = core;
+    const store = usePlaylistStore();
+    store.playList.value = songs;
+    store.playListIndex.value = 0;
+    return { songs, calls, cancelledPrepared, triedPrepared, bridge, core, store };
+  };
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 5_000_000 });
+  try {
+    // 1) 0 / 240 / 480ms 3x manual next & prev (with wrap-around)
+    {
+      const h = makeHarness("android");
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(240);
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(240);
+      h.store.manualNextPlay();
+      await flush();
+      assert.deepEqual(h.calls, ["S1", "S2", "S3"]);
+      assert.equal(h.store.playListIndex.value, 3);
+
+      const p = makeHarness("android");
+      p.store.manualPrevPlay();
+      await flush();
+      t.mock.timers.tick(240);
+      p.store.manualPrevPlay();
+      await flush();
+      t.mock.timers.tick(240);
+      p.store.manualPrevPlay();
+      await flush();
+      assert.deepEqual(p.calls, ["S4", "S3", "S2"]);
+      assert.equal(p.store.playListIndex.value, 2);
+    }
+
+    // 2) Reverse A -> B -> A at 240ms and immediate opposite direction at 80ms
+    {
+      const h = makeHarness("android");
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(240);
+      h.store.manualPrevPlay();
+      await flush();
+      assert.deepEqual(h.calls, ["S1", "S0"]);
+      assert.equal(h.store.playListIndex.value, 0);
+
+      t.mock.timers.tick(200);
+      h.calls.length = 0;
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(80);
+      h.store.manualPrevPlay();
+      await flush();
+      assert.deepEqual(h.calls, ["S1", "S0"]);
+    }
+
+    // 3) Duplicate swipe/click within 110ms deduplicated with zero trailing switch
+    {
+      const h = makeHarness("android");
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(40);
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(55);
+      h.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(600);
+      await flush();
+      assert.deepEqual(h.calls, ["S1"]);
+    }
+
+    // 4) Loading in-flight + late resolution from superseded request ignored
+    {
+      const resolvers = [];
+      const h = makeHarness("android", {
+        async handlePlayMusicWithOutcome(song) {
+          h.calls.push(song.name);
+          h.core.playMusic = { ...song, playLoading: true };
+          return await new Promise((resolve) => {
+            resolvers.push({ name: song.name, resolve });
+          });
+        }
+      });
+      h.store.manualNextPlay(); // S1
+      await flush();
+      t.mock.timers.tick(240);
+      h.store.manualNextPlay(); // S2
+      await flush();
+      resolvers[1].resolve("playing");
+      await flush();
+      assert.equal(h.store.playListIndex.value, 2);
+      resolvers[0].resolve("playing"); // stale S1 resolves late
+      await flush();
+      assert.equal(h.store.playListIndex.value, 2);
+      assert.deepEqual(h.calls, ["S1", "S2"]);
+    }
+
+    // 5) Prepared handoff BEFORE native-track-changed callback (next -> next and next -> prev) & AFTER callback
+    {
+      const h = makeHarness("android");
+      h.bridge.audioTryPreparedNext = (from, to) => {
+        h.triedPrepared.push(`${from}->${to}`);
+        return true;
+      };
+      h.store.manualNextPlay(); // prepared handoff S0 -> S1; playMusic stays S0 until callback
+      await flush();
+      assert.deepEqual(h.triedPrepared, ["200->201"]);
+      assert.deepEqual(h.calls, []);
+      t.mock.timers.tick(240);
+      h.store.manualNextPlay(); // MUST advance to S2 (not repeat S1) and cancel stale prepared start
+      await flush();
+      assert.deepEqual(h.triedPrepared, ["200->201"]);
+      assert.deepEqual(h.cancelledPrepared, ["202"]);
+      assert.deepEqual(h.calls, ["S2"]);
+      assert.equal(h.store.playListIndex.value, 2);
+
+      const hRev = makeHarness("android");
+      hRev.bridge.audioTryPreparedNext = (from, to) => {
+        hRev.triedPrepared.push(`${from}->${to}`);
+        return true;
+      };
+      hRev.store.manualNextPlay(); // prepared S0 -> S1
+      await flush();
+      t.mock.timers.tick(240);
+      hRev.store.manualPrevPlay(); // MUST return to S0 cleanly before callback
+      await flush();
+      assert.deepEqual(hRev.cancelledPrepared, ["200"]);
+      assert.deepEqual(hRev.calls, ["S0"]);
+      assert.equal(hRev.store.playListIndex.value, 0);
+
+      const hAfter = makeHarness("android");
+      hAfter.bridge.audioTryPreparedNext = (from, to) => {
+        hAfter.triedPrepared.push(`${from}->${to}`);
+        return true;
+      };
+      hAfter.store.manualNextPlay(); // prepared S0 -> S1
+      await flush();
+      hAfter.core.playMusic = hAfter.songs[1]; // native-track-changed arrives
+      hAfter.store.playListIndex.value = 1;
+      t.mock.timers.tick(240);
+      hAfter.store.manualNextPlay(); // normal prepared handoff S1 -> S2
+      await flush();
+      assert.deepEqual(hAfter.triedPrepared, ["200->201", "201->202"]);
+      assert.deepEqual(hAfter.calls, []);
+    }
+
+    // 6) Pause during pending retry/skip timer -> zero delayed jump
+    {
+      const h = makeHarness("android", {
+        lastFailureCode: "network-error",
+        async handlePlayMusicWithOutcome(song) {
+          h.calls.push(song.name);
+          h.core.playMusic = { ...song, playLoading: false };
+          return "failed";
+        }
+      });
+      h.store.manualNextPlay(); // schedules 1000ms single-track retry
+      await flush();
+      assert.deepEqual(h.calls, ["S1"]);
+      h.core.userPlayIntent = false; // user pauses
+      t.mock.timers.tick(1500);
+      await flush();
+      assert.deepEqual(h.calls, ["S1"]);
+
+      const hSkip = makeHarness("android", {
+        lastFailureCode: "source-unavailable",
+        async handlePlayMusicWithOutcome(song) {
+          hSkip.calls.push(song.name);
+          hSkip.core.playMusic = { ...song, playLoading: false };
+          return "failed";
+        }
+      });
+      hSkip.store.manualNextPlay(); // schedules 500ms auto-skip
+      await flush();
+      hSkip.core.userPlayIntent = false;
+      t.mock.timers.tick(1000);
+      await flush();
+      assert.deepEqual(hSkip.calls, ["S1"]);
+    }
+
+    // 7) Non-Android (desktop & iOS) and auto nextPlay/prevPlay stay on 500ms throttle
+    for (const [label, platform, fnName] of [
+      ["desktop-manual", "desktop", "manualNextPlay"],
+      ["ios-manual", "ios", "manualNextPlay"],
+      ["android-auto", "android", "nextPlay"],
+      ["android-auto-prev", "android", "prevPlay"]
+    ]) {
+      const h = makeHarness(platform);
+      h.store[fnName]();
+      await flush();
+      t.mock.timers.tick(240);
+      h.store[fnName]();
+      await flush();
+      t.mock.timers.tick(240);
+      h.store[fnName]();
+      await flush();
+      assert.equal(h.calls.length, 1, label);
+    }
+
+    // 8) Preserved rules: sleep timer end, offline stop, empty/single recommend append, MAX_CONSECUTIVE_FAILS=3
+    {
+      const hSleep = makeHarness("android");
+      hSleep.store.playListIndex.value = hSleep.songs.length - 1;
+      hSleep.core.playMusic = hSleep.songs[hSleep.songs.length - 1];
+      env.sleepTimer.type = "end";
+      hSleep.store.manualNextPlay();
+      await flush();
+      assert.equal(env.sleepTimer.stopped, 1);
+      assert.equal(hSleep.calls.length, 0);
+
+      const hOff = makeHarness("android", {
+        lastFailureCode: "offline",
+        async handlePlayMusicWithOutcome() { return "failed"; }
+      });
+      env.offline = true;
+      hOff.store.manualNextPlay();
+      await flush();
+      assert.equal(hOff.core.isPlay, false);
+
+      const hRec = makeHarness("android");
+      hRec.store.playList.value = [hRec.songs[0]];
+      env.recommend = [{ id: 999, name: "Rec1", song: { duration: 180000, album: {}, artists: [] } }];
+      hRec.store.manualNextPlay();
+      await flush();
+      assert.deepEqual(hRec.calls, ["Rec1"]);
+
+      const hFail = makeHarness("android", {
+        lastFailureCode: "source-unavailable",
+        async handlePlayMusicWithOutcome(song) {
+          hFail.calls.push(song.name);
+          return "failed";
+        }
+      });
+      hFail.store.manualNextPlay();
+      await flush();
+      t.mock.timers.tick(500);
+      await flush();
+      t.mock.timers.tick(500);
+      await flush();
+      t.mock.timers.tick(500);
+      await flush();
+      assert.equal(hFail.calls.length, 3);
+      assert.equal(hFail.core.isPlay, false);
+    }
+  } finally {
+    t.mock.timers.reset();
+  }
+
+  // 9) Wiring checks: player.ts re-exports manual entries; mobile components use them while keeping error fallback on nextPlay
+  const playerSrc = fs.readFileSync(path.join(rendererRoot, "store/modules/player.ts"), "utf-8");
+  const fullMobileSrc = fs.readFileSync(path.join(rendererRoot, "components/lyric/MusicFullMobile.vue"), "utf-8");
+  const miniMobileSrc = fs.readFileSync(path.join(rendererRoot, "components/player/MobilePlayBar.vue"), "utf-8");
+  assert.match(playerSrc, /manualNextPlay:\s*playlist\.manualNextPlay/);
+  assert.match(playerSrc, /manualPrevPlay:\s*playlist\.manualPrevPlay/);
+  assert.doesNotMatch(fullMobileSrc, /playerStore\.(?:nextPlay|prevPlay)\(/);
+  assert.match(fullMobileSrc, /playerStore\.manualNextPlay\(/);
+  assert.match(fullMobileSrc, /playerStore\.manualPrevPlay\(/);
+  assert.match(miniMobileSrc, /function handleNext\(\)[\s\S]{0,80}playerStore\.manualNextPlay\(\)/);
+  assert.match(miniMobileSrc, /function handlePrev\(\)[\s\S]{0,80}playerStore\.manualPrevPlay\(\)/);
+  assert.match(miniMobileSrc, /catch \(error\)[\s\S]{0,80}playerStore\.nextPlay\(\)/);
+});

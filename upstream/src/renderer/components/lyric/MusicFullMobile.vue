@@ -1227,9 +1227,9 @@ const handleCoverTouchEnd = (e: TouchEvent) => {
       suppressNextCoverClick = true;
       triggerHaptic('medium');
       if (dx < 0) {
-        playerStore.nextPlay();
+        playerStore.manualNextPlay();
       } else {
-        playerStore.prevPlay();
+        playerStore.manualPrevPlay();
       }
     } else if (dy > 90 && dy > Math.abs(dx) * 1.35) {
       suppressNextCoverClick = true;
@@ -1484,12 +1484,12 @@ const togglePlay = async () => {
 
 const nextSong = () => {
   triggerHaptic('light');
-  playerStore.nextPlay();
+  playerStore.manualNextPlay();
 };
 
 const prevSong = () => {
   triggerHaptic('light');
-  playerStore.prevPlay();
+  playerStore.manualPrevPlay();
 };
 
 const togglePlayMode = () => {

@@ -190,12 +190,12 @@ const progressPercent = computed(() => {
 
 function handleNext() {
   triggerHaptic('medium');
-  playerStore.nextPlay();
+  playerStore.manualNextPlay();
 }
 
 function handlePrev() {
   triggerHaptic('medium');
-  playerStore.prevPlay();
+  playerStore.manualPrevPlay();
 }
 
 const MusicFullRef = ref<any>(null);
