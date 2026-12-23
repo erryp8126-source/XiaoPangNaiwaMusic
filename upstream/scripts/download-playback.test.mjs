@@ -6691,3 +6691,311 @@ test('R107 迟到事件隔离、连续快切 A→B→C / A→B→A、上下文�
     assert.equal(pc.getEarlyPrefetchWinCount(), 0);
   }
 });
+
+test('R112 早查在途期间常规源耗尽直接收尾不重复查询，保留晚发布兜底与在途命中/取消隔离', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 4_000_000 });
+  const flush = async (rounds = 20) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+  const sleepWithAbort = (ms, signal) =>
+    new Promise((resolve) => {
+      const id = setTimeout(resolve, ms);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(id);
+          resolve();
+        },
+        { once: true }
+      );
+    });
+  const makeProvider = (key, planFn, isOfficial = false) => ({
+    key,
+    isOfficial,
+    resolve: ({ signal }) =>
+      new Promise((resolve, reject) => {
+        const spec = planFn();
+        if (!spec || spec.delayMs === 0) {
+          if (signal?.aborted) return resolve(null);
+          if (spec?.error) return reject(spec.error);
+          return resolve(spec?.candidate ?? null);
+        }
+        const id = setTimeout(() => {
+          if (signal?.aborted) return;
+          if (spec.error) reject(spec.error);
+          else resolve(spec.candidate ?? null);
+        }, spec.delayMs);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(id);
+            resolve(null);
+          },
+          { once: true }
+        );
+      })
+  });
+  const advanceToDone = async (job, label, maxMs = 15000) => {
+    let settled = false;
+    job.finally(() => {
+      settled = true;
+    });
+    await flush();
+    for (let elapsed = 0; elapsed < maxMs && !settled; elapsed += 1) {
+      t.mock.timers.tick(1);
+      await flush(20);
+    }
+    if (!settled) throw new Error(`R112 test timed out: ${label}`);
+    return await job;
+  };
+  const runCase = async (name, cfg) => {
+    const t0 = Date.now();
+    const pc = new PlaybackSourceCoordinator();
+    const pfCalls = [];
+    const started = [];
+    const ac = cfg.cancelAtMs != null ? new AbortController() : null;
+    const cancelTimer = ac ? setTimeout(() => ac.abort(), cfg.cancelAtMs) : undefined;
+    const job = pc.playWithVerificationAndFallback({
+      cacheKey: `r112-${name}`,
+      expectedDurationMs: 245000,
+      budgetMs: 8000,
+      startupWindowMs: 10000,
+      externalSignal: ac?.signal,
+      canRetryTimeout: () => false,
+      allowPostNeutralGdWindow: true,
+      allowSoleRotatingTailExtension: true,
+      officialProvider: makeProvider('official', () => ({ delayMs: 180, candidate: null }), true),
+      fallbackProviders: cfg.fallbackProviders,
+      isExhaustedPrefetchStillValid: () => true,
+      consumeExhaustedPrefetchFallback: async ({ signal }) => {
+        const idx = pfCalls.length;
+        pfCalls.push(Date.now() - t0);
+        return await cfg.prefetchImpl({ idx, signal });
+      },
+      probeUrl: async () => true,
+      startPlayer: async (cand) => {
+        started.push(cand.url);
+      }
+    });
+    const res = await advanceToDone(job, name);
+    if (cancelTimer !== undefined) clearTimeout(cancelTimer);
+    return { pc, res, pfCalls, started };
+  };
+  const make560780790Fallbacks = () => [
+    makeProvider('kuwo', () => ({ delayMs: 1190, candidate: null })),
+    makeProvider('pyncmd', () => ({ delayMs: 0, candidate: null })),
+    makeProvider('gdmusic', () => ({ delayMs: 0, candidate: null })),
+    makeProvider('migu', () => ({ delayMs: 1680, candidate: null })),
+    makeProvider('kugou', () => ({ delayMs: 497, candidate: null }))
+  ];
+  const makeRateLimitedFallbacks = (miguSpec, kuwoSpec) => [
+    makeProvider('pyncmd', () => ({ delayMs: 300, error: new Error('status code 429') })),
+    makeProvider('gdmusic', () => ({ delayMs: 0, candidate: null })),
+    makeProvider('migu', () => miguSpec),
+    makeProvider('kuwo', () => kuwoSpec),
+    makeProvider('kugou', () => ({ delayMs: 0, candidate: null }))
+  ];
+
+  // D1: 560780790 shape exhausts at 1860ms during 1800..1980ms R106 miss -> single lookup, finishes at 1980ms
+  {
+    const out = await runCase('d1', {
+      fallbackProviders: make560780790Fallbacks(),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(180, signal);
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'no-source');
+    assert.equal(out.res.elapsedMs, 1980);
+    assert.deepEqual(out.pfCalls, [1800]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // D2: 560780790 shape exhausts at 1860ms during 1800..2000ms R106 200ms timeout -> single lookup, finishes at 2000ms
+  {
+    const out = await runCase('d2', {
+      fallbackProviders: make560780790Fallbacks(),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(250, signal);
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'no-source');
+    assert.equal(out.res.elapsedMs, 2000);
+    assert.deepEqual(out.pfCalls, [1800]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // D3: worst-case boundary exhaust at 1800ms during 1800..2000ms R106 timeout -> single lookup, finishes at 2000ms
+  {
+    const out = await runCase('d3', {
+      fallbackProviders: makeRateLimitedFallbacks(
+        { delayMs: 1620, candidate: null },
+        { delayMs: 1500, candidate: null }
+      ),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(250, signal);
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'no-source');
+    assert.equal(out.res.elapsedMs, 2000);
+    assert.deepEqual(out.pfCalls, [1800]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // D4: R106 callback throws after normal sources exhaust in-flight -> single lookup, finishes at 1920ms
+  {
+    const out = await runCase('d4', {
+      fallbackProviders: make560780790Fallbacks(),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(120, signal);
+        throw new Error('prefetch io failure');
+      }
+    });
+    assert.equal(out.res.outcome, 'no-source');
+    assert.equal(out.res.elapsedMs, 1920);
+    assert.deepEqual(out.pfCalls, [1800]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // E1: normal sources exhaust at 1860ms while R106 is in flight and R106 hits at 1920ms -> R106 wins
+  {
+    const out = await runCase('e1', {
+      fallbackProviders: make560780790Fallbacks(),
+      prefetchImpl: async ({ idx, signal }) => {
+        await sleepWithAbort(120, signal);
+        if (idx === 0) {
+          return {
+            url: 'https://cdn.example.org/r112_early_hit.mp3',
+            source: 'pyncmd',
+            platform: 'pyncmd',
+            verified: true
+          };
+        }
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'playing');
+    assert.equal(out.res.winnerProviderKey, 'pyncmd');
+    assert.equal(out.res.elapsedMs, 1920);
+    assert.deepEqual(out.pfCalls, [1800]);
+    assert.equal(out.pc.getEarlyPrefetchHitCount(), 1);
+    assert.equal(out.pc.getEarlyPrefetchWinCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+  }
+
+  // E2: R106 misses at 1840ms while normal source runs until 1841ms (1ms later!) -> R102 STILL catches late publish
+  {
+    let latePublished = false;
+    const out = await runCase('e2', {
+      fallbackProviders: makeRateLimitedFallbacks(
+        { delayMs: 1661, candidate: null },
+        { delayMs: 1200, candidate: null }
+      ),
+      prefetchImpl: async ({ idx, signal }) => {
+        await sleepWithAbort(40, signal);
+        if (idx === 0) {
+          latePublished = true;
+          return null;
+        }
+        return latePublished
+          ? {
+              url: 'https://cdn.example.org/r112_late_1ms.mp3',
+              source: 'pyncmd',
+              platform: 'pyncmd',
+              verified: true
+            }
+          : null;
+      }
+    });
+    assert.equal(out.res.outcome, 'playing');
+    assert.equal(out.res.winnerProviderKey, 'pyncmd');
+    assert.deepEqual(out.pfCalls, [1800, 1841]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getEarlyPrefetchHitCount(), 0);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchWinCount(), 1);
+  }
+
+  // E3: R106 times out at 2000ms while normal source runs until 2005ms (5ms later!) -> R102 STILL catches late publish
+  {
+    const out = await runCase('e3', {
+      fallbackProviders: makeRateLimitedFallbacks(
+        { delayMs: 1825, candidate: null },
+        { delayMs: 1200, candidate: null }
+      ),
+      prefetchImpl: async ({ idx, signal }) => {
+        if (idx === 0) {
+          await sleepWithAbort(250, signal);
+          return null;
+        }
+        await sleepWithAbort(20, signal);
+        return {
+          url: 'https://cdn.example.org/r112_late_5ms.mp3',
+          source: 'pyncmd',
+          platform: 'pyncmd',
+          verified: true
+        };
+      }
+    });
+    assert.equal(out.res.outcome, 'playing');
+    assert.equal(out.res.winnerProviderKey, 'pyncmd');
+    assert.deepEqual(out.pfCalls, [1800, 2005]);
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchWinCount(), 1);
+  }
+
+  // E4: late normal migu wins during R106 miss (1850ms) and after R106 timeout (2100ms)
+  for (const tc of [
+    { name: 'e4a', miguDelay: 1670, pfDelay: 180, expectedMs: 1850 },
+    { name: 'e4b', miguDelay: 1920, pfDelay: 250, expectedMs: 2100 }
+  ]) {
+    const out = await runCase(tc.name, {
+      fallbackProviders: makeRateLimitedFallbacks(
+        {
+          delayMs: tc.miguDelay,
+          candidate: {
+            url: `https://cdn.example.org/r112_${tc.name}.mp3`,
+            source: 'migu',
+            platform: 'migu',
+            time: 245000
+          }
+        },
+        { delayMs: 1000, candidate: null }
+      ),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(tc.pfDelay, signal);
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'playing', tc.name);
+    assert.equal(out.res.winnerProviderKey, 'migu', tc.name);
+    assert.equal(out.res.elapsedMs, tc.expectedMs, tc.name);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0, tc.name);
+  }
+
+  // E5: cancel during in-flight R106 finishes cancelled cleanly without R102 or stray start
+  {
+    const out = await runCase('e5', {
+      cancelAtMs: 1850,
+      fallbackProviders: makeRateLimitedFallbacks(
+        { delayMs: 2500, candidate: null },
+        { delayMs: 2500, candidate: null }
+      ),
+      prefetchImpl: async ({ signal }) => {
+        await sleepWithAbort(180, signal);
+        return null;
+      }
+    });
+    assert.equal(out.res.outcome, 'cancelled');
+    assert.equal(out.pc.getEarlyPrefetchCheckCount(), 1);
+    assert.equal(out.pc.getExhaustedPrefetchCheckCount(), 0);
+    assert.deepEqual(out.started, []);
+  }
+});

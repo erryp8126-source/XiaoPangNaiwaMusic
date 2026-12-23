@@ -2002,11 +2002,7 @@ export class PlaybackSourceCoordinator {
                 } else if (nextIdx < fallbackList.length) {
                   pumpWorkers();
                 } else if (inFlight === 0 && standbyVerifiedQueue.length === 0) {
-                  if (earlyPrefetchHitConsumed) {
-                    finishAllFailed();
-                  } else {
-                    tryExhaustedPrefetchFallbackOrFinish();
-                  }
+                  finishAllFailed();
                 }
               }
             }
