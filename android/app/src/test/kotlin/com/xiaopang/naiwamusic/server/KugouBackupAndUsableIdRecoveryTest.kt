@@ -1060,48 +1060,314 @@ class KugouBackupAndUsableIdRecoveryTest {
             {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c2","hash":"h128_c2","album_id":"102"},
             {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_c3","hash":"h128_c3","album_id":"103"}
         ]}}"""
+        val proven30020Body =
+            """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1","is_publish":1,"privilege":0,"SSA-CODE":"placeholder_code"}}"""
 
-        val endpointRejectBodies = listOf(
-            "err_code_30020" to """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1","is_publish":1,"privilege":0,"SSA-CODE":"placeholder_code"}}""",
-            "err_code_20010" to """{"status":0,"err_code":20010,"data":{}}""",
-            "ssa_marker" to """{"status":0,"err_code":999,"data":{"SSA-CODE":"placeholder_code"}}"""
+        val playReqs = CopyOnWriteArrayList<String>()
+        val engine = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, threeCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs.add(h)
+                        if (h == "h320_c1") jsonResp(req, 200, proven30020Body)
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_should_not_run.mp3","bitrate":320}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        // Repeat 3 foreground tracks to prove proven 30020+SSA-CODE+SSA-HMID aborts remaining candidates
+        // in each attempt while NEVER triggering global source cooldown or Phase 2 downgrade
+        for (idx in 1..3) {
+            playReqs.clear()
+            val res = engine.unblock(
+                "10813$idx", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                allowKugouStdHashDowngrade = true
+            )
+            assertNull("Must fail cleanly on proven 30020 rejection", res)
+            assertEquals("Must abort after candidate #1 (no c2/c3, no Phase 2)", listOf("h320_c1"), playReqs.toList())
+            val rec = engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")
+            assertNotNull(rec)
+            assertEquals(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND, rec!!.category)
+            assertFalse("Must NOT penalize health on 30020 rejection", rec.penalizedHealth)
+            assertEquals(1, rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.API_BUSINESS_REJECTED.code])
+            assertNull(rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.VALID_EMPTY_LINK.code])
+            assertFalse("Must NOT cool down kugou globally on 30020 rejection", engine.healthTracker.isCoolingDown("kugou"))
+        }
+    }
+
+    @Test
+    fun kugouUnverifiedCodesAndPartialOrMalformedSsaDoNotAbortSubsequentValidCandidate() {
+        val twoCandidatesSearch = """{"data":{"info":[
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_n1","hash":"h128_n1","album_id":"101"},
+            {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_n2","hash":"h128_n2","album_id":"102"}
+        ]}}"""
+
+        val nonEndpointCases = listOf(
+            "unverified_20010" to """{"status":0,"err_code":20010,"data":{}}""",
+            "only_ssa_code" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":"only_code"}}""",
+            "only_ssa_hmid" to """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1"}}""",
+            "blank_ssa_code" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":"   ","SSA-HMID":"1"}}""",
+            "malformed_ssa_code_obj" to """{"status":0,"err_code":30020,"data":{"SSA-CODE":{"nested":true},"SSA-HMID":"1"}}""",
+            "status_1_with_30020" to """{"status":1,"err_code":30020,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""",
+            "err_999_with_ssa_pair" to """{"status":0,"err_code":999,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}"""
         )
 
-        for ((label, rejectBody) in endpointRejectBodies) {
+        for ((label, cand1Body) in nonEndpointCases) {
             val playReqs = CopyOnWriteArrayList<String>()
             val engine = makeEngine(
                 textHttpExecutor = { req ->
                     val u = req.url.toString()
                     when {
-                        u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, threeCandidatesSearch)
+                        u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
                         u.contains("wwwapi.kugou.com") -> {
                             val h = req.url.queryParameter("hash") ?: ""
                             playReqs.add(h)
-                            if (h == "h320_c1") jsonResp(req, 200, rejectBody)
-                            else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/c2_should_not_run.mp3","bitrate":320}}""")
+                            if (h == "h320_n1") jsonResp(req, 200, cand1Body)
+                            else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/n2_ok.mp3","bitrate":320}}""")
                         }
                         else -> jsonResp(req, 200, "{}")
                     }
                 }
             )
-            // Repeat 3 tracks to prove endpoint business rejection NEVER triggers global source cooldown
-            for (idx in 1..3) {
-                playReqs.clear()
-                val res = engine.unblock(
-                    "10813$idx", "学不会", "林俊杰", listOf("kugou"), 229_500L,
-                    allowKugouStdHashDowngrade = true
-                )
-                assertNull("Must fail cleanly on $label", res)
-                assertEquals("Must abort after candidate #1 on $label (no c2/c3, no Phase 2)", listOf("h320_c1"), playReqs.toList())
-                val rec = engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")
-                assertNotNull(rec)
-                assertEquals(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND, rec!!.category)
-                assertFalse("Must NOT penalize health on $label", rec.penalizedHealth)
-                assertEquals(1, rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.API_BUSINESS_REJECTED.code])
-                assertNull(rec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.VALID_EMPTY_LINK.code])
-                assertFalse("Must NOT cool down kugou globally on $label", engine.healthTracker.isCoolingDown("kugou"))
-            }
+            val res = engine.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true)
+            assertNotNull("Subsequent valid candidate #2 must still win for $label", res)
+            assertEquals("https://cdn.example.org/n2_ok.mp3", res!!.url)
+            assertEquals("Must probe candidate #2 after non-endpoint rejection for $label", listOf("h320_n1", "h320_n2"), playReqs.toList())
+            assertFalse("Unverified/partial rejection must NOT activate prefetch yield for $label", engine.isKugouPrefetchYieldActive())
         }
+
+        // 429 retains highest priority even if SSA markers appear in data
+        val playReqs429 = CopyOnWriteArrayList<String>()
+        val engine429 = makeEngine(
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> jsonResp(req, 200, twoCandidatesSearch)
+                    u.contains("wwwapi.kugou.com") -> {
+                        val h = req.url.queryParameter("hash") ?: ""
+                        playReqs429.add(h)
+                        if (h == "h320_n1") jsonResp(req, 200, """{"status":0,"err_code":429,"data":{"SSA-CODE":"abc","SSA-HMID":"1"}}""")
+                        else jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/n2_ok.mp3","bitrate":320}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        assertNull(engine429.unblock("108134", "学不会", "林俊杰", listOf("kugou"), 229_500L, allowKugouStdHashDowngrade = true))
+        assertEquals(listOf("h320_n1"), playReqs429.toList())
+        val rec429 = engine429.getLastRequestDiagnostics()?.outcomes?.get("kugou")!!
+        assertEquals(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR, rec429.category)
+        assertEquals(1, rec429.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.RATE_LIMITED.code])
+        assertFalse(engine429.isKugouPrefetchYieldActive())
+    }
+
+    @Test
+    fun kugouSpeculativePrefetchYieldReducesRequestsAfterTwoDistinct30020RejectsAndRespectsAllGuards() {
+        val nowMs = AtomicLong(50_000_000L)
+        val proven30020Body =
+            """{"status":0,"err_code":30020,"data":{"SSA-HMID":"1","is_publish":1,"privilege":0,"SSA-CODE":"placeholder_code"}}"""
+        val kugouOkMode = AtomicBoolean(false)
+        val kugouHttpCount = AtomicInteger(0)
+        val kuwoHttpCount = AtomicInteger(0)
+
+        val engine = makeEngine(
+            nowMs = nowMs,
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        jsonResp(
+                            req, 200,
+                            """{"data":{"info":[{"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_py","hash":"h128_py","album_id":"101"}]}}"""
+                        )
+                    }
+                    u.contains("wwwapi.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        if (kugouOkMode.get()) {
+                            jsonResp(req, 200, """{"status":1,"err_code":0,"data":{"play_url":"https://cdn.example.org/kg_recovered.mp3","bitrate":320}}""")
+                        } else {
+                            jsonResp(req, 200, proven30020Body)
+                        }
+                    }
+                    u.contains("search.kuwo.cn") -> {
+                        Thread.sleep(20L)
+                        kuwoHttpCount.incrementAndGet()
+                        jsonResp(req, 200, """{"abslist":[{"SONGNAME":"学不会","ARTIST":"林俊杰","DURATION":"230","MUSICRID":"MUSIC_777"}]}""")
+                    }
+                    u.contains("antiserver.kuwo.cn") -> {
+                        kuwoHttpCount.incrementAndGet()
+                        jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_777.mp3"}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        val epoch = engine.currentPrefetchHandoffEpoch()
+
+        // 1) Same track repeated twice does NOT trigger yield
+        assertNull(engine.unblock("1001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(engine.unblock("1001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertFalse("Same track repeated twice must NOT activate prefetch yield", engine.isKugouPrefetchYieldActive())
+
+        // 2) Stale epoch prefetch on a different track does NOT accumulate toward yield
+        assertNull(
+            engine.unblock(
+                "1002", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                speculativePrefetchHandoffEpoch = epoch - 1L
+            )
+        )
+        assertFalse("Stale epoch must NOT activate prefetch yield", engine.isKugouPrefetchYieldActive())
+
+        // 3) Cancelled request on a different track does NOT accumulate toward yield
+        assertNull(
+            engine.unblock(
+                "1003", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                isCancelled = { true }
+            )
+        )
+        assertFalse("Cancelled request must NOT activate prefetch yield", engine.isKugouPrefetchYieldActive())
+
+        // 4) Second distinct track hitting proven 30020 triggers short-term prefetch yield
+        assertNull(engine.unblock("1004", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertTrue("Two distinct tracks with proven 30020 must activate prefetch yield", engine.isKugouPrefetchYieldActive())
+        assertFalse("Global kugou cooldown must remain inactive", engine.healthTracker.isCoolingDown("kugou"))
+
+        // 5) Speculative prefetch (valid epoch, multi-source kugou+kuwo): skips kugou neutrally (0 HTTP), kuwo wins cleanly!
+        kugouHttpCount.set(0)
+        kuwoHttpCount.set(0)
+        val pfRes = engine.unblock(
+            "1005", "学不会", "林俊杰", listOf("kugou", "kuwo"), 229_500L,
+            speculativePrefetchHandoffEpoch = epoch
+        )
+        assertNotNull(pfRes)
+        assertEquals("kuwo", pfRes!!.platform)
+        assertEquals("Speculative prefetch must make ZERO kugou HTTP calls during yield", 0, kugouHttpCount.get())
+        assertTrue(kuwoHttpCount.get() > 0)
+        val pfKgRec = engine.getLastRequestDiagnostics()?.outcomes?.get("kugou")
+        assertNotNull(pfKgRec)
+        assertEquals(SourceOutcomeCategory.COOLED_SKIPPED, pfKgRec!!.category)
+        assertFalse("Yield skip must NOT penalize health", pfKgRec.penalizedHealth)
+        assertEquals(1, pfKgRec.failureDetailCounts[MusicUnblockEngine.Companion.KugouFailureDetail.PREFETCH_YIELDED.code])
+        assertEquals(1L, engine.getKugouPrefetchYieldSkipCount())
+
+        // 6) Speculative prefetch WITHOUT kugou in enabledSources -> no spurious kugou record, skipCount unchanged
+        val pfNoKg = engine.unblock(
+            "1006", "学不会", "林俊杰", listOf("kuwo"), 229_500L,
+            speculativePrefetchHandoffEpoch = epoch
+        )
+        assertNotNull(pfNoKg)
+        assertNull(engine.getLastRequestDiagnostics()?.outcomes?.get("kugou"))
+        assertEquals(1L, engine.getKugouPrefetchYieldSkipCount())
+
+        // 7) Sole remaining source in speculative prefetch (only kugou) -> MUST still attempt kugou
+        kugouHttpCount.set(0)
+        assertNull(
+            engine.unblock(
+                "1007", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                speculativePrefetchHandoffEpoch = epoch
+            )
+        )
+        assertTrue("Sole source speculative prefetch must still attempt kugou", kugouHttpCount.get() > 0)
+
+        // 8) Foreground playback (no prefetch epoch), manual single-source, and forceRefresh -> MUST still attempt kugou!
+        kugouHttpCount.set(0)
+        val fgRes = engine.unblock("1008", "学不会", "林俊杰", listOf("kugou", "kuwo"), 229_500L)
+        assertNotNull(fgRes)
+        assertTrue("Foreground playback must NOT yield kugou", kugouHttpCount.get() > 0)
+
+        kugouHttpCount.set(0)
+        assertNull(
+            engine.unblock(
+                "1009", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+                forceRefresh = true
+            )
+        )
+        assertTrue("Manual/forceRefresh foreground must still attempt kugou", kugouHttpCount.get() > 0)
+
+        // 9) Expiry recovery after 30s -> yield automatically clears and speculative prefetch tries kugou again
+        nowMs.addAndGet(MusicUnblockEngine.KUGOU_PREFETCH_YIELD_DURATION_MS)
+        assertFalse("Yield must expire automatically after 30s", engine.isKugouPrefetchYieldActive())
+        kugouHttpCount.set(0)
+        kugouOkMode.set(true)
+        val afterExpiry = engine.unblock(
+            "1010", "学不会", "林俊杰", listOf("kugou", "kuwo"), 229_500L,
+            speculativePrefetchHandoffEpoch = epoch
+        )
+        assertNotNull(afterExpiry)
+        assertTrue("After expiry, speculative prefetch resumes calling kugou", kugouHttpCount.get() > 0)
+
+        // 10) Success resets active yield immediately
+        kugouOkMode.set(false)
+        assertNull(engine.unblock("2001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(engine.unblock("2002", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertTrue(engine.isKugouPrefetchYieldActive())
+        kugouOkMode.set(true)
+        val kgWin = engine.unblock("2003", "学不会", "林俊杰", listOf("kugou"), 229_500L)
+        assertNotNull(kgWin)
+        assertEquals("kugou", kgWin!!.platform)
+        assertFalse("Kugou success must immediately reset prefetch yield state", engine.isKugouPrefetchYieldActive())
+
+        // 11) clearVerifiedCache resets active yield immediately
+        kugouOkMode.set(false)
+        assertNull(engine.unblock("3001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertNull(engine.unblock("3002", "学不会", "林俊杰", listOf("kugou"), 229_500L))
+        assertTrue(engine.isKugouPrefetchYieldActive())
+        engine.clearVerifiedCache()
+        assertFalse("clearVerifiedCache must immediately reset prefetch yield state", engine.isKugouPrefetchYieldActive())
+
+        // 12) Reproducible offline request-count comparison across a 5-track speculative prefetch batch:
+        //     first 2 distinct tracks trigger 30020 (2*2=4 kugou HTTP calls), next 3 tracks skip kugou (0 HTTP calls)
+        //     vs 5*2=10 without yield (60% reduction in wasted kugou requests; all 5 tracks still succeed via kuwo)
+        val batchEngine = makeEngine(
+            nowMs = AtomicLong(60_000_000L),
+            textHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("mobilecdn.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        jsonResp(
+                            req, 200,
+                            """{"data":{"info":[
+                                {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_b1","hash":"h128_b1","album_id":"101"},
+                                {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_b2","hash":"h128_b2","album_id":"102"},
+                                {"songname":"学不会","singername":"林俊杰","duration":230,"320hash":"h320_b3","hash":"h128_b3","album_id":"103"}
+                            ]}}"""
+                        )
+                    }
+                    u.contains("wwwapi.kugou.com") -> {
+                        kugouHttpCount.incrementAndGet()
+                        jsonResp(req, 200, proven30020Body)
+                    }
+                    u.contains("search.kuwo.cn") -> {
+                        Thread.sleep(20L)
+                        jsonResp(req, 200, """{"abslist":[{"SONGNAME":"学不会","ARTIST":"林俊杰","DURATION":"230","MUSICRID":"MUSIC_888"}]}""")
+                    }
+                    u.contains("antiserver.kuwo.cn") -> jsonResp(req, 200, """{"url":"https://cdn.example.org/kw_888.mp3"}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+        kugouHttpCount.set(0)
+        val batchEpoch = batchEngine.currentPrefetchHandoffEpoch()
+        for (i in 1..5) {
+            val r = batchEngine.unblock(
+                "500$i", "学不会", "林俊杰", listOf("kugou", "kuwo"), 229_500L,
+                speculativePrefetchHandoffEpoch = batchEpoch
+            )
+            assertNotNull("Track $i must still succeed via kuwo", r)
+            assertEquals("kuwo", r!!.platform)
+        }
+        // Without R123 early-abort & R124 prefetch-yield: 5 tracks * (1 search + 3 play/getdata) = 20 kugou HTTP calls.
+        // With R123 early-abort only: 5 tracks * (1 search + 1 play/getdata) = 10 kugou HTTP calls.
+        // With R123 early-abort + R124 prefetch-yield: 2 tracks * 2 = 4 kugou HTTP calls (3 tracks skipped cleanly)!
+        assertEquals(3L, batchEngine.getKugouPrefetchYieldSkipCount())
+        assertEquals(4, kugouHttpCount.get())
     }
 
     @Test

@@ -230,7 +230,8 @@ class MusicUnblockEngine internal constructor(
         val gdTransportFaultRecordedInWorker: AtomicBoolean = AtomicBoolean(false),
         val gdTransportFaultObserved: AtomicBoolean = AtomicBoolean(false),
         val isExternallyCancelled: (() -> Boolean)? = null,
-        val allowKuwoCooledTailSearch: Boolean = false
+        val allowKuwoCooledTailSearch: Boolean = false,
+        val speculativePrefetchEpoch: Long? = null
     )
 
     private fun setWorkerOutcome(category: SourceOutcomeCategory) {
@@ -370,7 +371,8 @@ class MusicUnblockEngine internal constructor(
             INVALID_IDENTIFIER("invalid_identifier"),
             TRIAL_OR_DURATION_REJECTED("trial_or_duration_rejected"),
             AUDIO_REJECTED("audio_rejected"),
-            HTTP_OR_NETWORK_ERROR("http_or_network_error")
+            HTTP_OR_NETWORK_ERROR("http_or_network_error"),
+            PREFETCH_YIELDED("prefetch_yielded")
         }
 
         data class SourceAttemptRecord(
@@ -520,6 +522,10 @@ class MusicUnblockEngine internal constructor(
         internal const val MIN_KUWO_EXTENSION_BUDGET_MS = 1_400L
         internal const val MIN_KUGOU_BACKUP_PROBE_BUDGET_MS = 1_000L
         internal const val MIN_KUGOU_STD_HASH_BUDGET_MS = 1_500L
+        internal const val KUGOU_PREFETCH_YIELD_MIN_DISTINCT_TRACKS = 2
+        internal const val KUGOU_PREFETCH_YIELD_WINDOW_MS = 30_000L
+        internal const val KUGOU_PREFETCH_YIELD_DURATION_MS = 30_000L
+        internal const val MAX_KUGOU_PREFETCH_YIELD_TRACKS = 16
         private val SAFE_KUGOU_HASH_REGEX = Regex("^[a-z0-9_-]{1,128}$")
         private val SAFE_KUGOU_ALBUM_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
         internal const val MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES = 20
@@ -2331,9 +2337,64 @@ class MusicUnblockEngine internal constructor(
         }
     }
 
+    private val kugouPrefetchYieldLock = Any()
+    private val kugouEndpointRejectTracks = LinkedHashMap<String, Long>()
+    private var kugouPrefetchYieldUntilMs: Long = 0L
+    private val kugouPrefetchYieldSkips = AtomicLong(0L)
+
+    internal fun getKugouPrefetchYieldSkipCount(): Long = kugouPrefetchYieldSkips.get()
+
+    internal fun isKugouPrefetchYieldActive(nowMs: Long = clockMs()): Boolean {
+        synchronized(kugouPrefetchYieldLock) {
+            if (kugouPrefetchYieldUntilMs <= 0L) return false
+            if (nowMs >= kugouPrefetchYieldUntilMs) {
+                kugouPrefetchYieldUntilMs = 0L
+                kugouEndpointRejectTracks.clear()
+                return false
+            }
+            return true
+        }
+    }
+
+    private fun resetKugouPrefetchYieldState() {
+        synchronized(kugouPrefetchYieldLock) {
+            kugouEndpointRejectTracks.clear()
+            kugouPrefetchYieldUntilMs = 0L
+        }
+    }
+
+    private fun recordKugouEndpointBusinessRejectionForPrefetchYield(
+        trackKey: String?,
+        speculativeEpoch: Long?
+    ) {
+        val cleanKey = trackKey?.trim()?.take(160).orEmpty()
+        if (cleanKey.isEmpty()) return
+        if (isCurrentWorkerCancelled() || activeWorkerContext.get()?.isExternallyCancelled?.invoke() == true) return
+        if (speculativeEpoch != null && speculativeEpoch != currentPrefetchHandoffEpoch()) return
+        val now = clockMs()
+        synchronized(kugouPrefetchYieldLock) {
+            val it = kugouEndpointRejectTracks.entries.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().value >= KUGOU_PREFETCH_YIELD_WINDOW_MS) {
+                    it.remove()
+                }
+            }
+            kugouEndpointRejectTracks.remove(cleanKey)
+            while (kugouEndpointRejectTracks.size >= MAX_KUGOU_PREFETCH_YIELD_TRACKS) {
+                val eldest = kugouEndpointRejectTracks.keys.firstOrNull() ?: break
+                kugouEndpointRejectTracks.remove(eldest)
+            }
+            kugouEndpointRejectTracks[cleanKey] = now
+            if (kugouEndpointRejectTracks.size >= KUGOU_PREFETCH_YIELD_MIN_DISTINCT_TRACKS) {
+                kugouPrefetchYieldUntilMs = maxOf(kugouPrefetchYieldUntilMs, now + KUGOU_PREFETCH_YIELD_DURATION_MS)
+            }
+        }
+    }
+
     internal fun clearVerifiedCache() {
         verifiedUrlCache.clear()
         invalidateSpeculativePrefetchHandoff()
+        resetKugouPrefetchYieldState()
         synchronized(recentStrictProbes) { recentStrictProbes.clear() }
         clearKuwoRetryDemotions()
     }
@@ -2536,8 +2597,32 @@ class MusicUnblockEngine internal constructor(
                 for (cSrc in cooledSources) {
                     recordAttemptIfAbsent(requestOutcomes, cSrc, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
                 }
-                val orderedHealthy = healthySources.filter { it in PRIMARY_TIER_SOURCES } +
-                    healthySources.filter { it !in PRIMARY_TIER_SOURCES }
+                val isValidSpeculativePrefetch =
+                    effectiveHandoffEpoch != null &&
+                        effectiveHandoffEpoch == currentPrefetchHandoffEpoch()
+                val effectiveHealthySources = if (
+                    isValidSpeculativePrefetch &&
+                    "kugou" in healthySources &&
+                    healthySources.size > 1 &&
+                    isKugouPrefetchYieldActive()
+                ) {
+                    kugouPrefetchYieldSkips.incrementAndGet()
+                    requestOutcomes.putIfAbsent(
+                        "kugou",
+                        SourceAttemptRecord(
+                            source = "kugou",
+                            category = SourceOutcomeCategory.COOLED_SKIPPED,
+                            penalizedHealth = false,
+                            elapsedMs = 0L,
+                            failureDetailCounts = mapOf(KugouFailureDetail.PREFETCH_YIELDED.code to 1)
+                        )
+                    )
+                    healthySources.filterNot { it == "kugou" }
+                } else {
+                    healthySources
+                }
+                val orderedHealthy = effectiveHealthySources.filter { it in PRIMARY_TIER_SOURCES } +
+                    effectiveHealthySources.filter { it !in PRIMARY_TIER_SOURCES }
                 val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
                 val isExactSingleKuwoForegroundSkipProbe =
                     skipProbe &&
@@ -2569,7 +2654,8 @@ class MusicUnblockEngine internal constructor(
                     allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
                     allowKugouStdHashDowngrade = effectiveAllowKugouStdHashDowngrade,
                     fastAbortGdRateLimit = isSingleSharedGdAutoMode,
-                    shouldYieldSpeculativeSource = speculativeYieldCheck
+                    shouldYieldSpeculativeSource = speculativeYieldCheck,
+                    speculativePrefetchEpoch = speculativePrefetchHandoffEpoch
                 )
                 if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
@@ -2720,7 +2806,7 @@ class MusicUnblockEngine internal constructor(
         return when (sourceKey) {
             "pyncmd" -> if (songId.isNotBlank()) searchPyncmd(songId, expectedDurationMs) else null
             "kuwo" -> if (keyword.isNotBlank()) searchKuwo(keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension) else null
-            "kugou" -> if (keyword.isNotBlank()) searchKugou(keyword, songName, artists, expectedDurationMs, rejectedUrl, allowKugouStdHashDowngrade) else null
+            "kugou" -> if (keyword.isNotBlank()) searchKugou(keyword, songName, artists, expectedDurationMs, rejectedUrl, allowKugouStdHashDowngrade, identity) else null
             "migu" -> if (keyword.isNotBlank()) searchMigu(keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen) else null
             "gdmusic" -> {
                 // Direct Joox resolution shares the GD service and its cancellation/deadline.
@@ -2763,7 +2849,8 @@ class MusicUnblockEngine internal constructor(
         allowKugouStdHashDowngrade: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null,
-        shouldYieldSpeculativeSource: ((String) -> Boolean)? = null
+        shouldYieldSpeculativeSource: ((String) -> Boolean)? = null,
+        speculativePrefetchEpoch: Long? = null
     ): UnblockResult? {
         if (sources.isEmpty() || timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         if (sources.size == 1) {
@@ -2785,7 +2872,8 @@ class MusicUnblockEngine internal constructor(
                 allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
                 allowKugouStdHashDowngrade = allowKugouStdHashDowngrade,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
-                gdTransportFaultObservedOut = gdTransportFaultObservedOut
+                gdTransportFaultObservedOut = gdTransportFaultObservedOut,
+                speculativePrefetchEpoch = speculativePrefetchEpoch
             )
         }
         return runBlocking {
@@ -2832,7 +2920,8 @@ class MusicUnblockEngine internal constructor(
                         deadlineMs = startedAt + timeoutMs,
                         fastAbortGdRateLimit = fastAbortGdRateLimit,
                         isExternallyCancelled = isCancelled,
-                        allowKuwoCooledTailSearch = allowKuwoCooledTailSearch
+                        allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                        speculativePrefetchEpoch = speculativePrefetchEpoch
                     )
                     pendingContexts[src] = ctx
                     val job = raceWorkerScope.launch(start = CoroutineStart.LAZY) {
@@ -2855,6 +2944,7 @@ class MusicUnblockEngine internal constructor(
                                     winnerClaimed.compareAndSet(false, true)
                                 ) {
                                     healthTracker.recordSuccess(src)
+                                    if (src == "kugou") resetKugouPrefetchYieldState()
                                     recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.OK, false, elapsed, ctx)
                                     val finalRes = res.copy(verified = !skipProbe)
                                     handles.forEach { h ->
@@ -2979,7 +3069,8 @@ class MusicUnblockEngine internal constructor(
         allowKuwoCooledTailSearch: Boolean = false,
         allowKugouStdHashDowngrade: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
-        gdTransportFaultObservedOut: AtomicBoolean? = null
+        gdTransportFaultObservedOut: AtomicBoolean? = null,
+        speculativePrefetchEpoch: Long? = null
     ): UnblockResult? {
         if (timeoutMs <= 0L || isCancelled?.invoke() == true) {
             recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, 0L)
@@ -2998,7 +3089,8 @@ class MusicUnblockEngine internal constructor(
                 deadlineMs = startedAt + timeoutMs,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
                 isExternallyCancelled = isCancelled,
-                allowKuwoCooledTailSearch = allowKuwoCooledTailSearch
+                allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                speculativePrefetchEpoch = speculativePrefetchEpoch
             )
             val workerJob = raceWorkerScope.launch {
                 try {
@@ -3063,6 +3155,7 @@ class MusicUnblockEngine internal constructor(
                 null
             } else if (res != null && res.url.startsWith("http")) {
                 healthTracker.recordSuccess(sourceKey)
+                if (sourceKey == "kugou") resetKugouPrefetchYieldState()
                 recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed, ctx)
                 res.copy(verified = !skipProbe)
             } else if (completedNormal.get()) {
@@ -3675,7 +3768,8 @@ class MusicUnblockEngine internal constructor(
         artists: String,
         expectedDurationMs: Long = 0L,
         rejectedUrl: String? = null,
-        allowKugouStdHashDowngrade: Boolean = false
+        allowKugouStdHashDowngrade: Boolean = false,
+        identity: TrackIdentity? = null
     ): UnblockResult? {
         fun safeStr(obj: JsonObject?, key: String): String {
             val el = obj?.get(key) ?: return ""
@@ -3927,10 +4021,10 @@ class MusicUnblockEngine internal constructor(
             val abortApiBusinessReject: Boolean = false
         )
 
-        fun isEndpointLevelKugouBusinessRejection(errCode: Int?, playJson: JsonObject): Boolean {
-            if (errCode == 30020 || errCode == 20010) return true
+        fun isEndpointLevelKugouBusinessRejection(status: Int?, errCode: Int?, playJson: JsonObject): Boolean {
+            if (status != 0 || errCode != 30020) return false
             val dataObj = safeObj(playJson, "data") ?: return false
-            return dataObj.has("SSA-CODE") || dataObj.has("SSA-HMID")
+            return safeStr(dataObj, "SSA-CODE").isNotEmpty() && safeStr(dataObj, "SSA-HMID").isNotEmpty()
         }
 
         fun recordProbeFailureDetail(probeErr: SourceOutcomeCategory, probeHttpCode: Int) {
@@ -3999,7 +4093,13 @@ class MusicUnblockEngine internal constructor(
                     observed.add(SourceOutcomeCategory.RATE_LIMITED_OR_SERVICE_ERROR)
                     return KugouHashResolveAttempt(null, false, abortRateLimit = true)
                 }
-                val isEndpointReject = isEndpointLevelKugouBusinessRejection(errCode, playJson)
+                val isEndpointReject = isEndpointLevelKugouBusinessRejection(status, errCode, playJson)
+                if (isEndpointReject) {
+                    recordKugouEndpointBusinessRejectionForPrefetchYield(
+                        trackKey = identity?.storageKey,
+                        speculativeEpoch = activeWorkerContext.get()?.speculativePrefetchEpoch
+                    )
+                }
                 recordWorkerFailureDetail(
                     if (isEndpointReject) KugouFailureDetail.API_BUSINESS_REJECTED
                     else KugouFailureDetail.BUSINESS_REJECTED
