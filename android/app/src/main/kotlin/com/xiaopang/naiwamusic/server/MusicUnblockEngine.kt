@@ -716,6 +716,17 @@ class MusicUnblockEngine internal constructor(
                 FAULT
             }
 
+            internal enum class SharedGdDispatchDecision {
+                NORMAL,
+                PROCEED_PROBE,
+                SKIP_COOLED
+            }
+
+            internal data class SharedGdDispatchGate(
+                val decision: SharedGdDispatchDecision,
+                val token: Long = 0L
+            )
+
             fun recordGdConnection(ok: Boolean, attemptStartedAtMs: Long? = null) {
                 if (ok) {
                     val now = clockMs()
@@ -831,6 +842,75 @@ class MusicUnblockEngine internal constructor(
                             }
                         }
                     }
+                }
+            }
+
+            internal fun canDispatchSharedGdNow(source: String, allowProbe: Boolean): Boolean {
+                val key = normalizeSourceKey(source)
+                if (!isSharedGdSource(key)) return true
+                val now = clockMs()
+                synchronized(lock) {
+                    val transportCooling = isKeyCoolingDownLocked(GD_TRANSPORT_KEY, now)
+                    val aliasCooling = isKeyCoolingDownLocked(key, now)
+                    val targetCooling = transportCooling || aliasCooling
+                    if (targetCooling) {
+                        if (!allowProbe || gdProbeInFlight) return false
+                        if (gdProbeNextAtMs <= 0L) {
+                            gdProbeBackoffMs = GD_COOLING_PROBE_INITIAL_DELAY_MS
+                            gdProbeNextAtMs = now + gdProbeBackoffMs
+                            return false
+                        }
+                        return now >= gdProbeNextAtMs
+                    }
+                    if (gdProbeInFlight) return false
+                    if (gdExpiryHalfOpenPending) return allowProbe
+                    return true
+                }
+            }
+
+            internal fun tryAcquireSharedGdDispatch(source: String, allowProbe: Boolean): SharedGdDispatchGate {
+                val key = normalizeSourceKey(source)
+                if (!isSharedGdSource(key)) return SharedGdDispatchGate(SharedGdDispatchDecision.NORMAL)
+                val now = clockMs()
+                synchronized(lock) {
+                    val transportCooling = isKeyCoolingDownLocked(GD_TRANSPORT_KEY, now)
+                    val aliasCooling = isKeyCoolingDownLocked(key, now)
+                    val targetCooling = transportCooling || aliasCooling
+                    if (targetCooling) {
+                        if (!allowProbe || gdProbeInFlight) {
+                            return SharedGdDispatchGate(SharedGdDispatchDecision.SKIP_COOLED)
+                        }
+                        if (gdProbeNextAtMs <= 0L) {
+                            gdProbeBackoffMs = GD_COOLING_PROBE_INITIAL_DELAY_MS
+                            gdProbeNextAtMs = now + gdProbeBackoffMs
+                            return SharedGdDispatchGate(SharedGdDispatchDecision.SKIP_COOLED)
+                        }
+                        if (now < gdProbeNextAtMs) {
+                            return SharedGdDispatchGate(SharedGdDispatchDecision.SKIP_COOLED)
+                        }
+                        gdProbeInFlight = true
+                        activeGdProbeWasExpiry = false
+                        val token = ++gdProbeTokenCounter
+                        activeGdProbeToken = token
+                        return SharedGdDispatchGate(SharedGdDispatchDecision.PROCEED_PROBE, token)
+                    }
+                    if (gdProbeInFlight) {
+                        return SharedGdDispatchGate(SharedGdDispatchDecision.SKIP_COOLED)
+                    }
+                    if (gdExpiryHalfOpenPending) {
+                        if (!allowProbe) {
+                            return SharedGdDispatchGate(SharedGdDispatchDecision.SKIP_COOLED)
+                        }
+                        gdProbeInFlight = true
+                        activeGdProbeWasExpiry = true
+                        val token = ++gdProbeTokenCounter
+                        activeGdProbeToken = token
+                        return SharedGdDispatchGate(SharedGdDispatchDecision.PROCEED_PROBE, token)
+                    }
+                    if (!isKeyCoolingDownLocked("pyncmd", now) && !isKeyCoolingDownLocked("gdmusic", now)) {
+                        clearGdProbeStateLocked()
+                    }
+                    return SharedGdDispatchGate(SharedGdDispatchDecision.NORMAL)
                 }
             }
 
@@ -2766,9 +2846,13 @@ class MusicUnblockEngine internal constructor(
             }
         }
         val (healthySources, cooledSources) = healthTracker.partitionSources(allCandidates)
+        val isSpeculativePrefetchCall = effectiveHandoffEpoch != null || speculativePrefetchHandoffEpoch != null
         val isSingleSharedGdAutoMode = yieldCooledSharedGd &&
             allCandidates.isNotEmpty() &&
             allCandidates.all { SourceHealthTracker.isSharedGdSource(it) }
+        // 对所有自动多源、共享GD自动模式和预取统一启用共享GD单试探门控；仅保留显式单源手动模式（size==1 且未开启 yield 且非预取）的兼容语义
+        val enforceSharedGdProbeGate = yieldCooledSharedGd || allCandidates.size > 1 || isSpeculativePrefetchCall
+        val allowSharedGdProbe = !isSpeculativePrefetchCall
         val deadlineMs = clockMs() + (testRaceTimeoutMs ?: TOTAL_UNBLOCK_TIMEOUT_MS)
 
         if (isCancelled?.invoke() == true) return null
@@ -2778,39 +2862,13 @@ class MusicUnblockEngine internal constructor(
                 for (cSrc in cooledSources) {
                     recordAttemptIfAbsent(requestOutcomes, cSrc, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
                 }
-                var expiryGdProbeToken = -1L
-                var expiryGdProbeSource = ""
-                var healthyToSchedule = healthySources
-                if (isSingleSharedGdAutoMode) {
-                    val primaryGd = healthySources[0]
-                    expiryGdProbeToken = healthTracker.tryAcquireSharedGdExpiryProbe(primaryGd)
-                    if (expiryGdProbeToken == 0L) {
-                        for (src in healthySources) {
-                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
-                        }
-                        return null
-                    }
-                    if (expiryGdProbeToken > 0L) {
-                        expiryGdProbeSource = primaryGd
-                        healthyToSchedule = listOf(primaryGd)
-                    }
-                } else if (healthTracker.isSharedGdProbeInFlight() &&
-                    healthySources.any { !SourceHealthTracker.isSharedGdSource(it) }
-                ) {
-                    for (src in healthySources) {
-                        if (SourceHealthTracker.isSharedGdSource(src)) {
-                            recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
-                        }
-                    }
-                    healthyToSchedule = healthySources.filterNot { SourceHealthTracker.isSharedGdSource(it) }
-                }
                 val isValidSpeculativePrefetch =
                     effectiveHandoffEpoch != null &&
                         effectiveHandoffEpoch == currentPrefetchHandoffEpoch()
                 val hasOtherSchedulableHealthySource =
                     isValidSpeculativePrefetch &&
-                        "kugou" in healthyToSchedule &&
-                        healthyToSchedule.any { src ->
+                        "kugou" in healthySources &&
+                        healthySources.any { src ->
                             src != "kugou" && speculativeYieldCheck?.invoke(src) != true
                         }
                 val effectiveHealthySources = if (
@@ -2828,9 +2886,9 @@ class MusicUnblockEngine internal constructor(
                             failureDetailCounts = mapOf(KugouFailureDetail.PREFETCH_YIELDED.code to 1)
                         )
                     )
-                    healthyToSchedule.filterNot { it == "kugou" }
+                    healthySources.filterNot { it == "kugou" }
                 } else {
-                    healthyToSchedule
+                    healthySources
                 }
                 val orderedHealthy = effectiveHealthySources.filter { it in PRIMARY_TIER_SOURCES } +
                     effectiveHealthySources.filter { it !in PRIMARY_TIER_SOURCES }
@@ -2845,61 +2903,31 @@ class MusicUnblockEngine internal constructor(
                         !forceRefresh &&
                         speculativePrefetchHandoffEpoch == null &&
                         (!skipProbe || isExactSingleKuwoForegroundSkipProbe)
-                var expiryProbeSucceeded = false
-                var expiryProbeCancelled = false
-                val expiryProbeFaultObserved = AtomicBoolean(false)
-                val racedWinner = try {
-                    raceConcurrentSources(
-                        independentFirst(orderedHealthy),
-                        songId,
-                        keyword,
-                        songName,
-                        artists,
-                        expectedDurationMs,
-                        raceBudgetMs,
-                        isCancelled,
-                        skipProbe,
-                        timeoutSeen,
-                        rejectedUrl,
-                        identity,
-                        clearGen,
-                        requestOutcomes,
-                        forceRefresh = forceRefresh,
-                        allowHardRejectExtension = allowHardRejectExtension,
-                        allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
-                        allowKugouStdHashDowngrade = effectiveAllowKugouStdHashDowngrade,
-                        fastAbortGdRateLimit = isSingleSharedGdAutoMode,
-                        gdTransportFaultObservedOut = if (expiryGdProbeToken > 0L) expiryProbeFaultObserved else null,
-                        shouldYieldSpeculativeSource = speculativeYieldCheck,
-                        speculativePrefetchEpoch = speculativePrefetchHandoffEpoch
-                    ).also { w ->
-                        if (w != null && w.url.startsWith("http") && isCancelled?.invoke() != true) {
-                            expiryProbeSucceeded = true
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    expiryProbeCancelled = true
-                    throw e
-                } catch (e: InterruptedException) {
-                    expiryProbeCancelled = true
-                    throw e
-                } finally {
-                    if (expiryGdProbeToken > 0L) {
-                        val outcomeCat = requestOutcomes[expiryGdProbeSource]?.category
-                        val wasCancelled = expiryProbeCancelled ||
-                            Thread.currentThread().isInterrupted ||
-                            (isCancelled?.invoke() == true) ||
-                            outcomeCat == SourceOutcomeCategory.CANCELLED
-                        val probeOutcome = when {
-                            expiryProbeSucceeded -> SourceHealthTracker.GdProbeOutcome.SUCCEEDED
-                            wasCancelled -> SourceHealthTracker.GdProbeOutcome.CANCELLED
-                            expiryProbeFaultObserved.get() || outcomeCat == null || outcomeCat.penalizesHealth ->
-                                SourceHealthTracker.GdProbeOutcome.FAULT
-                            else -> SourceHealthTracker.GdProbeOutcome.NEUTRAL_MISS
-                        }
-                        healthTracker.completeSharedGdRecoveryProbe(expiryGdProbeToken, expiryGdProbeSource, probeOutcome)
-                    }
-                }
+                val racedWinner = raceConcurrentSources(
+                    independentFirst(orderedHealthy),
+                    songId,
+                    keyword,
+                    songName,
+                    artists,
+                    expectedDurationMs,
+                    raceBudgetMs,
+                    isCancelled,
+                    skipProbe,
+                    timeoutSeen,
+                    rejectedUrl,
+                    identity,
+                    clearGen,
+                    requestOutcomes,
+                    forceRefresh = forceRefresh,
+                    allowHardRejectExtension = allowHardRejectExtension,
+                    allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                    allowKugouStdHashDowngrade = effectiveAllowKugouStdHashDowngrade,
+                    fastAbortGdRateLimit = isSingleSharedGdAutoMode,
+                    shouldYieldSpeculativeSource = speculativeYieldCheck,
+                    speculativePrefetchEpoch = speculativePrefetchHandoffEpoch,
+                    enforceSharedGdProbeGate = enforceSharedGdProbeGate,
+                    allowSharedGdProbe = allowSharedGdProbe
+                )
                 if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
                     if (!skipProbe) {
@@ -2934,109 +2962,94 @@ class MusicUnblockEngine internal constructor(
                 }
             } else if (cooledSources.isNotEmpty()) {
                 val dedupCooled = deduplicateSharedGdCooledSources(cooledSources)
-                var gdProbeToken = -1L
-                val probedGdSource = dedupCooled[0]
-                if (isSingleSharedGdAutoMode) {
-                    gdProbeToken = healthTracker.tryAcquireSharedGdRecoveryProbe(probedGdSource)
-                    if (gdProbeToken == 0L) {
-                        for (cSrc in cooledSources) {
-                            recordAttemptIfAbsent(
-                                requestOutcomes,
-                                cSrc,
-                                SourceOutcomeCategory.COOLED_SKIPPED,
-                                false,
-                                0L
-                            )
+                val eligibleCooled = if (enforceSharedGdProbeGate) {
+                    val out = ArrayList<String>(dedupCooled.size)
+                    for (src in dedupCooled) {
+                        if (SourceHealthTracker.isSharedGdSource(src) &&
+                            !healthTracker.canDispatchSharedGdNow(src, allowSharedGdProbe)
+                        ) {
+                            for (gdSrc in cooledSources) {
+                                if (SourceHealthTracker.isSharedGdSource(gdSrc)) {
+                                    recordAttemptIfAbsent(
+                                        requestOutcomes,
+                                        gdSrc,
+                                        SourceOutcomeCategory.COOLED_SKIPPED,
+                                        false,
+                                        0L
+                                    )
+                                }
+                            }
+                            continue
                         }
-                        return null
+                        out.add(src)
                     }
-                }
-                // 若所有源均处于冷却期（如短暂断网后恢复），保留最多 2 个源并行保底尝试且共享 GD 最多占 1 席，避免重复探测并保障独立源不被饿死
-                val fallbackSources = if (isSingleSharedGdAutoMode) {
-                    listOf(probedGdSource)
+                    out
                 } else {
-                    dedupCooled.take(MAX_CONCURRENT_SOURCES)
+                    dedupCooled
+                }
+                if (eligibleCooled.isEmpty()) {
+                    return null
+                }
+                // 全源冷却保底：未到共享 GD 探测窗口时跳过共享源、保留最多 2 个独立源保底；到窗口时共享 GD 最多占 1 席并受单试探原子门控
+                val fallbackSources = if (isSingleSharedGdAutoMode) {
+                    eligibleCooled.take(1)
+                } else {
+                    eligibleCooled.take(MAX_CONCURRENT_SOURCES)
                 }
                 val raceBudgetMs = (deadlineMs - clockMs()).coerceAtLeast(1L)
-                var probeSucceeded = false
-                var probeCancelled = false
-                val probeFaultObserved = AtomicBoolean(false)
-                try {
-                    val fallbackWinner = raceConcurrentSources(
-                        fallbackSources,
-                        songId,
-                        keyword,
-                        songName,
-                        artists,
-                        expectedDurationMs,
-                        raceBudgetMs,
-                        isCancelled,
-                        skipProbe,
-                        timeoutSeen,
-                        rejectedUrl,
-                        identity,
-                        clearGen,
-                        requestOutcomes,
-                        forceRefresh = forceRefresh,
-                        fastAbortGdRateLimit = yieldCooledSharedGd,
-                        gdTransportFaultObservedOut = if (gdProbeToken > 0L) probeFaultObserved else null,
-                        shouldYieldSpeculativeSource = speculativeYieldCheck
-                    )
-                    if (isCancelled?.invoke() == true) return null
-                    if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
-                        probeSucceeded = true
-                        if (!skipProbe) {
-                            putCachedVerifiedResult(cacheKey, fallbackWinner)
-                            if (effectiveHandoffEpoch != null) {
-                                recordSpeculativePrefetchHandoffIfEpochMatches(
-                                    expectedEpoch = effectiveHandoffEpoch,
-                                    originalSource = originalSource,
-                                    songId = songId,
-                                    songName = songName,
-                                    artists = artists,
-                                    expectedDurationMs = expectedDurationMs,
-                                    result = fallbackWinner,
-                                    isCancelled = isCancelled
-                                )
-                                recordExhaustedPyncmdPrefetchIfEpochMatches(
-                                    expectedEpoch = effectiveHandoffEpoch,
-                                    originalSource = originalSource,
-                                    songId = songId,
-                                    songName = songName,
-                                    artists = artists,
-                                    expectedDurationMs = expectedDurationMs,
-                                    enabledCandidates = allCandidates,
-                                    result = fallbackWinner,
-                                    isCancelled = isCancelled
-                                )
-                            }
+                val fallbackWinner = raceConcurrentSources(
+                    fallbackSources,
+                    songId,
+                    keyword,
+                    songName,
+                    artists,
+                    expectedDurationMs,
+                    raceBudgetMs,
+                    isCancelled,
+                    skipProbe,
+                    timeoutSeen,
+                    rejectedUrl,
+                    identity,
+                    clearGen,
+                    requestOutcomes,
+                    forceRefresh = forceRefresh,
+                    fastAbortGdRateLimit = enforceSharedGdProbeGate,
+                    shouldYieldSpeculativeSource = speculativeYieldCheck,
+                    speculativePrefetchEpoch = speculativePrefetchHandoffEpoch,
+                    enforceSharedGdProbeGate = enforceSharedGdProbeGate,
+                    allowSharedGdProbe = allowSharedGdProbe
+                )
+                if (isCancelled?.invoke() == true) return null
+                if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
+                    if (!skipProbe) {
+                        putCachedVerifiedResult(cacheKey, fallbackWinner)
+                        if (effectiveHandoffEpoch != null) {
+                            recordSpeculativePrefetchHandoffIfEpochMatches(
+                                expectedEpoch = effectiveHandoffEpoch,
+                                originalSource = originalSource,
+                                songId = songId,
+                                songName = songName,
+                                artists = artists,
+                                expectedDurationMs = expectedDurationMs,
+                                result = fallbackWinner,
+                                isCancelled = isCancelled
+                            )
+                            recordExhaustedPyncmdPrefetchIfEpochMatches(
+                                expectedEpoch = effectiveHandoffEpoch,
+                                originalSource = originalSource,
+                                songId = songId,
+                                songName = songName,
+                                artists = artists,
+                                expectedDurationMs = expectedDurationMs,
+                                enabledCandidates = allCandidates,
+                                result = fallbackWinner,
+                                isCancelled = isCancelled
+                            )
                         }
-                        winnerSourceForDiag = fallbackWinner.platform
-                        safeLogD("Unblocked [$songId] via cooled fallback ${fallbackWinner.platform}")
-                        return fallbackWinner
                     }
-                } catch (e: CancellationException) {
-                    probeCancelled = true
-                    throw e
-                } catch (e: InterruptedException) {
-                    probeCancelled = true
-                    throw e
-                } finally {
-                    if (gdProbeToken > 0L) {
-                        val outcomeCat = requestOutcomes[probedGdSource]?.category
-                        val wasCancelled = probeCancelled ||
-                            Thread.currentThread().isInterrupted ||
-                            (isCancelled?.invoke() == true) ||
-                            outcomeCat == SourceOutcomeCategory.CANCELLED
-                        val probeOutcome = when {
-                            probeSucceeded -> SourceHealthTracker.GdProbeOutcome.SUCCEEDED
-                            wasCancelled -> SourceHealthTracker.GdProbeOutcome.CANCELLED
-                            probeFaultObserved.get() || outcomeCat == null || outcomeCat.penalizesHealth ->
-                                SourceHealthTracker.GdProbeOutcome.FAULT
-                            else -> SourceHealthTracker.GdProbeOutcome.NEUTRAL_MISS
-                        }
-                        healthTracker.completeSharedGdRecoveryProbe(gdProbeToken, probedGdSource, probeOutcome)
-                    }
+                    winnerSourceForDiag = fallbackWinner.platform
+                    safeLogD("Unblocked [$songId] via cooled fallback ${fallbackWinner.platform}")
+                    return fallbackWinner
                 }
             }
             return null
@@ -3089,6 +3102,18 @@ class MusicUnblockEngine internal constructor(
         }
     }
 
+    private class GdProbeLease(
+        val source: String,
+        val token: Long,
+        val released: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private fun releaseGdProbeLease(lease: GdProbeLease?, outcome: SourceHealthTracker.GdProbeOutcome) {
+        if (lease != null && lease.token > 0L && lease.released.compareAndSet(false, true)) {
+            healthTracker.completeSharedGdRecoveryProbe(lease.token, lease.source, outcome)
+        }
+    }
+
     private fun raceConcurrentSources(
         sources: List<String>,
         songId: String,
@@ -3111,7 +3136,9 @@ class MusicUnblockEngine internal constructor(
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null,
         shouldYieldSpeculativeSource: ((String) -> Boolean)? = null,
-        speculativePrefetchEpoch: Long? = null
+        speculativePrefetchEpoch: Long? = null,
+        enforceSharedGdProbeGate: Boolean = false,
+        allowSharedGdProbe: Boolean = true
     ): UnblockResult? {
         if (sources.isEmpty() || timeoutMs <= 0L || isCancelled?.invoke() == true) return null
         if (sources.size == 1) {
@@ -3134,7 +3161,9 @@ class MusicUnblockEngine internal constructor(
                 allowKugouStdHashDowngrade = allowKugouStdHashDowngrade,
                 fastAbortGdRateLimit = fastAbortGdRateLimit,
                 gdTransportFaultObservedOut = gdTransportFaultObservedOut,
-                speculativePrefetchEpoch = speculativePrefetchEpoch
+                speculativePrefetchEpoch = speculativePrefetchEpoch,
+                enforceSharedGdProbeGate = enforceSharedGdProbeGate,
+                allowSharedGdProbe = allowSharedGdProbe
             )
         }
         return runBlocking {
@@ -3149,6 +3178,7 @@ class MusicUnblockEngine internal constructor(
             val queue = ArrayDeque(sources)
             val pendingSources = ConcurrentHashMap.newKeySet<String>()
             val pendingContexts = ConcurrentHashMap<String, WorkerCancelContext>()
+            val pendingProbeLeases = ConcurrentHashMap<String, GdProbeLease>()
             val handles = CopyOnWriteArrayList<RaceWorkerHandle>()
 
             fun launchWorkersLocked() {
@@ -3171,6 +3201,28 @@ class MusicUnblockEngine internal constructor(
                         )
                         continue
                     }
+                    var gdProbeLease: GdProbeLease? = null
+                    if (enforceSharedGdProbeGate && SourceHealthTracker.isSharedGdSource(src)) {
+                        val gate = healthTracker.tryAcquireSharedGdDispatch(src, allowSharedGdProbe)
+                        when (gate.decision) {
+                            SourceHealthTracker.SharedGdDispatchDecision.SKIP_COOLED -> {
+                                recordAttemptIfAbsent(
+                                    requestOutcomes,
+                                    src,
+                                    SourceOutcomeCategory.COOLED_SKIPPED,
+                                    false,
+                                    0L
+                                )
+                                continue
+                            }
+                            SourceHealthTracker.SharedGdDispatchDecision.PROCEED_PROBE -> {
+                                val lease = GdProbeLease(src, gate.token)
+                                gdProbeLease = lease
+                                pendingProbeLeases[src] = lease
+                            }
+                            SourceHealthTracker.SharedGdDispatchDecision.NORMAL -> Unit
+                        }
+                    }
                     inFlight++
                     pendingSources.add(src)
                     val startedAt = clockMs()
@@ -3179,13 +3231,15 @@ class MusicUnblockEngine internal constructor(
                         skipProbe = skipProbe,
                         startedAtMs = startedAt,
                         deadlineMs = startedAt + timeoutMs,
-                        fastAbortGdRateLimit = fastAbortGdRateLimit,
+                        fastAbortGdRateLimit = fastAbortGdRateLimit || (gdProbeLease != null),
                         isExternallyCancelled = isCancelled,
                         allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
                         speculativePrefetchEpoch = speculativePrefetchEpoch
                     )
                     pendingContexts[src] = ctx
                     val job = raceWorkerScope.launch(start = CoroutineStart.LAZY) {
+                        var workerWon = false
+                        var workerCancelled = false
                         try {
                             val res = runInterruptible {
                                 activeWorkerContext.set(ctx)
@@ -3204,7 +3258,12 @@ class MusicUnblockEngine internal constructor(
                                 if (!ctx.cancelled.get() && !externalCancelled.get() && !timedOut.get() &&
                                     winnerClaimed.compareAndSet(false, true)
                                 ) {
-                                    healthTracker.recordSuccess(src)
+                                    workerWon = true
+                                    if (gdProbeLease != null) {
+                                        releaseGdProbeLease(gdProbeLease, SourceHealthTracker.GdProbeOutcome.SUCCEEDED)
+                                    } else {
+                                        healthTracker.recordSuccess(src)
+                                    }
                                     if (src == "kugou") resetKugouPrefetchYieldState()
                                     recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.OK, false, elapsed, ctx)
                                     val finalRes = res.copy(verified = !skipProbe)
@@ -3224,11 +3283,14 @@ class MusicUnblockEngine internal constructor(
                                 }
                                 recordAttemptIfAbsent(requestOutcomes, src, cat, shouldPenalize, elapsed, ctx)
                             } else {
+                                workerCancelled = true
                                 recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
                             }
                         } catch (_: CancellationException) {
+                            workerCancelled = true
                             recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt, ctx)
                         } catch (_: InterruptedException) {
+                            workerCancelled = true
                             recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, clockMs() - startedAt, ctx)
                         } catch (_: Throwable) {
                             val elapsed = clockMs() - startedAt
@@ -3236,9 +3298,27 @@ class MusicUnblockEngine internal constructor(
                                 healthTracker.recordFailure(src, startedAt)
                                 recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.UNKNOWN_FAILURE, true, elapsed, ctx)
                             } else {
+                                workerCancelled = true
                                 recordAttemptIfAbsent(requestOutcomes, src, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
                             }
                         } finally {
+                            if (gdProbeLease != null) {
+                                val outcomeCat = requestOutcomes?.get(src)?.category
+                                val wasCancelled = workerCancelled ||
+                                    ctx.cancelled.get() ||
+                                    externalCancelled.get() ||
+                                    (winnerClaimed.get() && !workerWon) ||
+                                    outcomeCat == SourceOutcomeCategory.CANCELLED
+                                val probeOutcome = when {
+                                    workerWon -> SourceHealthTracker.GdProbeOutcome.SUCCEEDED
+                                    wasCancelled -> SourceHealthTracker.GdProbeOutcome.CANCELLED
+                                    ctx.gdTransportFaultObserved.get() || outcomeCat == null || outcomeCat.penalizesHealth ->
+                                        SourceHealthTracker.GdProbeOutcome.FAULT
+                                    else -> SourceHealthTracker.GdProbeOutcome.NEUTRAL_MISS
+                                }
+                                releaseGdProbeLease(gdProbeLease, probeOutcome)
+                                pendingProbeLeases.remove(src, gdProbeLease)
+                            }
                             pendingSources.remove(src)
                             synchronized(queueLock) {
                                 inFlight--
@@ -3290,6 +3370,26 @@ class MusicUnblockEngine internal constructor(
             } finally {
                 cancelMonitorJob?.cancel()
                 handles.forEach { it.cancelAll() }
+                // Synchronously release any still-held GD probe lease before returning to caller
+                // (e.g. independent source won and cancelled GD, external cancel, or timeout).
+                pendingProbeLeases.forEach { (src, lease) ->
+                    if (!lease.released.get()) {
+                        val ctx = pendingContexts[src]
+                        val elapsed = if (ctx != null) (clockMs() - ctx.startedAtMs).coerceAtLeast(0L) else 0L
+                        val isRealTimeoutFault = timedOut.get() &&
+                            !winnerClaimed.get() &&
+                            !externalCancelled.get() &&
+                            (ctx?.gdTransportFaultObserved?.get() == true ||
+                                ctx?.workerTimeoutSeen?.get() == true ||
+                                elapsed >= SEARCH_HTTP_TIMEOUT_MS)
+                        val outcome = if (isRealTimeoutFault) {
+                            SourceHealthTracker.GdProbeOutcome.FAULT
+                        } else {
+                            SourceHealthTracker.GdProbeOutcome.CANCELLED
+                        }
+                        releaseGdProbeLease(lease, outcome)
+                    }
+                }
             }
 
             timedOutSources.forEach { timedOutSrc ->
@@ -3331,119 +3431,171 @@ class MusicUnblockEngine internal constructor(
         allowKugouStdHashDowngrade: Boolean = false,
         fastAbortGdRateLimit: Boolean = false,
         gdTransportFaultObservedOut: AtomicBoolean? = null,
-        speculativePrefetchEpoch: Long? = null
+        speculativePrefetchEpoch: Long? = null,
+        enforceSharedGdProbeGate: Boolean = false,
+        allowSharedGdProbe: Boolean = true
     ): UnblockResult? {
         if (timeoutMs <= 0L || isCancelled?.invoke() == true) {
             recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, 0L)
             return null
         }
-        return runBlocking {
-            val completedNormal = AtomicBoolean(false)
-            val externalCancelled = AtomicBoolean(false)
-            val thrownUnexpected = AtomicBoolean(false)
-            val deferred = CompletableDeferred<UnblockResult?>()
-            val startedAt = clockMs()
-            val ctx = WorkerCancelContext(
-                timeoutSeen = timeoutSeen,
-                skipProbe = skipProbe,
-                startedAtMs = startedAt,
-                deadlineMs = startedAt + timeoutMs,
-                fastAbortGdRateLimit = fastAbortGdRateLimit,
-                isExternallyCancelled = isCancelled,
-                allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
-                speculativePrefetchEpoch = speculativePrefetchEpoch
-            )
-            val workerJob = raceWorkerScope.launch {
-                try {
-                    val out = runInterruptible {
-                        activeWorkerContext.set(ctx)
-                        try {
-                            executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension, allowKugouStdHashDowngrade)
-                        } finally {
-                            activeWorkerContext.remove()
+        var gdProbeLease: GdProbeLease? = null
+        if (enforceSharedGdProbeGate && SourceHealthTracker.isSharedGdSource(sourceKey)) {
+            val gate = healthTracker.tryAcquireSharedGdDispatch(sourceKey, allowSharedGdProbe)
+            when (gate.decision) {
+                SourceHealthTracker.SharedGdDispatchDecision.SKIP_COOLED -> {
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.COOLED_SKIPPED, false, 0L)
+                    return null
+                }
+                SourceHealthTracker.SharedGdDispatchDecision.PROCEED_PROBE -> {
+                    gdProbeLease = GdProbeLease(sourceKey, gate.token)
+                }
+                SourceHealthTracker.SharedGdDispatchDecision.NORMAL -> Unit
+            }
+        }
+        var probeSucceeded = false
+        var probeCancelled = false
+        var probeTimedOutPenalize = false
+        var probeFaultObserved = false
+        return try {
+            runBlocking {
+                val completedNormal = AtomicBoolean(false)
+                val externalCancelled = AtomicBoolean(false)
+                val thrownUnexpected = AtomicBoolean(false)
+                val deferred = CompletableDeferred<UnblockResult?>()
+                val startedAt = clockMs()
+                val ctx = WorkerCancelContext(
+                    timeoutSeen = timeoutSeen,
+                    skipProbe = skipProbe,
+                    startedAtMs = startedAt,
+                    deadlineMs = startedAt + timeoutMs,
+                    fastAbortGdRateLimit = fastAbortGdRateLimit || (gdProbeLease != null),
+                    isExternallyCancelled = isCancelled,
+                    allowKuwoCooledTailSearch = allowKuwoCooledTailSearch,
+                    speculativePrefetchEpoch = speculativePrefetchEpoch
+                )
+                val workerJob = raceWorkerScope.launch {
+                    try {
+                        val out = runInterruptible {
+                            activeWorkerContext.set(ctx)
+                            try {
+                                executeSourceSearch(sourceKey, songId, keyword, songName, artists, expectedDurationMs, rejectedUrl, identity, clearGen, forceRefresh, allowHardRejectExtension, allowKugouStdHashDowngrade)
+                            } finally {
+                                activeWorkerContext.remove()
+                            }
                         }
-                    }
-                    if (!ctx.cancelled.get() && !externalCancelled.get()) {
-                        completedNormal.set(true)
-                        deferred.complete(out)
-                    } else {
+                        if (!ctx.cancelled.get() && !externalCancelled.get()) {
+                            completedNormal.set(true)
+                            deferred.complete(out)
+                        } else {
+                            deferred.complete(null)
+                        }
+                    } catch (_: CancellationException) {
+                        deferred.complete(null)
+                    } catch (_: InterruptedException) {
+                        deferred.complete(null)
+                    } catch (_: Throwable) {
+                        if (!ctx.cancelled.get() && !externalCancelled.get()) {
+                            thrownUnexpected.set(true)
+                            completedNormal.set(true)
+                        }
                         deferred.complete(null)
                     }
-                } catch (_: CancellationException) {
-                    deferred.complete(null)
-                } catch (_: InterruptedException) {
-                    deferred.complete(null)
-                } catch (_: Throwable) {
-                    if (!ctx.cancelled.get() && !externalCancelled.get()) {
-                        thrownUnexpected.set(true)
-                        completedNormal.set(true)
-                    }
-                    deferred.complete(null)
                 }
-            }
-            val handle = RaceWorkerHandle(workerJob, ctx)
-            val cancelMonitorJob = if (isCancelled != null) {
-                launch {
-                    while (!deferred.isCompleted) {
-                        if (isCancelled.invoke()) {
-                            externalCancelled.set(true)
-                            deferred.complete(null)
-                            break
+                val handle = RaceWorkerHandle(workerJob, ctx)
+                val cancelMonitorJob = if (isCancelled != null) {
+                    launch {
+                        while (!deferred.isCompleted) {
+                            if (isCancelled.invoke()) {
+                                externalCancelled.set(true)
+                                deferred.complete(null)
+                                break
+                            }
+                            delay(40L)
                         }
-                        delay(40L)
                     }
+                } else null
+
+                val res = try {
+                    val result = withTimeoutOrNull(timeoutMs) { Result.success(deferred.await()) }
+                    if (result == null && !externalCancelled.get()) timeoutSeen.set(true)
+                    result?.getOrNull()
+                } finally {
+                    cancelMonitorJob?.cancel()
+                    handle.cancelAll()
                 }
-            } else null
 
-            val res = try {
-                val result = withTimeoutOrNull(timeoutMs) { Result.success(deferred.await()) }
-                if (result == null && !externalCancelled.get()) timeoutSeen.set(true)
-                result?.getOrNull()
-            } finally {
-                cancelMonitorJob?.cancel()
-                handle.cancelAll()
-            }
-
-            if (ctx.gdTransportFaultObserved.get()) {
-                gdTransportFaultObservedOut?.set(true)
-            }
-            val elapsed = clockMs() - startedAt
-            if (externalCancelled.get()) {
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
-                null
-            } else if (res != null && res.url == rejectedUrl) {
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed, ctx)
-                null
-            } else if (res != null && res.url.startsWith("http")) {
-                healthTracker.recordSuccess(sourceKey)
-                if (sourceKey == "kugou") resetKugouPrefetchYieldState()
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed, ctx)
-                res.copy(verified = !skipProbe)
-            } else if (completedNormal.get()) {
-                val cat = if (thrownUnexpected.get()) {
-                    SourceOutcomeCategory.UNKNOWN_FAILURE
+                if (ctx.gdTransportFaultObserved.get()) {
+                    probeFaultObserved = true
+                    gdTransportFaultObservedOut?.set(true)
+                }
+                val elapsed = clockMs() - startedAt
+                if (externalCancelled.get()) {
+                    probeCancelled = true
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.CANCELLED, false, elapsed, ctx)
+                    null
+                } else if (res != null && res.url == rejectedUrl) {
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.URL_EMPTY_OR_INVALID, false, elapsed, ctx)
+                    null
+                } else if (res != null && res.url.startsWith("http")) {
+                    probeSucceeded = true
+                    if (gdProbeLease != null) {
+                        releaseGdProbeLease(gdProbeLease, SourceHealthTracker.GdProbeOutcome.SUCCEEDED)
+                    } else {
+                        healthTracker.recordSuccess(sourceKey)
+                    }
+                    if (sourceKey == "kugou") resetKugouPrefetchYieldState()
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.OK, false, elapsed, ctx)
+                    res.copy(verified = !skipProbe)
+                } else if (completedNormal.get()) {
+                    val cat = if (thrownUnexpected.get()) {
+                        SourceOutcomeCategory.UNKNOWN_FAILURE
+                    } else {
+                        ctx.outcomeRef.get() ?: SourceOutcomeCategory.UNKNOWN_FAILURE
+                    }
+                    val penalize = cat.penalizesHealth
+                    val alreadyRecordedSharedGdFault = SourceHealthTracker.isSharedGdSource(sourceKey) &&
+                        ctx.gdTransportFaultRecordedInWorker.get() &&
+                        cat in SHARED_GD_TRANSPORT_FAILURE_CATEGORIES
+                    if (penalize && !alreadyRecordedSharedGdFault) {
+                        healthTracker.recordFailure(sourceKey, startedAt)
+                    }
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, cat, penalize, elapsed, ctx)
+                    null
                 } else {
-                    ctx.outcomeRef.get() ?: SourceOutcomeCategory.UNKNOWN_FAILURE
+                    // 仅当源实际遇到超时或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
+                    val penalize = ctx.workerTimeoutSeen.get() || timeoutMs >= SEARCH_HTTP_TIMEOUT_MS
+                    probeTimedOutPenalize = penalize
+                    val alreadyRecordedSharedGdFault = SourceHealthTracker.isSharedGdSource(sourceKey) &&
+                        ctx.gdTransportFaultRecordedInWorker.get()
+                    if (penalize && !alreadyRecordedSharedGdFault) {
+                        healthTracker.recordFailure(sourceKey, startedAt)
+                    }
+                    recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.TIMEOUT, penalize, elapsed, ctx)
+                    null
                 }
-                val penalize = cat.penalizesHealth
-                val alreadyRecordedSharedGdFault = SourceHealthTracker.isSharedGdSource(sourceKey) &&
-                    ctx.gdTransportFaultRecordedInWorker.get() &&
-                    cat in SHARED_GD_TRANSPORT_FAILURE_CATEGORIES
-                if (penalize && !alreadyRecordedSharedGdFault) {
-                    healthTracker.recordFailure(sourceKey, startedAt)
+            }
+        } catch (e: CancellationException) {
+            probeCancelled = true
+            throw e
+        } catch (e: InterruptedException) {
+            probeCancelled = true
+            throw e
+        } finally {
+            if (gdProbeLease != null) {
+                val outcomeCat = requestOutcomes?.get(sourceKey)?.category
+                val wasCancelled = probeCancelled ||
+                    Thread.currentThread().isInterrupted ||
+                    (isCancelled?.invoke() == true) ||
+                    outcomeCat == SourceOutcomeCategory.CANCELLED
+                val probeOutcome = when {
+                    probeSucceeded -> SourceHealthTracker.GdProbeOutcome.SUCCEEDED
+                    wasCancelled -> SourceHealthTracker.GdProbeOutcome.CANCELLED
+                    probeFaultObserved || probeTimedOutPenalize || outcomeCat == null || outcomeCat.penalizesHealth ->
+                        SourceHealthTracker.GdProbeOutcome.FAULT
+                    else -> SourceHealthTracker.GdProbeOutcome.NEUTRAL_MISS
                 }
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, cat, penalize, elapsed, ctx)
-                null
-            } else {
-                // 仅当源实际遇到超时或获得了完整搜索超时配额却超时才计为失败，避免剩余预算不足误伤后备源
-                val penalize = ctx.workerTimeoutSeen.get() || timeoutMs >= SEARCH_HTTP_TIMEOUT_MS
-                val alreadyRecordedSharedGdFault = SourceHealthTracker.isSharedGdSource(sourceKey) &&
-                    ctx.gdTransportFaultRecordedInWorker.get()
-                if (penalize && !alreadyRecordedSharedGdFault) {
-                    healthTracker.recordFailure(sourceKey, startedAt)
-                }
-                recordAttemptIfAbsent(requestOutcomes, sourceKey, SourceOutcomeCategory.TIMEOUT, penalize, elapsed, ctx)
-                null
+                releaseGdProbeLease(gdProbeLease, probeOutcome)
             }
         }
     }

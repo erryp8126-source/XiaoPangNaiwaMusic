@@ -315,6 +315,7 @@ class SharedGdYieldRecoveryTest {
     fun scopeBoundariesPreserveManualGdOnlyAllCooledFallbackCacheHitAndNonFaultMisses() {
         val now = AtomicLong(1_700_000_000_000L)
         val gdCalls = AtomicInteger(0)
+        val independentCalls = AtomicInteger(0)
         val gdMode = AtomicInteger(1) // start healthy to populate cache
         val engine = makeEngine(
             clockMs = now::get,
@@ -333,8 +334,14 @@ class SharedGdYieldRecoveryTest {
                             else -> jsonResp(req, 502, "{}")
                         }
                     }
-                    url.contains("search.kuwo.cn") -> jsonResp(req, 502, "{}")
-                    url.contains("pd.musicapp.migu.cn") -> jsonResp(req, 502, "{}")
+                    url.contains("search.kuwo.cn") -> {
+                        independentCalls.incrementAndGet()
+                        jsonResp(req, 502, "{}")
+                    }
+                    url.contains("pd.musicapp.migu.cn") -> {
+                        independentCalls.incrementAndGet()
+                        jsonResp(req, 502, "{}")
+                    }
                     else -> jsonResp(req, 200, "{}")
                 }
             }
@@ -370,14 +377,16 @@ class SharedGdYieldRecoveryTest {
         assertNull(engine.unblock("40012", "手动曲", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = false))
         assertTrue("Manual/GD-only must bypass yield skip", gdCalls.get() > callsAfterTrip)
 
-        // 6. Truly multi-source all-cooled fallback still executes up to 2 sources even if yieldCooledSharedGd=true
+        // 6. Truly multi-source all-cooled fallback before GD probe window must keep GD at 0 while attempting independent cooled sources
         engine.healthTracker.recordFailure("kuwo")
         engine.healthTracker.recordFailure("kuwo")
         engine.healthTracker.recordFailure("migu")
         engine.healthTracker.recordFailure("migu")
         val callsBeforeMulti = gdCalls.get()
+        val indCallsBeforeMulti = independentCalls.get()
         assertNull(engine.unblock("40013", "全冷曲", "歌手", listOf("pyncmd", "migu", "kuwo"), 200_000L, yieldCooledSharedGd = true))
-        assertTrue("All-cooled multi-source fallback must still attempt cooled sources", gdCalls.get() > callsBeforeMulti)
+        assertEquals("Shared GD must remain at 0 calls before probe window even in all-cooled fallback", callsBeforeMulti, gdCalls.get())
+        assertTrue("Independent cooled sources must still run as all-cooled fallback", independentCalls.get() > indCallsBeforeMulti)
     }
 
     @Test

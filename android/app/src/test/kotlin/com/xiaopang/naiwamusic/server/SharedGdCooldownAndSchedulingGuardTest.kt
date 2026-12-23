@@ -356,4 +356,272 @@ class SharedGdCooldownAndSchedulingGuardTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun mixedAutoArrivesFirstAtExpiryCompetesAtomicallyWithSingleGdAuto() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val gdCalls = AtomicInteger(0)
+        val phase = AtomicInteger(0) // 0=503 trip, 1=block then 200 ok
+        val mixedGdEntered = CountDownLatch(1)
+        val releaseMixedGd = CountDownLatch(1)
+
+        val engine = makeEngine(
+            clockMs = now::get,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        gdCalls.incrementAndGet()
+                        if (phase.get() == 0) {
+                            jsonResp(req, 503, """{"error":"busy"}""")
+                        } else {
+                            mixedGdEntered.countDown()
+                            releaseMixedGd.await(5, TimeUnit.SECONDS)
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/mixed_expiry_ok.mp3","br":320}""")
+                        }
+                    }
+                    url.contains("pd.musicapp.migu.cn") ->
+                        jsonResp(req, 200, """{"songResultData":{"result":[]}}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        // Trip shared GD cooldown
+        assertNull(engine.unblock("85001", "混合到期", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = true))
+        assertNull(engine.unblock("85002", "混合到期", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = true))
+        assertTrue(engine.healthTracker.isCoolingDown("pyncmd"))
+
+        // Advance to natural cooldown expiry (300_000ms)
+        now.addAndGet(300_000L)
+        phase.set(1)
+        gdCalls.set(0)
+
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            // Mixed auto caller (without yieldCooledSharedGd=true, matching native multi-source/recovery) arrives FIRST
+            val mixedFuture = pool.submit<MusicUnblockEngine.UnblockResult?> {
+                engine.unblock("85003", "混合到期", "歌手", listOf("pyncmd", "migu"), 200_000L, yieldCooledSharedGd = false)
+            }
+            assertTrue("Mixed auto must enter expiry GD probe", mixedGdEntered.await(3, TimeUnit.SECONDS))
+
+            // Concurrent single-GD auto arriving at same expiry must yield with 0 GD calls
+            val concurrentSingleGd = engine.unblock("85004", "混合到期", "歌手", listOf("gdmusic"), 200_000L, yieldCooledSharedGd = true)
+            assertNull("Single-GD auto must yield while mixed expiry probe is in flight", concurrentSingleGd)
+            assertEquals("Exactly 1 GD expiry probe allowed across mixed + single-GD", 1, gdCalls.get())
+            assertEquals(
+                SourceOutcomeCategory.COOLED_SKIPPED,
+                engine.getLastRequestDiagnostics()!!.outcomes["gdmusic"]!!.category
+            )
+
+            // Concurrent GD-only multi-source (without yieldCooledSharedGd) must ALSO skip in-flight GD probe
+            val concurrentGdPair = engine.unblock("85005", "混合到期", "歌手", listOf("pyncmd", "gdmusic"), 200_000L, yieldCooledSharedGd = false)
+            assertNull("GD-only pair must skip while expiry probe is in flight", concurrentGdPair)
+            assertEquals("Still exactly 1 GD call", 1, gdCalls.get())
+
+            releaseMixedGd.countDown()
+            val mixedRes = mixedFuture.get(5, TimeUnit.SECONDS)
+            assertNotNull("Mixed expiry probe should succeed", mixedRes)
+            assertEquals("pyncmd", mixedRes!!.platform)
+            assertFalse(engine.healthTracker.isCoolingDown("pyncmd"))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun allCooledMixedBeforeProbeWindowSkipsSharedGdAndPreservesIndependentFallback() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val gdCalls = AtomicInteger(0)
+        val miguCalls = AtomicInteger(0)
+
+        val engine = makeEngine(
+            clockMs = now::get,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        gdCalls.incrementAndGet()
+                        jsonResp(req, 503, """{"error":"limited"}""")
+                    }
+                    url.contains("pd.musicapp.migu.cn") -> {
+                        miguCalls.incrementAndGet()
+                        jsonResp(req, 200, """{"songResultData":{"result":[{"name":"全冷保底","singers":[{"name":"歌手"}],"duration":200,"copyrightId":"60054709101","contentId":"60054709102"}]}}""")
+                    }
+                    url.contains("c.musicapp.migu.cn") ->
+                        jsonResp(req, 200, """{"resource":[{"duration":"03:20","newRateFormats":[{"androidUrl":"https://freetyst.nf.migu.cn/all_cooled_ok.mp3"}]}]}""")
+                    else -> jsonResp(req, 502, "{}")
+                }
+            }
+        )
+
+        // Trip shared GD, migu, and kuwo at t=0 (GD probe window opens at t=20_000L)
+        engine.healthTracker.recordGdConnection(false)
+        engine.healthTracker.recordGdConnection(false)
+        engine.healthTracker.recordFailure("migu")
+        engine.healthTracker.recordFailure("migu")
+        engine.healthTracker.recordFailure("kuwo")
+        engine.healthTracker.recordFailure("kuwo")
+
+        // At t=5_000L (BEFORE 20s window), mixed all-cooled caller (even with yieldCooledSharedGd=false)
+        // MUST make 0 GD calls while preserving independent cooled fallback (migu)
+        now.addAndGet(5_000L)
+        gdCalls.set(0)
+        miguCalls.set(0)
+        val res = engine.unblock(
+            "86001", "全冷保底", "歌手",
+            listOf("pyncmd", "gdmusic", "migu", "kuwo"),
+            200_000L,
+            yieldCooledSharedGd = false
+        )
+        assertNotNull("Independent fallback migu must succeed when all sources cooled", res)
+        assertEquals("migu", res!!.platform)
+        assertEquals("Shared GD calls MUST be 0 before probe window even in all-cooled mixed mode", 0, gdCalls.get())
+        assertTrue("Independent migu must have been attempted", miguCalls.get() >= 1)
+    }
+
+    @Test
+    fun prefetchYieldsSharedGdProbeSlotAtExpiryAndDuringCooldownToForeground() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val gdCalls = AtomicInteger(0)
+        val miguCalls = AtomicInteger(0)
+        val gdHealthy = AtomicInteger(0)
+
+        val engine = makeEngine(
+            clockMs = now::get,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        gdCalls.incrementAndGet()
+                        if (gdHealthy.get() == 1) {
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/fg_probe_ok.mp3","br":320}""")
+                        } else {
+                            jsonResp(req, 503, """{"error":"busy"}""")
+                        }
+                    }
+                    url.contains("pd.musicapp.migu.cn") -> {
+                        miguCalls.incrementAndGet()
+                        jsonResp(req, 200, """{"songResultData":{"result":[]}}""")
+                    }
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        // Trip shared GD cooldown
+        assertNull(engine.unblock("87001", "预取让位", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = true))
+        assertNull(engine.unblock("87002", "预取让位", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = true))
+        assertTrue(engine.healthTracker.isCoolingDown("pyncmd"))
+
+        // Advance to natural expiry (300_000ms) -> prefetch arrives before foreground
+        now.addAndGet(300_000L)
+        gdHealthy.set(1)
+        gdCalls.set(0)
+        miguCalls.set(0)
+        val epoch = engine.currentPrefetchHandoffEpoch()
+
+        val prefetchRes = engine.unblock(
+            "87003", "预取让位", "歌手",
+            listOf("pyncmd", "migu"),
+            200_000L,
+            speculativePrefetchHandoffEpoch = epoch
+        )
+        assertNull(prefetchRes)
+        assertEquals("Speculative prefetch must yield shared GD expiry probe (0 GD calls)", 0, gdCalls.get())
+        assertTrue("Healthy independent migu must still run in prefetch", miguCalls.get() >= 1)
+        assertEquals(
+            SourceOutcomeCategory.COOLED_SKIPPED,
+            engine.getLastRequestDiagnostics()!!.outcomes["pyncmd"]!!.category
+        )
+
+        // Foreground immediately gets the expiry probe slot and recovers GD
+        val fgRes = engine.unblock("87004", "预取让位", "歌手", listOf("pyncmd"), 200_000L, yieldCooledSharedGd = true)
+        assertNotNull("Foreground must win the expiry probe after prefetch yielded", fgRes)
+        assertEquals(1, gdCalls.get())
+        assertFalse(engine.healthTracker.isCoolingDown("pyncmd"))
+    }
+
+    @Test
+    fun independentSourceWinDuringMixedGdProbeReleasesTokenWithoutMarkingGdSuccessOrFault() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val gdCalls = AtomicInteger(0)
+        val gdPhase = AtomicInteger(0) // 0=block during mixed race, 1=200 ok for immediate next probe
+        val gdProbeEntered = CountDownLatch(1)
+        val miguMayWin = CountDownLatch(1)
+
+        val engine = makeEngine(
+            clockMs = now::get,
+            textHttpExecutor = { req ->
+                val url = req.url.toString()
+                when {
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        gdCalls.incrementAndGet()
+                        if (gdPhase.get() == 0) {
+                            gdProbeEntered.countDown()
+                            // Stay blocked until interrupted when independent migu wins
+                            try {
+                                Thread.sleep(5_000L)
+                            } catch (e: InterruptedException) {
+                                throw e
+                            }
+                            jsonResp(req, 502, "{}")
+                        } else if (url.contains("types=search")) {
+                            jsonResp(req, 200, """[{"id":"999","name":"独立胜出","artist":["歌手"],"source":"joox"}]""")
+                        } else {
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/gd_after_release.mp3","br":320}""")
+                        }
+                    }
+                    url.contains("pd.musicapp.migu.cn") -> {
+                        // Wait until GD probe has actually started so we test active-probe cancellation!
+                        gdProbeEntered.await(3, TimeUnit.SECONDS)
+                        miguMayWin.await(3, TimeUnit.SECONDS)
+                        jsonResp(req, 200, """{"songResultData":{"result":[{"name":"独立胜出","singers":[{"name":"歌手"}],"duration":200,"copyrightId":"60054709201","contentId":"60054709202"}]}}""")
+                    }
+                    url.contains("c.musicapp.migu.cn") ->
+                        jsonResp(req, 200, """{"resource":[{"duration":"03:20","newRateFormats":[{"androidUrl":"https://freetyst.nf.migu.cn/ind_win.mp3"}]}]}""")
+                    else -> jsonResp(req, 200, "{}")
+                }
+            }
+        )
+
+        // Trip shared GD and migu cooldown at t=0, advance to t=20_000ms (GD cooling probe window open!)
+        engine.healthTracker.recordGdConnection(false)
+        engine.healthTracker.recordGdConnection(false)
+        engine.healthTracker.recordFailure("migu")
+        engine.healthTracker.recordFailure("migu")
+        assertTrue(engine.healthTracker.isCoolingDown("pyncmd"))
+        now.addAndGet(20_000L)
+        gdCalls.set(0)
+
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val mixedFuture = pool.submit<MusicUnblockEngine.UnblockResult?> {
+                engine.unblock("88001", "独立胜出", "歌手", listOf("pyncmd", "migu"), 200_000L, yieldCooledSharedGd = false)
+            }
+            assertTrue("pyncmd should enter cooling probe in mixed race", gdProbeEntered.await(3, TimeUnit.SECONDS))
+            // Prove mixed pyncmd ACTUALLY holds the single GD probe token while in flight
+            val callsWhileHeld = gdCalls.get()
+            assertNull(engine.unblock("88099", "并发探测", "歌手", listOf("gdmusic"), 200_000L, yieldCooledSharedGd = true))
+            assertEquals("Concurrent GD must yield while mixed probe holds token", callsWhileHeld, gdCalls.get())
+            // Allow independent migu to win while pyncmd probe is in flight
+            miguMayWin.countDown()
+            val winner = mixedFuture.get(5, TimeUnit.SECONDS)
+            assertNotNull(winner)
+            assertEquals("migu", winner!!.platform)
+        } finally {
+            pool.shutdownNow()
+        }
+
+        // 1. Independent migu win MUST NOT have marked cooling GD as recovered!
+        assertTrue("Independent migu win must NOT mark cooling GD as succeeded/recovered", engine.healthTracker.isCoolingDown("pyncmd"))
+        // 2. Token MUST be released synchronously without fault backoff (0ms later next GD probe immediately succeeds!)
+        assertFalse("Probe slot must already be released", engine.healthTracker.isSharedGdProbeInFlight())
+        gdPhase.set(1)
+        val callsBeforeNext = gdCalls.get()
+        val nextGd = engine.unblock("88002", "独立胜出", "歌手", listOf("gdmusic"), 200_000L, yieldCooledSharedGd = true)
+        assertNotNull("Next request must immediately probe GD (0ms later, no 40s fault backoff)", nextGd)
+        assertTrue(gdCalls.get() > callsBeforeNext)
+        assertFalse(engine.healthTracker.isCoolingDown("gdmusic"))
+    }
 }
