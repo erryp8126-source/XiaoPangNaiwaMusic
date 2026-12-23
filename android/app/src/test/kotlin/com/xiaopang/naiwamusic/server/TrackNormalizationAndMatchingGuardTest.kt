@@ -132,14 +132,46 @@ class TrackNormalizationAndMatchingGuardTest {
         assertNull("Equivalent movement numeral and Op.27 No.2 must pass", opusEq1.rejectionReason)
 
         val opusEq2 = MusicUnblockEngine.evaluateCandidateMatch(
-            targetTitle = "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2",
+            targetTitle = "月光奏鸣曲 第一乐章, 作品27-2",
             targetArtists = "Noble Music Project",
             expectedDurationMs = 316_160L,
             candidateTitle = "月光奏鸣曲 第1乐章 Op.27-2",
             candidateArtists = "Noble Music Project",
             candidateDurationMs = 316_000L
         )
-        assertNull("Equivalent movement numeral and Op.27-2 must pass", opusEq2.rejectionReason)
+        assertNull("Exact canonical classical equivalence (movement + Op.27-2) must pass", opusEq2.rejectionReason)
+
+        // Strict negative: missing sub-opus number ("Sonata Op. 10 No. 1" vs "Sonata 作品10") MUST reject in both directions
+        val missingSubOpus1 = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "Sonata Op. 10 No. 1",
+            targetArtists = "Beethoven",
+            expectedDurationMs = 300_000L,
+            candidateTitle = "Sonata 作品10",
+            candidateArtists = "Beethoven",
+            candidateDurationMs = 300_000L
+        )
+        assertEquals(CandidateRejectionReason.TITLE_MISMATCH, missingSubOpus1.rejectionReason)
+
+        val missingSubOpus2 = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "Sonata 作品10",
+            targetArtists = "Beethoven",
+            expectedDurationMs = 300_000L,
+            candidateTitle = "Sonata Op. 10 No. 1",
+            candidateArtists = "Beethoven",
+            candidateDurationMs = 300_000L
+        )
+        assertEquals(CandidateRejectionReason.TITLE_MISMATCH, missingSubOpus2.rejectionReason)
+
+        // Strict negative: classical canonicalization must NOT allow loose substring/token match when sub-opus is missing
+        val missingSubOpusMoonlight = MusicUnblockEngine.evaluateCandidateMatch(
+            targetTitle = "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2",
+            targetArtists = "Noble Music Project",
+            expectedDurationMs = 316_160L,
+            candidateTitle = "月光奏鸣曲 第1乐章 Op.27",
+            candidateArtists = "Noble Music Project",
+            candidateDurationMs = 316_000L
+        )
+        assertEquals(CandidateRejectionReason.TITLE_MISMATCH, missingSubOpusMoonlight.rejectionReason)
 
         // Strict negative: different movement MUST reject as MOVEMENT_MISMATCH
         val wrongMovement = MusicUnblockEngine.evaluateCandidateMatch(

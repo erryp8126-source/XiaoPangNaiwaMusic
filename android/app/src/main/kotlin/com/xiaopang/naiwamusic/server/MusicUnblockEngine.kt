@@ -1788,14 +1788,10 @@ class MusicUnblockEngine internal constructor(
                             val targetClassicalCore = compactTrackText(targetClassicalStr)
                             val candClassicalCore = compactTrackText(candClassicalStr)
                             val classicalChanged = targetClassicalCore != targetCore || candClassicalCore != candCore
-                            val classicalTokens = if (classicalChanged) extractWordTokens(targetClassicalStr) else emptyList()
-                            when {
-                                classicalChanged && targetClassicalCore.length >= 2 && candClassicalCore == targetClassicalCore -> 58
-                                classicalChanged && targetClassicalCore.length >= 2 && candClassicalCore.contains(targetClassicalCore) -> 40
-                                classicalChanged && candClassicalCore.length >= 2 && targetClassicalCore.contains(candClassicalCore) &&
-                                    candClassicalCore.length.toDouble() / targetClassicalCore.length.toDouble() >= 0.5 -> 32
-                                classicalChanged && classicalTokens.size >= 2 && classicalTokens.all { candClassicalCore.contains(it) } -> 30
-                                else -> return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
+                            if (classicalChanged && targetClassicalCore.length >= 2 && candClassicalCore == targetClassicalCore) {
+                                58
+                            } else {
+                                return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.TITLE_MISMATCH, false, false)
                             }
                         }
                     }
