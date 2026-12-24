@@ -998,4 +998,305 @@ class PlatformAuthProxyTest {
             assertEquals("987654321", oj.getAsJsonObject("profile").get("uid").asString)
         }
     }
+
+    @Test
+    fun qrPollDistinguishesPollCallbackAndVerifyStagesPreservesUpstreamStatusAndNeverLeaksSecrets() {
+        val secretTicket = "SYNTH_SIG_TICKET_SECRET_999"
+        val secretCookieKey = "SYNTH_QR_KEY_R139A_ALPHA"
+        val secretUid = "987654321"
+        val callbackUrl = "https://ssl.ptlogin2.qq.com/check_sig?ptsigx=$secretTicket&u1=https://y.qq.com"
+
+        // 1. Poll stage HTTP 403 -> stage=poll, upstreamStatus=403 (NOT 502), reason=http_error, no leaks
+        val poll403Proxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(
+                403,
+                "text/plain",
+                "RAW_POLL_BODY_$secretTicket".toByteArray(Charsets.UTF_8)
+            )
+        })
+        val (pHttp, pJson) = parseBody(poll403Proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_poll_403")))
+        assertEquals(200, pHttp)
+        assertEquals("error", pJson.get("status").asString)
+        assertEquals("poll", pJson.get("stage").asString)
+        assertEquals("http_error", pJson.get("reason").asString)
+        assertEquals(403, pJson.get("upstreamStatus").asInt)
+        assertFalse(pJson.get("verified").asBoolean)
+        assertFalse(pJson.toString().contains(secretTicket))
+
+        // 2. Callback stage HTTP 403 -> stage=callback, upstreamStatus=403, reason=http_error (NOT missing_auth_cookies, NOT confirmed)
+        val cb403Proxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("/ptqrlogin")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/javascript",
+                    "ptuiCB('0','0','$callbackUrl','0','登录成功','Nick')".toByteArray(Charsets.UTF_8)
+                )
+            } else {
+                PlatformAuthProxy.QqHttpResponse(
+                    403,
+                    "text/html",
+                    "<html>CB_BODY_$secretTicket</html>".toByteArray(Charsets.UTF_8),
+                    setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretCookieKey; Path=/")
+                )
+            }
+        })
+        val (cbHttp, cbJson) = parseBody(cb403Proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_cb_403")))
+        assertEquals(200, cbHttp)
+        assertEquals("error", cbJson.get("status").asString)
+        assertEquals("callback", cbJson.get("stage").asString)
+        assertEquals("http_error", cbJson.get("reason").asString)
+        assertEquals(403, cbJson.get("upstreamStatus").asInt)
+        assertFalse(cbJson.get("verified").asBoolean)
+        assertFalse(cbJson.has("cookie"))
+        assertFalse(cbJson.toString().contains(secretTicket))
+        assertFalse(cbJson.toString().contains(secretCookieKey))
+        assertFalse(cbJson.toString().contains(secretUid))
+        assertFalse(cbJson.toString().contains("check_sig"))
+
+        // 3. Verify stage HTTP 403 -> stage=verify, upstreamStatus=403 (original code, NOT 502), reason=http_error, NO retry
+        var verify403Calls = 0
+        var pollCallsFor403 = 0
+        var callbackCallsFor403 = 0
+        val verify403Proxy = PlatformAuthProxy(
+            qqHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("/ptqrlogin") -> {
+                        pollCallsFor403++
+                        PlatformAuthProxy.QqHttpResponse(
+                            200,
+                            "application/javascript",
+                            "ptuiCB('0','0','$callbackUrl','0','登录成功','Nick')".toByteArray(Charsets.UTF_8)
+                        )
+                    }
+                    u.contains("/check_sig") -> {
+                        callbackCallsFor403++
+                        PlatformAuthProxy.QqHttpResponse(
+                            200,
+                            "text/html",
+                            ByteArray(0),
+                            setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretCookieKey; Path=/")
+                        )
+                    }
+                    u.contains("fcg_user_created_diss") -> {
+                        verify403Calls++
+                        PlatformAuthProxy.QqHttpResponse(
+                            403,
+                            "text/plain",
+                            "VERIFY_BODY_$secretCookieKey".toByteArray(Charsets.UTF_8)
+                        )
+                    }
+                    else -> PlatformAuthProxy.QqHttpResponse(200, "application/json", "{}".toByteArray())
+                }
+            },
+            sleepMs = {}
+        )
+        val (vHttp, vJson) = parseBody(verify403Proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_verify_403")))
+        assertEquals(200, vHttp)
+        assertEquals("error", vJson.get("status").asString)
+        assertEquals("verify", vJson.get("stage").asString)
+        assertEquals("http_error", vJson.get("reason").asString)
+        assertEquals(403, vJson.get("upstreamStatus").asInt)
+        assertFalse(vJson.get("verified").asBoolean)
+        assertEquals(1, pollCallsFor403)
+        assertEquals(1, callbackCallsFor403)
+        assertEquals("HTTP 403 on verify must NOT retry", 1, verify403Calls)
+        assertFalse(vJson.has("cookie"))
+        assertFalse(vJson.toString().contains(secretTicket))
+        assertFalse(vJson.toString().contains(secretCookieKey))
+        assertFalse(vJson.toString().contains(secretUid))
+        assertFalse(vJson.toString().contains("check_sig"))
+    }
+
+    @Test
+    fun qrPollVerifyRetriesOnceOnTransientFaultWithoutReconsumingPollOrCallbackAndSkipsRetryOnRejectOrBudgetExhausted() {
+        val secretUid = "987654321"
+        val secretKey = "SYNTH_R139A_RETRY_KEY"
+        val callbackUrl = "https://ssl.ptlogin2.qq.com/check_sig?ptsigx=SYNTH_TICKET_RETRY"
+
+        // 1. Transient verify failures (IOException, HTTP 408, HTTP 503) retry ONCE in memory and succeed; poll & check_sig called ONCE
+        val transientFailures: List<Pair<String, () -> PlatformAuthProxy.QqHttpResponse>> = listOf(
+            "io_error" to { throw java.io.IOException("transient reset") },
+            "http_408" to { PlatformAuthProxy.QqHttpResponse(408, "text/plain", ByteArray(0)) },
+            "http_503" to { PlatformAuthProxy.QqHttpResponse(503, "text/plain", ByteArray(0)) }
+        )
+        for ((label, firstFailure) in transientFailures) {
+            var pollCalls = 0
+            var callbackCalls = 0
+            var verifyCalls = 0
+            val sleeps = mutableListOf<Long>()
+            val proxy = PlatformAuthProxy(
+                clockMs = { 1_000_000L },
+                qqHttpExecutor = { req ->
+                    val u = req.url.toString()
+                    when {
+                        u.contains("/ptqrlogin") -> {
+                            pollCalls++
+                            PlatformAuthProxy.QqHttpResponse(
+                                200,
+                                "application/javascript",
+                                "ptuiCB('0','0','$callbackUrl','0','登录成功','RetryUser')".toByteArray(Charsets.UTF_8)
+                            )
+                        }
+                        u.contains("/check_sig") -> {
+                            callbackCalls++
+                            PlatformAuthProxy.QqHttpResponse(
+                                200,
+                                "text/html",
+                                ByteArray(0),
+                                setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretKey; Path=/")
+                            )
+                        }
+                        u.contains("fcg_user_created_diss") -> {
+                            verifyCalls++
+                            if (verifyCalls == 1) {
+                                firstFailure()
+                            } else {
+                                PlatformAuthProxy.QqHttpResponse(
+                                    200,
+                                    "application/json",
+                                    """{"code":0,"subcode":0,"data":{"uin":"$secretUid","disslist":[]}}""".toByteArray()
+                                )
+                            }
+                        }
+                        else -> PlatformAuthProxy.QqHttpResponse(
+                            200,
+                            "application/json",
+                            """{"data":{"creator":{"nick":"RetryUser"}}}""".toByteArray()
+                        )
+                    }
+                },
+                sleepMs = { sleeps += it }
+            )
+            val (httpStatus, json) = parseBody(proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_$label")))
+            assertEquals("$label: local status 200", 200, httpStatus)
+            assertEquals("$label: should confirm after 1 verify retry", "confirmed", json.get("status").asString)
+            assertTrue("$label: verified=true", json.get("verified").asBoolean)
+            assertEquals("$label: poll must be called once", 1, pollCalls)
+            assertEquals("$label: check_sig must NOT be re-consumed", 1, callbackCalls)
+            assertEquals("$label: verify should run twice", 2, verifyCalls)
+            assertEquals("$label: single short backoff", listOf(PlatformAuthProxy.QQ_VERIFY_RETRY_BACKOFF_MS), sleeps)
+        }
+
+        // 2. Persistent 503 caps at 2 attempts total (max 1 retry) and reports stage=verify + upstreamStatus=503
+        var persistentVerifyCalls = 0
+        val persistent503Proxy = PlatformAuthProxy(
+            clockMs = { 2_000_000L },
+            qqHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("/ptqrlogin") -> PlatformAuthProxy.QqHttpResponse(
+                        200,
+                        "application/javascript",
+                        "ptuiCB('0','0','$callbackUrl','0','登录成功','Nick')".toByteArray(Charsets.UTF_8)
+                    )
+                    u.contains("/check_sig") -> PlatformAuthProxy.QqHttpResponse(
+                        200,
+                        "text/html",
+                        ByteArray(0),
+                        setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretKey; Path=/")
+                    )
+                    else -> {
+                        persistentVerifyCalls++
+                        PlatformAuthProxy.QqHttpResponse(503, "text/plain", ByteArray(0))
+                    }
+                }
+            },
+            sleepMs = {}
+        )
+        val (_, p503Json) = parseBody(persistent503Proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_503_cap")))
+        assertEquals("error", p503Json.get("status").asString)
+        assertEquals("verify", p503Json.get("stage").asString)
+        assertEquals("service_unavailable", p503Json.get("reason").asString)
+        assertEquals(503, p503Json.get("upstreamStatus").asInt)
+        assertEquals("persistent 503 must cap at 2 verify attempts", 2, persistentVerifyCalls)
+
+        // 3. Non-retryable verify outcomes (401, 403, 404, 429, unverified_identity, identity_mismatch, SecurityException) NEVER retry
+        val noRetryCases: List<Pair<String, () -> PlatformAuthProxy.QqHttpResponse>> = listOf(
+            "401" to { PlatformAuthProxy.QqHttpResponse(401, "text/plain", ByteArray(0)) },
+            "403" to { PlatformAuthProxy.QqHttpResponse(403, "text/plain", ByteArray(0)) },
+            "404" to { PlatformAuthProxy.QqHttpResponse(404, "text/plain", ByteArray(0)) },
+            "429" to { PlatformAuthProxy.QqHttpResponse(429, "text/plain", ByteArray(0)) },
+            "unverified_identity" to {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"disslist":[]}}""".toByteArray()
+                )
+            },
+            "identity_mismatch" to {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"uin":"111222333","disslist":[]}}""".toByteArray()
+                )
+            }
+        )
+        for ((label, respFn) in noRetryCases) {
+            var calls = 0
+            val proxy = PlatformAuthProxy(
+                clockMs = { 3_000_000L },
+                qqHttpExecutor = { req ->
+                    val u = req.url.toString()
+                    when {
+                        u.contains("/ptqrlogin") -> PlatformAuthProxy.QqHttpResponse(
+                            200,
+                            "application/javascript",
+                            "ptuiCB('0','0','$callbackUrl','0','登录成功','Nick')".toByteArray(Charsets.UTF_8)
+                        )
+                        u.contains("/check_sig") -> PlatformAuthProxy.QqHttpResponse(
+                            200,
+                            "text/html",
+                            ByteArray(0),
+                            setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretKey; Path=/")
+                        )
+                        else -> {
+                            calls++
+                            respFn()
+                        }
+                    }
+                },
+                sleepMs = { throw AssertionError("$label must NOT sleep/retry") }
+            )
+            val (_, json) = parseBody(proxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_nr_$label")))
+            assertEquals("$label: must stay error", "error", json.get("status").asString)
+            assertEquals("$label: stage=verify", "verify", json.get("stage").asString)
+            assertEquals("$label: must NOT retry", 1, calls)
+            assertFalse("$label: no secret key leaked", json.toString().contains(secretKey))
+        }
+
+        // 4. Budget exhausted -> skips retry even on 503 so frontend timeout is not breached
+        var nowMs = 5_000_000L
+        var budgetVerifyCalls = 0
+        val budgetProxy = PlatformAuthProxy(
+            clockMs = { nowMs },
+            qqHttpExecutor = { req ->
+                val u = req.url.toString()
+                when {
+                    u.contains("/ptqrlogin") -> PlatformAuthProxy.QqHttpResponse(
+                        200,
+                        "application/javascript",
+                        "ptuiCB('0','0','$callbackUrl','0','登录成功','Nick')".toByteArray(Charsets.UTF_8)
+                    )
+                    u.contains("/check_sig") -> PlatformAuthProxy.QqHttpResponse(
+                        200,
+                        "text/html",
+                        ByteArray(0),
+                        setCookies = listOf("uin=o$secretUid; Path=/", "qm_keyst=$secretKey; Path=/")
+                    )
+                    else -> {
+                        budgetVerifyCalls++
+                        nowMs += PlatformAuthProxy.MAX_QQ_POLL_VERIFY_BUDGET_MS - 1_000L
+                        PlatformAuthProxy.QqHttpResponse(503, "text/plain", ByteArray(0))
+                    }
+                }
+            },
+            sleepMs = { throw AssertionError("budget exhausted must NOT retry") }
+        )
+        val (_, bJson) = parseBody(budgetProxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "sig_budget")))
+        assertEquals("error", bJson.get("status").asString)
+        assertEquals("verify", bJson.get("stage").asString)
+        assertEquals(503, bJson.get("upstreamStatus").asInt)
+        assertEquals(1, budgetVerifyCalls)
+    }
 }

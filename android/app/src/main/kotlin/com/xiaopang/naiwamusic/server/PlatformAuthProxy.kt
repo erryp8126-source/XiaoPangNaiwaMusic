@@ -23,9 +23,10 @@ class PlatformAuthProxy internal constructor(
     private val qqPostExecutor: ((url: String, jsonBody: String, headers: Map<String, String>) -> String)? = null,
     private val mediaProbeChecker: ((url: String, expectedDurationMs: Long, bitrateBps: Int) -> Boolean)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val qqHttpExecutor: ((Request) -> QqHttpResponse)? = null
+    private val qqHttpExecutor: ((Request) -> QqHttpResponse)? = null,
+    private val sleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) }
 ) {
-    constructor() : this(null, null, { System.currentTimeMillis() }, null)
+    constructor() : this(null, null, { System.currentTimeMillis() }, null, { ms -> if (ms > 0L) Thread.sleep(ms) })
 
     internal data class QqHttpResponse(
         val statusCode: Int,
@@ -44,7 +45,8 @@ class PlatformAuthProxy internal constructor(
         val outcome: QqAuthVerifyOutcome,
         val reason: String,
         val httpStatus: Int,
-        val message: String
+        val message: String,
+        val upstreamStatus: Int? = null
     )
 
     internal fun hasMediaProbeChecker(): Boolean = mediaProbeChecker != null
@@ -52,6 +54,12 @@ class PlatformAuthProxy internal constructor(
     companion object {
         internal const val MAX_QQ_UNBLOCK_TOTAL_MS = 6_000L
         private const val MIN_QQ_UNBLOCK_TOTAL_MS = 1_000L
+        internal const val MAX_QQ_POLL_VERIFY_BUDGET_MS = 10_000L
+        internal const val QQ_VERIFY_RETRY_BACKOFF_MS = 250L
+        internal const val QQ_VERIFY_RETRY_MIN_REMAINING_MS = 2_500L
+        internal const val MAX_QQ_VERIFY_ATTEMPTS_ON_POLL = 2
+        private const val QQ_VERIFY_CALL_TIMEOUT_MAX_MS = 5_000L
+        private const val QQ_VERIFY_CALL_TIMEOUT_MIN_MS = 1_500L
 
         fun createForProduction(unblockEngine: MusicUnblockEngine): PlatformAuthProxy =
             createForProduction(unblockEngine, null, { System.currentTimeMillis() })
@@ -962,7 +970,8 @@ class PlatformAuthProxy internal constructor(
     private fun executeQqRequest(
         req: Request,
         maxRedirects: Int = 5,
-        onHopCookies: ((List<String>) -> Unit)? = null
+        onHopCookies: ((List<String>) -> Unit)? = null,
+        callTimeoutMs: Long? = null
     ): QqHttpResponse {
         val exec = qqHttpExecutor
         if (exec != null) {
@@ -977,8 +986,18 @@ class PlatformAuthProxy internal constructor(
             }
             return resp
         }
+        val targetClient = if (callTimeoutMs != null) {
+            val boundedMs = callTimeoutMs.coerceIn(QQ_VERIFY_CALL_TIMEOUT_MIN_MS, QQ_VERIFY_CALL_TIMEOUT_MAX_MS)
+            qqClient.newBuilder()
+                .connectTimeout(boundedMs.coerceAtMost(4_000L), TimeUnit.MILLISECONDS)
+                .readTimeout(boundedMs, TimeUnit.MILLISECONDS)
+                .callTimeout(boundedMs, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            qqClient
+        }
         SafeHttpGuard.executeWithSafeRedirects(
-            qqClient,
+            targetClient,
             req,
             SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
             maxRedirects = maxRedirects,
@@ -1094,12 +1113,14 @@ class PlatformAuthProxy internal constructor(
     }
 
     private fun pollQqQr(params: Map<String, String>): String {
+        val pollStartMs = clockMs()
         val qrsig = params["qrsig"]?.trim().orEmpty()
         if (qrsig.isEmpty() || qrsig.any { it == ';' || it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
             return gson.toJson(
                 mapOf(
                     "code" to 400,
                     "status" to "error",
+                    "stage" to "poll",
                     "reason" to "invalid_qrsig",
                     "retryable" to false,
                     "verified" to false,
@@ -1129,6 +1150,7 @@ class PlatformAuthProxy internal constructor(
                 mapOf(
                     "code" to 200,
                     "status" to "error",
+                    "stage" to "poll",
                     "reason" to "network_error",
                     "retryable" to true,
                     "verified" to false,
@@ -1143,17 +1165,22 @@ class PlatformAuthProxy internal constructor(
 
         val parsed = parseQqPtuiCB(bodyText, pollResp.statusCode)
         if (parsed.status != "confirmed") {
-            return gson.toJson(
-                mapOf(
-                    "code" to 200,
-                    "status" to parsed.status,
-                    "reason" to parsed.reason,
-                    "ptCode" to parsed.code,
-                    "retryable" to (parsed.reason in RETRYABLE_POLL_REASONS),
-                    "verified" to false,
-                    "message" to parsed.message
-                )
-            )
+            val payload = LinkedHashMap<String, Any>().apply {
+                put("code", 200)
+                put("status", parsed.status)
+                if (parsed.status == "error" || parsed.status == "risk_control") {
+                    put("stage", "poll")
+                    if (pollResp.statusCode !in 200..299) {
+                        put("upstreamStatus", pollResp.statusCode)
+                    }
+                }
+                put("reason", parsed.reason)
+                put("ptCode", parsed.code)
+                put("retryable", parsed.reason in RETRYABLE_POLL_REASONS)
+                put("verified", false)
+                put("message", parsed.message)
+            }
+            return gson.toJson(payload)
         }
 
         // 手动沿 QQ_AUTH_ALLOWED_DOMAINS 强制 HTTPS 安全跟随 check_sig 跳转，跨 Host 自动剥离 Cookie
@@ -1169,7 +1196,7 @@ class PlatformAuthProxy internal constructor(
                     }
                 }
                 .build()
-            try {
+            val callbackResp = try {
                 executeQqRequest(
                     hopReq,
                     maxRedirects = MAX_QQ_SIG_HOPS,
@@ -1184,10 +1211,42 @@ class PlatformAuthProxy internal constructor(
                     mapOf(
                         "code" to 200,
                         "status" to "error",
+                        "stage" to "callback",
                         "reason" to "network_error",
                         "retryable" to true,
                         "verified" to false,
                         "message" to "网络异常，完成 QQ 授权跳转失败，请稍后重试"
+                    )
+                )
+            }
+            if (callbackResp.statusCode !in 200..299) {
+                val cbReason = when {
+                    callbackResp.statusCode == 401 -> "auth_expired"
+                    callbackResp.statusCode == 429 -> "rate_limited"
+                    callbackResp.statusCode in 500..599 -> "service_unavailable"
+                    else -> "http_error"
+                }
+                val cbExpired = callbackResp.statusCode == 401
+                val cbRetryable = callbackResp.statusCode == 408 ||
+                    callbackResp.statusCode == 429 ||
+                    callbackResp.statusCode in 500..599
+                val cbMessage = when (cbReason) {
+                    "auth_expired" -> "QQ 授权回调已失效，请重新扫码"
+                    "rate_limited" -> "QQ 授权回调当前繁忙，请稍后重新扫码"
+                    "service_unavailable" -> "QQ 授权回调服务暂时不可用，请稍后重试"
+                    else -> "QQ 授权安全回调响应异常，请重新扫码"
+                }
+                return gson.toJson(
+                    mapOf(
+                        "code" to 200,
+                        "status" to "error",
+                        "stage" to "callback",
+                        "upstreamStatus" to callbackResp.statusCode,
+                        "reason" to cbReason,
+                        "authExpired" to cbExpired,
+                        "retryable" to cbRetryable,
+                        "verified" to false,
+                        "message" to cbMessage
                     )
                 )
             }
@@ -1201,6 +1260,7 @@ class PlatformAuthProxy internal constructor(
                 mapOf(
                     "code" to 200,
                     "status" to "error",
+                    "stage" to "callback",
                     "reason" to "missing_auth_cookies",
                     "retryable" to false,
                     "verified" to false,
@@ -1210,20 +1270,27 @@ class PlatformAuthProxy internal constructor(
         }
 
         val cookieStr = formatCookieMap(cookieMap)
-        val verify = verifyQqAuthSession(uid, cookieStr)
+        val verify = verifyQqAuthSessionForPoll(
+            uid = uid,
+            normalizedCookie = cookieStr,
+            deadlineMs = pollStartMs + MAX_QQ_POLL_VERIFY_BUDGET_MS
+        )
         if (verify.outcome != QqAuthVerifyOutcome.VERIFIED) {
             val isExpired = verify.outcome == QqAuthVerifyOutcome.EXPIRED
-            return gson.toJson(
-                mapOf(
-                    "code" to 200,
-                    "status" to "error",
-                    "reason" to verify.reason,
-                    "authExpired" to isExpired,
-                    "retryable" to (verify.outcome == QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED),
-                    "verified" to false,
-                    "message" to verify.message
-                )
-            )
+            val payload = LinkedHashMap<String, Any>().apply {
+                put("code", 200)
+                put("status", "error")
+                put("stage", "verify")
+                if (verify.upstreamStatus != null) {
+                    put("upstreamStatus", verify.upstreamStatus)
+                }
+                put("reason", verify.reason)
+                put("authExpired", isExpired)
+                put("retryable", verify.outcome == QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED)
+                put("verified", false)
+                put("message", verify.message)
+            }
+            return gson.toJson(payload)
         }
 
         val profile = fetchQqProfileInternal(uid, cookieStr, parsed.nickname)
@@ -1240,7 +1307,49 @@ class PlatformAuthProxy internal constructor(
         )
     }
 
-    internal fun verifyQqAuthSession(uid: String, normalizedCookie: String): QqAuthVerifyResult {
+    private fun isTransientVerifyRetryable(result: QqAuthVerifyResult): Boolean {
+        if (result.outcome != QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED) return false
+        if (result.reason == "network_error" && result.upstreamStatus == null) return true
+        val up = result.upstreamStatus ?: return false
+        return up == 408 || up in 500..599
+    }
+
+    private fun verifyQqAuthSessionForPoll(
+        uid: String,
+        normalizedCookie: String,
+        deadlineMs: Long
+    ): QqAuthVerifyResult {
+        var attempt = 0
+        var lastResult: QqAuthVerifyResult? = null
+        while (attempt < MAX_QQ_VERIFY_ATTEMPTS_ON_POLL) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("QQ verify cancelled")
+            }
+            val remainingBeforeMs = deadlineMs - clockMs()
+            val callBudgetMs = remainingBeforeMs.coerceIn(QQ_VERIFY_CALL_TIMEOUT_MIN_MS, QQ_VERIFY_CALL_TIMEOUT_MAX_MS)
+            val result = verifyQqAuthSession(uid, normalizedCookie, callTimeoutMs = callBudgetMs)
+            lastResult = result
+            attempt++
+            if (result.outcome == QqAuthVerifyOutcome.VERIFIED) {
+                return result
+            }
+            if (attempt >= MAX_QQ_VERIFY_ATTEMPTS_ON_POLL || !isTransientVerifyRetryable(result)) {
+                return result
+            }
+            val remainingAfterMs = deadlineMs - clockMs()
+            if (remainingAfterMs < QQ_VERIFY_RETRY_MIN_REMAINING_MS) {
+                return result
+            }
+            sleepMs(QQ_VERIFY_RETRY_BACKOFF_MS)
+        }
+        return lastResult!!
+    }
+
+    internal fun verifyQqAuthSession(
+        uid: String,
+        normalizedCookie: String,
+        callTimeoutMs: Long? = null
+    ): QqAuthVerifyResult {
         val url =
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=5&r=${clockMs()}&g_tk=5381&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
         val req = Request.Builder().url(url).get()
@@ -1249,7 +1358,7 @@ class PlatformAuthProxy internal constructor(
             .header("Cookie", normalizedCookie)
             .build()
         val resp = try {
-            executeQqRequest(req)
+            executeQqRequest(req, callTimeoutMs = callTimeoutMs)
         } catch (e: InterruptedException) {
             throw e
         } catch (e: SecurityException) {
@@ -1259,7 +1368,8 @@ class PlatformAuthProxy internal constructor(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "network_error",
                 httpStatus = 503,
-                message = "网络异常，暂时无法确认 QQ 音乐登录状态，请稍后重试"
+                message = "网络异常，暂时无法确认 QQ 音乐登录状态，请稍后重试",
+                upstreamStatus = null
             )
         }
 
@@ -1268,25 +1378,29 @@ class PlatformAuthProxy internal constructor(
                 outcome = QqAuthVerifyOutcome.EXPIRED,
                 reason = "auth_expired",
                 httpStatus = 401,
-                message = "QQ 音乐登录态已失效，请重新授权"
+                message = "QQ 音乐登录态已失效，请重新授权",
+                upstreamStatus = 401
             )
             resp.statusCode == 429 -> return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "rate_limited",
                 httpStatus = 503,
-                message = "QQ 音乐服务当前繁忙，暂时无法确认登录状态，请稍后重试"
+                message = "QQ 音乐服务当前繁忙，暂时无法确认登录状态，请稍后重试",
+                upstreamStatus = 429
             )
             resp.statusCode in 500..599 -> return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "service_unavailable",
                 httpStatus = 503,
-                message = "QQ 音乐服务暂时不可用，暂时无法确认登录状态，请稍后重试"
+                message = "QQ 音乐服务暂时不可用，暂时无法确认登录状态，请稍后重试",
+                upstreamStatus = resp.statusCode
             )
             resp.statusCode !in 200..299 -> return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "http_error",
                 httpStatus = 502,
-                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试"
+                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试",
+                upstreamStatus = resp.statusCode
             )
         }
 
@@ -1504,29 +1618,35 @@ class PlatformAuthProxy internal constructor(
         val normalizedCookie = formatCookieMap(cookieMap)
         val verify = verifyQqAuthSession(uid, normalizedCookie)
         if (verify.outcome == QqAuthVerifyOutcome.EXPIRED) {
-            return 401 to gson.toJson(
-                mapOf(
-                    "code" to 401,
-                    "status" to "error",
-                    "reason" to "auth_expired",
-                    "authExpired" to true,
-                    "retryable" to false,
-                    "verified" to false,
-                    "message" to verify.message
-                )
-            )
+            val payload = LinkedHashMap<String, Any>().apply {
+                put("code", 401)
+                put("status", "error")
+                put("stage", "verify")
+                if (verify.upstreamStatus != null) {
+                    put("upstreamStatus", verify.upstreamStatus)
+                }
+                put("reason", "auth_expired")
+                put("authExpired", true)
+                put("retryable", false)
+                put("verified", false)
+                put("message", verify.message)
+            }
+            return 401 to gson.toJson(payload)
         }
         if (verify.outcome != QqAuthVerifyOutcome.VERIFIED) {
-            return verify.httpStatus to gson.toJson(
-                mapOf(
-                    "code" to verify.httpStatus,
-                    "status" to "error",
-                    "reason" to verify.reason,
-                    "retryable" to true,
-                    "verified" to false,
-                    "message" to verify.message
-                )
-            )
+            val payload = LinkedHashMap<String, Any>().apply {
+                put("code", verify.httpStatus)
+                put("status", "error")
+                put("stage", "verify")
+                if (verify.upstreamStatus != null) {
+                    put("upstreamStatus", verify.upstreamStatus)
+                }
+                put("reason", verify.reason)
+                put("retryable", true)
+                put("verified", false)
+                put("message", verify.message)
+            }
+            return verify.httpStatus to gson.toJson(payload)
         }
         val profile = fetchQqProfileInternal(uid, normalizedCookie)
         return 200 to gson.toJson(
