@@ -564,4 +564,332 @@ class PlatformAuthProxyTest {
         assertEquals(1, budgetVkeyCalls)
         assertEquals(0, budgetSearchCalls)
     }
+
+    @Test
+    fun parseQqPtuiCbDistinguishesErrorsUnsupportedSecurityAndParsesComplexArgsSafely() {
+        // 1. Standard states including expired (65) and user cancelled (68)
+        val exp = PlatformAuthProxy.parseQqPtuiCB("  ptuiCB('65','0','','0','二维码已失效。','') ; ")
+        assertEquals("expired", exp.status)
+        assertEquals("qr_expired", exp.reason)
+
+        val cancelled = PlatformAuthProxy.parseQqPtuiCB("ptuiCB('68','0','','0','本次登录已被拒绝','');")
+        assertEquals("rejected", cancelled.status)
+        assertEquals("user_cancelled", cancelled.reason)
+
+        // 2. Args containing parentheses, escaped quotes, spaces, and trailing semicolon
+        val complexConfirmed = PlatformAuthProxy.parseQqPtuiCB(
+            "  ptuiCB('0', '0', 'https://ssl.ptlogin2.qq.com/check_sig?pttype=1&tag=(ok)', '0', '登录成功(已确认)', 'O\\'Tester (QA)') ; "
+        )
+        assertEquals("confirmed", complexConfirmed.status)
+        assertEquals("confirmed", complexConfirmed.reason)
+        assertEquals("https://ssl.ptlogin2.qq.com/check_sig?pttype=1&tag=(ok)", complexConfirmed.redirectUrl)
+        assertEquals("O'Tester (QA)", complexConfirmed.nickname)
+
+        // 3. Rejects arbitrary HTML/script wrapping a fake ptuiCB('0',...) success
+        val embeddedScript = PlatformAuthProxy.parseQqPtuiCB(
+            "<html><body><script>ptuiCB('0','0','https://ssl.ptlogin2.qq.com/check_sig?ok=1','0','ok','x')</script></body></html>"
+        )
+        assertEquals("error", embeddedScript.status)
+        assertEquals("unexpected_html", embeddedScript.reason)
+        assertFalse(embeddedScript.message.contains("Cookie"))
+
+        // 4. Rejects code=0 with missing or untrusted/HTTP redirect URL
+        val badHttpRedirect = PlatformAuthProxy.parseQqPtuiCB(
+            "ptuiCB('0','0','http://ssl.ptlogin2.qq.com/check_sig?ok=1','0','ok','x')"
+        )
+        assertEquals("error", badHttpRedirect.status)
+        assertEquals("invalid_callback", badHttpRedirect.reason)
+
+        val evilRedirect = PlatformAuthProxy.parseQqPtuiCB(
+            "ptuiCB('0','0','https://evil.example.com/check_sig?ok=1','0','ok','x')"
+        )
+        assertEquals("error", evilRedirect.status)
+        assertEquals("invalid_callback", evilRedirect.reason)
+
+        // 5. Network/service HTTP 429 and 5xx are NOT misclassified as risk_control
+        val r429 = PlatformAuthProxy.parseQqPtuiCB("Too Many Requests", httpStatus = 429)
+        assertEquals("error", r429.status)
+        assertEquals("rate_limited", r429.reason)
+        assertFalse(r429.message.contains("Cookie"))
+
+        val r503 = PlatformAuthProxy.parseQqPtuiCB("<html>503 Service Unavailable</html>", httpStatus = 503)
+        assertEquals("error", r503.status)
+        assertEquals("service_unavailable", r503.reason)
+        assertFalse(r503.message.contains("Cookie"))
+
+        // 6. Empty body, unexpected HTML, malformed callback, unsupported/download, unknown code -> NOT false risk_control
+        val emptyRes = PlatformAuthProxy.parseQqPtuiCB("   ")
+        assertEquals("error", emptyRes.status)
+        assertEquals("empty_response", emptyRes.reason)
+
+        val genericHtml = PlatformAuthProxy.parseQqPtuiCB("<!DOCTYPE html><html><body>Temporary Error</body></html>")
+        assertEquals("error", genericHtml.status)
+        assertEquals("unexpected_html", genericHtml.reason)
+
+        val unsupportedHtml = PlatformAuthProxy.parseQqPtuiCB("<html><body>当前登录方式暂不支持，请下载QQ音乐客户端</body></html>")
+        assertEquals("error", unsupportedHtml.status)
+        assertEquals("qr_unsupported_or_download_required", unsupportedHtml.reason)
+        assertFalse(unsupportedHtml.message.contains("Cookie"))
+
+        val unsupportedCode = PlatformAuthProxy.parseQqPtuiCB("ptuiCB('10005','0','','0','暂不支持扫码，请下载QQ音乐','u')")
+        assertEquals("error", unsupportedCode.status)
+        assertEquals("qr_unsupported_or_download_required", unsupportedCode.reason)
+
+        // 7. Unknown code must NOT echo raw message, account, URL, ticket, or prompt Cookie paste
+        val unknown = PlatformAuthProxy.parseQqPtuiCB(
+            "ptuiCB('999','0','https://ssl.ptlogin2.qq.com/secret?ticket=SECRET_TKT','0','RAW_INTERNAL_DETAIL_999','user_secret')"
+        )
+        assertEquals("error", unknown.status)
+        assertEquals("unknown_pt_code", unknown.reason)
+        assertFalse(unknown.message.contains("RAW_INTERNAL_DETAIL"))
+        assertFalse(unknown.message.contains("SECRET_TKT"))
+        assertFalse(unknown.message.contains("user_secret"))
+        assertFalse(unknown.message.contains("Cookie"))
+
+        // 8. Explicit security rejection still maps to risk_control without Cookie prompt or raw echo
+        val accessDenied = PlatformAuthProxy.parseQqPtuiCB("<html>Access Denied: SECRET_ERR_403</html>")
+        assertEquals("risk_control", accessDenied.status)
+        assertEquals("security_rejected", accessDenied.reason)
+        assertFalse(accessDenied.message.contains("SECRET_ERR_403"))
+        assertFalse(accessDenied.message.contains("Cookie"))
+    }
+
+    @Test
+    fun generateQqQrValidatesHttpStatusAndImageContentRejectingHtmlAndNetworkFaults() {
+        val validPng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+        ) + ByteArray(64) { 0x11 }
+
+        // 1. Valid PNG + valid qrsig succeeds
+        val okProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(
+                statusCode = 200,
+                contentType = "image/png",
+                bodyBytes = validPng,
+                setCookies = listOf("qrsig=synth_qrsig_token_123; Path=/; HttpOnly")
+            )
+        })
+        val (okHttp, okJson) = parseBody(okProxy.handle("/bind/qq/qr/generate", emptyMap()))
+        assertEquals(200, okHttp)
+        assertEquals(200, okJson.get("code").asInt)
+        assertEquals("synth_qrsig_token_123", okJson.getAsJsonObject("data").get("qrsig").asString)
+        assertTrue(okJson.getAsJsonObject("data").get("qrImg").asString.startsWith("data:image/png;base64,"))
+
+        // 2. HTML error page disguised as QR with qrsig MUST be rejected (never base64-wrapped as PNG)
+        val htmlProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(
+                statusCode = 200,
+                contentType = "text/html; charset=utf-8",
+                bodyBytes = "<html><body>Access Denied SECRET_HTML</body></html>".toByteArray(Charsets.UTF_8),
+                setCookies = listOf("qrsig=synth_qrsig_html; Path=/")
+            )
+        })
+        val (_, htmlJson) = parseBody(htmlProxy.handle("/bind/qq/qr/generate", emptyMap()))
+        assertEquals(502, htmlJson.get("code").asInt)
+        assertEquals("invalid_qr_image", htmlJson.get("reason").asString)
+        assertFalse(htmlJson.toString().contains("SECRET_HTML"))
+        assertFalse(htmlJson.toString().contains("Cookie"))
+
+        // 3. HTTP 429 & 503 & IOException return clean retryable error without Cookie prompt
+        val r429Proxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(statusCode = 429, contentType = "text/plain", bodyBytes = "rate".toByteArray())
+        })
+        val (_, r429Json) = parseBody(r429Proxy.handle("/bind/qq/qr/generate", emptyMap()))
+        assertEquals("rate_limited", r429Json.get("reason").asString)
+        assertTrue(r429Json.get("retryable").asBoolean)
+        assertFalse(r429Json.toString().contains("Cookie"))
+
+        val ioProxy = PlatformAuthProxy(qqHttpExecutor = { throw java.io.IOException("SYNTH_NET_DOWN") })
+        val (_, ioJson) = parseBody(ioProxy.handle("/bind/qq/qr/generate", emptyMap()))
+        assertEquals("network_error", ioJson.get("reason").asString)
+        assertTrue(ioJson.get("retryable").asBoolean)
+        assertFalse(ioJson.toString().contains("SYNTH_NET_DOWN"))
+        assertFalse(ioJson.toString().contains("Cookie"))
+    }
+
+    @Test
+    fun handleQqProfileAndPollQqQrShareStrictAuthVerificationAndPreventFakeSuccess() {
+        val synthCookie = "uin=o987654321; qm_keyst=SYNTH_KEY_SECRET_XYZ"
+
+        // --- Part A: /bind/qq/profile strict checks ---
+        // 1. Network failure -> 503 retryable, NOT fake 200, NOT 401, no secret leak
+        val netFailProxy = PlatformAuthProxy(qqHttpExecutor = { throw java.io.IOException("RAW_SOCKET_ERR") })
+        val (netStatus, netJson) = parseBody(netFailProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(503, netStatus)
+        assertEquals("network_error", netJson.get("reason").asString)
+        assertTrue(netJson.get("retryable").asBoolean)
+        assertFalse(netJson.get("verified").asBoolean)
+        assertFalse(netJson.toString().contains("RAW_SOCKET_ERR"))
+        assertFalse(netJson.toString().contains("SYNTH_KEY_SECRET_XYZ"))
+
+        // 2. Malformed/HTML body -> 502 retryable invalid_response, NOT fake 200
+        val badJsonProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(200, "text/html", "<html>not json</html>".toByteArray(Charsets.UTF_8))
+        })
+        val (badStatus, badJson) = parseBody(badJsonProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, badStatus)
+        assertEquals("invalid_response", badJson.get("reason").asString)
+        assertTrue(badJson.get("retryable").asBoolean)
+        assertFalse(badJson.get("verified").asBoolean)
+
+        // 3. Unknown non-zero code -> 502 retryable unknown_verify_code, NOT fake 200 and NOT 401
+        val unkCodeProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":7777,"data":{}}""".toByteArray())
+        })
+        val (unkStatus, unkJson) = parseBody(unkCodeProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, unkStatus)
+        assertEquals("unknown_verify_code", unkJson.get("reason").asString)
+        assertTrue(unkJson.get("retryable").asBoolean)
+        assertFalse(unkJson.get("verified").asBoolean)
+
+        // 4. code=0 missing required disslist structure (even if public nickname endpoint would work) -> NOT fake 200
+        val missingStructProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":0,"data":{}}""".toByteArray())
+            } else {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"data":{"creator":{"nick":"PublicNick"}}}""".toByteArray())
+            }
+        })
+        val (msStatus, msJson) = parseBody(missingStructProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, msStatus)
+        assertEquals("invalid_response", msJson.get("reason").asString)
+        assertFalse(msJson.get("verified").asBoolean)
+
+        // 5. Identity mismatch (data.uin != cookie uid) -> NOT fake 200
+        val mismatchProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(
+                200,
+                "application/json",
+                """{"code":0,"subcode":0,"data":{"uin":"111222333","disslist":[]}}""".toByteArray()
+            )
+        })
+        val (mmStatus, mmJson) = parseBody(mismatchProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, mmStatus)
+        assertEquals("identity_mismatch", mmJson.get("reason").asString)
+        assertFalse(mmJson.get("verified").asBoolean)
+
+        // 6. Explicit auth expired (code=1000 / code=400001 / guest uin=0 / HTTP 401) -> 401 authExpired=true
+        for (expiredResp in listOf(
+            PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":1000}""".toByteArray()),
+            PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":400001}""".toByteArray()),
+            PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":0,"data":{"uin":"0","disslist":[]}}""".toByteArray()),
+            PlatformAuthProxy.QqHttpResponse(401, "application/json", """{"code":401}""".toByteArray())
+        )) {
+            val expProxy = PlatformAuthProxy(qqHttpExecutor = { expiredResp })
+            val (es, ej) = parseBody(expProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(401, es)
+            assertEquals("auth_expired", ej.get("reason").asString)
+            assertTrue(ej.get("authExpired").asBoolean)
+            assertFalse(ej.get("verified").asBoolean)
+        }
+
+        // 7. Valid verified response -> 200 verified=true with compatible profile & cookie fields
+        val verifiedProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"uin":"987654321","disslist":[]}}""".toByteArray()
+                )
+            } else {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"data":{"creator":{"nick":"SynthUser","headpic":"https://q1.qlogo.cn/g?b=qq&nk=987654321&s=140"}}}""".toByteArray()
+                )
+            }
+        })
+        val (okStatus, okJson) = parseBody(verifiedProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(200, okStatus)
+        assertEquals(200, okJson.get("code").asInt)
+        assertTrue(okJson.get("verified").asBoolean)
+        assertEquals("verified", okJson.get("reason").asString)
+        assertEquals("987654321", okJson.getAsJsonObject("profile").get("uid").asString)
+        assertEquals("SynthUser", okJson.getAsJsonObject("profile").get("nickname").asString)
+
+        // --- Part B: /bind/qq/qr/poll uses the SAME strict auth verification ---
+        // 8. QR confirmed + check_sig cookies + valid verify -> status=confirmed, verified=true
+        val pollOkProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            val u = req.url.toString()
+            when {
+                u.contains("/ptqrlogin") -> PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/javascript",
+                    "ptuiCB('0','0','https://ssl.ptlogin2.qq.com/check_sig?ok=1','0','登录成功','SynthQrNick');".toByteArray(Charsets.UTF_8)
+                )
+                u.contains("/check_sig") -> PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "text/html",
+                    ByteArray(0),
+                    setCookies = listOf("uin=o987654321; Path=/", "qm_keyst=SYNTH_QR_KEY_OK; Path=/")
+                )
+                u.contains("fcg_user_created_diss") -> PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"uin":"987654321","disslist":[]}}""".toByteArray()
+                )
+                else -> PlatformAuthProxy.QqHttpResponse(200, "application/json", "{}".toByteArray())
+            }
+        })
+        val (pOkHttp, pOkJson) = parseBody(pollOkProxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "valid_sig_1")))
+        assertEquals(200, pOkHttp)
+        assertEquals("confirmed", pOkJson.get("status").asString)
+        assertEquals("verified", pOkJson.get("reason").asString)
+        assertTrue(pOkJson.get("verified").asBoolean)
+        assertEquals("987654321", pOkJson.getAsJsonObject("profile").get("uid").asString)
+        assertTrue(pOkJson.get("cookie").asString.contains("qm_keyst=SYNTH_QR_KEY_OK"))
+
+        // 9. QR confirmed + check_sig returns cookies, BUT verify returns code=1000 -> NOT confirmed, NO cookie leaked
+        val pollExpProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            val u = req.url.toString()
+            when {
+                u.contains("/ptqrlogin") -> PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/javascript",
+                    "ptuiCB('0','0','https://ssl.ptlogin2.qq.com/check_sig?ok=1','0','登录成功','SynthQrNick')".toByteArray(Charsets.UTF_8)
+                )
+                u.contains("/check_sig") -> PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "text/html",
+                    ByteArray(0),
+                    setCookies = listOf("uin=o987654321; Path=/", "qm_keyst=SYNTH_QR_KEY_EXPIRED; Path=/")
+                )
+                else -> PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"code":1000}""".toByteArray())
+            }
+        })
+        val (_, pExpJson) = parseBody(pollExpProxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "valid_sig_2")))
+        assertEquals("error", pExpJson.get("status").asString)
+        assertEquals("auth_expired", pExpJson.get("reason").asString)
+        assertTrue(pExpJson.get("authExpired").asBoolean)
+        assertFalse(pExpJson.get("verified").asBoolean)
+        assertFalse(pExpJson.has("cookie"))
+        assertFalse(pExpJson.toString().contains("SYNTH_QR_KEY_EXPIRED"))
+
+        // 10. QR confirmed + missing auth cookies -> error/missing_auth_cookies (NOT risk_control, no Cookie prompt)
+        val pollNoCookieProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("/ptqrlogin")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/javascript",
+                    "ptuiCB('0','0','https://ssl.ptlogin2.qq.com/check_sig?ok=1','0','登录成功','SynthQrNick')".toByteArray(Charsets.UTF_8)
+                )
+            } else {
+                PlatformAuthProxy.QqHttpResponse(200, "text/html", ByteArray(0), setCookies = emptyList())
+            }
+        })
+        val (_, pNcJson) = parseBody(pollNoCookieProxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "valid_sig_3")))
+        assertEquals("error", pNcJson.get("status").asString)
+        assertEquals("missing_auth_cookies", pNcJson.get("reason").asString)
+        assertFalse(pNcJson.get("verified").asBoolean)
+        assertFalse(pNcJson.toString().contains("Cookie"))
+
+        // 11. Poll receives network error -> status=error, reason=network_error, retryable=true (NOT risk_control)
+        val pollNetProxy = PlatformAuthProxy(qqHttpExecutor = { throw java.io.IOException("SYNTH_POLL_TIMEOUT") })
+        val (_, pNetJson) = parseBody(pollNetProxy.handle("/bind/qq/qr/poll", mapOf("qrsig" to "valid_sig_4")))
+        assertEquals("error", pNetJson.get("status").asString)
+        assertEquals("network_error", pNetJson.get("reason").asString)
+        assertTrue(pNetJson.get("retryable").asBoolean)
+        assertFalse(pNetJson.toString().contains("SYNTH_POLL_TIMEOUT"))
+        assertFalse(pNetJson.toString().contains("Cookie"))
+    }
 }
