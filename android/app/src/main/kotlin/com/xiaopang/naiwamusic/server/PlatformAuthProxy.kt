@@ -82,6 +82,7 @@ class PlatformAuthProxy internal constructor(
         private const val QQ_DEFAULT_SIP = "https://ws.stream.qqmusic.qq.com/"
 
         private val QQ_SONG_MID_REGEX = Regex("^[A-Za-z0-9]{6,32}$")
+        private val STRICT_INT_REGEX = Regex("^-?\\d+$")
         private val QQ_AUTH_EXPIRED_CODES = setOf(1000, 1001, 2000, 400001)
         private val QQ_UNKNOWN_ARTIST_NAMES = setOf(
             "未知歌手", "未知", "unknown", "unknown artist", "various artists", "群星", "va", "none", "null"
@@ -1306,14 +1307,25 @@ class PlatformAuthProxy internal constructor(
                 message = "QQ 音乐核验响应格式异常，暂时无法确认登录状态，请稍后重试"
             )
 
-        val topCode = extractOptionalInt(root, "code")
+        val topCode = extractStrictInt(root, "code")
             ?: return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "invalid_response",
                 httpStatus = 502,
-                message = "QQ 音乐核验响应缺少状态码，暂时无法确认登录状态，请稍后重试"
+                message = "QQ 音乐核验响应缺少有效整数状态码，暂时无法确认登录状态，请稍后重试"
             )
-        val subCode = extractOptionalInt(root, "subcode")
+        val hasSubCode = root.has("subcode") && !root.get("subcode").isJsonNull
+        val subCode = if (hasSubCode) {
+            extractStrictInt(root, "subcode")
+                ?: return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "invalid_response",
+                    httpStatus = 502,
+                    message = "QQ 音乐核验响应子状态码异常，暂时无法确认登录状态，请稍后重试"
+                )
+        } else {
+            null
+        }
         if (topCode in QQ_AUTH_EXPIRED_CODES || (subCode != null && subCode in QQ_AUTH_EXPIRED_CODES)) {
             return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.EXPIRED,
@@ -1346,15 +1358,20 @@ class PlatformAuthProxy internal constructor(
                 message = "QQ 音乐核验响应缺少歌单结构，暂时无法确认登录状态，请稍后重试"
             )
 
-        // 核对响应中可得的身份字段一致性（不得把匿名 uin=0 或其他账号响应当成有效登录）
-        val rawRespUins = listOfNotNull(
-            dataObj.get("uin")?.takeIf { !it.isJsonNull }?.asString?.trim(),
-            dataObj.get("hostuin")?.takeIf { !it.isJsonNull }?.asString?.trim(),
-            dataObj.getAsJsonObject("creator")?.get("uin")?.takeIf { !it.isJsonNull }?.asString?.trim()
-        ).filter { it.isNotEmpty() }
-
-        for (rawUin in rawRespUins) {
-            if (rawUin == "0") {
+        // 严格要求正向可信会话身份证据（仅接受 data.uin / data.loginUin / data.login_uin，绝不把公开查询回显 hostuin 或 creator/昵称当登录有效证据）
+        var hasPositiveSessionIdentity = false
+        for (sessionKey in listOf("uin", "loginUin", "login_uin")) {
+            val (present, rawVal) = extractStrictPrimitiveText(dataObj, sessionKey)
+            if (!present) continue
+            if (rawVal.isNullOrEmpty()) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "invalid_response",
+                    httpStatus = 502,
+                    message = "QQ 音乐核验响应身份字段无效，暂时无法确认登录状态，请稍后重试"
+                )
+            }
+            if (rawVal == "0") {
                 return QqAuthVerifyResult(
                     outcome = QqAuthVerifyOutcome.EXPIRED,
                     reason = "auth_expired",
@@ -1362,8 +1379,61 @@ class PlatformAuthProxy internal constructor(
                     message = "QQ 音乐登录态已失效，请重新授权"
                 )
             }
-            val normUin = normalizeQqUin(rawUin)
-            if (normUin.isNotEmpty() && normUin != uid) {
+            val normUin = normalizeQqUin(rawVal)
+            if (normUin.isEmpty()) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "invalid_response",
+                    httpStatus = 502,
+                    message = "QQ 音乐核验响应身份格式异常，暂时无法确认登录状态，请稍后重试"
+                )
+            }
+            if (normUin != uid) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "identity_mismatch",
+                    httpStatus = 502,
+                    message = "QQ 音乐账号身份核验不一致，暂时无法确认登录状态"
+                )
+            }
+            hasPositiveSessionIdentity = true
+        }
+
+        if (!hasPositiveSessionIdentity) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+        }
+
+        // 若附带公开查询字段 hostuin 或 creator.uin，仅作冲突拦截（不得作为正向登录证据）
+        val secondaryUinPairs = listOf(
+            extractStrictPrimitiveText(dataObj, "hostuin"),
+            extractStrictPrimitiveText(dataObj.get("creator")?.takeIf { it.isJsonObject }?.asJsonObject, "uin")
+        )
+        for ((present, rawSecondary) in secondaryUinPairs) {
+            if (!present) continue
+            if (rawSecondary == null) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "invalid_response",
+                    httpStatus = 502,
+                    message = "QQ 音乐核验响应附加身份字段格式异常，暂时无法确认登录状态"
+                )
+            }
+            if (rawSecondary.isEmpty() || rawSecondary == "0") continue
+            val normSecondary = normalizeQqUin(rawSecondary)
+            if (normSecondary.isEmpty()) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "invalid_response",
+                    httpStatus = 502,
+                    message = "QQ 音乐核验响应附加身份字段无效，暂时无法确认登录状态"
+                )
+            }
+            if (normSecondary != uid) {
                 return QqAuthVerifyResult(
                     outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                     reason = "identity_mismatch",
@@ -1597,6 +1667,33 @@ class PlatformAuthProxy internal constructor(
     private fun extractOptionalInt(obj: JsonObject?, key: String): Int? {
         val el = obj?.get(key)?.takeIf { !it.isJsonNull } ?: return null
         return runCatching { el.asInt }.getOrNull()
+    }
+
+    private fun extractStrictInt(obj: JsonObject?, key: String): Int? {
+        val el = obj?.get(key) ?: return null
+        if (!el.isJsonPrimitive) return null
+        val prim = el.asJsonPrimitive
+        if (!prim.isNumber) return null
+        val raw = prim.asString.trim()
+        if (!STRICT_INT_REGEX.matches(raw)) return null
+        return raw.toIntOrNull()
+    }
+
+    private fun extractStrictPrimitiveText(obj: JsonObject?, key: String): Pair<Boolean, String?> {
+        if (obj == null || !obj.has(key)) return false to null
+        val el = obj.get(key)
+        if (el == null || el.isJsonNull || !el.isJsonPrimitive) return true to null
+        val prim = el.asJsonPrimitive
+        if (prim.isBoolean) return true to null
+        if (prim.isNumber) {
+            val rawNum = prim.asString.trim()
+            if (!STRICT_INT_REGEX.matches(rawNum)) return true to null
+            return true to rawNum
+        }
+        if (prim.isString) {
+            return true to prim.asString.trim()
+        }
+        return true to null
     }
 
     private fun resolveQqBoundUnblock(params: Map<String, String>): Pair<Int, String> {

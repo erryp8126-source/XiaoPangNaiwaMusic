@@ -892,4 +892,110 @@ class PlatformAuthProxyTest {
         assertFalse(pNetJson.toString().contains("SYNTH_POLL_TIMEOUT"))
         assertFalse(pNetJson.toString().contains("Cookie"))
     }
+
+    @Test
+    fun verifyQqAuthSessionRequiresPositiveSessionIdentityAndRejectsPublicEchoesInvalidTypesAndConflicts() {
+        val synthCookie = "uin=o987654321; qm_keyst=SYNTH_R136B_KEY"
+
+        // 1. Only disslist (missing data.uin) -> unverified_identity (502 retryable, NOT verified, NOT 401)
+        val dissOnlyProxy = PlatformAuthProxy(qqHttpExecutor = {
+            PlatformAuthProxy.QqHttpResponse(
+                200,
+                "application/json",
+                """{"code":0,"subcode":0,"data":{"disslist":[]}}""".toByteArray()
+            )
+        })
+        val (dStatus, dJson) = parseBody(dissOnlyProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, dStatus)
+        assertEquals("unverified_identity", dJson.get("reason").asString)
+        assertTrue(dJson.get("retryable").asBoolean)
+        assertFalse(dJson.get("verified").asBoolean)
+
+        // 2. Only hostuin / creator.uin / nickname (public query echo) -> unverified_identity (NEVER fake success!)
+        for (publicBody in listOf(
+            """{"code":0,"subcode":0,"data":{"hostuin":"987654321","disslist":[]}}""",
+            """{"code":0,"subcode":0,"data":{"creator":{"uin":"987654321","nick":"PublicNick"},"disslist":[]}}"""
+        )) {
+            val pubProxy = PlatformAuthProxy(qqHttpExecutor = {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", publicBody.toByteArray())
+            })
+            val (ps, pj) = parseBody(pubProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(502, ps)
+            assertEquals("unverified_identity", pj.get("reason").asString)
+            assertTrue(pj.get("retryable").asBoolean)
+            assertFalse(pj.get("verified").asBoolean)
+        }
+
+        // 3. Invalid data.uin (non-numeric, empty, object, boolean) -> invalid_response (502 retryable, NOT 401)
+        for (badUinBody in listOf(
+            """{"code":0,"data":{"uin":"not_a_uin","disslist":[]}}""",
+            """{"code":0,"data":{"uin":"","disslist":[]}}""",
+            """{"code":0,"data":{"uin":"123","disslist":[]}}""",
+            """{"code":0,"data":{"uin":{},"disslist":[]}}""",
+            """{"code":0,"data":{"uin":true,"disslist":[]}}"""
+        )) {
+            val badProxy = PlatformAuthProxy(qqHttpExecutor = {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", badUinBody.toByteArray())
+            })
+            val (bs, bj) = parseBody(badProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(502, bs)
+            assertEquals("invalid_response", bj.get("reason").asString)
+            assertTrue(bj.get("retryable").asBoolean)
+            assertFalse(bj.get("verified").asBoolean)
+        }
+
+        // 4. Account conflict: data.uin != cookie uid OR data.uin matches but hostuin conflicts -> identity_mismatch (502)
+        for (conflictBody in listOf(
+            """{"code":0,"data":{"uin":"555666777","disslist":[]}}""",
+            """{"code":0,"data":{"uin":"987654321","hostuin":"555666777","disslist":[]}}""",
+            """{"code":0,"data":{"uin":"987654321","creator":{"uin":"555666777"},"disslist":[]}}"""
+        )) {
+            val conflictProxy = PlatformAuthProxy(qqHttpExecutor = {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", conflictBody.toByteArray())
+            })
+            val (cs, cj) = parseBody(conflictProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(502, cs)
+            assertEquals("identity_mismatch", cj.get("reason").asString)
+            assertTrue(cj.get("retryable").asBoolean)
+            assertFalse(cj.get("verified").asBoolean)
+        }
+
+        // 5. Wrong JSON types (string "0" code, float code, non-int subcode, array data, object disslist) -> invalid_response
+        for (wrongTypeBody in listOf(
+            """{"code":"0","data":{"uin":"987654321","disslist":[]}}""",
+            """{"code":0.5,"data":{"uin":"987654321","disslist":[]}}""",
+            """{"code":true,"data":{"uin":"987654321","disslist":[]}}""",
+            """{"code":0,"subcode":"0","data":{"uin":"987654321","disslist":[]}}""",
+            """{"code":0,"data":[{"uin":"987654321"}]}""",
+            """{"code":0,"data":{"uin":"987654321","disslist":{}}}"""
+        )) {
+            val wtProxy = PlatformAuthProxy(qqHttpExecutor = {
+                PlatformAuthProxy.QqHttpResponse(200, "application/json", wrongTypeBody.toByteArray())
+            })
+            val (ws, wj) = parseBody(wtProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(502, ws)
+            assertEquals("invalid_response", wj.get("reason").asString)
+            assertTrue(wj.get("retryable").asBoolean)
+            assertFalse(wj.get("verified").asBoolean)
+        }
+
+        // 6. Explicit success: valid integer code=0 + numeric/string data.uin matching cookie uid + empty disslist -> 200 verified=true
+        for (validBody in listOf(
+            """{"code":0,"subcode":0,"data":{"uin":987654321,"disslist":[]}}""",
+            """{"code":0,"subcode":0,"data":{"uin":"o0987654321","hostuin":"987654321","disslist":[]}}"""
+        )) {
+            val okProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+                if (req.url.toString().contains("fcg_user_created_diss")) {
+                    PlatformAuthProxy.QqHttpResponse(200, "application/json", validBody.toByteArray())
+                } else {
+                    PlatformAuthProxy.QqHttpResponse(200, "application/json", """{"data":{"creator":{"nick":"VerifiedUser"}}}""".toByteArray())
+                }
+            })
+            val (os, oj) = parseBody(okProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+            assertEquals(200, os)
+            assertTrue(oj.get("verified").asBoolean)
+            assertEquals("verified", oj.get("reason").asString)
+            assertEquals("987654321", oj.getAsJsonObject("profile").get("uid").asString)
+        }
+    }
 }
