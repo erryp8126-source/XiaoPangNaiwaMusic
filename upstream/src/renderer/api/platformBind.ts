@@ -161,53 +161,59 @@ export function resolveBilibiliAudioUrl(params: {
   );
 }
 
-export function generateQqQr() {
-  return request.get('/bind/qq/qr/generate', {
-    params: { ...NO_AUTH_GUARD_PARAMS },
-    noRetry: true
-  } as any);
+function buildTrustedAndroidLoopbackRequestConfig(
+  options?: { androidLocalLoopbackOnly?: boolean }
+): { ok: true; config: Record<string, any> } | { ok: false; error: any } {
+  if (!options?.androidLocalLoopbackOnly) {
+    return {
+      ok: true,
+      config: {
+        params: { ...NO_AUTH_GUARD_PARAMS },
+        noRetry: true
+      }
+    };
+  }
+  const trusted = resolveTrustedAndroidLocalLoopbackConfig();
+  if (!trusted) {
+    const err: any = new Error('untrusted_endpoint');
+    err.code = 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT';
+    return { ok: false, error: err };
+  }
+  return {
+    ok: true,
+    config: {
+      params: { ...NO_AUTH_GUARD_PARAMS },
+      noRetry: true,
+      androidLocalLoopbackOnly: true,
+      baseURL: trusted.baseURL,
+      withCredentials: false,
+      maxRedirects: 0,
+      headers: {
+        'X-Alger-Token': trusted.localToken
+      }
+    }
+  };
 }
 
-export function pollQqQr(qrsig: string) {
-  return request.post(
-    '/bind/qq/qr/poll',
-    { qrsig },
-    { params: { ...NO_AUTH_GUARD_PARAMS }, noRetry: true } as any
-  );
+export function generateQqQr(options?: { androidLocalLoopbackOnly?: boolean }) {
+  const built = buildTrustedAndroidLoopbackRequestConfig(options);
+  if (!built.ok) return Promise.reject(built.error);
+  return request.get('/bind/qq/qr/generate', built.config as any);
+}
+
+export function pollQqQr(qrsig: string, options?: { androidLocalLoopbackOnly?: boolean }) {
+  const built = buildTrustedAndroidLoopbackRequestConfig(options);
+  if (!built.ok) return Promise.reject(built.error);
+  return request.post('/bind/qq/qr/poll', { qrsig }, built.config as any);
 }
 
 export function verifyQqProfile(
   cookie: string,
   options?: { androidLocalLoopbackOnly?: boolean }
 ) {
-  if (options?.androidLocalLoopbackOnly) {
-    const trusted = resolveTrustedAndroidLocalLoopbackConfig();
-    if (!trusted) {
-      const err: any = new Error('untrusted_endpoint');
-      err.code = 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT';
-      return Promise.reject(err);
-    }
-    return request.post(
-      '/bind/qq/profile',
-      { cookie },
-      {
-        params: { ...NO_AUTH_GUARD_PARAMS },
-        noRetry: true,
-        androidLocalLoopbackOnly: true,
-        baseURL: trusted.baseURL,
-        withCredentials: false,
-        maxRedirects: 0,
-        headers: {
-          'X-Alger-Token': trusted.localToken
-        }
-      } as any
-    );
-  }
-  return request.post(
-    '/bind/qq/profile',
-    { cookie },
-    { params: { ...NO_AUTH_GUARD_PARAMS }, noRetry: true } as any
-  );
+  const built = buildTrustedAndroidLoopbackRequestConfig(options);
+  if (!built.ok) return Promise.reject(built.error);
+  return request.post('/bind/qq/profile', { cookie }, built.config as any);
 }
 
 export function fetchQqPlaylists(uid: string, cookie: string) {
