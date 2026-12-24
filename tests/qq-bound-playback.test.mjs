@@ -36,11 +36,15 @@ function createDeferred() {
 
 function createMemoryStorage() {
   const map = new Map();
+  let throwOnSet = false;
   return {
     getItem(k) {
       return map.has(k) ? map.get(k) : null;
     },
     setItem(k, v) {
+      if (throwOnSet) {
+        throw new Error("QuotaExceededError");
+      }
       map.set(k, String(v));
     },
     removeItem(k) {
@@ -48,6 +52,9 @@ function createMemoryStorage() {
     },
     clear() {
       map.clear();
+    },
+    setThrowOnSet(flag) {
+      throwOnSet = Boolean(flag);
     },
     entries() {
       return Array.from(map.entries());
@@ -64,15 +71,19 @@ function createHarness() {
     enableMusicUnblock: true,
     enabledMusicSources: ["pyncmd", "gdmusic", "migu"],
     resolveQqBound: async () => ({ data: { code: 404, data: null } }),
+    verifyQqProfile: async () => ({ data: { code: 502, status: "error", reason: "invalid_response", verified: false } }),
     requestMusicGet: async () => ({ data: { code: 404, data: null } }),
     getMusicUrl: async () => ({ data: { data: [{ url: null }] } }),
     parseFromGDMusic: async () => null,
     parseFromCustomApi: async () => null,
     probeAudio: async () => true,
     unblockMusic: async () => null,
+    axiosDispatches: [],
+    axiosResponse: async (cfg) => ({ data: { code: 200, status: "verified", verified: true }, config: cfg }),
     idbMap: mockIdb,
     localStorage: mockLocalStorage,
     qqCalls: [],
+    verifyQqCalls: [],
   };
   globalThis.__r134Env = env;
   globalThis.localStorage = mockLocalStorage;
@@ -98,6 +109,8 @@ function createHarness() {
     isElectron: false,
     electron: undefined,
     AlgerAndroid: undefined,
+    __ALGER_PLATFORM__: undefined,
+    location: { hostname: "localhost" },
     setTimeout: (...args) => {
       const t = setTimeout(...args);
       if (t && typeof t.unref === "function") t.unref();
@@ -217,6 +230,13 @@ function createHarness() {
            timeoutMs: options?.timeoutMs
          });
          return globalThis.__r134Env.resolveQqBound(params, options);
+       };
+       export const verifyQqProfile = async (cookie, options) => {
+         globalThis.__r134Env.verifyQqCalls.push({
+           cookie,
+           options: options ? { ...options } : undefined
+         });
+         return globalThis.__r134Env.verifyQqProfile(cookie, options);
        };
        export const resolveBilibiliAudioUrl = async () => ({ data: { data: null } });`,
     ],
@@ -346,11 +366,75 @@ function createHarness() {
     [
       "virtual:r134-toast",
       `export const showShortcutToast = () => {};
-       export const showBottomToast = () => {};`,
+       export const showBottomToast = () => {};
+       export const showFloatingToast = () => {};`,
+    ],
+    [
+      "virtual:r136b-axios",
+      `export const InternalAxiosRequestConfig = {};
+       export default {
+         create(defaults = {}) {
+           const reqInterceptors = [];
+           const resInterceptors = [];
+           const dispatch = async (rawConfig) => {
+             let cfg = { ...defaults, ...rawConfig, headers: { ...(defaults.headers || {}), ...(rawConfig.headers || {}) } };
+             try {
+               for (const ic of reqInterceptors) {
+                 cfg = await ic.fulfilled(cfg);
+               }
+               globalThis.__r134Env.axiosDispatches.push({
+                 url: cfg.url,
+                 baseURL: cfg.baseURL,
+                 method: cfg.method,
+                 withCredentials: cfg.withCredentials,
+                 maxRedirects: cfg.maxRedirects,
+                 noRetry: cfg.noRetry,
+                 androidLocalLoopbackOnly: cfg.androidLocalLoopbackOnly,
+                 headers: { ...(cfg.headers || {}) },
+                 hasCookieBody: Boolean(cfg.data && cfg.data.cookie),
+               });
+               let resp = await globalThis.__r134Env.axiosResponse(cfg);
+               for (const ic of resInterceptors) {
+                 resp = await ic.fulfilled(resp);
+               }
+               return resp;
+             } catch (err) {
+               let currentErr = err;
+               for (const ic of resInterceptors) {
+                 if (ic.rejected) {
+                   currentErr = await ic.rejected(currentErr);
+                 }
+               }
+               throw currentErr;
+             }
+           };
+           const instance = (cfg) => dispatch(cfg);
+           instance.post = (url, data, cfg = {}) => dispatch({ ...cfg, method: 'post', url, data });
+           instance.get = (url, cfg = {}) => dispatch({ ...cfg, method: 'get', url });
+           instance.interceptors = {
+             request: { use(fulfilled, rejected) { reqInterceptors.push({ fulfilled, rejected }); } },
+             response: { use(fulfilled, rejected) { resInterceptors.push({ fulfilled, rejected }); } },
+           };
+           return instance;
+         }
+       };`,
+    ],
+    [
+      "virtual:r136b-user-store",
+      `export const useUserStore = () => ({ user: null, loginType: null, handleLogout: async () => {} });`,
+    ],
+    [
+      "virtual:r136b-auth-util",
+      `export const ensureAndroidAuthRestoredSync = () => {};`,
+    ],
+    [
+      "virtual:r136b-desktop-api",
+      `export const authorizeDesktopRequest = () => {};
+       export const desktopMusicApi = { baseURL: '' };`,
     ],
     [
       "virtual:r134-other-stores",
-      `export const useOfflineAvailabilityStore = () => ({ isOfflinePlayable: () => false, markPlayable() {} });
+      `export const useOfflineAvailabilityStore = () => ({ isOffline: false, isOfflinePlayable: () => false, markPlayable() {}, markOnline() {} });
        export const usePlayHistoryStore = () => ({ addPlayHistory() {}, addMusic() {} });
        export const useSettingsStore = () => ({
          setData: {
@@ -383,8 +467,12 @@ function createHarness() {
       if (specifier === "vue") return { url: "virtual:r134-vue", shortCircuit: true };
       if (specifier === "pinia") return { url: "virtual:r134-pinia", shortCircuit: true };
       if (specifier === "lodash") return { url: "virtual:r134-lodash", shortCircuit: true };
+      if (specifier === "axios") return { url: "virtual:r136b-axios", shortCircuit: true };
       if (specifier === "@/../i18n/renderer") return { url: "virtual:r134-i18n", shortCircuit: true };
-      if (specifier === "@/utils") return { url: "virtual:r134-utils", shortCircuit: true };
+      if (specifier === "@/utils" || specifier === ".") return { url: "virtual:r134-utils", shortCircuit: true };
+      if (specifier === "@/store/modules/user") return { url: "virtual:r136b-user-store", shortCircuit: true };
+      if (specifier === "@/utils/auth") return { url: "virtual:r136b-auth-util", shortCircuit: true };
+      if (specifier === "./desktopMusicApi") return { url: "virtual:r136b-desktop-api", shortCircuit: true };
       if (specifier === "@/hooks/musicDB") return { url: "virtual:r134-musicdb", shortCircuit: true };
       if (specifier === "@/utils/request_music") return { url: "virtual:r134-request-music", shortCircuit: true };
       if (specifier === "./gdmusic") return { url: "virtual:r134-gdmusic", shortCircuit: true };
@@ -394,6 +482,9 @@ function createHarness() {
       }
       if (specifier === "./platformBind" || specifier === "@/api/platformBind") {
         return { url: "virtual:r134-platform-bind", shortCircuit: true };
+      }
+      if (specifier === "@/store/modules/offlineAvailability") {
+        return { url: "virtual:r134-other-stores", shortCircuit: true };
       }
       if (specifier === "@/services/androidLocalPrefetch") {
         return { url: "virtual:r134-android-prefetch", shortCircuit: true };
@@ -904,4 +995,524 @@ test("R134-5: playerCore bound QQ succeeds when GD is cooled, isolates track swi
   });
   assert.ok(!serializedStorage.includes("SYNTH_QQ_COOKIE_"), "Cookie must never appear in cache/storage");
   assert.ok(!serializedStorage.includes("vkey=SECRET_A"), "Private QQ URL must never appear in persistent storage");
+});
+
+// ==================== R136b2: Android Saved QQ Auth Recovery & Store Contract Tests ====================
+const piniaMod = await import("virtual:r134-pinia");
+const { __resetPiniaStores } = piniaMod;
+
+const TRUSTED_LOCAL_TOKEN = "local_test_token_a1b2c3d4e5f6g7h8";
+
+function setupMockAndroidBridge(options = {}) {
+  const secrets = new Map(Object.entries(options.secrets || {}));
+  let serverConfig = {
+    mode: "local",
+    localPort: 30488,
+    customApiUrl: "",
+    customMusicApiUrl: "",
+    floatingLyricEnabled: false,
+    localToken: TRUSTED_LOCAL_TOKEN,
+    ...(options.serverConfig || {}),
+  };
+  const bridgeState = {
+    secrets,
+    failSetSecret: Boolean(options.failSetSecret),
+    failRemoveSecret: Boolean(options.failRemoveSecret),
+    setCalls: 0,
+    removeCalls: 0,
+    setServerConfig(patch) {
+      serverConfig = { ...serverConfig, ...patch };
+    },
+  };
+  globalThis.window.electron = options.electron ?? undefined;
+  globalThis.window.__ALGER_PLATFORM__ = options.ios ? "ios" : undefined;
+  Object.defineProperty(globalThis, "navigator", {
+    value: { onLine: true, userAgent: options.ios ? "Mozilla/5.0 AlgerIOS/1.0" : "Mozilla/5.0 Android" },
+    configurable: true,
+    writable: true,
+  });
+  if (options.disableBridge) {
+    globalThis.window.AlgerAndroid = undefined;
+  } else {
+    globalThis.window.AlgerAndroid = {
+      getServerConfig: () => JSON.stringify(serverConfig),
+      secureGetSecret: (key) => secrets.get(key) || "",
+      secureSetSecret: (key, value) => {
+        bridgeState.setCalls += 1;
+        if (bridgeState.failSetSecret) return false;
+        secrets.set(key, String(value));
+        return true;
+      },
+      secureRemoveSecret: (key) => {
+        bridgeState.removeCalls += 1;
+        if (bridgeState.failRemoveSecret) return false;
+        secrets.delete(key);
+        return true;
+      },
+    };
+  }
+  return bridgeState;
+}
+
+function resetRecoveryHarness(bridgeOptions = {}) {
+  env.localStorage.setThrowOnSet(false);
+  env.localStorage.clear();
+  env.verifyQqCalls.length = 0;
+  env.axiosDispatches.length = 0;
+  env.verifyQqProfile = async () => ({
+    data: {
+      code: 200,
+      status: "verified",
+      reason: "verified",
+      verified: true,
+      profile: {
+        uid: ACCOUNT_A.profile.uid,
+        nickname: ACCOUNT_A.profile.nickname,
+        avatar: "https://y.gtimg.cn/avatar_a.jpg",
+        isVip: true,
+      },
+    },
+  });
+  const bridge = setupMockAndroidBridge(bridgeOptions);
+  __resetPiniaStores();
+  return bridge;
+}
+
+test("R136b-1: Android valid recovery runs once, binds & bumps generations; no-credential, already-bound, missing-credential make zero requests; persistence failure is honest", async () => {
+  // (a) No profile + no Keystore credential -> 0 requests
+  resetRecoveryHarness({ secrets: {} });
+  let acct = usePlatformAccountsStore();
+  const noCred = await acct.recoverQqAccountIfNeeded();
+  assert.equal(noCred.status, "skipped");
+  assert.equal(noCred.reason, "no_credential");
+  assert.equal(env.verifyQqCalls.length, 0);
+  assert.equal(acct.isQqBound, false);
+
+  // (b) Missing profile + valid Keystore credential -> recovers once, bumps generations, second auto call makes 0 requests
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  acct = usePlatformAccountsStore();
+  assert.equal(acct.isQqBound, false);
+  const genBefore = acct.qqBindGeneration;
+  const coordGenBefore = playbackSourceCoordinator.getQqBindingGeneration();
+
+  const recovered = await acct.recoverQqAccountIfNeeded();
+  assert.equal(recovered.status, "recovered");
+  assert.equal(recovered.verified, true);
+  assert.equal(recovered.persisted, true);
+  assert.equal(recovered.retryable, false);
+  assert.equal(recovered.reason, "verified");
+  assert.equal(env.verifyQqCalls.length, 1);
+  assert.equal(env.verifyQqCalls[0].options?.androidLocalLoopbackOnly, true);
+  assert.equal(acct.isQqBound, true);
+  assert.equal(acct.qqProfile?.uid, ACCOUNT_A.profile.uid);
+  assert.equal(acct.qqRecoveryStatus, "recovered");
+  assert.ok(acct.qqBindGeneration > genBefore, "qqBindGeneration must bump on recovery");
+  assert.ok(
+    playbackSourceCoordinator.getQqBindingGeneration() > coordGenBefore,
+    "coordinator QQ generation must bump on recovery"
+  );
+
+  // Already bound now -> second call makes 0 requests (no first-play delay)
+  const alreadyBound = await acct.recoverQqAccountIfNeeded();
+  assert.equal(alreadyBound.status, "already_bound");
+  assert.equal(alreadyBound.persisted, true);
+  assert.equal(env.verifyQqCalls.length, 1);
+
+  // Cold restart with persisted profile + Keystore credential -> already_bound with 0 requests
+  __resetPiniaStores();
+  acct = usePlatformAccountsStore();
+  assert.equal(acct.isQqBound, true);
+  assert.equal(acct.qqRecoveryStatus, "bound");
+  const coldBound = await acct.recoverQqAccountIfNeeded();
+  assert.equal(coldBound.status, "already_bound");
+  assert.equal(env.verifyQqCalls.length, 1);
+
+  // (c) Profile exists in localStorage WITHOUT Keystore credential on Android -> NOT bound, profile preserved for UI, 0 requests
+  resetRecoveryHarness({ secrets: {} });
+  env.localStorage.setItem(
+    "xiaopang_bound_platforms_v1",
+    JSON.stringify({ bilibili: null, qq: { ...ACCOUNT_A.profile, boundAt: 1700000000000 } })
+  );
+  __resetPiniaStores();
+  acct = usePlatformAccountsStore();
+  assert.equal(acct.isQqBound, false, "profile without Android Keystore credential must NOT pretend bound");
+  assert.equal(acct.qqProfile?.uid, ACCOUNT_A.profile.uid, "profile metadata must be preserved for UI display");
+  assert.equal(acct.qqRecoveryStatus, "missing_credential");
+  assert.equal(acct.qqNeedsReauth, true);
+  const missingCredRes = await acct.recoverQqAccountIfNeeded();
+  assert.equal(missingCredRes.status, "missing_credential");
+  assert.equal(env.verifyQqCalls.length, 0);
+
+  // (d) Profile persistence failure during recovery -> must NOT claim persisted=true
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  env.localStorage.setThrowOnSet(true);
+  acct = usePlatformAccountsStore();
+  const persistFail = await acct.recoverQqAccountIfNeeded();
+  assert.equal(persistFail.status, "recovered");
+  assert.equal(persistFail.verified, true);
+  assert.equal(persistFail.persisted, false, "must NOT lie persisted=true when localStorage fails");
+  assert.equal(persistFail.retryable, true);
+  assert.equal(persistFail.reason, "profile_persist_failed");
+  assert.equal(acct.qqRecoveryRetryable, true);
+  // Subsequent call while localStorage still failing must still honestly report persisted=false
+  const followUpFail = await acct.recoverQqAccountIfNeeded();
+  assert.equal(followUpFail.persisted, false);
+  assert.equal(followUpFail.reason, "profile_persist_failed");
+  env.localStorage.setThrowOnSet(false);
+});
+
+test("R136b-2: transient faults, spoofed/unverified responses, and UID mismatch preserve credentials & allow manual retry; explicit 401 marks expired without leaking secrets", async () => {
+  const bridge = resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  let acct = usePlatformAccountsStore();
+
+  // (a) Transient network error with sensitive payload in raw error message -> redacted safe reason, credential kept
+  env.verifyQqProfile = async () => {
+    const err = new Error(
+      `Network failed for https://c.y.qq.com?uin=${ACCOUNT_A.profile.uid}&qm_keyst=SYNTH_QQ_COOKIE_ACCOUNT_A_ALPHA`
+    );
+    err.code = "ETIMEDOUT";
+    throw err;
+  };
+  const netErr = await acct.recoverQqAccountIfNeeded();
+  assert.equal(netErr.status, "retryable_error");
+  assert.equal(netErr.retryable, true);
+  assert.equal(netErr.reason, "timeout");
+  assert.equal(acct.qqRecoveryStatus, "retryable_error");
+  assert.equal(acct.qqRecoveryRetryable, true);
+  assert.equal(acct.isQqBound, false);
+  assert.equal(bridge.removeCalls, 0, "transient failure must NEVER delete Keystore credential");
+  assert.equal(bridge.secrets.get("qqmusic_auth_cookie"), ACCOUNT_A.cookie);
+
+  // Ensure ZERO secret/UID/URL leakage in state or return payload
+  const serializedErr = JSON.stringify({
+    netErr,
+    status: acct.qqRecoveryStatus,
+    reason: acct.qqRecoveryReason,
+    ls: env.localStorage.entries(),
+  });
+  assert.ok(!serializedErr.includes("SYNTH_QQ_COOKIE_"));
+  assert.ok(!serializedErr.includes(ACCOUNT_A.profile.uid));
+  assert.ok(!serializedErr.includes("c.y.qq.com"));
+
+  // Second automatic call must NOT spam network (auto runs at most once)
+  const autoAgain = await acct.recoverQqAccountIfNeeded();
+  assert.equal(autoAgain.status, "retryable_error");
+  assert.equal(env.verifyQqCalls.length, 1);
+
+  // (b) Spoofed / incomplete responses MUST be rejected as retryable_error (never bind)
+  const spoofedPayloads = [
+    {
+      label: "missing_status_verified",
+      data: { code: 200, status: "ok", verified: true, profile: { ...ACCOUNT_A.profile } },
+      expectedReason: "invalid_response",
+    },
+    {
+      label: "verified_false",
+      data: { code: 200, status: "verified", verified: false, profile: { ...ACCOUNT_A.profile } },
+      expectedReason: "invalid_response",
+    },
+    {
+      label: "uid_mismatch",
+      data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_B.profile } },
+      expectedReason: "identity_mismatch",
+    },
+    {
+      label: "unverified_identity_502",
+      data: { code: 502, status: "error", reason: "unverified_identity", verified: false },
+      expectedReason: "unverified_identity",
+    },
+  ];
+  for (const tc of spoofedPayloads) {
+    env.verifyQqProfile = async () => ({ data: tc.data });
+    const res = await acct.retryQqRecovery();
+    assert.equal(res.status, "retryable_error", `${tc.label}: must not bind`);
+    assert.equal(res.verified, false, `${tc.label}: verified must be false`);
+    assert.equal(res.reason, tc.expectedReason, `${tc.label}: safe reason`);
+    assert.equal(acct.isQqBound, false, `${tc.label}: store must remain unbound`);
+    assert.equal(bridge.removeCalls, 0, `${tc.label}: must preserve saved credential`);
+  }
+
+  // (c) Manual retry succeeds once upstream recovers with strict code=200 + status='verified' + verified=true + UID match
+  env.verifyQqProfile = async () => ({
+    data: {
+      code: 200,
+      status: "verified",
+      reason: "verified",
+      verified: true,
+      profile: { ...ACCOUNT_A.profile },
+    },
+  });
+  const retried = await acct.retryQqRecovery();
+  assert.equal(retried.status, "recovered");
+  assert.equal(retried.verified, true);
+  assert.equal(acct.isQqBound, true);
+  assert.equal(acct.qqProfile?.uid, ACCOUNT_A.profile.uid);
+
+  // (d) Explicit 401 / authExpired -> expired & qqNeedsReauth=true
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  acct = usePlatformAccountsStore();
+  env.verifyQqProfile = async () => {
+    const err = new Error("Request failed with status code 401");
+    err.response = { status: 401, data: { code: 401, authExpired: true, reason: "auth_expired" } };
+    throw err;
+  };
+  const expiredRes = await acct.recoverQqAccountIfNeeded();
+  assert.equal(expiredRes.status, "expired");
+  assert.equal(expiredRes.retryable, false);
+  assert.equal(expiredRes.reason, "auth_expired");
+  assert.equal(acct.qqRecoveryStatus, "expired");
+  assert.equal(acct.qqNeedsReauth, true);
+  assert.equal(acct.isQqBound, false);
+});
+
+test("R136b-3: concurrent dedup, coordinator generation cancel never sticks in checking, unbind/switch races discard stale results, manual unbind with remove failure never resurrects, and bindQq rejects invalid inputs / secure write failure", async () => {
+  // (a) Concurrent calls deduplicate into 1 in-flight request
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  let acct = usePlatformAccountsStore();
+  const dDedup = createDeferred();
+  env.verifyQqProfile = () => dDedup.promise;
+  const p1 = acct.recoverQqAccountIfNeeded();
+  const p2 = acct.recoverQqAccountIfNeeded();
+  assert.equal(acct.qqRecoveryStatus, "checking");
+  dDedup.resolve({
+    data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_A.profile } },
+  });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(env.verifyQqCalls.length, 1, "concurrent calls must dedup");
+  assert.equal(r1.status, "recovered");
+  assert.equal(r2.status, "recovered");
+
+  // (b) External coordinator generation switch mid-flight MUST NOT leave status stuck on 'checking', and stays retryable
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  acct = usePlatformAccountsStore();
+  const dCoord = createDeferred();
+  const sCoord = createDeferred();
+  env.verifyQqProfile = () => {
+    sCoord.resolve();
+    return dCoord.promise;
+  };
+  const pCoord = acct.recoverQqAccountIfNeeded();
+  await sCoord.promise;
+  assert.equal(acct.qqRecoveryStatus, "checking");
+  playbackSourceCoordinator.bumpQqBindingContext();
+  dCoord.resolve({
+    data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_A.profile } },
+  });
+  const coordCancelled = await pCoord;
+  assert.equal(coordCancelled.status, "cancelled");
+  assert.equal(coordCancelled.retryable, true);
+  assert.equal(coordCancelled.reason, "generation_changed");
+  assert.notEqual(acct.qqRecoveryStatus, "checking", "must NEVER stay stuck in checking after cancel");
+  assert.equal(acct.qqRecoveryStatus, "retryable_error");
+  assert.equal(acct.qqRecoveryRetryable, true);
+  assert.equal(acct.isQqBound, false);
+  // Manual retry immediately recovers cleanly
+  env.verifyQqProfile = async () => ({
+    data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_A.profile } },
+  });
+  const afterCancelRetry = await acct.retryQqRecovery();
+  assert.equal(afterCancelRetry.status, "recovered");
+  assert.equal(acct.isQqBound, true);
+
+  // (c) Concurrent unbind mid-flight discards late recovery result
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  acct = usePlatformAccountsStore();
+  const dUnbind = createDeferred();
+  const sUnbind = createDeferred();
+  env.verifyQqProfile = () => {
+    sUnbind.resolve();
+    return dUnbind.promise;
+  };
+  const pUnbindRace = acct.recoverQqAccountIfNeeded();
+  await sUnbind.promise;
+  const unbindOut = acct.unbindQq();
+  assert.equal(unbindOut.ok, true);
+  dUnbind.resolve({
+    data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_A.profile } },
+  });
+  const staleAfterUnbind = await pUnbindRace;
+  assert.equal(staleAfterUnbind.status, "cancelled");
+  assert.equal(acct.isQqBound, false);
+  assert.equal(acct.qqProfile, null);
+
+  // (d) Concurrent switch to Account B mid-flight discards stale Account A recovery result
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  acct = usePlatformAccountsStore();
+  const dSwitch = createDeferred();
+  const sSwitch = createDeferred();
+  env.verifyQqProfile = () => {
+    sSwitch.resolve();
+    return dSwitch.promise;
+  };
+  const pSwitchRace = acct.recoverQqAccountIfNeeded();
+  await sSwitch.promise;
+  const bindB = acct.bindQq(ACCOUNT_B.profile, ACCOUNT_B.cookie);
+  assert.equal(bindB.ok, true);
+  assert.equal(bindB.secureStored, true);
+  dSwitch.resolve({
+    data: { code: 200, status: "verified", verified: true, profile: { ...ACCOUNT_A.profile } },
+  });
+  const staleAfterSwitch = await pSwitchRace;
+  assert.equal(staleAfterSwitch.status, "cancelled");
+  assert.equal(acct.isQqBound, true);
+  assert.equal(acct.qqProfile?.uid, ACCOUNT_B.profile.uid, "Account B must NOT be overwritten by stale Account A");
+  assert.equal(acct.qqRecoveryStatus, "bound");
+
+  // (e) Manual unbind when Keystore remove FAILS -> residual secret NEVER resurrects (even after restart!)
+  const removeFailBridge = resetRecoveryHarness({
+    secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie },
+    failRemoveSecret: true,
+  });
+  acct = usePlatformAccountsStore();
+  acct.bindQq(ACCOUNT_A.profile, ACCOUNT_A.cookie);
+  const failedUnbind = acct.unbindQq();
+  assert.equal(failedUnbind.ok, false);
+  assert.equal(failedUnbind.secretRemoved, false);
+  assert.equal(failedUnbind.persisted, true);
+  assert.equal(failedUnbind.reason, "secret_remove_failed");
+  assert.equal(removeFailBridge.secrets.get("qqmusic_auth_cookie"), ACCOUNT_A.cookie, "residual secret still in Keystore");
+  assert.equal(acct.qqManuallyUnbound, true);
+  assert.equal(acct.isQqBound, false);
+  assert.equal(acct.getQqCookie(), "", "getQqCookie must return empty after manual unbind even if Keystore remove failed");
+
+  // Simulate full app restart (fresh Pinia store with persisted localStorage + lingering Keystore secret)
+  __resetPiniaStores();
+  acct = usePlatformAccountsStore();
+  assert.equal(acct.qqManuallyUnbound, true);
+  assert.equal(acct.isQqBound, false);
+  assert.equal(acct.getQqCookie(), "");
+  const autoResurrect = await acct.recoverQqAccountIfNeeded();
+  const manualResurrect = await acct.retryQqRecovery();
+  assert.equal(autoResurrect.status, "skipped");
+  assert.equal(autoResurrect.reason, "manually_unbound");
+  assert.equal(manualResurrect.status, "skipped");
+  assert.equal(manualResurrect.reason, "manually_unbound");
+  assert.equal(env.verifyQqCalls.length, 0, "residual secret after manual unbind must trigger 0 verify requests");
+
+  // (f) bindQq rejects invalid UID, invalid cookie, UID mismatch, and Android Keystore write failure (ZERO plaintext fallback!)
+  resetRecoveryHarness({ secrets: {}, failSetSecret: true });
+  acct = usePlatformAccountsStore();
+  assert.deepEqual(acct.bindQq({ uid: "", nickname: "Bad", avatar: "" }, ACCOUNT_A.cookie), {
+    ok: false,
+    persisted: false,
+    secureStored: false,
+    reason: "invalid_uid",
+  });
+  assert.deepEqual(acct.bindQq({ uid: "abc", nickname: "Bad", avatar: "" }, ACCOUNT_A.cookie), {
+    ok: false,
+    persisted: false,
+    secureStored: false,
+    reason: "invalid_uid",
+  });
+  assert.deepEqual(acct.bindQq(ACCOUNT_A.profile, "foo=bar"), {
+    ok: false,
+    persisted: false,
+    secureStored: false,
+    reason: "invalid_cookie",
+  });
+  assert.deepEqual(acct.bindQq(ACCOUNT_A.profile, ACCOUNT_B.cookie), {
+    ok: false,
+    persisted: false,
+    secureStored: false,
+    reason: "identity_mismatch",
+  });
+  const writeFail = acct.bindQq(ACCOUNT_A.profile, ACCOUNT_A.cookie);
+  assert.deepEqual(writeFail, {
+    ok: false,
+    persisted: false,
+    secureStored: false,
+    reason: "secure_storage_write_failed",
+  });
+  assert.equal(acct.isQqBound, false);
+  assert.equal(acct.qqProfile, null);
+  assert.ok(
+    !JSON.stringify(env.localStorage.entries()).includes("SYNTH_QQ_COOKIE_"),
+    "must NEVER fall back to plaintext localStorage on Keystore write failure"
+  );
+});
+
+test("R136b-4: non-Android (iOS/Web/Desktop) and custom/remote endpoints are blocked at store, platformBind, and request.ts dispatch-time interceptor", async () => {
+  // (a) iOS native (shares window.AlgerAndroid!) -> recovery blocked, existing iOS bindQq behavior preserved
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie }, ios: true });
+  let acct = usePlatformAccountsStore();
+  const iosRes = await acct.recoverQqAccountIfNeeded();
+  assert.equal(iosRes.status, "skipped");
+  assert.equal(iosRes.reason, "unsupported_platform");
+  assert.equal(env.verifyQqCalls.length, 0);
+  const iosBind = acct.bindQq(ACCOUNT_A.profile, ACCOUNT_A.cookie);
+  assert.equal(iosBind.ok, true);
+  assert.equal(acct.isQqBound, true);
+
+  // (b) Web / PWA (no bridge) -> recovery blocked, existing PWA bindQq behavior preserved
+  resetRecoveryHarness({ disableBridge: true });
+  acct = usePlatformAccountsStore();
+  const webRes = await acct.recoverQqAccountIfNeeded();
+  assert.equal(webRes.status, "skipped");
+  assert.equal(webRes.reason, "unsupported_platform");
+  assert.equal(env.verifyQqCalls.length, 0);
+  const pwaBind = acct.bindQq(ACCOUNT_A.profile, ACCOUNT_A.cookie);
+  assert.equal(pwaBind.ok, true);
+  assert.equal(acct.isQqBound, true);
+
+  // (c) Desktop Electron -> recovery blocked
+  resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie }, electron: { ipcRenderer: {} } });
+  acct = usePlatformAccountsStore();
+  const desktopRes = await acct.recoverQqAccountIfNeeded();
+  assert.equal(desktopRes.status, "skipped");
+  assert.equal(desktopRes.reason, "unsupported_platform");
+  assert.equal(env.verifyQqCalls.length, 0);
+
+  // (d) Android with custom/remote API or missing/weak localToken -> recovery blocked with 0 requests
+  const untrustedConfigs = [
+    { mode: "custom", customApiUrl: "https://remote.example.com" },
+    { mode: "local", customApiUrl: "https://remote.example.com" },
+    { mode: "local", customMusicApiUrl: "https://remote-music.example.com" },
+    { mode: "local", localToken: "" },
+    { mode: "local", localToken: "short" },
+    { mode: "local", localPort: 0 },
+  ];
+  for (const cfg of untrustedConfigs) {
+    resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie }, serverConfig: cfg });
+    acct = usePlatformAccountsStore();
+    const res = await acct.recoverQqAccountIfNeeded();
+    assert.equal(res.status, "skipped", `untrusted config ${JSON.stringify(cfg)} must skip`);
+    assert.equal(res.reason, "untrusted_endpoint");
+    assert.equal(env.verifyQqCalls.length, 0);
+  }
+
+  // (e) Real platformBind.ts + real request.ts dispatch-time interceptor lock
+  const liveBridge = resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  const realPlatformBindMod = await import(
+    `${pathToFileURL(path.join(rendererRoot, "api/platformBind.ts")).href}?r136b_direct=1`
+  );
+  const realRequestMod = await import(
+    `${pathToFileURL(path.join(rendererRoot, "utils/request.ts")).href}?r136b_direct=1`
+  );
+
+  // Valid Android local loopback dispatches with locked 127.0.0.1 baseURL, X-Alger-Token, no redirects, no credentials
+  await realPlatformBindMod.verifyQqProfile(ACCOUNT_A.cookie, { androidLocalLoopbackOnly: true });
+  assert.equal(env.axiosDispatches.length, 1);
+  assert.equal(env.axiosDispatches[0].baseURL, "http://127.0.0.1:30488");
+  assert.equal(env.axiosDispatches[0].headers["X-Alger-Token"], TRUSTED_LOCAL_TOKEN);
+  assert.equal(env.axiosDispatches[0].withCredentials, false);
+  assert.equal(env.axiosDispatches[0].maxRedirects, 0);
+  assert.equal(env.axiosDispatches[0].androidLocalLoopbackOnly, true);
+
+  // Flip Android config to external custom URL -> both verifyQqProfile AND request.ts dispatch-time interceptor block!
+  liveBridge.setServerConfig({ mode: "custom", customApiUrl: "https://attacker.example.com" });
+  await assert.rejects(
+    () => realPlatformBindMod.verifyQqProfile(ACCOUNT_A.cookie, { androidLocalLoopbackOnly: true }),
+    (err) => err?.code === "ERR_UNTRUSTED_LOOPBACK_ENDPOINT" && !String(err?.message).includes("SYNTH_QQ_COOKIE_")
+  );
+  // Even calling request.post directly with androidLocalLoopbackOnly=true (simulating config flip AFTER pre-check!)
+  await assert.rejects(
+    () =>
+      realRequestMod.default.post(
+        "/bind/qq/profile",
+        { cookie: ACCOUNT_A.cookie },
+        { androidLocalLoopbackOnly: true, baseURL: "http://127.0.0.1:30488", noRetry: true }
+      ),
+    (err) => err?.code === "ERR_UNTRUSTED_LOOPBACK_ENDPOINT" && !String(err?.message).includes("attacker.example.com")
+  );
+  assert.equal(env.axiosDispatches.length, 1, "external/custom endpoint must trigger ZERO outbound dispatches");
 });
