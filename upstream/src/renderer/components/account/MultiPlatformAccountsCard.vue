@@ -147,7 +147,10 @@
       >
         <div class="flex items-center gap-3 min-w-0">
           <img
-            v-if="platformAccountsStore.isQqBound && platformAccountsStore.qqProfile?.avatar"
+            v-if="
+              platformAccountsStore.qqProfile?.avatar &&
+              (platformAccountsStore.isQqBound || platformAccountsStore.qqNeedsReauth)
+            "
             :src="getImgUrl(platformAccountsStore.qqProfile.avatar)"
             alt="QQ 音乐头像"
             class="w-9 h-9 rounded-full object-cover flex-shrink-0 border border-emerald-200/80 dark:border-emerald-400/25"
@@ -162,31 +165,33 @@
           <div class="min-w-0">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="text-[13px] font-semibold text-slate-900 dark:text-[#FAFAFA] truncate">
-                {{
-                  platformAccountsStore.isQqBound
-                    ? platformAccountsStore.qqProfile?.nickname || 'QQ 音乐用户'
-                    : 'QQ 音乐'
-                }}
+                {{ qqCardView.title }}
               </span>
               <span
-                v-if="platformAccountsStore.isQqBound"
-                class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-400"
+                v-if="qqCardView.badgeText"
+                class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+                :class="qqBadgeClass"
               >
-                已绑定
+                {{ qqCardView.badgeText }}
               </span>
             </div>
-            <div class="text-[11px] text-slate-500 dark:text-zinc-400 truncate mt-0.5">
-              {{
-                platformAccountsStore.isQqBound
-                  ? `QQ ${platformAccountsStore.qqProfile?.uid} · 已优先用于解灰音源解析与歌单导入`
-                  : '支持手机 QQ 扫码或粘贴 Cookie，导入歌单并增强解灰'
-              }}
+            <div class="text-[11px] text-slate-500 dark:text-zinc-400 leading-snug mt-0.5">
+              {{ qqCardView.subtitle }}
             </div>
           </div>
         </div>
 
         <div class="flex items-center gap-1.5 flex-shrink-0">
           <template v-if="platformAccountsStore.isQqBound">
+            <button
+              v-if="qqCardView.showRetryButton"
+              type="button"
+              :disabled="retryingQqRecovery"
+              class="px-2.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 active:scale-95 transition-all"
+              @click="handleRetryQqRecovery"
+            >
+              {{ retryingQqRecovery ? '保存中...' : qqCardView.retryButtonLabel }}
+            </button>
             <button
               type="button"
               class="px-2.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20 active:scale-95 transition-all"
@@ -202,14 +207,25 @@
               解绑
             </button>
           </template>
-          <button
-            v-else
-            type="button"
-            class="px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 text-white active:scale-95 transition-all"
-            @click="openBindModal('qq')"
-          >
-            扫码 / Cookie 绑定
-          </button>
+          <template v-else>
+            <button
+              v-if="qqCardView.showRetryButton"
+              type="button"
+              :disabled="retryingQqRecovery"
+              class="px-2.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 active:scale-95 transition-all"
+              @click="handleRetryQqRecovery"
+            >
+              {{ retryingQqRecovery ? '核验中...' : qqCardView.retryButtonLabel }}
+            </button>
+            <button
+              type="button"
+              :disabled="qqCardView.primaryActionDisabled"
+              class="px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 active:scale-95 transition-all"
+              @click="openBindModal('qq')"
+            >
+              {{ qqCardView.primaryActionLabel }}
+            </button>
+          </template>
         </div>
       </div>
     </div>
@@ -332,7 +348,7 @@
         </div>
 
         <div v-else-if="qqPlaylists.length === 0" class="py-6 text-center text-xs text-slate-500 dark:text-zinc-400">
-          未检测到自建歌单，若刚绑定失败可在「绑定 QQ 音乐」中重新粘贴有效 Cookie。
+          未检测到自建歌单，若授权异常可在平台账号中使用手机 QQ 重新扫码绑定。
         </div>
 
         <div v-else class="max-h-[55vh] overflow-y-auto space-y-2 pr-1">
@@ -413,6 +429,7 @@ import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { getLoginTypeLabel } from '@/utils/auth';
+import { getQqAccountCardViewState } from '@/utils/qqAuthUiState';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
 
 defineOptions({
@@ -446,6 +463,55 @@ const primaryLoginTypeLabel = computed(() => getLoginTypeLabel(userStore.loginTy
 
 const bindModalVisible = ref(false);
 const bindModalPlatform = ref<'bilibili' | 'qq'>('bilibili');
+const retryingQqRecovery = ref(false);
+
+const qqCardView = computed(() =>
+  getQqAccountCardViewState({
+    isQqBound: platformAccountsStore.isQqBound,
+    qqProfile: platformAccountsStore.qqProfile,
+    qqRecoveryStatus: platformAccountsStore.qqRecoveryStatus,
+    qqRecoveryReason: platformAccountsStore.qqRecoveryReason,
+    qqRecoveryRetryable: platformAccountsStore.qqRecoveryRetryable,
+    qqNeedsReauth: platformAccountsStore.qqNeedsReauth,
+    qqManuallyUnbound: platformAccountsStore.qqManuallyUnbound
+  })
+);
+
+const qqBadgeClass = computed(() => {
+  switch (qqCardView.value.badgeTone) {
+    case 'success':
+      return 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400';
+    case 'info':
+      return 'bg-sky-500/12 text-sky-700 dark:text-sky-300';
+    case 'warning':
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
+    case 'danger':
+      return 'bg-rose-500/15 text-rose-700 dark:text-rose-400';
+    default:
+      return '';
+  }
+});
+
+const handleRetryQqRecovery = async () => {
+  if (retryingQqRecovery.value) return;
+  retryingQqRecovery.value = true;
+  try {
+    const res = await platformAccountsStore.retryQqRecovery();
+    if (res.status === 'recovered' || res.status === 'already_bound') {
+      if (res.persisted) {
+        message.success('QQ 音乐本机授权已恢复');
+      } else {
+        message.warning('授权已恢复，但本地资料保存失败，下次启动可能需重新核验');
+      }
+    } else if (res.status === 'expired' || res.status === 'missing_credential') {
+      message.warning('本机 QQ 授权已失效，请使用手机 QQ 重新扫码绑定');
+    } else if (res.status === 'retryable_error' || res.reason === 'untrusted_endpoint') {
+      message.warning('暂时无法完成核验，已保留本机授权，请稍后重试');
+    }
+  } finally {
+    retryingQqRecovery.value = false;
+  }
+};
 
 // B 站收藏夹状态
 const showBiliFavModal = ref(false);
@@ -520,10 +586,16 @@ const confirmUnbind = (platform: 'bilibili' | 'qq') => {
         biliResources.value = [];
         message.success('已解绑 B 站账号（网易云主账号保持不变）');
       } else {
-        platformAccountsStore.unbindQq();
+        const res = platformAccountsStore.unbindQq();
         showQqPlaylistModal.value = false;
         qqPlaylists.value = [];
-        message.success('已解绑 QQ 音乐账号（网易云主账号保持不变）');
+        if (!res.secretRemoved) {
+          message.warning('已解绑 QQ 音乐账号，但系统安全存储清理异常；旧授权不会自动恢复');
+        } else if (!res.persisted) {
+          message.warning('已解绑 QQ 音乐账号，但本地状态保存异常');
+        } else {
+          message.success('已解绑 QQ 音乐账号（网易云主账号保持不变）');
+        }
       }
     }
   });
@@ -636,7 +708,7 @@ const openQqPlaylists = async () => {
     const res: any = await fetchQqPlaylists(uid, cookie);
     qqPlaylists.value = Array.isArray(res?.data?.playlists) ? res.data.playlists : [];
   } catch {
-    message.error('获取 QQ 音乐歌单失败，请检查 Cookie 是否有效');
+    message.error('获取 QQ 音乐歌单失败，请检查网络或重新扫码绑定');
   } finally {
     qqPlaylistsLoading.value = false;
   }

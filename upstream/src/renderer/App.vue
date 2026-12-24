@@ -25,6 +25,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
+import { resolveTrustedAndroidLocalLoopbackConfig } from '@/api/platformBind';
 import AppFloatingToast from '@/components/common/AppFloatingToast.vue';
 import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
 import OnboardingGuideModal from '@/components/common/OnboardingGuideModal.vue';
@@ -33,19 +34,21 @@ import UpdatePromptModal from '@/components/common/UpdatePromptModal.vue';
 import { registerCloudSyncToastSink, useCloudSyncStore } from '@/store/modules/cloudSync';
 import { useListeningStatsStore } from '@/store/modules/listeningStats';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
+import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
 import { usePlayerStore } from '@/store/modules/player';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { useSearchStore } from '@/store/modules/search';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useUserStore } from '@/store/modules/user';
 import { isAndroid, isElectron, isLyricWindow, isNative } from '@/utils';
-import { dispatchAndroidBackHandlers, onAndroidEvent } from '@/utils/androidBridge';
+import { dispatchAndroidBackHandlers, isIOSNativeEnv, onAndroidEvent } from '@/utils/androidBridge';
 import { checkLoginStatus, ensureAndroidAuthRestoredSync } from '@/utils/auth';
 import {
   registerPlaybackLocalImportNavigator,
   registerPlaybackSearchNavigator,
   registerPlaybackToastSink
 } from '@/utils/playbackFeedback';
+import { scheduleAndroidQqAutoRecovery } from '@/utils/qqAuthUiState';
 import { showFloatingToast } from '@/utils/shortcutToast';
 
 import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
@@ -364,8 +367,14 @@ const handleVisibilityDrainFavorite = () => {
   }
 };
 
+let cancelQqAutoRecovery: (() => void) | null = null;
+
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityDrainFavorite);
+  if (cancelQqAutoRecovery) {
+    cancelQqAutoRecovery();
+    cancelQqAutoRecovery = null;
+  }
 });
 
 onMounted(async () => {
@@ -493,6 +502,15 @@ onMounted(async () => {
   if (isAndroid) {
     void audioService.drainPendingNativeFavoriteActions();
     document.addEventListener('visibilitychange', handleVisibilityDrainFavorite);
+
+    if (!isIOSNativeEnv()) {
+      const platformAccountsStore = usePlatformAccountsStore();
+      cancelQqAutoRecovery = scheduleAndroidQqAutoRecovery({
+        isAndroidNative: () => Boolean(isAndroid && !isIOSNativeEnv() && !isElectron),
+        isLocalLoopbackReady: () => Boolean(resolveTrustedAndroidLocalLoopbackConfig()),
+        recover: () => platformAccountsStore.recoverQqAccountIfNeeded()
+      }).cancel;
+    }
   }
 
   // 桌面小组件一键直达（每日推荐 / 私人FM / 我喜欢 / 搜索）与冷启动自动续播

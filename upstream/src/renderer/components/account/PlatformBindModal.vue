@@ -13,11 +13,7 @@
           <div class="flex items-center gap-2.5">
             <div
               class="w-9 h-9 rounded-2xl flex items-center justify-center text-white shadow-sm flex-shrink-0"
-              :class="
-                platform === 'bilibili'
-                  ? 'bg-pink-500'
-                  : 'bg-emerald-500'
-              "
+              :class="platform === 'bilibili' ? 'bg-pink-500' : 'bg-emerald-500'"
             >
               <i
                 :class="platform === 'bilibili' ? 'ri-bilibili-line text-lg' : 'ri-qq-line text-lg'"
@@ -28,7 +24,11 @@
                 {{ platform === 'bilibili' ? '绑定 B 站（Bilibili）账号' : '绑定 QQ 音乐账号' }}
               </h3>
               <p class="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                独立扩展授权，不影响网易云主账号与本地歌单
+                {{
+                  platform === 'bilibili'
+                    ? '独立扩展授权，不影响网易云主账号与本地歌单'
+                    : '请使用手机 QQ 扫码授权，不影响网易云主账号与本地歌单'
+                }}
               </p>
             </div>
           </div>
@@ -50,7 +50,7 @@
             <img
               v-if="qrImgUrl"
               :src="qrImgUrl"
-              :alt="platform === 'bilibili' ? 'B 站扫码登录二维码' : 'QQ 音乐扫码登录二维码'"
+              :alt="platform === 'bilibili' ? 'B 站扫码登录二维码' : '手机 QQ 扫码登录二维码'"
               class="w-full h-full object-contain rounded-lg select-none"
             />
             <div
@@ -65,16 +65,18 @@
               class="flex flex-col items-center justify-center gap-2 text-slate-400 text-center px-2"
             >
               <i class="ri-qr-code-line text-2xl"></i>
-              <span class="text-xs">二维码加载失败</span>
+              <span class="text-xs">{{ qrOverlayLabel || '二维码未就绪' }}</span>
             </div>
 
-            <!-- Scanned / Expired Overlay -->
+            <!-- Scanned / Terminal Overlay (concise label only; full hint stays once below) -->
             <div
               v-if="qrStatus === 'scanned'"
               class="absolute inset-0 rounded-2xl bg-white/92 dark:bg-zinc-900/92 flex flex-col items-center justify-center gap-1.5 text-emerald-600 dark:text-emerald-400 px-3 text-center"
             >
               <i class="ri-checkbox-circle-fill text-3xl"></i>
-              <span class="text-xs font-semibold">已扫码，请在手机端确认</span>
+              <span class="text-xs font-semibold">
+                {{ platform === 'bilibili' ? '已扫码，请在手机端确认' : '已扫码，请在手机 QQ 确认' }}
+              </span>
             </div>
             <div
               v-else-if="
@@ -86,8 +88,8 @@
               class="absolute inset-0 rounded-2xl bg-white/92 dark:bg-zinc-900/92 flex flex-col items-center justify-center gap-2 px-3 text-center"
             >
               <i class="ri-refresh-line text-2xl text-amber-500"></i>
-              <span class="text-xs font-medium text-slate-700 dark:text-zinc-200">
-                {{ statusHint }}
+              <span class="text-xs font-semibold text-slate-700 dark:text-zinc-200">
+                {{ qrOverlayLabel || '二维码暂不可用' }}
               </span>
               <button
                 type="button"
@@ -99,7 +101,7 @@
             </div>
           </div>
 
-          <!-- Status Line -->
+          <!-- Single Concise Status Line -->
           <p class="mt-3 text-xs font-medium text-center text-slate-600 dark:text-zinc-300 leading-relaxed">
             {{ statusHint }}
           </p>
@@ -142,19 +144,19 @@
           </div>
         </div>
 
-        <!-- Collapsible QQ Cookie Fallback -->
+        <!-- Collapsible Advanced QQ Fallback (always default collapsed, never auto-expanded) -->
         <div
           v-if="platform === 'qq'"
           class="mt-3 rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] overflow-hidden"
         >
           <button
             type="button"
-            class="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-100/60 dark:hover:bg-white/[0.03] transition-colors"
+            class="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-medium text-slate-600 dark:text-zinc-300 hover:bg-slate-100/60 dark:hover:bg-white/[0.03] transition-colors"
             @click="showManualCookie = !showManualCookie"
           >
             <span class="flex items-center gap-1.5">
-              <i class="ri-key-2-line text-amber-500 dark:text-[#FFC533]"></i>
-              <span>手动粘贴 QQ 音乐 Cookie（扫码受风控时推荐）</span>
+              <i class="ri-settings-3-line text-slate-400 dark:text-zinc-400"></i>
+              <span>高级兼容：手动导入会话（仅限无法扫码时使用）</span>
             </span>
             <i
               :class="showManualCookie ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'"
@@ -162,14 +164,12 @@
             ></i>
           </button>
 
-          <div v-if="showManualCookie" class="px-4 pb-4 space-y-2.5 border-t border-slate-200/60 dark:border-white/[0.06] pt-3">
+          <div
+            v-if="showManualCookie"
+            class="px-4 pb-4 space-y-2.5 border-t border-slate-200/60 dark:border-white/[0.06] pt-3"
+          >
             <p class="text-[11px] leading-relaxed text-slate-500 dark:text-zinc-400">
-              在浏览器登录 <span class="font-medium text-slate-700 dark:text-zinc-300">y.qq.com</span>，复制请求头中包含
-              <code class="px-1 py-0.5 rounded bg-slate-200/70 dark:bg-white/[0.08]">uin</code> 与
-              <code class="px-1 py-0.5 rounded bg-slate-200/70 dark:bg-white/[0.08]">qm_keyst</code> /
-              <code class="px-1 py-0.5 rounded bg-slate-200/70 dark:bg-white/[0.08]">qqmusic_key</code> /
-              <code class="px-1 py-0.5 rounded bg-slate-200/70 dark:bg-white/[0.08]">p_skey</code>
-              的 Cookie；凭据仅加密托管于系统安全存储区，绝不明文落盘或上传日志。
+              仅用于扫码通道不可用时的兼容核验；凭据提交后仅交由系统安全存储加密托管，绝不明文落盘或写入日志。
             </p>
 
             <textarea
@@ -179,7 +179,7 @@
               autocorrect="off"
               autocapitalize="off"
               spellcheck="false"
-              placeholder="例如：uin=o12345678; qm_keyst=Q_H_L_...; qqmusic_key=..."
+              placeholder="请输入有效的 QQ 音乐网页会话内容"
               class="w-full rounded-xl p-2.5 text-xs bg-white dark:bg-[#131316] border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-[#FAFAFA] placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 dark:focus:border-[#FFC533]"
             ></textarea>
 
@@ -190,7 +190,7 @@
                 class="px-4 py-2 rounded-full text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 active:scale-95 transition-all"
                 @click="handleSubmitManualQqCookie"
               >
-                {{ verifyingManualCookie ? '正在校验...' : '验证并绑定 QQ 音乐' }}
+                {{ verifyingManualCookie ? '正在核验...' : '校验并绑定' }}
               </button>
             </div>
           </div>
@@ -213,9 +213,15 @@ import {
   verifyQqProfile
 } from '@/api/platformBind';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
-import { registerAndroidBackHandler } from '@/utils/androidBridge';
+import { isAndroid, isIOSNativeEnv, registerAndroidBackHandler } from '@/utils/androidBridge';
 import { type BoundPlatformProfile, parseQqMusicCookieInput } from '@/utils/platformAuth';
 import { launchExternalAppScheme, saveQrImageToGallery } from '@/utils/qrActions';
+import {
+  evaluateQqManualVerifyResponse,
+  evaluateQqQrGenerateResponse,
+  evaluateQqQrPollResponse,
+  type QqQrModalStatus
+} from '@/utils/qqAuthUiState';
 
 defineOptions({
   name: 'PlatformBindModal'
@@ -234,15 +240,11 @@ const emit = defineEmits<{
 const message = useMessage();
 const platformAccountsStore = usePlatformAccountsStore();
 
-type PollStatus =
-  | 'loading'
-  | 'waiting'
-  | 'scanned'
-  | 'expired'
-  | 'rejected'
-  | 'risk_control'
-  | 'confirmed'
-  | 'error';
+const isAndroidNative = (): boolean =>
+  typeof window !== 'undefined' &&
+  isAndroid() &&
+  !isIOSNativeEnv() &&
+  !(window as unknown as { electron?: unknown }).electron;
 
 const loadingQr = ref(false);
 const savingQr = ref(false);
@@ -251,18 +253,30 @@ const showManualCookie = ref(false);
 const manualCookieInput = ref('');
 const qrImgUrl = ref('');
 const qrSessionKey = ref('');
-const qrStatus = ref<PollStatus>('loading');
+const qrStatus = ref<QqQrModalStatus>('loading');
+const qrOverlayLabel = ref('');
 const statusHint = ref('正在生成登录二维码...');
 
-let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let activePollNonce = 0;
 let unregisterBackHandler: (() => void) | null = null;
 let sessionNonce = 0;
+let activeQqBindGenAtStart = 0;
 
 const stopPolling = () => {
   if (pollTimer !== null) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
+};
+
+const scheduleNextPoll = (currentNonce: number) => {
+  stopPolling();
+  if (!props.show || currentNonce !== sessionNonce || !qrSessionKey.value) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    void pollOnce(currentNonce);
+  }, 2500);
 };
 
 const cleanupBackHandler = () => {
@@ -280,16 +294,79 @@ const handleClose = () => {
   emit('update:show', false);
 };
 
+const applyQqBindResult = (
+  profile: Omit<BoundPlatformProfile, 'boundAt'>,
+  cookie: string,
+  expectedNonce: number,
+  expectedBindGen: number,
+  fromQr: boolean
+): boolean => {
+  if (
+    !props.show ||
+    props.platform !== 'qq' ||
+    expectedNonce !== sessionNonce ||
+    platformAccountsStore.qqBindGeneration !== expectedBindGen
+  ) {
+    return false;
+  }
+
+  const bindRes = platformAccountsStore.bindQq(profile, cookie);
+  if (!bindRes.ok) {
+    const failMsg =
+      bindRes.reason === 'secure_storage_write_failed'
+        ? '系统安全存储写入失败，未能保存 QQ 授权，请稍后重试'
+        : bindRes.reason === 'identity_mismatch'
+          ? '核验账号信息不一致，未能完成绑定'
+          : '未能保存 QQ 授权信息，请重试';
+    if (fromQr) {
+      qrStatus.value = 'error';
+      qrOverlayLabel.value = '保存失败';
+      statusHint.value = failMsg;
+    }
+    message.error(failMsg);
+    return false;
+  }
+
+  const boundProfile: BoundPlatformProfile = platformAccountsStore.qqProfile || {
+    ...profile,
+    boundAt: Date.now()
+  };
+  if (bindRes.persisted) {
+    message.success('QQ 音乐绑定成功（不影响网易云主账号）');
+  } else {
+    message.warning('QQ 授权已生效，但本地资料保存失败，下次启动可能需重新核验');
+  }
+  emit('bound', { platform: 'qq', profile: boundProfile });
+  handleClose();
+  return true;
+};
+
 const pollOnce = async (currentNonce: number) => {
-  if (!props.show || currentNonce !== sessionNonce || !qrSessionKey.value) return;
+  if (
+    !props.show ||
+    currentNonce !== sessionNonce ||
+    !qrSessionKey.value ||
+    activePollNonce === currentNonce
+  ) {
+    return;
+  }
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return;
+  }
+
+  activePollNonce = currentNonce;
+  const activePlatform = props.platform;
+  const activeKey = qrSessionKey.value;
+  const androidNative = isAndroidNative();
 
   try {
-    if (props.platform === 'bilibili') {
-      const res: any = await pollBilibiliQr(qrSessionKey.value);
-      if (currentNonce !== sessionNonce) return;
+    if (activePlatform === 'bilibili') {
+      const res: any = await pollBilibiliQr(activeKey);
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'bilibili') return;
       const body = res?.data || {};
-      const status = String(body.status || 'error') as PollStatus;
+      const status = String(body.status || 'error') as QqQrModalStatus;
       qrStatus.value = status;
+      qrOverlayLabel.value = status === 'expired' ? '二维码已过期' : status === 'error' ? '状态查询失败' : '';
       statusHint.value = body.message || statusHint.value;
 
       if (status === 'confirmed' && body.cookie) {
@@ -307,63 +384,69 @@ const pollOnce = async (currentNonce: number) => {
         handleClose();
       } else if (status === 'expired' || status === 'error') {
         stopPolling();
+      } else {
+        scheduleNextPoll(currentNonce);
       }
       return;
     }
 
-    const res: any = await pollQqQr(qrSessionKey.value);
-    if (currentNonce !== sessionNonce) return;
-    const body = res?.data || {};
-    const status = String(body.status || 'error') as PollStatus;
-    qrStatus.value = status;
-    statusHint.value = body.message || statusHint.value;
+    let outcome;
+    try {
+      const res: any = await pollQqQr(activeKey, { androidLocalLoopbackOnly: androidNative });
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'qq') return;
+      outcome = evaluateQqQrPollResponse(res, null, { isAndroidNative: androidNative });
+    } catch (err: any) {
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'qq') return;
+      outcome = evaluateQqQrPollResponse(null, err, { isAndroidNative: androidNative });
+    }
 
-    if (status === 'confirmed' && body.cookie) {
+    qrStatus.value = outcome.status;
+    qrOverlayLabel.value = outcome.overlayLabel;
+    statusHint.value = outcome.message;
+
+    if (outcome.confirmed && outcome.profile && outcome.cookie) {
       stopPolling();
-      const profile: BoundPlatformProfile = {
-        uid: String(body.profile?.uid || ''),
-        nickname: String(body.profile?.nickname || 'QQ 音乐用户'),
-        avatar: String(body.profile?.avatar || ''),
-        boundAt: Date.now()
-      };
-      platformAccountsStore.bindQq(profile, String(body.cookie));
-      message.success('QQ 音乐绑定成功（不影响网易云主账号）');
-      emit('bound', { platform: 'qq', profile });
-      handleClose();
-    } else if (status === 'risk_control') {
+      applyQqBindResult(outcome.profile, outcome.cookie, currentNonce, activeQqBindGenAtStart, true);
+    } else if (outcome.stopPolling) {
       stopPolling();
-      showManualCookie.value = true;
-    } else if (status === 'expired' || status === 'rejected' || status === 'error') {
-      stopPolling();
+    } else {
+      scheduleNextPoll(currentNonce);
     }
   } catch {
-    if (currentNonce !== sessionNonce) return;
-    qrStatus.value = 'error';
-    statusHint.value =
-      props.platform === 'qq'
-        ? '轮询 QQ 扫码状态失败，建议刷新二维码或使用下方手动 Cookie'
-        : '轮询 B 站扫码状态失败，请点击刷新重试';
+    if (currentNonce !== sessionNonce || !props.show) return;
     stopPolling();
-    if (props.platform === 'qq') {
-      showManualCookie.value = true;
+    qrStatus.value = 'error';
+    qrOverlayLabel.value = '状态查询失败';
+    statusHint.value =
+      activePlatform === 'qq'
+        ? '扫码状态查询失败，请重新获取二维码'
+        : '轮询 B 站扫码状态失败，请点击刷新重试';
+  } finally {
+    if (activePollNonce === currentNonce) {
+      activePollNonce = 0;
     }
   }
 };
 
 const loadQrCode = async () => {
   const currentNonce = ++sessionNonce;
+  activeQqBindGenAtStart = platformAccountsStore.qqBindGeneration;
   stopPolling();
   loadingQr.value = true;
   qrImgUrl.value = '';
   qrSessionKey.value = '';
   qrStatus.value = 'loading';
+  qrOverlayLabel.value = '';
   statusHint.value =
-    props.platform === 'bilibili' ? '正在获取 B 站登录二维码...' : '正在获取 QQ 登录二维码...';
+    props.platform === 'bilibili' ? '正在获取 B 站登录二维码...' : '正在获取手机 QQ 登录二维码...';
+
+  const activePlatform = props.platform;
+  const androidNative = isAndroidNative();
 
   try {
-    if (props.platform === 'bilibili') {
+    if (activePlatform === 'bilibili') {
       const res: any = await generateBilibiliQr();
-      if (currentNonce !== sessionNonce) return;
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'bilibili') return;
       const payload = res?.data?.data || {};
       const key = String(payload.qrcode_key || '').trim();
       let img = String(payload.qrImg || '').trim();
@@ -371,46 +454,70 @@ const loadQrCode = async () => {
       if (!img && rawUrl) {
         img = await QRCode.toDataURL(rawUrl, { width: 240, margin: 2 });
       }
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'bilibili') return;
       if (!key || !img) {
         throw new Error(res?.data?.message || '获取 B 站二维码失败');
       }
       qrSessionKey.value = key;
       qrImgUrl.value = img;
       qrStatus.value = 'waiting';
+      qrOverlayLabel.value = '';
       statusHint.value = '请使用哔哩哔哩 App 扫码，或保存图片后扫一扫';
-    } else {
-      const res: any = await generateQqQr();
-      if (currentNonce !== sessionNonce) return;
-      const payload = res?.data?.data || {};
-      const qrsig = String(payload.qrsig || '').trim();
-      const img = String(payload.qrImg || '').trim();
-      if (!qrsig || !img) {
-        throw new Error(res?.data?.message || '获取 QQ 二维码失败');
-      }
-      qrSessionKey.value = qrsig;
-      qrImgUrl.value = img;
-      qrStatus.value = 'waiting';
-      statusHint.value = '请使用手机 QQ 扫码确认授权';
+      scheduleNextPoll(currentNonce);
+      return;
     }
 
-    pollTimer = setInterval(() => {
-      void pollOnce(currentNonce);
-    }, 2500);
-  } catch (err: any) {
-    if (currentNonce !== sessionNonce) return;
-    qrStatus.value = props.platform === 'qq' ? 'risk_control' : 'error';
-    statusHint.value =
-      err?.message ||
-      (props.platform === 'qq'
-        ? '获取 QQ 二维码失败，请尝试手动粘贴 Cookie'
-        : '获取 B 站二维码失败，请点击重试');
-    if (props.platform === 'qq') {
-      showManualCookie.value = true;
+    let genOutcome;
+    try {
+      const res: any = await generateQqQr({ androidLocalLoopbackOnly: androidNative });
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'qq') return;
+      genOutcome = evaluateQqQrGenerateResponse(res, null);
+    } catch (err: any) {
+      if (currentNonce !== sessionNonce || !props.show || props.platform !== 'qq') return;
+      genOutcome = evaluateQqQrGenerateResponse(null, err);
     }
+
+    if (!genOutcome.ok) {
+      qrStatus.value = genOutcome.status;
+      qrOverlayLabel.value = genOutcome.overlayLabel;
+      statusHint.value = genOutcome.message;
+      return;
+    }
+
+    qrSessionKey.value = genOutcome.qrsig;
+    qrImgUrl.value = genOutcome.qrImg;
+    qrStatus.value = 'waiting';
+    qrOverlayLabel.value = '';
+    statusHint.value = genOutcome.message;
+    scheduleNextPoll(currentNonce);
+  } catch (err: any) {
+    if (currentNonce !== sessionNonce || !props.show) return;
+    qrStatus.value = 'error';
+    qrOverlayLabel.value = '二维码获取失败';
+    statusHint.value =
+      activePlatform === 'bilibili'
+        ? err?.message || '获取 B 站二维码失败，请点击重试'
+        : '获取手机 QQ 二维码失败，请点击重试';
   } finally {
     if (currentNonce === sessionNonce) {
       loadingQr.value = false;
     }
+  }
+};
+
+const handleVisibilityResume = () => {
+  if (
+    typeof document === 'undefined' ||
+    document.visibilityState !== 'visible' ||
+    !props.show ||
+    !qrSessionKey.value ||
+    activePollNonce === sessionNonce
+  ) {
+    return;
+  }
+  if (qrStatus.value === 'waiting' || qrStatus.value === 'scanned') {
+    stopPolling();
+    void pollOnce(sessionNonce);
   }
 };
 
@@ -437,35 +544,60 @@ const handleOpenClientApp = () => {
 };
 
 const handleSubmitManualQqCookie = async () => {
-  if (verifyingManualCookie.value) return;
+  if (verifyingManualCookie.value || !props.show || props.platform !== 'qq') return;
   const parsed = parseQqMusicCookieInput(manualCookieInput.value);
   if (!parsed.ok) {
-    message.warning(parsed.error || '请检查 QQ 音乐 Cookie 格式');
+    message.warning('请检查输入内容是否包含有效的 QQ 音乐会话字段');
     return;
   }
 
+  const currentNonce = sessionNonce;
+  const bindGenAtStart = platformAccountsStore.qqBindGeneration;
+  const androidNative = isAndroidNative();
+
   verifyingManualCookie.value = true;
   try {
-    const res: any = await verifyQqProfile(parsed.normalizedCookie);
-    const body = res?.data || {};
-    if (body.code === 200 && body.profile) {
-      manualCookieInput.value = '';
-      const profile: BoundPlatformProfile = {
-        uid: String(body.profile.uid || parsed.uid),
-        nickname: String(body.profile.nickname || `QQ 音乐用户 ${parsed.uid}`),
-        avatar: String(body.profile.avatar || ''),
-        boundAt: Date.now()
-      };
-      platformAccountsStore.bindQq(profile, String(body.cookie || parsed.normalizedCookie));
-      message.success('QQ 音乐绑定成功（Cookie 已加密托管）');
-      emit('bound', { platform: 'qq', profile });
-      handleClose();
-    } else {
-      message.error(body.message || '验证 Cookie 失败，请确认未过期');
+    let outcome;
+    try {
+      const res: any = await verifyQqProfile(parsed.normalizedCookie, {
+        androidLocalLoopbackOnly: androidNative
+      });
+      outcome = evaluateQqManualVerifyResponse(res, null, {
+        expectedUid: parsed.uid,
+        fallbackCookie: parsed.normalizedCookie,
+        isAndroidNative: androidNative
+      });
+    } catch (err: any) {
+      outcome = evaluateQqManualVerifyResponse(null, err, {
+        expectedUid: parsed.uid,
+        fallbackCookie: parsed.normalizedCookie,
+        isAndroidNative: androidNative
+      });
     }
-  } catch (err: any) {
-    const errMsg = err?.response?.data?.message || '验证 QQ 音乐 Cookie 失败，请稍后重试';
-    message.error(errMsg);
+
+    if (
+      !props.show ||
+      props.platform !== 'qq' ||
+      currentNonce !== sessionNonce ||
+      platformAccountsStore.qqBindGeneration !== bindGenAtStart
+    ) {
+      return;
+    }
+
+    if (outcome.ok && outcome.profile && outcome.cookie) {
+      const boundOk = applyQqBindResult(
+        outcome.profile,
+        outcome.cookie,
+        currentNonce,
+        bindGenAtStart,
+        false
+      );
+      if (boundOk) {
+        manualCookieInput.value = '';
+      }
+    } else {
+      message.error(outcome.message);
+    }
   } finally {
     verifyingManualCookie.value = false;
   }
@@ -475,6 +607,9 @@ watch(
   () => [props.show, props.platform] as const,
   ([visible]) => {
     cleanupBackHandler();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityResume);
+    }
     if (visible) {
       showManualCookie.value = false;
       manualCookieInput.value = '';
@@ -482,6 +617,9 @@ watch(
         handleClose();
         return true;
       }, 115);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityResume);
+      }
       void loadQrCode();
     } else {
       sessionNonce++;
@@ -495,6 +633,9 @@ onBeforeUnmount(() => {
   sessionNonce++;
   stopPolling();
   cleanupBackHandler();
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityResume);
+  }
   manualCookieInput.value = '';
 });
 </script>
