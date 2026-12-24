@@ -1516,3 +1516,403 @@ test("R136b-4: non-Android (iOS/Web/Desktop) and custom/remote endpoints are blo
   );
   assert.equal(env.axiosDispatches.length, 1, "external/custom endpoint must trigger ZERO outbound dispatches");
 });
+
+// ==================== R136c: UI State Helpers, Auto-Recovery Scheduler & QR Loopback Tests ====================
+const qqUiStateMod = await import(
+  `${pathToFileURL(path.join(rendererRoot, "utils/qqAuthUiState.ts")).href}?r134_spec=1`
+);
+const {
+  formatMaskedQqUid,
+  getQqAccountCardViewState,
+  evaluateQqQrGenerateResponse,
+  evaluateQqQrPollResponse,
+  evaluateQqManualVerifyResponse,
+  scheduleAndroidQqAutoRecovery,
+} = qqUiStateMod;
+
+test("R136c-1: scheduleAndroidQqAutoRecovery waits asynchronously for local loopback readiness, fires once, cancels cleanly, and skips non-Android", async () => {
+  // (a) Non-Android -> 0 timers, 0 calls
+  let nonAndroidTimers = 0;
+  let nonAndroidCalls = 0;
+  scheduleAndroidQqAutoRecovery({
+    isAndroidNative: () => false,
+    isLocalLoopbackReady: () => true,
+    recover: async () => {
+      nonAndroidCalls += 1;
+    },
+    scheduleTimer: (fn) => {
+      nonAndroidTimers += 1;
+      fn();
+      return 1;
+    },
+  });
+  assert.equal(nonAndroidTimers, 0);
+  assert.equal(nonAndroidCalls, 0);
+
+  // (b) Android: waits asynchronously until loopback becomes ready on 3rd check, then triggers ONCE
+  const pendingTimers = [];
+  let readyTicks = 0;
+  let recoverCalls = 0;
+  scheduleAndroidQqAutoRecovery({
+    isAndroidNative: () => true,
+    isLocalLoopbackReady: () => {
+      readyTicks += 1;
+      return readyTicks >= 3;
+    },
+    recover: async () => {
+      recoverCalls += 1;
+      throw new Error("simulated rejection must be swallowed");
+    },
+    scheduleTimer: (fn, ms) => {
+      const id = pendingTimers.length + 1;
+      pendingTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimer: (id) => {
+      const item = pendingTimers.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    },
+  });
+  assert.equal(recoverCalls, 0, "must NOT invoke recover synchronously (must not block first play)");
+  assert.equal(pendingTimers.length, 1);
+  assert.equal(pendingTimers[0].ms, 0);
+
+  // Tick 1 (not ready) -> reschedules
+  pendingTimers[0].fn();
+  assert.equal(recoverCalls, 0);
+  assert.equal(pendingTimers.length, 2);
+  // Tick 2 (not ready) -> reschedules
+  pendingTimers[1].fn();
+  assert.equal(recoverCalls, 0);
+  assert.equal(pendingTimers.length, 3);
+  // Tick 3 (ready) -> triggers once
+  pendingTimers[2].fn();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(recoverCalls, 1);
+  assert.equal(pendingTimers.length, 3, "must NOT schedule more timers after triggering once");
+
+  // (c) Cancel before ready -> 0 calls
+  const cancelTimers = [];
+  let cancelledCalls = 0;
+  const handle = scheduleAndroidQqAutoRecovery({
+    isAndroidNative: () => true,
+    isLocalLoopbackReady: () => false,
+    recover: async () => {
+      cancelledCalls += 1;
+    },
+    scheduleTimer: (fn, ms) => {
+      const id = cancelTimers.length + 1;
+      cancelTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimer: (id) => {
+      const item = cancelTimers.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    },
+  });
+  handle.cancel();
+  assert.equal(cancelTimers[0].cleared, true);
+  cancelTimers[0].fn();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(cancelledCalls, 0);
+});
+
+test("R136c-2: getQqAccountCardViewState covers all card states, masks UID, omits VIP promises, prioritizes Mobile QQ QR, and reflects cleanup/persist failures honestly", () => {
+  assert.equal(formatMaskedQqUid("999000111"), "99***11");
+  assert.equal(formatMaskedQqUid("12345"), "1***5");
+  assert.equal(formatMaskedQqUid("bad"), "");
+
+  // Unbound -> Mobile QQ QR is primary, NOT Cookie paste
+  const unbound = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: null,
+    qqRecoveryStatus: "idle",
+    qqRecoveryReason: "",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(unbound.primaryActionLabel, "手机 QQ 扫码");
+  assert.ok(!unbound.primaryActionLabel.includes("Cookie"));
+  assert.ok(!unbound.subtitle.includes("Cookie"));
+
+  // Checking
+  const checking = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: null,
+    qqRecoveryStatus: "checking",
+    qqRecoveryReason: "",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(checking.badgeText, "核验中");
+  assert.equal(checking.primaryActionDisabled, true);
+
+  // Recovered -> masked UID only, NO full UID, NO VIP claim
+  const recovered = getQqAccountCardViewState({
+    isQqBound: true,
+    qqProfile: ACCOUNT_A.profile,
+    qqRecoveryStatus: "recovered",
+    qqRecoveryReason: "verified",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(recovered.badgeText, "已恢复");
+  assert.ok(recovered.subtitle.includes("99***11"));
+  assert.ok(!recovered.subtitle.includes("999000111"), "full UID must NOT be shown");
+  assert.ok(!/VIP|绿钻/i.test(recovered.subtitle), "must NOT promise VIP");
+
+  // Profile persist failed -> honest warning + retry button
+  const persistFailed = getQqAccountCardViewState({
+    isQqBound: true,
+    qqProfile: ACCOUNT_A.profile,
+    qqRecoveryStatus: "recovered",
+    qqRecoveryReason: "profile_persist_failed",
+    qqRecoveryRetryable: true,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(persistFailed.badgeText, "资料未落盘");
+  assert.equal(persistFailed.showRetryButton, true);
+  assert.equal(persistFailed.retryButtonLabel, "重试保存");
+  assert.ok(!persistFailed.subtitle.includes("999000111"));
+
+  // Temporary unverified -> clickable retry
+  const retryable = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: null,
+    qqRecoveryStatus: "retryable_error",
+    qqRecoveryReason: "network_error",
+    qqRecoveryRetryable: true,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(retryable.badgeText, "暂未核验");
+  assert.equal(retryable.showRetryButton, true);
+  assert.equal(retryable.retryButtonLabel, "重试核验");
+
+  // Expired & missing credential -> rebind required
+  const expired = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: null,
+    qqRecoveryStatus: "expired",
+    qqRecoveryReason: "auth_expired",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: true,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(expired.badgeText, "授权已过期");
+  assert.equal(expired.primaryActionLabel, "重新扫码绑定");
+
+  const missingCred = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: ACCOUNT_A.profile,
+    qqRecoveryStatus: "missing_credential",
+    qqRecoveryReason: "missing_credential",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: true,
+    qqManuallyUnbound: false,
+  });
+  assert.equal(missingCred.badgeText, "缺少本机授权");
+  assert.equal(missingCred.title, ACCOUNT_A.profile.nickname);
+  assert.equal(missingCred.primaryActionLabel, "重新扫码绑定");
+
+  // Manual unbind with Keystore remove failure
+  const unbindWarn = getQqAccountCardViewState({
+    isQqBound: false,
+    qqProfile: null,
+    qqRecoveryStatus: "idle",
+    qqRecoveryReason: "secret_remove_failed",
+    qqRecoveryRetryable: false,
+    qqNeedsReauth: false,
+    qqManuallyUnbound: true,
+  });
+  assert.equal(unbindWarn.badgeText, "清理异常");
+  assert.ok(unbindWarn.subtitle.includes("清理异常"));
+});
+
+test("R136c-3: QR generate/poll and manual verify evaluators distinguish failures, reject spoofed/unverified/timeout payloads, and never echo untrusted raw text or misreport risk_control", () => {
+  // (a) QR generate: valid vs invalid image vs timeout vs untrusted loopback
+  const validGen = evaluateQqQrGenerateResponse({
+    data: { code: 200, data: { qrsig: "sig_abc", qrImg: "data:image/png;base64,iVBORw0KGgo=" } },
+  });
+  assert.equal(validGen.ok, true);
+  assert.equal(validGen.status, "waiting");
+  assert.ok(validGen.message.includes("手机 QQ"));
+
+  const badImgGen = evaluateQqQrGenerateResponse({
+    data: { code: 200, data: { qrsig: "sig_abc", qrImg: "<html>UNTRUSTED_HTML_LEAK</html>" }, message: "RAW_ECHO" },
+  });
+  assert.equal(badImgGen.ok, false);
+  assert.equal(badImgGen.status, "error", "parse/image error must NOT be misreported as risk_control");
+  assert.ok(!badImgGen.message.includes("RAW_ECHO"));
+  assert.ok(!badImgGen.message.includes("UNTRUSTED_HTML_LEAK"));
+
+  const timeoutGen = evaluateQqQrGenerateResponse(null, Object.assign(new Error("raw timeout https://leak.test"), { code: "ETIMEDOUT" }));
+  assert.equal(timeoutGen.ok, false);
+  assert.equal(timeoutGen.status, "error");
+  assert.equal(timeoutGen.reason, "timeout");
+  assert.ok(!timeoutGen.message.includes("leak.test"));
+
+  const untrustedGen = evaluateQqQrGenerateResponse(null, Object.assign(new Error("untrusted"), { code: "ERR_UNTRUSTED_LOOPBACK_ENDPOINT" }));
+  assert.equal(untrustedGen.ok, false);
+  assert.equal(untrustedGen.reason, "untrusted_endpoint");
+
+  // (b) QR poll: distinct states & strict Android verified=true gate
+  assert.equal(evaluateQqQrPollResponse({ data: { status: "waiting" } }, null, { isAndroidNative: true }).stopPolling, false);
+  assert.equal(evaluateQqQrPollResponse({ data: { status: "scanned" } }, null, { isAndroidNative: true }).stopPolling, false);
+
+  const unsupported = evaluateQqQrPollResponse(
+    { data: { status: "error", reason: "qr_unsupported_or_download_required", message: "RAW_UNTRUSTED" } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(unsupported.status, "error", "unsupported channel must NOT be misreported as risk_control");
+  assert.equal(unsupported.reason, "qr_unsupported_or_download_required");
+  assert.ok(!unsupported.message.includes("RAW_UNTRUSTED"));
+
+  const parseFail = evaluateQqQrPollResponse(
+    { data: { status: "error", reason: "unexpected_html", message: "<html>bad</html>" } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(parseFail.status, "error", "unexpected_html must NOT be misreported as risk_control");
+  assert.ok(!parseFail.message.includes("<html>"));
+
+  const secReject = evaluateQqQrPollResponse(
+    { data: { status: "risk_control", reason: "security_rejected" } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(secReject.status, "risk_control");
+  assert.equal(secReject.stopPolling, true);
+
+  const cancelled = evaluateQqQrPollResponse(
+    { data: { status: "rejected", reason: "user_cancelled" } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(cancelled.status, "rejected");
+
+  const expired = evaluateQqQrPollResponse(
+    { data: { status: "expired", reason: "qr_expired" } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(expired.status, "expired");
+
+  // Spoofed Android confirmed WITHOUT verified=true or with UID mismatch -> rejected!
+  const spoofedNoVerified = evaluateQqQrPollResponse(
+    { data: { status: "confirmed", verified: false, cookie: ACCOUNT_A.cookie, profile: ACCOUNT_A.profile } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(spoofedNoVerified.confirmed, false);
+  assert.equal(spoofedNoVerified.status, "error");
+  assert.equal(spoofedNoVerified.reason, "unverified_confirm");
+
+  const spoofedUidMismatch = evaluateQqQrPollResponse(
+    { data: { status: "confirmed", verified: true, cookie: ACCOUNT_A.cookie, profile: ACCOUNT_B.profile } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(spoofedUidMismatch.confirmed, false);
+  assert.equal(spoofedUidMismatch.status, "error");
+
+  const validAndroidConfirm = evaluateQqQrPollResponse(
+    { data: { status: "confirmed", verified: true, cookie: ACCOUNT_A.cookie, profile: ACCOUNT_A.profile } },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(validAndroidConfirm.confirmed, true);
+  assert.equal(validAndroidConfirm.profile?.uid, ACCOUNT_A.profile.uid);
+
+  // Non-Android (Web/iOS) confirmed preserves compatibility
+  const webConfirm = evaluateQqQrPollResponse(
+    { data: { status: "confirmed", cookie: ACCOUNT_A.cookie, profile: ACCOUNT_A.profile } },
+    null,
+    { isAndroidNative: false }
+  );
+  assert.equal(webConfirm.confirmed, true);
+
+  // (c) Manual verify: Android requires code=200 + status='verified' + verified=true + UID match
+  const spoofedManual = evaluateQqManualVerifyResponse(
+    { data: { code: 200, status: "ok", verified: true, profile: ACCOUNT_A.profile, message: "RAW_MSG" } },
+    null,
+    { expectedUid: ACCOUNT_A.profile.uid, fallbackCookie: ACCOUNT_A.cookie, isAndroidNative: true }
+  );
+  assert.equal(spoofedManual.ok, false);
+  assert.ok(!spoofedManual.message.includes("RAW_MSG"));
+
+  const mismatchManual = evaluateQqManualVerifyResponse(
+    { data: { code: 200, status: "verified", verified: true, profile: ACCOUNT_B.profile } },
+    null,
+    { expectedUid: ACCOUNT_A.profile.uid, fallbackCookie: ACCOUNT_A.cookie, isAndroidNative: true }
+  );
+  assert.equal(mismatchManual.ok, false);
+  assert.equal(mismatchManual.reason, "identity_mismatch");
+
+  const expiredManual = evaluateQqManualVerifyResponse(
+    { data: { code: 401, authExpired: true, reason: "auth_expired" } },
+    null,
+    { expectedUid: ACCOUNT_A.profile.uid, fallbackCookie: ACCOUNT_A.cookie, isAndroidNative: true }
+  );
+  assert.equal(expiredManual.ok, false);
+  assert.equal(expiredManual.expired, true);
+
+  const timeoutManual = evaluateQqManualVerifyResponse(
+    null,
+    Object.assign(new Error("timeout leak SYNTH_QQ_COOKIE_"), { code: "ETIMEDOUT" }),
+    { expectedUid: ACCOUNT_A.profile.uid, fallbackCookie: ACCOUNT_A.cookie, isAndroidNative: true }
+  );
+  assert.equal(timeoutManual.ok, false);
+  assert.equal(timeoutManual.retryable, true);
+  assert.equal(timeoutManual.reason, "timeout");
+  assert.ok(!timeoutManual.message.includes("SYNTH_QQ_COOKIE_"));
+
+  const validManual = evaluateQqManualVerifyResponse(
+    { data: { code: 200, status: "verified", verified: true, profile: ACCOUNT_A.profile, cookie: ACCOUNT_A.cookie } },
+    null,
+    { expectedUid: ACCOUNT_A.profile.uid, fallbackCookie: ACCOUNT_A.cookie, isAndroidNative: true }
+  );
+  assert.equal(validManual.ok, true);
+  assert.equal(validManual.profile?.uid, ACCOUNT_A.profile.uid);
+});
+
+test("R136c-4: generateQqQr and pollQqQr enforce androidLocalLoopbackOnly on Android while preserving non-Android & Bilibili behavior", async () => {
+  const liveBridge = resetRecoveryHarness({ secrets: { qqmusic_auth_cookie: ACCOUNT_A.cookie } });
+  const realPlatformBindMod = await import(
+    `${pathToFileURL(path.join(rendererRoot, "api/platformBind.ts")).href}?r136b_direct=1`
+  );
+
+  // Trusted Android local loopback -> generateQqQr & pollQqQr dispatch strictly to 127.0.0.1 with token & maxRedirects=0
+  await realPlatformBindMod.generateQqQr({ androidLocalLoopbackOnly: true });
+  await realPlatformBindMod.pollQqQr("sig_test_1", { androidLocalLoopbackOnly: true });
+  assert.equal(env.axiosDispatches.length, 2);
+  for (const d of env.axiosDispatches) {
+    assert.equal(d.baseURL, "http://127.0.0.1:30488");
+    assert.equal(d.headers["X-Alger-Token"], TRUSTED_LOCAL_TOKEN);
+    assert.equal(d.withCredentials, false);
+    assert.equal(d.maxRedirects, 0);
+    assert.equal(d.androidLocalLoopbackOnly, true);
+  }
+
+  // Flip Android config to external/custom -> both generateQqQr & pollQqQr reject with 0 outbound dispatches
+  liveBridge.setServerConfig({ mode: "custom", customApiUrl: "https://evil.example.com" });
+  await assert.rejects(
+    () => realPlatformBindMod.generateQqQr({ androidLocalLoopbackOnly: true }),
+    (err) => err?.code === "ERR_UNTRUSTED_LOOPBACK_ENDPOINT"
+  );
+  await assert.rejects(
+    () => realPlatformBindMod.pollQqQr("sig_test_1", { androidLocalLoopbackOnly: true }),
+    (err) => err?.code === "ERR_UNTRUSTED_LOOPBACK_ENDPOINT"
+  );
+  assert.equal(env.axiosDispatches.length, 2, "untrusted endpoint must block generateQqQr and pollQqQr");
+
+  // Non-Android / Bilibili path (without androidLocalLoopbackOnly) still dispatches normally
+  await realPlatformBindMod.generateBilibiliQr();
+  await realPlatformBindMod.generateQqQr();
+  assert.equal(env.axiosDispatches.length, 4);
+});
