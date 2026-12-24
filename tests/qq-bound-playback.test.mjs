@@ -1528,6 +1528,10 @@ const {
   evaluateQqQrPollResponse,
   evaluateQqManualVerifyResponse,
   scheduleAndroidQqAutoRecovery,
+  getPlatformBindModalActionState,
+  shouldShowQrSaveResultToast,
+  executePlatformBindSaveQrAction,
+  executePlatformBindOpenClientAction,
 } = qqUiStateMod;
 
 test("R136c-1: scheduleAndroidQqAutoRecovery waits asynchronously for local loopback readiness, fires once, cancels cleanly, and skips non-Android", async () => {
@@ -1915,4 +1919,211 @@ test("R136c-4: generateQqQr and pollQqQr enforce androidLocalLoopbackOnly on And
   await realPlatformBindMod.generateBilibiliQr();
   await realPlatformBindMod.generateQqQr();
   assert.equal(env.axiosDispatches.length, 4);
+});
+
+// ==================== R138: PlatformBindModal Scan Guide & Action Guard Behavior Tests ====================
+test("R138-1: QQ modal action states cover waiting, scanned, expired/rejected/error/loading, and preserve Bilibili behavior", () => {
+  // (a) QQ waiting with valid QR -> shows Mobile QQ penguin-icon guide & QQ Music download warning, enables both actions
+  const qqWaiting = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: true,
+    savingQr: false,
+  });
+  assert.equal(qqWaiting.canSaveQr, true);
+  assert.equal(qqWaiting.canOpenClientApp, true);
+  assert.equal(qqWaiting.showQqScanGuide, true);
+  assert.ok(qqWaiting.qqScanHeadline.includes("手机 QQ（企鹅图标）"));
+  assert.ok(qqWaiting.qqScanWarning.includes("QQ 音乐内扫码可能打开下载页"));
+  assert.ok(qqWaiting.qqSameDeviceSteps.includes("相册"));
+  assert.equal(qqWaiting.openClientLabel, "打开手机 QQ");
+
+  // (b) QQ scanned -> disables saving QR, keeps Open Mobile QQ available for confirmation, hides waiting guide
+  const qqScanned = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: "scanned",
+    hasQrImage: true,
+    savingQr: false,
+  });
+  assert.equal(qqScanned.canSaveQr, false, "scanned QR must NOT be saveable");
+  assert.equal(qqScanned.canOpenClientApp, true, "scanned state keeps Open Mobile QQ for confirmation");
+  assert.equal(qqScanned.showQqScanGuide, false);
+
+  // (c) QQ expired / rejected / risk_control / error / loading / confirmed -> blocks BOTH save and open
+  for (const st of ["loading", "expired", "rejected", "risk_control", "error", "confirmed"]) {
+    const blocked = getPlatformBindModalActionState({
+      platform: "qq",
+      show: true,
+      qrStatus: st,
+      hasQrImage: true,
+      savingQr: false,
+    });
+    assert.equal(blocked.canSaveQr, false, `QQ ${st} must block saving QR`);
+    assert.equal(blocked.canOpenClientApp, false, `QQ ${st} must block launching Mobile QQ`);
+    assert.equal(blocked.showQqScanGuide, false, `QQ ${st} must hide waiting guide`);
+  }
+
+  // (d) QQ waiting without QR image -> blocks both
+  const qqNoImg = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: false,
+    savingQr: false,
+  });
+  assert.equal(qqNoImg.canSaveQr, false);
+  assert.equal(qqNoImg.canOpenClientApp, false);
+
+  // (e) Non-QQ (Bilibili) -> keeps original save/open behavior and never shows QQ scan guide
+  const biliWaiting = getPlatformBindModalActionState({
+    platform: "bilibili",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: true,
+    savingQr: false,
+  });
+  assert.equal(biliWaiting.canSaveQr, true);
+  assert.equal(biliWaiting.canOpenClientApp, true);
+  assert.equal(biliWaiting.showQqScanGuide, false);
+  assert.equal(biliWaiting.openClientLabel, "打开哔哩哔哩");
+
+  const biliExpired = getPlatformBindModalActionState({
+    platform: "bilibili",
+    show: true,
+    qrStatus: "expired",
+    hasQrImage: true,
+    savingQr: false,
+  });
+  assert.equal(biliExpired.canSaveQr, true, "Bilibili retains original save behavior");
+  assert.equal(biliExpired.canOpenClientApp, true, "Bilibili retains original open-app behavior");
+});
+
+test("R138-2: click handlers enforce state guards and suppress stale async save toasts across refresh, close, platform switch, and status change", async () => {
+  const launched = [];
+  const state = {
+    platform: "qq",
+    show: true,
+    qrStatus: "expired",
+    qrImgUrl: "data:image/png;base64,OLD_QR",
+    savingQr: false,
+    sessionNonce: 1,
+  };
+
+  // (a) Direct click handler calls on expired QQ QR -> blocked with 0 side effects
+  let saveCalls = 0;
+  const toasts = [];
+  const blockedSave = await executePlatformBindSaveQrAction({
+    getSnapshot: () => ({ ...state }),
+    setSaving: (v) => { state.savingQr = v; },
+    saveQr: async () => {
+      saveCalls += 1;
+      return { ok: true, message: "已保存二维码到系统相册" };
+    },
+    onSuccess: (m) => toasts.push({ type: "success", m }),
+    onError: (m) => toasts.push({ type: "error", m }),
+  });
+  assert.equal(blockedSave, "blocked");
+  assert.equal(saveCalls, 0);
+  assert.equal(toasts.length, 0);
+
+  const blockedOpen = executePlatformBindOpenClientAction({
+    getSnapshot: () => ({ ...state }),
+    launchScheme: (u) => launched.push(u),
+  });
+  assert.equal(blockedOpen, false);
+  assert.equal(launched.length, 0);
+
+  // (b) Scanned QQ state -> save blocked, open Mobile QQ allowed
+  state.qrStatus = "scanned";
+  assert.equal(
+    executePlatformBindOpenClientAction({
+      getSnapshot: () => ({ ...state }),
+      launchScheme: (u) => launched.push(u),
+    }),
+    true
+  );
+  assert.deepEqual(launched, ["mqqapi://"]);
+
+  // (c) Valid waiting QQ save succeeds and shows toast when state remains unchanged
+  state.qrStatus = "waiting";
+  state.qrImgUrl = "data:image/png;base64,QR_1";
+  const okSave = await executePlatformBindSaveQrAction({
+    getSnapshot: () => ({ ...state }),
+    setSaving: (v) => { state.savingQr = v; },
+    saveQr: async (prefix, url) => {
+      saveCalls += 1;
+      assert.equal(prefix, "qqmusic-bind-qr");
+      assert.equal(url, "data:image/png;base64,QR_1");
+      return { ok: true, message: "已保存二维码到系统相册" };
+    },
+    onSuccess: (m) => toasts.push({ type: "success", m }),
+    onError: (m) => toasts.push({ type: "error", m }),
+  });
+  assert.equal(okSave, "success");
+  assert.equal(state.savingQr, false);
+  assert.equal(toasts.length, 1);
+
+  // (d) Async save transitions (expired, scanned, refreshed nonce, modal closed, platform switched) suppress stale toasts
+  const staleTransitions = [
+    { label: "status_expired", mutate: () => { state.qrStatus = "expired"; } },
+    { label: "status_scanned", mutate: () => { state.qrStatus = "scanned"; } },
+    { label: "qr_refreshed", mutate: () => { state.sessionNonce += 1; state.qrImgUrl = "data:image/png;base64,QR_NEW"; } },
+    { label: "modal_closed", mutate: () => { state.show = false; } },
+    { label: "platform_switched", mutate: () => { state.platform = "bilibili"; } },
+  ];
+  for (const tc of staleTransitions) {
+    state.platform = "qq";
+    state.show = true;
+    state.qrStatus = "waiting";
+    state.qrImgUrl = `data:image/png;base64,QR_${tc.label}`;
+    state.savingQr = false;
+    state.sessionNonce += 1;
+    toasts.length = 0;
+
+    const d = createDeferred();
+    const p = executePlatformBindSaveQrAction({
+      getSnapshot: () => ({ ...state }),
+      setSaving: (v) => { state.savingQr = v; },
+      saveQr: () => d.promise,
+      onSuccess: (m) => toasts.push({ type: "success", m }),
+      onError: (m) => toasts.push({ type: "error", m }),
+    });
+    assert.equal(state.savingQr, true, `${tc.label}: savingQr should be true in-flight`);
+    tc.mutate();
+    d.resolve({ ok: true, message: "已保存二维码到系统相册" });
+    const res = await p;
+    assert.equal(res, "stale", `${tc.label}: stale async save must be suppressed`);
+    assert.equal(toasts.length, 0, `${tc.label}: must NOT pop stale success toast`);
+    assert.equal(state.savingQr, false, `${tc.label}: savingQr must reset cleanly`);
+  }
+
+  // (e) Direct guard check for Bilibili (valid while open, stale when closed)
+  assert.equal(
+    shouldShowQrSaveResultToast({
+      startedPlatform: "bilibili",
+      currentPlatform: "bilibili",
+      show: true,
+      startedNonce: 5,
+      currentNonce: 5,
+      startedQrImg: "data:image/png;base64,BILI",
+      currentQrImg: "data:image/png;base64,BILI",
+      currentQrStatus: "waiting",
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowQrSaveResultToast({
+      startedPlatform: "bilibili",
+      currentPlatform: "bilibili",
+      show: false,
+      startedNonce: 5,
+      currentNonce: 5,
+      startedQrImg: "data:image/png;base64,BILI",
+      currentQrImg: "data:image/png;base64,BILI",
+      currentQrStatus: "waiting",
+    }),
+    false
+  );
 });

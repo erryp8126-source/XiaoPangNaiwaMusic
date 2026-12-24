@@ -705,3 +705,158 @@ export function scheduleAndroidQqAutoRecovery(deps: ScheduleAndroidQqRecoveryDep
     }
   };
 }
+
+export interface PlatformBindModalActionInput {
+  platform: 'bilibili' | 'qq';
+  show: boolean;
+  qrStatus: QqQrModalStatus;
+  hasQrImage: boolean;
+  savingQr: boolean;
+}
+
+export interface PlatformBindModalActionState {
+  canSaveQr: boolean;
+  canOpenClientApp: boolean;
+  showQqScanGuide: boolean;
+  qqScanHeadline: string;
+  qqScanWarning: string;
+  qqSameDeviceSteps: string;
+  openClientLabel: string;
+}
+
+export interface QrSaveCompletionGuardInput {
+  startedPlatform: 'bilibili' | 'qq';
+  currentPlatform: 'bilibili' | 'qq';
+  show: boolean;
+  startedNonce: number;
+  currentNonce: number;
+  startedQrImg: string;
+  currentQrImg: string;
+  currentQrStatus: QqQrModalStatus;
+}
+
+export function getPlatformBindModalActionState(
+  input: PlatformBindModalActionInput
+): PlatformBindModalActionState {
+  if (input.platform !== 'qq') {
+    return {
+      canSaveQr: Boolean(input.show && input.hasQrImage && !input.savingQr),
+      canOpenClientApp: Boolean(input.show),
+      showQqScanGuide: false,
+      qqScanHeadline: '',
+      qqScanWarning: '',
+      qqSameDeviceSteps: '',
+      openClientLabel: '打开哔哩哔哩'
+    };
+  }
+
+  const isWaitingWithQr = Boolean(
+    input.show && input.qrStatus === 'waiting' && input.hasQrImage
+  );
+  const isScanned = Boolean(input.show && input.qrStatus === 'scanned');
+
+  return {
+    canSaveQr: Boolean(isWaitingWithQr && !input.savingQr),
+    canOpenClientApp: isWaitingWithQr || isScanned,
+    showQqScanGuide: isWaitingWithQr,
+    qqScanHeadline: isWaitingWithQr ? '请用手机 QQ（企鹅图标）扫码' : '',
+    qqScanWarning: isWaitingWithQr ? 'QQ 音乐内扫码可能打开下载页，无需下载' : '',
+    qqSameDeviceSteps: isWaitingWithQr
+      ? '同机步骤：保存二维码 → 打开手机 QQ → 扫一扫 → 从相册选码（不同版本入口可能略有差异）'
+      : '',
+    openClientLabel: '打开手机 QQ'
+  };
+}
+
+export function shouldShowQrSaveResultToast(input: QrSaveCompletionGuardInput): boolean {
+  if (!input.show) return false;
+  if (input.currentPlatform !== input.startedPlatform) return false;
+  if (input.currentNonce !== input.startedNonce) return false;
+  if (!input.startedQrImg || input.currentQrImg !== input.startedQrImg) return false;
+  if (input.startedPlatform === 'qq') {
+    return input.currentQrStatus === 'waiting';
+  }
+  return true;
+}
+
+export async function executePlatformBindSaveQrAction(deps: {
+  getSnapshot: () => {
+    platform: 'bilibili' | 'qq';
+    show: boolean;
+    qrStatus: QqQrModalStatus;
+    qrImgUrl: string;
+    savingQr: boolean;
+    sessionNonce: number;
+  };
+  setSaving: (saving: boolean) => void;
+  saveQr: (filenamePrefix: string, dataUrl: string) => Promise<{ ok: boolean; message: string }>;
+  onSuccess: (msg: string) => void;
+  onError: (msg: string) => void;
+}): Promise<'blocked' | 'stale' | 'success' | 'error'> {
+  const start = deps.getSnapshot();
+  const actionState = getPlatformBindModalActionState({
+    platform: start.platform,
+    show: start.show,
+    qrStatus: start.qrStatus,
+    hasQrImage: Boolean(start.qrImgUrl),
+    savingQr: start.savingQr
+  });
+  if (!actionState.canSaveQr) {
+    return 'blocked';
+  }
+
+  deps.setSaving(true);
+  try {
+    const result = await deps.saveQr(
+      start.platform === 'bilibili' ? 'bilibili-bind-qr' : 'qqmusic-bind-qr',
+      start.qrImgUrl
+    );
+    const after = deps.getSnapshot();
+    const stillValid = shouldShowQrSaveResultToast({
+      startedPlatform: start.platform,
+      currentPlatform: after.platform,
+      show: after.show,
+      startedNonce: start.sessionNonce,
+      currentNonce: after.sessionNonce,
+      startedQrImg: start.qrImgUrl,
+      currentQrImg: after.qrImgUrl,
+      currentQrStatus: after.qrStatus
+    });
+    if (!stillValid) {
+      return 'stale';
+    }
+    if (result.ok) {
+      deps.onSuccess(result.message);
+      return 'success';
+    }
+    deps.onError(result.message);
+    return 'error';
+  } finally {
+    deps.setSaving(false);
+  }
+}
+
+export function executePlatformBindOpenClientAction(deps: {
+  getSnapshot: () => {
+    platform: 'bilibili' | 'qq';
+    show: boolean;
+    qrStatus: QqQrModalStatus;
+    qrImgUrl: string;
+    savingQr: boolean;
+  };
+  launchScheme: (schemeUrl: string) => void;
+}): boolean {
+  const snap = deps.getSnapshot();
+  const actionState = getPlatformBindModalActionState({
+    platform: snap.platform,
+    show: snap.show,
+    qrStatus: snap.qrStatus,
+    hasQrImage: Boolean(snap.qrImgUrl),
+    savingQr: snap.savingQr
+  });
+  if (!actionState.canOpenClientApp) {
+    return false;
+  }
+  deps.launchScheme(snap.platform === 'bilibili' ? 'bilibili://' : 'mqqapi://');
+  return true;
+}

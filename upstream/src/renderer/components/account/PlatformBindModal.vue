@@ -101,8 +101,27 @@
             </div>
           </div>
 
-          <!-- Single Concise Status Line -->
-          <p class="mt-3 text-xs font-medium text-center text-slate-600 dark:text-zinc-300 leading-relaxed">
+          <!-- Clear QQ Mobile Scan Guide (only while valid QR is waiting) -->
+          <div
+            v-if="modalActionState.showQqScanGuide"
+            class="mt-3 w-full rounded-xl bg-emerald-50/90 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-400/25 px-3 py-2.5 text-left space-y-1"
+          >
+            <p class="text-xs font-semibold text-emerald-800 dark:text-emerald-300 leading-snug">
+              {{ modalActionState.qqScanHeadline }}
+            </p>
+            <p class="text-[11px] font-medium text-amber-700 dark:text-amber-300 leading-snug">
+              {{ modalActionState.qqScanWarning }}
+            </p>
+            <p class="text-[11px] text-slate-600 dark:text-zinc-300 leading-relaxed">
+              {{ modalActionState.qqSameDeviceSteps }}
+            </p>
+          </div>
+
+          <!-- Single Concise Status Line (shown when not duplicating QQ waiting guide) -->
+          <p
+            v-else
+            class="mt-3 text-xs font-medium text-center text-slate-600 dark:text-zinc-300 leading-relaxed"
+          >
             {{ statusHint }}
           </p>
 
@@ -110,8 +129,8 @@
           <div class="mt-3 flex flex-wrap items-center justify-center gap-2 w-full">
             <button
               type="button"
-              :disabled="!qrImgUrl || savingQr"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white dark:bg-[#131316] border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] disabled:opacity-50 active:scale-95 transition-all"
+              :disabled="!modalActionState.canSaveQr"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white dark:bg-[#131316] border border-slate-200 dark:border-white/[0.1] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] disabled:opacity-50 disabled:pointer-events-none active:scale-95 transition-all"
               @click="handleSaveQr"
             >
               <i class="ri-download-2-line text-sm"></i>
@@ -120,7 +139,8 @@
 
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border active:scale-95 transition-all"
+              :disabled="!modalActionState.canOpenClientApp"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border disabled:opacity-50 disabled:pointer-events-none active:scale-95 transition-all"
               :class="
                 platform === 'bilibili'
                   ? 'bg-pink-50 dark:bg-pink-500/15 border-pink-200 dark:border-pink-400/30 text-pink-700 dark:text-pink-300'
@@ -129,7 +149,7 @@
               @click="handleOpenClientApp"
             >
               <i class="ri-external-link-line text-sm"></i>
-              <span>{{ platform === 'bilibili' ? '打开哔哩哔哩' : '打开手机 QQ' }}</span>
+              <span>{{ modalActionState.openClientLabel }}</span>
             </button>
 
             <button
@@ -203,7 +223,7 @@
 <script setup lang="ts">
 import { useMessage } from 'naive-ui';
 import QRCode from 'qrcode';
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 
 import {
   generateBilibiliQr,
@@ -220,6 +240,9 @@ import {
   evaluateQqManualVerifyResponse,
   evaluateQqQrGenerateResponse,
   evaluateQqQrPollResponse,
+  executePlatformBindOpenClientAction,
+  executePlatformBindSaveQrAction,
+  getPlatformBindModalActionState,
   type QqQrModalStatus
 } from '@/utils/qqAuthUiState';
 
@@ -256,6 +279,16 @@ const qrSessionKey = ref('');
 const qrStatus = ref<QqQrModalStatus>('loading');
 const qrOverlayLabel = ref('');
 const statusHint = ref('正在生成登录二维码...');
+
+const modalActionState = computed(() =>
+  getPlatformBindModalActionState({
+    platform: props.platform,
+    show: props.show,
+    qrStatus: qrStatus.value,
+    hasQrImage: Boolean(qrImgUrl.value),
+    savingQr: savingQr.value
+  })
+);
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let activePollNonce = 0;
@@ -522,25 +555,35 @@ const handleVisibilityResume = () => {
 };
 
 const handleSaveQr = async () => {
-  if (!qrImgUrl.value || savingQr.value) return;
-  savingQr.value = true;
-  try {
-    const result = await saveQrImageToGallery(
-      props.platform === 'bilibili' ? 'bilibili-bind-qr' : 'qqmusic-bind-qr',
-      qrImgUrl.value
-    );
-    if (result.ok) {
-      message.success(result.message);
-    } else {
-      message.error(result.message);
-    }
-  } finally {
-    savingQr.value = false;
-  }
+  await executePlatformBindSaveQrAction({
+    getSnapshot: () => ({
+      platform: props.platform,
+      show: props.show,
+      qrStatus: qrStatus.value,
+      qrImgUrl: qrImgUrl.value,
+      savingQr: savingQr.value,
+      sessionNonce
+    }),
+    setSaving: (saving) => {
+      savingQr.value = saving;
+    },
+    saveQr: saveQrImageToGallery,
+    onSuccess: (msg) => message.success(msg),
+    onError: (msg) => message.error(msg)
+  });
 };
 
 const handleOpenClientApp = () => {
-  launchExternalAppScheme(props.platform === 'bilibili' ? 'bilibili://' : 'mqqapi://');
+  executePlatformBindOpenClientAction({
+    getSnapshot: () => ({
+      platform: props.platform,
+      show: props.show,
+      qrStatus: qrStatus.value,
+      qrImgUrl: qrImgUrl.value,
+      savingQr: savingQr.value
+    }),
+    launchScheme: launchExternalAppScheme
+  });
 };
 
 const handleSubmitManualQqCookie = async () => {
