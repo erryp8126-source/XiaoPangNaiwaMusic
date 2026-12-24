@@ -46,13 +46,62 @@
         <div
           class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-4 flex flex-col items-center"
         >
-          <div class="relative w-44 h-44 rounded-2xl bg-white p-2.5 flex items-center justify-center shadow-sm">
+          <div
+            class="relative w-44 h-44 rounded-2xl p-2.5 flex items-center justify-center shadow-sm"
+            :class="
+              qrStatus === 'waiting' && qrImgUrl
+                ? 'bg-white'
+                : 'bg-white dark:bg-[#131316] border border-slate-200/80 dark:border-white/[0.08]'
+            "
+          >
+            <!-- Scanned State: solid panel, NEVER overlaps visible QR image -->
+            <div
+              v-if="qrStatus === 'scanned'"
+              class="w-full h-full flex flex-col items-center justify-center gap-2 text-emerald-600 dark:text-emerald-400 px-3 text-center"
+            >
+              <i class="ri-checkbox-circle-fill text-3xl"></i>
+              <span class="text-xs font-semibold">已扫码</span>
+            </div>
+
+            <!-- Terminal / Error State: solid panel, NEVER overlaps visible QR image -->
+            <div
+              v-else-if="
+                qrStatus === 'expired' ||
+                qrStatus === 'rejected' ||
+                qrStatus === 'risk_control' ||
+                qrStatus === 'error'
+              "
+              class="w-full h-full flex flex-col items-center justify-center gap-2.5 px-3 text-center"
+            >
+              <i
+                class="text-2xl"
+                :class="
+                  qrStatus === 'risk_control'
+                    ? 'ri-shield-keyhole-line text-rose-500'
+                    : 'ri-refresh-line text-amber-500'
+                "
+              ></i>
+              <span class="text-xs font-semibold text-slate-700 dark:text-zinc-200 leading-snug">
+                {{ qrOverlayLabel || '二维码暂不可用' }}
+              </span>
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 active:scale-95 transition-all"
+                @click="loadQrCode"
+              >
+                重新获取二维码
+              </button>
+            </div>
+
+            <!-- Active Waiting QR Image -->
             <img
-              v-if="qrImgUrl"
+              v-else-if="qrImgUrl"
               :src="qrImgUrl"
               :alt="platform === 'bilibili' ? 'B 站扫码登录二维码' : '手机 QQ 扫码登录二维码'"
               class="w-full h-full object-contain rounded-lg select-none"
             />
+
+            <!-- Loading / Pending Placeholder -->
             <div
               v-else-if="loadingQr"
               class="flex flex-col items-center justify-center gap-2 text-slate-400"
@@ -66,38 +115,6 @@
             >
               <i class="ri-qr-code-line text-2xl"></i>
               <span class="text-xs">{{ qrOverlayLabel || '二维码未就绪' }}</span>
-            </div>
-
-            <!-- Scanned / Terminal Overlay (concise label only; full hint stays once below) -->
-            <div
-              v-if="qrStatus === 'scanned'"
-              class="absolute inset-0 rounded-2xl bg-white/92 dark:bg-zinc-900/92 flex flex-col items-center justify-center gap-1.5 text-emerald-600 dark:text-emerald-400 px-3 text-center"
-            >
-              <i class="ri-checkbox-circle-fill text-3xl"></i>
-              <span class="text-xs font-semibold">
-                {{ platform === 'bilibili' ? '已扫码，请在手机端确认' : '已扫码，请在手机 QQ 确认' }}
-              </span>
-            </div>
-            <div
-              v-else-if="
-                qrStatus === 'expired' ||
-                qrStatus === 'rejected' ||
-                qrStatus === 'risk_control' ||
-                qrStatus === 'error'
-              "
-              class="absolute inset-0 rounded-2xl bg-white/92 dark:bg-zinc-900/92 flex flex-col items-center justify-center gap-2 px-3 text-center"
-            >
-              <i class="ri-refresh-line text-2xl text-amber-500"></i>
-              <span class="text-xs font-semibold text-slate-700 dark:text-zinc-200">
-                {{ qrOverlayLabel || '二维码暂不可用' }}
-              </span>
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 active:scale-95 transition-all"
-                @click="loadQrCode"
-              >
-                重新获取二维码
-              </button>
             </div>
           </div>
 
@@ -114,6 +131,12 @@
             </p>
             <p class="text-[11px] text-slate-600 dark:text-zinc-300 leading-relaxed">
               {{ modalActionState.qqSameDeviceSteps }}
+            </p>
+            <p
+              v-if="retryingSameQr"
+              class="text-[11px] font-medium text-sky-700 dark:text-sky-300 pt-0.5"
+            >
+              {{ statusHint }}
             </p>
           </div>
 
@@ -243,7 +266,9 @@ import {
   executePlatformBindOpenClientAction,
   executePlatformBindSaveQrAction,
   getPlatformBindModalActionState,
-  type QqQrModalStatus
+  QQ_POLL_NORMAL_INTERVAL_MS,
+  type QqQrModalStatus,
+  resolveQqQrPollTransition
 } from '@/utils/qqAuthUiState';
 
 defineOptions({
@@ -279,6 +304,7 @@ const qrSessionKey = ref('');
 const qrStatus = ref<QqQrModalStatus>('loading');
 const qrOverlayLabel = ref('');
 const statusHint = ref('正在生成登录二维码...');
+const retryingSameQr = ref(false);
 
 const modalActionState = computed(() =>
   getPlatformBindModalActionState({
@@ -292,6 +318,7 @@ const modalActionState = computed(() =>
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let activePollNonce = 0;
+let pollTransientRetries = 0;
 let unregisterBackHandler: (() => void) | null = null;
 let sessionNonce = 0;
 let activeQqBindGenAtStart = 0;
@@ -303,13 +330,14 @@ const stopPolling = () => {
   }
 };
 
-const scheduleNextPoll = (currentNonce: number) => {
+const scheduleNextPoll = (currentNonce: number, delayMs: number = QQ_POLL_NORMAL_INTERVAL_MS) => {
   stopPolling();
   if (!props.show || currentNonce !== sessionNonce || !qrSessionKey.value) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   pollTimer = setTimeout(() => {
     pollTimer = null;
     void pollOnce(currentNonce);
-  }, 2500);
+  }, delayMs);
 };
 
 const cleanupBackHandler = () => {
@@ -321,6 +349,8 @@ const cleanupBackHandler = () => {
 
 const handleClose = () => {
   sessionNonce++;
+  pollTransientRetries = 0;
+  retryingSameQr.value = false;
   stopPolling();
   cleanupBackHandler();
   manualCookieInput.value = '';
@@ -433,21 +463,31 @@ const pollOnce = async (currentNonce: number) => {
       outcome = evaluateQqQrPollResponse(null, err, { isAndroidNative: androidNative });
     }
 
-    qrStatus.value = outcome.status;
-    qrOverlayLabel.value = outcome.overlayLabel;
-    statusHint.value = outcome.message;
+    const transition = resolveQqQrPollTransition({
+      outcome,
+      isAndroidNative: androidNative,
+      currentTransientRetries: pollTransientRetries,
+      previousStatus: qrStatus.value
+    });
 
-    if (outcome.confirmed && outcome.profile && outcome.cookie) {
+    pollTransientRetries = transition.nextTransientRetries;
+    retryingSameQr.value = transition.retryingSameQr;
+    qrStatus.value = transition.nextStatus;
+    qrOverlayLabel.value = transition.nextOverlayLabel;
+    statusHint.value = transition.nextMessage;
+
+    if (transition.action === 'confirm' && outcome.profile && outcome.cookie) {
       stopPolling();
       applyQqBindResult(outcome.profile, outcome.cookie, currentNonce, activeQqBindGenAtStart, true);
-    } else if (outcome.stopPolling) {
-      stopPolling();
+    } else if (transition.action === 'retry_same_qr' || transition.action === 'continue') {
+      scheduleNextPoll(currentNonce, transition.delayMs);
     } else {
-      scheduleNextPoll(currentNonce);
+      stopPolling();
     }
   } catch {
     if (currentNonce !== sessionNonce || !props.show) return;
     stopPolling();
+    retryingSameQr.value = false;
     qrStatus.value = 'error';
     qrOverlayLabel.value = '状态查询失败';
     statusHint.value =
@@ -464,6 +504,8 @@ const pollOnce = async (currentNonce: number) => {
 const loadQrCode = async () => {
   const currentNonce = ++sessionNonce;
   activeQqBindGenAtStart = platformAccountsStore.qqBindGeneration;
+  pollTransientRetries = 0;
+  retryingSameQr.value = false;
   stopPolling();
   loadingQr.value = true;
   qrImgUrl.value = '';
@@ -539,13 +581,14 @@ const loadQrCode = async () => {
 };
 
 const handleVisibilityResume = () => {
-  if (
-    typeof document === 'undefined' ||
-    document.visibilityState !== 'visible' ||
-    !props.show ||
-    !qrSessionKey.value ||
-    activePollNonce === sessionNonce
-  ) {
+  if (typeof document === 'undefined' || !props.show || !qrSessionKey.value) {
+    return;
+  }
+  if (document.visibilityState === 'hidden') {
+    stopPolling();
+    return;
+  }
+  if (document.visibilityState !== 'visible' || activePollNonce === sessionNonce) {
     return;
   }
   if (qrStatus.value === 'waiting' || qrStatus.value === 'scanned') {

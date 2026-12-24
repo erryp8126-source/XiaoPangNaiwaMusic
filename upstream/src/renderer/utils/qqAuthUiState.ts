@@ -33,6 +33,12 @@ export type QqQrModalStatus =
   | 'confirmed'
   | 'error';
 
+export type QqPollFailureStage = 'poll' | 'callback' | 'verify';
+
+export const QQ_POLL_TRANSIENT_MAX_RETRIES = 2;
+export const QQ_POLL_TRANSIENT_RETRY_DELAY_MS = 800;
+export const QQ_POLL_NORMAL_INTERVAL_MS = 2500;
+
 export interface QqQrGenerateOutcome {
   ok: boolean;
   qrsig: string;
@@ -51,12 +57,25 @@ export interface QqQrPollOutcome {
   overlayLabel: string;
   message: string;
   reason: string;
+  stage?: QqPollFailureStage;
+  upstreamStatus?: number;
+  autoRetrySameQr?: boolean;
   profile?: {
     uid: string;
     nickname: string;
     avatar: string;
   };
   cookie?: string;
+}
+
+export interface QqQrPollTransitionResult {
+  action: 'continue' | 'retry_same_qr' | 'confirm' | 'stop';
+  nextStatus: QqQrModalStatus;
+  nextOverlayLabel: string;
+  nextMessage: string;
+  nextTransientRetries: number;
+  delayMs: number;
+  retryingSameQr: boolean;
 }
 
 export interface QqManualVerifyOutcome {
@@ -84,6 +103,116 @@ export interface ScheduleAndroidQqRecoveryDeps {
 }
 
 const VALID_QR_DATA_URL_REGEX = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+const ALLOWED_QQ_POLL_STAGES = new Set<QqPollFailureStage>(['poll', 'callback', 'verify']);
+
+export function parseSafeQqPollStage(raw: unknown): QqPollFailureStage | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim() as QqPollFailureStage;
+  return ALLOWED_QQ_POLL_STAGES.has(trimmed) ? trimmed : undefined;
+}
+
+export function parseSafeUpstreamHttpStatus(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return undefined;
+  return raw >= 300 && raw <= 599 ? raw : undefined;
+}
+
+function formatSafeHttpCodeSuffix(upstreamStatus?: number): string {
+  return upstreamStatus !== undefined ? `（HTTP ${upstreamStatus}）` : '';
+}
+
+export function shouldAutoRetrySameQqQrPoll(
+  outcome: Pick<QqQrPollOutcome, 'status' | 'stage' | 'reason' | 'retryable' | 'upstreamStatus'>,
+  options: { isAndroidNative: boolean }
+): boolean {
+  if (!options.isAndroidNative) return false;
+  if (outcome.status !== 'error') return false;
+  if (outcome.stage !== 'poll') return false;
+  if (!outcome.retryable) return false;
+
+  const r = outcome.reason;
+  if (
+    r === 'rate_limited' ||
+    r === 'auth_expired' ||
+    r === 'security_rejected' ||
+    r === 'identity_mismatch' ||
+    r === 'invalid_qrsig' ||
+    r === 'untrusted_endpoint' ||
+    r === 'qr_unsupported_or_download_required' ||
+    r === 'unexpected_html' ||
+    r === 'invalid_callback' ||
+    r === 'unknown_pt_code' ||
+    r === 'missing_auth_cookies'
+  ) {
+    return false;
+  }
+
+  const up = outcome.upstreamStatus;
+  if (up !== undefined) {
+    return up === 408 || (up >= 500 && up <= 599);
+  }
+  return r === 'network_error' || r === 'timeout';
+}
+
+export function resolveQqQrPollTransition(input: {
+  outcome: QqQrPollOutcome;
+  isAndroidNative: boolean;
+  currentTransientRetries: number;
+  maxTransientRetries?: number;
+  previousStatus: QqQrModalStatus;
+}): QqQrPollTransitionResult {
+  const { outcome, isAndroidNative, currentTransientRetries, previousStatus } = input;
+  const maxRetries = Math.max(0, input.maxTransientRetries ?? QQ_POLL_TRANSIENT_MAX_RETRIES);
+
+  if (outcome.status === 'waiting' || outcome.status === 'scanned') {
+    return {
+      action: 'continue',
+      nextStatus: outcome.status,
+      nextOverlayLabel: outcome.overlayLabel,
+      nextMessage: outcome.message,
+      nextTransientRetries: 0,
+      delayMs: QQ_POLL_NORMAL_INTERVAL_MS,
+      retryingSameQr: false
+    };
+  }
+
+  if (outcome.confirmed && outcome.status === 'confirmed') {
+    return {
+      action: 'confirm',
+      nextStatus: 'confirmed',
+      nextOverlayLabel: '',
+      nextMessage: outcome.message,
+      nextTransientRetries: 0,
+      delayMs: 0,
+      retryingSameQr: false
+    };
+  }
+
+  if (
+    shouldAutoRetrySameQqQrPoll(outcome, { isAndroidNative }) &&
+    currentTransientRetries < maxRetries
+  ) {
+    const keepStatus: QqQrModalStatus = previousStatus === 'scanned' ? 'scanned' : 'waiting';
+    return {
+      action: 'retry_same_qr',
+      nextStatus: keepStatus,
+      nextOverlayLabel: keepStatus === 'scanned' ? '已扫码' : '',
+      nextMessage: '扫码状态查询临时波动，正在自动重查...',
+      nextTransientRetries: currentTransientRetries + 1,
+      delayMs: QQ_POLL_TRANSIENT_RETRY_DELAY_MS,
+      retryingSameQr: true
+    };
+  }
+
+  return {
+    action: 'stop',
+    nextStatus: outcome.status,
+    nextOverlayLabel: outcome.overlayLabel,
+    nextMessage: outcome.message,
+    nextTransientRetries: currentTransientRetries,
+    delayMs: 0,
+    retryingSameQr: false
+  };
+}
 
 export function formatMaskedQqUid(rawUid: string | null | undefined): string {
   const uid = normalizeQqUin(rawUid);
@@ -347,6 +476,9 @@ export function evaluateQqQrPollResponse(
   const body = res?.data;
   const status = typeof body?.status === 'string' ? body.status.trim() : 'error';
   const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+  const stage = parseSafeQqPollStage(body?.stage);
+  const upstreamStatus = parseSafeUpstreamHttpStatus(body?.upstreamStatus);
+  const httpSuffix = formatSafeHttpCodeSuffix(upstreamStatus);
 
   if (status === 'waiting') {
     return {
@@ -403,8 +535,11 @@ export function evaluateQqQrPollResponse(
       confirmed: false,
       retryable: false,
       overlayLabel: '安全校验未放行',
-      message: '手机 QQ 安全校验拒绝了本次扫码请求，请稍后再试',
-      reason: 'security_rejected'
+      message: `手机 QQ 安全校验拒绝了本次扫码请求${httpSuffix}，请稍后再试`,
+      reason: 'security_rejected',
+      ...(stage ? { stage } : {}),
+      ...(upstreamStatus !== undefined ? { upstreamStatus } : {}),
+      autoRetrySameQr: false
     };
   }
 
@@ -448,7 +583,129 @@ export function evaluateQqQrPollResponse(
       retryable: true,
       overlayLabel: '未能确认身份',
       message: '未能确认 QQ 登录身份，请重新使用手机 QQ 扫码',
-      reason: 'unverified_confirm'
+      reason: 'unverified_confirm',
+      stage: 'verify',
+      autoRetrySameQr: false
+    };
+  }
+
+  if (stage === 'verify') {
+    const verifyReason = reason || 'unknown_error';
+    const verifyMap: Record<string, { overlay: string; message: string; retryable: boolean }> = {
+      auth_expired: {
+        overlay: '登录态已失效',
+        message: `手机 QQ 已确认，但 QQ 音乐登录态已失效${httpSuffix}，请重新使用手机 QQ 扫码`,
+        retryable: false
+      },
+      rate_limited: {
+        overlay: '核验请求受限',
+        message: `手机 QQ 已确认，QQ 音乐核验请求过于频繁${httpSuffix}。请稍后重试`,
+        retryable: true
+      },
+      service_unavailable: {
+        overlay: '核验服务暂不可用',
+        message: `手机 QQ 已确认，QQ 音乐核验服务暂不可用${httpSuffix}。请稍后重试`,
+        retryable: true
+      },
+      network_error: {
+        overlay: '核验网络异常',
+        message: '手机 QQ 已确认，但 QQ 音乐核验网络异常。请稍后重新扫码',
+        retryable: true
+      },
+      timeout: {
+        overlay: '核验超时',
+        message: '手机 QQ 已确认，但 QQ 音乐核验超时。请稍后重新扫码',
+        retryable: true
+      },
+      identity_mismatch: {
+        overlay: '账号信息不一致',
+        message: '手机 QQ 已确认，但核验返回的账号信息不一致，请重新使用手机 QQ 扫码',
+        retryable: false
+      },
+      unverified_identity: {
+        overlay: '暂未核验通过',
+        message: `手机 QQ 已确认，QQ 音乐暂未核验通过${httpSuffix}。请稍后重试`,
+        retryable: true
+      },
+      invalid_response: {
+        overlay: '核验响应异常',
+        message: `手机 QQ 已确认，QQ 音乐核验响应异常${httpSuffix}。请稍后重试`,
+        retryable: true
+      },
+      unknown_verify_code: {
+        overlay: '核验状态未确认',
+        message: `手机 QQ 已确认，QQ 音乐暂未核验通过${httpSuffix}。请稍后重试`,
+        retryable: true
+      },
+      http_error: {
+        overlay: '暂未核验通过',
+        message: `手机 QQ 已确认，QQ 音乐暂未核验通过${httpSuffix}。请稍后重试`,
+        retryable: true
+      }
+    };
+    const mapped = verifyMap[verifyReason];
+    return {
+      status: 'error',
+      stopPolling: true,
+      confirmed: false,
+      retryable: mapped ? mapped.retryable : Boolean(body?.retryable ?? true),
+      overlayLabel: mapped ? mapped.overlay : '暂未核验通过',
+      message: mapped
+        ? mapped.message
+        : `手机 QQ 已确认，QQ 音乐暂未核验通过${httpSuffix}。请稍后重试`,
+      reason: verifyReason,
+      stage: 'verify',
+      ...(upstreamStatus !== undefined ? { upstreamStatus } : {}),
+      autoRetrySameQr: false
+    };
+  }
+
+  if (stage === 'callback') {
+    const cbReason = reason || 'unknown_error';
+    const cbMap: Record<string, { overlay: string; message: string; retryable: boolean }> = {
+      missing_auth_cookies: {
+        overlay: '回调凭据不完整',
+        message: '授权回调未返回完整登录凭据，请重新使用手机 QQ 扫码',
+        retryable: false
+      },
+      auth_expired: {
+        overlay: '授权回调已失效',
+        message: `授权回调已失效${httpSuffix}，请重新使用手机 QQ 扫码`,
+        retryable: false
+      },
+      network_error: {
+        overlay: '授权回调网络异常',
+        message: '授权回调网络连接异常，请重新使用手机 QQ 扫码',
+        retryable: true
+      },
+      rate_limited: {
+        overlay: '授权回调繁忙',
+        message: `授权回调请求过于频繁${httpSuffix}，请稍后重新扫码`,
+        retryable: true
+      },
+      service_unavailable: {
+        overlay: '授权回调暂不可用',
+        message: `授权回调服务暂不可用${httpSuffix}，请稍后重新扫码`,
+        retryable: true
+      },
+      http_error: {
+        overlay: '授权回调异常',
+        message: `授权回调响应异常${httpSuffix}，请重新使用手机 QQ 扫码`,
+        retryable: upstreamStatus === 408
+      }
+    };
+    const mapped = cbMap[cbReason];
+    return {
+      status: 'error',
+      stopPolling: true,
+      confirmed: false,
+      retryable: mapped ? mapped.retryable : Boolean(body?.retryable ?? false),
+      overlayLabel: mapped ? mapped.overlay : '授权回调异常',
+      message: mapped ? mapped.message : `授权回调异常${httpSuffix}，请重新使用手机 QQ 扫码`,
+      reason: cbReason,
+      stage: 'callback',
+      ...(upstreamStatus !== undefined ? { upstreamStatus } : {}),
+      autoRetrySameQr: false
     };
   }
 
@@ -485,7 +742,10 @@ export function evaluateQqQrPollResponse(
     },
     network_error: {
       overlay: '网络异常',
-      message: '网络连接异常，未能确认扫码结果，请稍后重试',
+      message:
+        stage === 'poll'
+          ? '扫码状态查询网络异常，请稍后重试'
+          : '网络连接异常，未能确认扫码结果，请稍后重试',
       retryable: true
     },
     timeout: {
@@ -495,17 +755,17 @@ export function evaluateQqQrPollResponse(
     },
     rate_limited: {
       overlay: '请求过于频繁',
-      message: '查询过于频繁，请稍后再重新获取二维码',
+      message: `扫码状态查询过于频繁${httpSuffix}，请稍后再重新获取二维码`,
       retryable: true
     },
     service_unavailable: {
       overlay: '服务暂不可用',
-      message: 'QQ 登录服务暂时不可用，请稍后重试',
+      message: `扫码状态查询服务暂不可用${httpSuffix}，请稍后重试`,
       retryable: true
     },
     http_error: {
-      overlay: '服务响应异常',
-      message: 'QQ 登录状态查询异常，请稍后重试',
+      overlay: '扫码查询异常',
+      message: `扫码状态查询异常${httpSuffix}，请稍后重试`,
       retryable: true
     },
     empty_response: {
@@ -540,16 +800,22 @@ export function evaluateQqQrPollResponse(
     }
   };
 
-  const mapped = errorMap[reason];
-  return {
+  const finalReason = reason || 'unknown_error';
+  const mapped = errorMap[finalReason];
+  const retryable = mapped ? mapped.retryable : Boolean(body?.retryable ?? true);
+  const outcome: QqQrPollOutcome = {
     status: 'error',
     stopPolling: true,
     confirmed: false,
-    retryable: mapped ? mapped.retryable : Boolean(body?.retryable ?? true),
+    retryable,
     overlayLabel: mapped ? mapped.overlay : '扫码失败',
-    message: mapped ? mapped.message : '扫码状态异常，请重新获取二维码',
-    reason: reason || 'unknown_error'
+    message: mapped ? mapped.message : `扫码状态异常${httpSuffix}，请重新获取二维码`,
+    reason: finalReason,
+    ...(stage ? { stage } : {}),
+    ...(upstreamStatus !== undefined ? { upstreamStatus } : {})
   };
+  outcome.autoRetrySameQr = shouldAutoRetrySameQqQrPoll(outcome, options);
+  return outcome;
 }
 
 export function evaluateQqManualVerifyResponse(

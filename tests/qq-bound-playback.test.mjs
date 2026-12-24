@@ -1532,6 +1532,13 @@ const {
   shouldShowQrSaveResultToast,
   executePlatformBindSaveQrAction,
   executePlatformBindOpenClientAction,
+  parseSafeQqPollStage,
+  parseSafeUpstreamHttpStatus,
+  shouldAutoRetrySameQqQrPoll,
+  resolveQqQrPollTransition,
+  QQ_POLL_TRANSIENT_MAX_RETRIES,
+  QQ_POLL_TRANSIENT_RETRY_DELAY_MS,
+  QQ_POLL_NORMAL_INTERVAL_MS,
 } = qqUiStateMod;
 
 test("R136c-1: scheduleAndroidQqAutoRecovery waits asynchronously for local loopback readiness, fires once, cancels cleanly, and skips non-Android", async () => {
@@ -2126,4 +2133,236 @@ test("R138-2: click handlers enforce state guards and suppress stale async save 
     }),
     false
   );
+});
+
+// ==================== R139b: Poll/Callback/Verify Stage, UpstreamStatus & Same-QR Retry Tests ====================
+test("R139b-1: stage allowlist and upstreamStatus 300..599 validation differentiate poll/callback/verify without echoing raw text or faking local 502", () => {
+  // Allowlist & integer bounds
+  assert.equal(parseSafeQqPollStage("poll"), "poll");
+  assert.equal(parseSafeQqPollStage("callback"), "callback");
+  assert.equal(parseSafeQqPollStage("verify"), "verify");
+  assert.equal(parseSafeQqPollStage("evil_stage"), undefined);
+  assert.equal(parseSafeQqPollStage(123), undefined);
+
+  assert.equal(parseSafeUpstreamHttpStatus(403), 403);
+  assert.equal(parseSafeUpstreamHttpStatus(503), 503);
+  assert.equal(parseSafeUpstreamHttpStatus(300), 300);
+  assert.equal(parseSafeUpstreamHttpStatus(599), 599);
+  assert.equal(parseSafeUpstreamHttpStatus(200), undefined);
+  assert.equal(parseSafeUpstreamHttpStatus(600), undefined);
+  assert.equal(parseSafeUpstreamHttpStatus(403.5), undefined);
+  assert.equal(parseSafeUpstreamHttpStatus("403"), undefined);
+
+  // (a) stage=verify + HTTP 403 -> explicitly states Mobile QQ confirmed + HTTP 403, no auto-retry, no raw echo
+  const verify403 = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "error",
+        stage: "verify",
+        upstreamStatus: 403,
+        reason: "http_error",
+        retryable: true,
+        verified: false,
+        message: "RAW_SECRET_LEAK_https://c.y.qq.com/secret",
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(verify403.status, "error");
+  assert.equal(verify403.stage, "verify");
+  assert.equal(verify403.upstreamStatus, 403);
+  assert.equal(verify403.autoRetrySameQr, false);
+  assert.ok(verify403.message.includes("手机 QQ 已确认"));
+  assert.ok(verify403.message.includes("HTTP 403"));
+  assert.ok(!verify403.message.includes("RAW_SECRET_LEAK"));
+  assert.ok(!verify403.message.includes("c.y.qq.com"));
+
+  // (b) stage=callback + HTTP 403 -> identifies 授权回调 (must NOT claim 已确认), no auto-retry
+  const cb403 = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "error",
+        stage: "callback",
+        upstreamStatus: 403,
+        reason: "http_error",
+        retryable: false,
+        verified: false,
+        message: "RAW_CB_TICKET",
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(cb403.stage, "callback");
+  assert.equal(cb403.upstreamStatus, 403);
+  assert.equal(cb403.autoRetrySameQr, false);
+  assert.ok(cb403.message.includes("授权回调"));
+  assert.ok(cb403.message.includes("HTTP 403"));
+  assert.ok(!cb403.message.includes("手机 QQ 已确认"));
+  assert.ok(!cb403.message.includes("RAW_CB_TICKET"));
+
+  // (c) stage=poll + HTTP 403 -> identifies 扫码状态查询 (NOT 已确认), NO auto-retry on 403
+  const poll403 = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "error",
+        stage: "poll",
+        upstreamStatus: 403,
+        reason: "http_error",
+        retryable: true,
+        verified: false,
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(poll403.stage, "poll");
+  assert.equal(poll403.upstreamStatus, 403);
+  assert.equal(poll403.autoRetrySameQr, false);
+  assert.ok(poll403.message.includes("扫码状态查询"));
+  assert.ok(poll403.message.includes("HTTP 403"));
+  assert.ok(!poll403.message.includes("手机 QQ 已确认"));
+
+  // (d) Local gateway code=502 without upstreamStatus must NOT show fake "HTTP 502"
+  const local502NoUpstream = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 502,
+        status: "error",
+        stage: "verify",
+        reason: "unverified_identity",
+        retryable: true,
+        verified: false,
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(local502NoUpstream.upstreamStatus, undefined);
+  assert.ok(!local502NoUpstream.message.includes("502"));
+
+  // (e) risk_control retains status=risk_control and never auto-retries
+  const risk403 = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "risk_control",
+        stage: "poll",
+        upstreamStatus: 403,
+        reason: "security_rejected",
+        retryable: false,
+        verified: false,
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(risk403.status, "risk_control");
+  assert.equal(risk403.autoRetrySameQr, false);
+  assert.ok(risk403.message.includes("HTTP 403"));
+});
+
+test("R139b-2: Android stage=poll transient faults auto-retry same QR up to 2 times and recover cleanly; callback/verify/unknown/401/403/404/429/non-Android never auto-retry", () => {
+  // (a) Eligible Android stage=poll transient faults: network_error, timeout, 408, 503
+  for (const payload of [
+    { status: "error", stage: "poll", reason: "network_error", retryable: true },
+    { status: "error", stage: "poll", reason: "timeout", retryable: true },
+    { status: "error", stage: "poll", reason: "http_error", upstreamStatus: 408, retryable: true },
+    { status: "error", stage: "poll", reason: "service_unavailable", upstreamStatus: 503, retryable: true },
+  ]) {
+    const out = evaluateQqQrPollResponse({ data: { code: 200, ...payload } }, null, { isAndroidNative: true });
+    assert.equal(out.autoRetrySameQr, true, `expected auto-retry for ${JSON.stringify(payload)}`);
+
+    // Attempt 1 -> retry_same_qr (count 1)
+    const t1 = resolveQqQrPollTransition({
+      outcome: out,
+      isAndroidNative: true,
+      currentTransientRetries: 0,
+      previousStatus: "waiting",
+    });
+    assert.equal(t1.action, "retry_same_qr");
+    assert.equal(t1.nextTransientRetries, 1);
+    assert.equal(t1.delayMs, QQ_POLL_TRANSIENT_RETRY_DELAY_MS);
+    assert.equal(t1.nextStatus, "waiting");
+    assert.equal(t1.retryingSameQr, true);
+
+    // Attempt 2 -> retry_same_qr (count 2)
+    const t2 = resolveQqQrPollTransition({
+      outcome: out,
+      isAndroidNative: true,
+      currentTransientRetries: t1.nextTransientRetries,
+      previousStatus: "waiting",
+    });
+    assert.equal(t2.action, "retry_same_qr");
+    assert.equal(t2.nextTransientRetries, QQ_POLL_TRANSIENT_MAX_RETRIES);
+
+    // Attempt 3 (cap reached) -> stops at terminal error
+    const t3 = resolveQqQrPollTransition({
+      outcome: out,
+      isAndroidNative: true,
+      currentTransientRetries: t2.nextTransientRetries,
+      previousStatus: "waiting",
+    });
+    assert.equal(t3.action, "stop");
+    assert.equal(t3.nextStatus, "error");
+    assert.equal(t3.retryingSameQr, false);
+  }
+
+  // (b) Recovery back to normal waiting resets transient retry counter to 0
+  const waitOut = evaluateQqQrPollResponse({ data: { code: 200, status: "waiting" } }, null, { isAndroidNative: true });
+  const recoveredWait = resolveQqQrPollTransition({
+    outcome: waitOut,
+    isAndroidNative: true,
+    currentTransientRetries: 2,
+    previousStatus: "waiting",
+  });
+  assert.equal(recoveredWait.action, "continue");
+  assert.equal(recoveredWait.nextTransientRetries, 0);
+  assert.equal(recoveredWait.delayMs, QQ_POLL_NORMAL_INTERVAL_MS);
+  assert.equal(recoveredWait.retryingSameQr, false);
+
+  // (c) Forbidden auto-retry cases: callback, verify, missing stage, 401/403/404/429, expired/rejected/risk_control, non-Android, transport error
+  const forbiddenCases = [
+    { data: { code: 200, status: "error", stage: "callback", reason: "service_unavailable", upstreamStatus: 503, retryable: true } },
+    { data: { code: 200, status: "error", stage: "verify", reason: "service_unavailable", upstreamStatus: 503, retryable: true } },
+    { data: { code: 200, status: "error", reason: "network_error", retryable: true } }, // missing stage
+    { data: { code: 200, status: "error", stage: "poll", reason: "http_error", upstreamStatus: 401, retryable: true } },
+    { data: { code: 200, status: "error", stage: "poll", reason: "http_error", upstreamStatus: 403, retryable: true } },
+    { data: { code: 200, status: "error", stage: "poll", reason: "http_error", upstreamStatus: 404, retryable: true } },
+    { data: { code: 200, status: "error", stage: "poll", reason: "rate_limited", upstreamStatus: 429, retryable: true } },
+    { data: { code: 200, status: "expired", reason: "qr_expired" } },
+    { data: { code: 200, status: "rejected", reason: "user_cancelled" } },
+    { data: { code: 200, status: "risk_control", stage: "poll", reason: "security_rejected" } },
+    { data: { code: 200, status: "error", stage: "poll", reason: "identity_mismatch", retryable: true } },
+  ];
+  for (const fc of forbiddenCases) {
+    const out = evaluateQqQrPollResponse(fc, null, { isAndroidNative: true });
+    assert.equal(shouldAutoRetrySameQqQrPoll(out, { isAndroidNative: true }), false, `must NOT auto-retry ${JSON.stringify(fc.data)}`);
+    const tr = resolveQqQrPollTransition({
+      outcome: out,
+      isAndroidNative: true,
+      currentTransientRetries: 0,
+      previousStatus: "waiting",
+    });
+    assert.equal(tr.action, "stop");
+  }
+
+  // Non-Android must NOT auto-retry even on stage=poll network_error
+  const nonAndroidOut = evaluateQqQrPollResponse(
+    { data: { code: 200, status: "error", stage: "poll", reason: "network_error", retryable: true } },
+    null,
+    { isAndroidNative: false }
+  );
+  assert.equal(nonAndroidOut.autoRetrySameQr, false);
+
+  // Raw Axios transport exception (no structured stage=poll) must NOT auto-retry (could occur after callback)
+  const rawErrOut = evaluateQqQrPollResponse(null, Object.assign(new Error("socket hang up"), { code: "ERR_NETWORK" }), {
+    isAndroidNative: true,
+  });
+  assert.equal(rawErrOut.stage, undefined);
+  assert.equal(shouldAutoRetrySameQqQrPoll(rawErrOut, { isAndroidNative: true }), false);
 });
