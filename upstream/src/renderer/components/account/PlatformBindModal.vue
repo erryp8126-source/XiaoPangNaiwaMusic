@@ -49,7 +49,7 @@
           <div
             class="relative w-44 h-44 rounded-2xl p-2.5 flex items-center justify-center shadow-sm"
             :class="
-              qrStatus === 'waiting' && qrImgUrl
+              modalActionState.showQrImage
                 ? 'bg-white'
                 : 'bg-white dark:bg-[#131316] border border-slate-200/80 dark:border-white/[0.08]'
             "
@@ -76,7 +76,7 @@
               <i
                 class="text-2xl"
                 :class="
-                  qrStatus === 'risk_control'
+                  qrStatus === 'risk_control' || pollRejected403
                     ? 'ri-shield-keyhole-line text-rose-500'
                     : 'ri-refresh-line text-amber-500'
                 "
@@ -85,17 +85,35 @@
                 {{ qrOverlayLabel || '二维码暂不可用' }}
               </span>
               <button
+                v-if="modalActionState.showRefreshInTerminal"
                 type="button"
                 class="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 active:scale-95 transition-all"
                 @click="loadQrCode"
               >
                 重新获取二维码
               </button>
+              <button
+                v-else
+                type="button"
+                class="px-4 py-1.5 rounded-full text-xs font-semibold bg-slate-200 dark:bg-white/[0.1] text-slate-700 dark:text-zinc-200 hover:bg-slate-300 dark:hover:bg-white/[0.16] active:scale-95 transition-all"
+                @click="handleClose"
+              >
+                关闭
+              </button>
             </div>
 
-            <!-- Active Waiting QR Image -->
+            <!-- Android QQ Channel Check Gate (before first explicit waiting) -->
+            <div
+              v-else-if="modalActionState.showChannelChecking"
+              class="flex flex-col items-center justify-center gap-2 text-slate-500 dark:text-zinc-400 text-center px-2"
+            >
+              <i class="ri-loader-4-line animate-spin text-2xl"></i>
+              <span class="text-xs">正在检查 QQ 扫码通道…</span>
+            </div>
+
+            <!-- Active Waiting QR Image (only after channel verified on Android QQ) -->
             <img
-              v-else-if="qrImgUrl"
+              v-else-if="modalActionState.showQrImage && qrImgUrl"
               :src="qrImgUrl"
               :alt="platform === 'bilibili' ? 'B 站扫码登录二维码' : '手机 QQ 扫码登录二维码'"
               class="w-full h-full object-contain rounded-lg select-none"
@@ -107,7 +125,9 @@
               class="flex flex-col items-center justify-center gap-2 text-slate-400"
             >
               <i class="ri-loader-4-line animate-spin text-2xl"></i>
-              <span class="text-xs">正在生成二维码...</span>
+              <span class="text-xs">
+                {{ platform === 'qq' ? '正在检查 QQ 扫码通道…' : '正在生成二维码...' }}
+              </span>
             </div>
             <div
               v-else
@@ -118,7 +138,7 @@
             </div>
           </div>
 
-          <!-- Clear QQ Mobile Scan Guide (only while valid QR is waiting) -->
+          <!-- Clear QQ Mobile Scan Guide (only while valid QR is waiting & channel verified) -->
           <div
             v-if="modalActionState.showQqScanGuide"
             class="mt-3 w-full rounded-xl bg-emerald-50/90 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-400/25 px-3 py-2.5 text-left space-y-1"
@@ -141,15 +161,23 @@
           </div>
 
           <!-- Single Concise Status Line (shown when not duplicating QQ waiting guide) -->
-          <p
-            v-else
-            class="mt-3 text-xs font-medium text-center text-slate-600 dark:text-zinc-300 leading-relaxed"
-          >
-            {{ statusHint }}
-          </p>
+          <div v-else class="mt-3 space-y-1 text-center">
+            <p class="text-xs font-medium text-slate-600 dark:text-zinc-300 leading-relaxed">
+              {{ statusHint }}
+            </p>
+            <p
+              v-if="secondaryHint"
+              class="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed"
+            >
+              {{ secondaryHint }}
+            </p>
+          </div>
 
-          <!-- Helper Buttons -->
-          <div class="mt-3 flex flex-wrap items-center justify-center gap-2 w-full">
+          <!-- Helper Buttons (hidden on deterministic poll 403 rejection) -->
+          <div
+            v-if="!modalActionState.hideHelperButtons"
+            class="mt-3 flex flex-wrap items-center justify-center gap-2 w-full"
+          >
             <button
               type="button"
               :disabled="!modalActionState.canSaveQr"
@@ -304,7 +332,10 @@ const qrSessionKey = ref('');
 const qrStatus = ref<QqQrModalStatus>('loading');
 const qrOverlayLabel = ref('');
 const statusHint = ref('正在生成登录二维码...');
+const secondaryHint = ref('');
 const retryingSameQr = ref(false);
+const qrChannelReady = ref(false);
+const pollRejected403 = ref(false);
 
 const modalActionState = computed(() =>
   getPlatformBindModalActionState({
@@ -312,7 +343,9 @@ const modalActionState = computed(() =>
     show: props.show,
     qrStatus: qrStatus.value,
     hasQrImage: Boolean(qrImgUrl.value),
-    savingQr: savingQr.value
+    savingQr: savingQr.value,
+    qrChannelReady: qrChannelReady.value,
+    pollRejected403: pollRejected403.value
   })
 );
 
@@ -351,6 +384,9 @@ const handleClose = () => {
   sessionNonce++;
   pollTransientRetries = 0;
   retryingSameQr.value = false;
+  qrChannelReady.value = false;
+  pollRejected403.value = false;
+  secondaryHint.value = '';
   stopPolling();
   cleanupBackHandler();
   manualCookieInput.value = '';
@@ -467,14 +503,18 @@ const pollOnce = async (currentNonce: number) => {
       outcome,
       isAndroidNative: androidNative,
       currentTransientRetries: pollTransientRetries,
-      previousStatus: qrStatus.value
+      previousStatus: qrStatus.value,
+      currentChannelReady: qrChannelReady.value
     });
 
     pollTransientRetries = transition.nextTransientRetries;
     retryingSameQr.value = transition.retryingSameQr;
+    qrChannelReady.value = transition.channelReady;
+    pollRejected403.value = transition.pollRejected403;
     qrStatus.value = transition.nextStatus;
     qrOverlayLabel.value = transition.nextOverlayLabel;
     statusHint.value = transition.nextMessage;
+    secondaryHint.value = transition.nextSecondaryHint;
 
     if (transition.action === 'confirm' && outcome.profile && outcome.cookie) {
       stopPolling();
@@ -488,6 +528,9 @@ const pollOnce = async (currentNonce: number) => {
     if (currentNonce !== sessionNonce || !props.show) return;
     stopPolling();
     retryingSameQr.value = false;
+    qrChannelReady.value = false;
+    pollRejected403.value = false;
+    secondaryHint.value = '';
     qrStatus.value = 'error';
     qrOverlayLabel.value = '状态查询失败';
     statusHint.value =
@@ -506,6 +549,9 @@ const loadQrCode = async () => {
   activeQqBindGenAtStart = platformAccountsStore.qqBindGeneration;
   pollTransientRetries = 0;
   retryingSameQr.value = false;
+  qrChannelReady.value = false;
+  pollRejected403.value = false;
+  secondaryHint.value = '';
   stopPolling();
   loadingQr.value = true;
   qrImgUrl.value = '';
@@ -513,7 +559,11 @@ const loadQrCode = async () => {
   qrStatus.value = 'loading';
   qrOverlayLabel.value = '';
   statusHint.value =
-    props.platform === 'bilibili' ? '正在获取 B 站登录二维码...' : '正在获取手机 QQ 登录二维码...';
+    props.platform === 'bilibili'
+      ? '正在获取 B 站登录二维码...'
+      : isAndroidNative()
+        ? '正在检查 QQ 扫码通道…'
+        : '正在获取手机 QQ 登录二维码...';
 
   const activePlatform = props.platform;
   const androidNative = isAndroidNative();
@@ -535,6 +585,7 @@ const loadQrCode = async () => {
       }
       qrSessionKey.value = key;
       qrImgUrl.value = img;
+      qrChannelReady.value = true;
       qrStatus.value = 'waiting';
       qrOverlayLabel.value = '';
       statusHint.value = '请使用哔哩哔哩 App 扫码，或保存图片后扫一扫';
@@ -561,9 +612,10 @@ const loadQrCode = async () => {
 
     qrSessionKey.value = genOutcome.qrsig;
     qrImgUrl.value = genOutcome.qrImg;
+    qrChannelReady.value = !androidNative;
     qrStatus.value = 'waiting';
     qrOverlayLabel.value = '';
-    statusHint.value = genOutcome.message;
+    statusHint.value = androidNative ? '正在检查 QQ 扫码通道…' : genOutcome.message;
     scheduleNextPoll(currentNonce);
   } catch (err: any) {
     if (currentNonce !== sessionNonce || !props.show) return;
@@ -605,7 +657,9 @@ const handleSaveQr = async () => {
       qrStatus: qrStatus.value,
       qrImgUrl: qrImgUrl.value,
       savingQr: savingQr.value,
-      sessionNonce
+      sessionNonce,
+      qrChannelReady: qrChannelReady.value,
+      pollRejected403: pollRejected403.value
     }),
     setSaving: (saving) => {
       savingQr.value = saving;
@@ -623,7 +677,9 @@ const handleOpenClientApp = () => {
       show: props.show,
       qrStatus: qrStatus.value,
       qrImgUrl: qrImgUrl.value,
-      savingQr: savingQr.value
+      savingQr: savingQr.value,
+      qrChannelReady: qrChannelReady.value,
+      pollRejected403: pollRejected403.value
     }),
     launchScheme: launchExternalAppScheme
   });

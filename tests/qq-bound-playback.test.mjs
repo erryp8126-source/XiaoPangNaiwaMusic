@@ -2366,3 +2366,211 @@ test("R139b-2: Android stage=poll transient faults auto-retry same QR up to 2 ti
   assert.equal(rawErrOut.stage, undefined);
   assert.equal(shouldAutoRetrySameQqQrPoll(rawErrOut, { isAndroidNative: true }), false);
 });
+
+// ==================== R140b: Hide Unconfirmed Android QQ QR Until First Waiting & Stop Cleanly on Poll 403 ====================
+test("R140b-1: Android QQ QR stays hidden before first explicit waiting (including during retry_same_qr) and releases only after waiting; Bilibili stays unchanged", async () => {
+  // (a) Before first waiting on Android (qrChannelReady=false) -> QR hidden, guide hidden, save/open blocked
+  const preWaiting = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: true,
+    savingQr: false,
+    qrChannelReady: false,
+  });
+  assert.equal(preWaiting.showQrImage, false, "must NOT show QR before first waiting");
+  assert.equal(preWaiting.showChannelChecking, true);
+  assert.equal(preWaiting.canSaveQr, false);
+  assert.equal(preWaiting.canOpenClientApp, false);
+  assert.equal(preWaiting.showQqScanGuide, false);
+
+  // Direct handler calls before channel ready must be blocked
+  const saveBlocked = await executePlatformBindSaveQrAction({
+    getSnapshot: () => ({
+      platform: "qq",
+      show: true,
+      qrStatus: "waiting",
+      qrImgUrl: "data:image/png;base64,UNVERIFIED_QR",
+      savingQr: false,
+      sessionNonce: 1,
+      qrChannelReady: false,
+    }),
+    setSaving: () => {},
+    saveQr: async () => {
+      throw new Error("saveQr must NOT be called before channel ready");
+    },
+    onSuccess: () => {},
+    onError: () => {},
+  });
+  assert.equal(saveBlocked, "blocked");
+  assert.equal(
+    executePlatformBindOpenClientAction({
+      getSnapshot: () => ({
+        platform: "qq",
+        show: true,
+        qrStatus: "waiting",
+        qrImgUrl: "data:image/png;base64,UNVERIFIED_QR",
+        savingQr: false,
+        qrChannelReady: false,
+      }),
+      launchScheme: () => {
+        throw new Error("launchScheme must NOT be called before channel ready");
+      },
+    }),
+    false
+  );
+
+  // (b) Transient stage=poll retry_same_qr before first waiting MUST NOT release QR (channelReady stays false!)
+  const transient503 = evaluateQqQrPollResponse(
+    { data: { code: 200, status: "error", stage: "poll", upstreamStatus: 503, reason: "service_unavailable", retryable: true } },
+    null,
+    { isAndroidNative: true }
+  );
+  const retryPreWaiting = resolveQqQrPollTransition({
+    outcome: transient503,
+    isAndroidNative: true,
+    currentTransientRetries: 0,
+    previousStatus: "waiting",
+    currentChannelReady: false,
+  });
+  assert.equal(retryPreWaiting.action, "retry_same_qr");
+  assert.equal(retryPreWaiting.channelReady, false, "retry_same_qr must NOT release QR before first waiting");
+  assert.equal(retryPreWaiting.nextMessage, "正在检查 QQ 扫码通道…");
+
+  // (c) Explicit waiting -> releases QR (channelReady=true)
+  const firstWaiting = evaluateQqQrPollResponse(
+    { data: { code: 200, status: "waiting", ptCode: "66" } },
+    null,
+    { isAndroidNative: true }
+  );
+  const trReady = resolveQqQrPollTransition({
+    outcome: firstWaiting,
+    isAndroidNative: true,
+    currentTransientRetries: 1,
+    previousStatus: "waiting",
+    currentChannelReady: false,
+  });
+  assert.equal(trReady.action, "continue");
+  assert.equal(trReady.channelReady, true);
+  assert.equal(trReady.nextTransientRetries, 0);
+
+  const afterWaiting = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: true,
+    savingQr: false,
+    qrChannelReady: trReady.channelReady,
+  });
+  assert.equal(afterWaiting.showQrImage, true);
+  assert.equal(afterWaiting.showChannelChecking, false);
+  assert.equal(afterWaiting.canSaveQr, true);
+  assert.equal(afterWaiting.canOpenClientApp, true);
+  assert.equal(afterWaiting.showQqScanGuide, true);
+
+  // (d) Refresh / nonce reset prevents stale save toast even if qrChannelReady drops back to false
+  assert.equal(
+    shouldShowQrSaveResultToast({
+      startedPlatform: "qq",
+      currentPlatform: "qq",
+      show: true,
+      startedNonce: 1,
+      currentNonce: 2,
+      startedQrImg: "data:image/png;base64,OLD",
+      currentQrImg: "data:image/png;base64,NEW",
+      currentQrStatus: "waiting",
+      currentQrChannelReady: false,
+    }),
+    false
+  );
+
+  // (e) Bilibili remains unchanged (shows QR immediately even if qrChannelReady is omitted/false)
+  const biliState = getPlatformBindModalActionState({
+    platform: "bilibili",
+    show: true,
+    qrStatus: "waiting",
+    hasQrImage: true,
+    savingQr: false,
+    qrChannelReady: false,
+  });
+  assert.equal(biliState.showQrImage, true);
+  assert.equal(biliState.showChannelChecking, false);
+  assert.equal(biliState.canSaveQr, true);
+  assert.equal(biliState.canOpenClientApp, true);
+  assert.equal(biliState.hideHelperButtons, false);
+});
+
+test("R140b-2: Android stage=poll HTTP 403 is non-retryable, stops cleanly without inducing re-scan, hides useless actions, and preserves risk_control", () => {
+  const poll403 = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "error",
+        stage: "poll",
+        upstreamStatus: 403,
+        reason: "http_error",
+        retryable: false,
+        verified: false,
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(poll403.status, "error");
+  assert.equal(poll403.stage, "poll");
+  assert.equal(poll403.upstreamStatus, 403);
+  assert.equal(poll403.retryable, false, "stage=poll HTTP 403 must be non-retryable");
+  assert.equal(poll403.autoRetrySameQr, false);
+  assert.equal(poll403.pollRejected403, true);
+  assert.equal(poll403.confirmed, false);
+  assert.equal(poll403.message, "QQ 拒绝了扫码状态查询（HTTP 403），本次无法绑定，无需重复扫码。");
+  assert.equal(poll403.secondaryHint, "公开歌单可在「我的 → 导入歌单」粘贴分享链接");
+
+  const tr403 = resolveQqQrPollTransition({
+    outcome: poll403,
+    isAndroidNative: true,
+    currentTransientRetries: 0,
+    previousStatus: "waiting",
+    currentChannelReady: false,
+  });
+  assert.equal(tr403.action, "stop");
+  assert.equal(tr403.channelReady, false);
+  assert.equal(tr403.pollRejected403, true);
+  assert.equal(tr403.nextSecondaryHint, "公开歌单可在「我的 → 导入歌单」粘贴分享链接");
+
+  const ui403 = getPlatformBindModalActionState({
+    platform: "qq",
+    show: true,
+    qrStatus: tr403.nextStatus,
+    hasQrImage: true,
+    savingQr: false,
+    qrChannelReady: tr403.channelReady,
+    pollRejected403: tr403.pollRejected403,
+  });
+  assert.equal(ui403.showQrImage, false);
+  assert.equal(ui403.canSaveQr, false);
+  assert.equal(ui403.canOpenClientApp, false);
+  assert.equal(ui403.hideHelperButtons, true, "must hide useless save/open/refresh buttons on poll 403");
+  assert.equal(ui403.showRefreshInTerminal, false, "must NOT induce immediate re-scan on poll 403");
+
+  // Explicit risk_control branch remains preserved
+  const risk = evaluateQqQrPollResponse(
+    {
+      data: {
+        code: 200,
+        status: "risk_control",
+        stage: "poll",
+        upstreamStatus: 403,
+        reason: "security_rejected",
+        retryable: false,
+        verified: false,
+      },
+    },
+    null,
+    { isAndroidNative: true }
+  );
+  assert.equal(risk.status, "risk_control");
+  assert.equal(risk.reason, "security_rejected");
+  assert.equal(risk.retryable, false);
+  assert.equal(risk.autoRetrySameQr, false);
+});

@@ -60,6 +60,8 @@ export interface QqQrPollOutcome {
   stage?: QqPollFailureStage;
   upstreamStatus?: number;
   autoRetrySameQr?: boolean;
+  pollRejected403?: boolean;
+  secondaryHint?: string;
   profile?: {
     uid: string;
     nickname: string;
@@ -73,9 +75,12 @@ export interface QqQrPollTransitionResult {
   nextStatus: QqQrModalStatus;
   nextOverlayLabel: string;
   nextMessage: string;
+  nextSecondaryHint: string;
   nextTransientRetries: number;
   delayMs: number;
   retryingSameQr: boolean;
+  channelReady: boolean;
+  pollRejected403: boolean;
 }
 
 export interface QqManualVerifyOutcome {
@@ -159,9 +164,11 @@ export function resolveQqQrPollTransition(input: {
   currentTransientRetries: number;
   maxTransientRetries?: number;
   previousStatus: QqQrModalStatus;
+  currentChannelReady?: boolean;
 }): QqQrPollTransitionResult {
   const { outcome, isAndroidNative, currentTransientRetries, previousStatus } = input;
   const maxRetries = Math.max(0, input.maxTransientRetries ?? QQ_POLL_TRANSIENT_MAX_RETRIES);
+  const prevReady = input.currentChannelReady ?? !isAndroidNative;
 
   if (outcome.status === 'waiting' || outcome.status === 'scanned') {
     return {
@@ -169,9 +176,12 @@ export function resolveQqQrPollTransition(input: {
       nextStatus: outcome.status,
       nextOverlayLabel: outcome.overlayLabel,
       nextMessage: outcome.message,
+      nextSecondaryHint: '',
       nextTransientRetries: 0,
       delayMs: QQ_POLL_NORMAL_INTERVAL_MS,
-      retryingSameQr: false
+      retryingSameQr: false,
+      channelReady: outcome.status === 'waiting' ? true : prevReady,
+      pollRejected403: false
     };
   }
 
@@ -181,9 +191,12 @@ export function resolveQqQrPollTransition(input: {
       nextStatus: 'confirmed',
       nextOverlayLabel: '',
       nextMessage: outcome.message,
+      nextSecondaryHint: '',
       nextTransientRetries: 0,
       delayMs: 0,
-      retryingSameQr: false
+      retryingSameQr: false,
+      channelReady: false,
+      pollRejected403: false
     };
   }
 
@@ -196,10 +209,15 @@ export function resolveQqQrPollTransition(input: {
       action: 'retry_same_qr',
       nextStatus: keepStatus,
       nextOverlayLabel: keepStatus === 'scanned' ? '已扫码' : '',
-      nextMessage: '扫码状态查询临时波动，正在自动重查...',
+      nextMessage: prevReady
+        ? '扫码状态查询临时波动，正在自动重查...'
+        : '正在检查 QQ 扫码通道…',
+      nextSecondaryHint: '',
       nextTransientRetries: currentTransientRetries + 1,
       delayMs: QQ_POLL_TRANSIENT_RETRY_DELAY_MS,
-      retryingSameQr: true
+      retryingSameQr: true,
+      channelReady: prevReady,
+      pollRejected403: false
     };
   }
 
@@ -208,9 +226,12 @@ export function resolveQqQrPollTransition(input: {
     nextStatus: outcome.status,
     nextOverlayLabel: outcome.overlayLabel,
     nextMessage: outcome.message,
+    nextSecondaryHint: outcome.secondaryHint || '',
     nextTransientRetries: currentTransientRetries,
     delayMs: 0,
-    retryingSameQr: false
+    retryingSameQr: false,
+    channelReady: false,
+    pollRejected403: Boolean(outcome.pollRejected403)
   };
 }
 
@@ -801,6 +822,22 @@ export function evaluateQqQrPollResponse(
   };
 
   const finalReason = reason || 'unknown_error';
+  if (stage === 'poll' && upstreamStatus === 403) {
+    return {
+      status: 'error',
+      stopPolling: true,
+      confirmed: false,
+      retryable: false,
+      overlayLabel: '扫码查询被拒绝',
+      message: 'QQ 拒绝了扫码状态查询（HTTP 403），本次无法绑定，无需重复扫码。',
+      secondaryHint: '公开歌单可在「我的 → 导入歌单」粘贴分享链接',
+      reason: finalReason,
+      stage: 'poll',
+      upstreamStatus: 403,
+      autoRetrySameQr: false,
+      pollRejected403: true
+    };
+  }
   const mapped = errorMap[finalReason];
   const retryable = mapped ? mapped.retryable : Boolean(body?.retryable ?? true);
   const outcome: QqQrPollOutcome = {
@@ -978,11 +1015,17 @@ export interface PlatformBindModalActionInput {
   qrStatus: QqQrModalStatus;
   hasQrImage: boolean;
   savingQr: boolean;
+  qrChannelReady?: boolean;
+  pollRejected403?: boolean;
 }
 
 export interface PlatformBindModalActionState {
+  showQrImage: boolean;
+  showChannelChecking: boolean;
   canSaveQr: boolean;
   canOpenClientApp: boolean;
+  hideHelperButtons: boolean;
+  showRefreshInTerminal: boolean;
   showQqScanGuide: boolean;
   qqScanHeadline: string;
   qqScanWarning: string;
@@ -999,6 +1042,7 @@ export interface QrSaveCompletionGuardInput {
   startedQrImg: string;
   currentQrImg: string;
   currentQrStatus: QqQrModalStatus;
+  currentQrChannelReady?: boolean;
 }
 
 export function getPlatformBindModalActionState(
@@ -1006,8 +1050,12 @@ export function getPlatformBindModalActionState(
 ): PlatformBindModalActionState {
   if (input.platform !== 'qq') {
     return {
+      showQrImage: Boolean(input.show && input.hasQrImage && input.qrStatus === 'waiting'),
+      showChannelChecking: false,
       canSaveQr: Boolean(input.show && input.hasQrImage && !input.savingQr),
       canOpenClientApp: Boolean(input.show),
+      hideHelperButtons: false,
+      showRefreshInTerminal: true,
       showQqScanGuide: false,
       qqScanHeadline: '',
       qqScanWarning: '',
@@ -1016,18 +1064,27 @@ export function getPlatformBindModalActionState(
     };
   }
 
-  const isWaitingWithQr = Boolean(
-    input.show && input.qrStatus === 'waiting' && input.hasQrImage
+  const channelReady = input.qrChannelReady !== false;
+  const isPoll403 = Boolean(input.pollRejected403 && input.qrStatus === 'error');
+  const isWaitingWithVerifiedQr = Boolean(
+    input.show && input.qrStatus === 'waiting' && input.hasQrImage && channelReady
+  );
+  const isCheckingChannel = Boolean(
+    input.show && input.qrStatus === 'waiting' && input.hasQrImage && !channelReady
   );
   const isScanned = Boolean(input.show && input.qrStatus === 'scanned');
 
   return {
-    canSaveQr: Boolean(isWaitingWithQr && !input.savingQr),
-    canOpenClientApp: isWaitingWithQr || isScanned,
-    showQqScanGuide: isWaitingWithQr,
-    qqScanHeadline: isWaitingWithQr ? '请用手机 QQ（企鹅图标）扫码' : '',
-    qqScanWarning: isWaitingWithQr ? 'QQ 音乐内扫码可能打开下载页，无需下载' : '',
-    qqSameDeviceSteps: isWaitingWithQr
+    showQrImage: isWaitingWithVerifiedQr,
+    showChannelChecking: isCheckingChannel,
+    canSaveQr: Boolean(isWaitingWithVerifiedQr && !input.savingQr),
+    canOpenClientApp: isWaitingWithVerifiedQr || isScanned,
+    hideHelperButtons: isPoll403,
+    showRefreshInTerminal: !isPoll403,
+    showQqScanGuide: isWaitingWithVerifiedQr,
+    qqScanHeadline: isWaitingWithVerifiedQr ? '请用手机 QQ（企鹅图标）扫码' : '',
+    qqScanWarning: isWaitingWithVerifiedQr ? 'QQ 音乐内扫码可能打开下载页，无需下载' : '',
+    qqSameDeviceSteps: isWaitingWithVerifiedQr
       ? '同机步骤：保存二维码 → 打开手机 QQ → 扫一扫 → 从相册选码（不同版本入口可能略有差异）'
       : '',
     openClientLabel: '打开手机 QQ'
@@ -1040,7 +1097,7 @@ export function shouldShowQrSaveResultToast(input: QrSaveCompletionGuardInput): 
   if (input.currentNonce !== input.startedNonce) return false;
   if (!input.startedQrImg || input.currentQrImg !== input.startedQrImg) return false;
   if (input.startedPlatform === 'qq') {
-    return input.currentQrStatus === 'waiting';
+    return input.currentQrStatus === 'waiting' && input.currentQrChannelReady !== false;
   }
   return true;
 }
@@ -1053,6 +1110,8 @@ export async function executePlatformBindSaveQrAction(deps: {
     qrImgUrl: string;
     savingQr: boolean;
     sessionNonce: number;
+    qrChannelReady?: boolean;
+    pollRejected403?: boolean;
   };
   setSaving: (saving: boolean) => void;
   saveQr: (filenamePrefix: string, dataUrl: string) => Promise<{ ok: boolean; message: string }>;
@@ -1065,7 +1124,9 @@ export async function executePlatformBindSaveQrAction(deps: {
     show: start.show,
     qrStatus: start.qrStatus,
     hasQrImage: Boolean(start.qrImgUrl),
-    savingQr: start.savingQr
+    savingQr: start.savingQr,
+    qrChannelReady: start.qrChannelReady,
+    pollRejected403: start.pollRejected403
   });
   if (!actionState.canSaveQr) {
     return 'blocked';
@@ -1086,7 +1147,8 @@ export async function executePlatformBindSaveQrAction(deps: {
       currentNonce: after.sessionNonce,
       startedQrImg: start.qrImgUrl,
       currentQrImg: after.qrImgUrl,
-      currentQrStatus: after.qrStatus
+      currentQrStatus: after.qrStatus,
+      currentQrChannelReady: after.qrChannelReady
     });
     if (!stillValid) {
       return 'stale';
@@ -1109,6 +1171,8 @@ export function executePlatformBindOpenClientAction(deps: {
     qrStatus: QqQrModalStatus;
     qrImgUrl: string;
     savingQr: boolean;
+    qrChannelReady?: boolean;
+    pollRejected403?: boolean;
   };
   launchScheme: (schemeUrl: string) => void;
 }): boolean {
@@ -1118,7 +1182,9 @@ export function executePlatformBindOpenClientAction(deps: {
     show: snap.show,
     qrStatus: snap.qrStatus,
     hasQrImage: Boolean(snap.qrImgUrl),
-    savingQr: snap.savingQr
+    savingQr: snap.savingQr,
+    qrChannelReady: snap.qrChannelReady,
+    pollRejected403: snap.pollRejected403
   });
   if (!actionState.canOpenClientApp) {
     return false;
