@@ -1,6 +1,71 @@
+import {
+  getAndroidApiBaseUrl,
+  getAndroidLocalAuthToken,
+  getAndroidLocalServerUrl,
+  getAndroidServerConfig,
+  isAndroid,
+  isIOSNativeEnv
+} from '@/utils/androidBridge';
 import request from '@/utils/request';
 
 const NO_AUTH_GUARD_PARAMS = { noLogin: true, noCookie: true };
+const LOOPBACK_ORIGIN_REGEX = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
+const LOCAL_AUTH_TOKEN_REGEX = /^[A-Za-z0-9._~+/=-]{16,256}$/;
+
+export function resolveTrustedAndroidLocalLoopbackConfig(): {
+  baseURL: string;
+  localToken: string;
+} | null {
+  if (typeof window === 'undefined') return null;
+  if (!isAndroid() || isIOSNativeEnv() || (window as unknown as { electron?: unknown }).electron) {
+    return null;
+  }
+  if (typeof window.AlgerAndroid?.getServerConfig !== 'function') return null;
+
+  let cfg;
+  try {
+    cfg = getAndroidServerConfig(true);
+  } catch {
+    return null;
+  }
+  if (!cfg || typeof cfg !== 'object') return null;
+  if (cfg.mode !== 'local') return null;
+  if (String(cfg.customApiUrl ?? '').trim().length > 0) return null;
+  if (String(cfg.customMusicApiUrl ?? '').trim().length > 0) return null;
+
+  const port = cfg.localPort;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+
+  let localServerUrl = '';
+  let apiBaseUrl = '';
+  let localToken = '';
+  try {
+    localServerUrl = getAndroidLocalServerUrl();
+    apiBaseUrl = getAndroidApiBaseUrl();
+    localToken = getAndroidLocalAuthToken();
+  } catch {
+    return null;
+  }
+
+  const localMatch = LOOPBACK_ORIGIN_REGEX.exec(localServerUrl);
+  const apiMatch = LOOPBACK_ORIGIN_REGEX.exec(apiBaseUrl);
+  if (!localMatch || !apiMatch) return null;
+  if (localMatch[1] !== String(port) || apiMatch[1] !== String(port)) return null;
+  if (apiBaseUrl !== localServerUrl) return null;
+
+  if (
+    typeof localToken !== 'string' ||
+    typeof cfg.localToken !== 'string' ||
+    localToken !== cfg.localToken ||
+    !LOCAL_AUTH_TOKEN_REGEX.test(localToken)
+  ) {
+    return null;
+  }
+
+  return { baseURL: localServerUrl, localToken };
+}
 
 export interface BilibiliFavFolder {
   id: number;
@@ -111,7 +176,33 @@ export function pollQqQr(qrsig: string) {
   );
 }
 
-export function verifyQqProfile(cookie: string) {
+export function verifyQqProfile(
+  cookie: string,
+  options?: { androidLocalLoopbackOnly?: boolean }
+) {
+  if (options?.androidLocalLoopbackOnly) {
+    const trusted = resolveTrustedAndroidLocalLoopbackConfig();
+    if (!trusted) {
+      const err: any = new Error('untrusted_endpoint');
+      err.code = 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT';
+      return Promise.reject(err);
+    }
+    return request.post(
+      '/bind/qq/profile',
+      { cookie },
+      {
+        params: { ...NO_AUTH_GUARD_PARAMS },
+        noRetry: true,
+        androidLocalLoopbackOnly: true,
+        baseURL: trusted.baseURL,
+        withCredentials: false,
+        maxRedirects: 0,
+        headers: {
+          'X-Alger-Token': trusted.localToken
+        }
+      } as any
+    );
+  }
   return request.post(
     '/bind/qq/profile',
     { cookie },

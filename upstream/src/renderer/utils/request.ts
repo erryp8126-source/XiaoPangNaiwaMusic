@@ -2,7 +2,14 @@ import axios, { InternalAxiosRequestConfig } from 'axios';
 
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { useUserStore } from '@/store/modules/user';
-import { getAndroidApiBaseUrl, getAndroidLocalAuthToken, isAndroid } from '@/utils/androidBridge';
+import {
+  getAndroidApiBaseUrl,
+  getAndroidLocalAuthToken,
+  getAndroidLocalServerUrl,
+  getAndroidServerConfig,
+  isAndroid,
+  isIOSNativeEnv
+} from '@/utils/androidBridge';
 import { ensureAndroidAuthRestoredSync } from '@/utils/auth';
 import {
   attachAuthCookieToRequestConfig,
@@ -21,6 +28,60 @@ interface CustomAxiosRequestConfig extends InternalAxiosRequestConfig {
   retryCount?: number;
   noRetry?: boolean;
   skip301Guard?: boolean;
+  androidLocalLoopbackOnly?: boolean;
+}
+
+const STRICT_LOOPBACK_ORIGIN_REGEX = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
+const STRICT_LOCAL_AUTH_TOKEN_REGEX = /^[A-Za-z0-9._~+/=-]{16,256}$/;
+
+function resolveStrictAndroidLocalLoopbackEndpoint(): { baseURL: string; localToken: string } | null {
+  if (typeof window === 'undefined') return null;
+  if (!isAndroid() || isIOSNativeEnv() || (window as any).electron) return null;
+  if (typeof window.AlgerAndroid?.getServerConfig !== 'function') return null;
+
+  let cfg;
+  try {
+    cfg = getAndroidServerConfig(true);
+  } catch {
+    return null;
+  }
+  if (!cfg || typeof cfg !== 'object') return null;
+  if (cfg.mode !== 'local') return null;
+  if (String(cfg.customApiUrl ?? '').trim().length > 0) return null;
+  if (String(cfg.customMusicApiUrl ?? '').trim().length > 0) return null;
+
+  const port = cfg.localPort;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+
+  let resolvedBase = '';
+  let localServerUrl = '';
+  let localToken = '';
+  try {
+    resolvedBase = resolveBaseURL();
+    localServerUrl = getAndroidLocalServerUrl();
+    localToken = getAndroidLocalAuthToken();
+  } catch {
+    return null;
+  }
+
+  const localMatch = STRICT_LOOPBACK_ORIGIN_REGEX.exec(localServerUrl);
+  const resolvedMatch = STRICT_LOOPBACK_ORIGIN_REGEX.exec(resolvedBase);
+  if (!localMatch || !resolvedMatch) return null;
+  if (localMatch[1] !== String(port) || resolvedMatch[1] !== String(port)) return null;
+  if (resolvedBase !== localServerUrl) return null;
+
+  if (
+    typeof localToken !== 'string' ||
+    typeof cfg.localToken !== 'string' ||
+    localToken !== cfg.localToken ||
+    !STRICT_LOCAL_AUTH_TOKEN_REGEX.test(localToken)
+  ) {
+    return null;
+  }
+
+  return { baseURL: localServerUrl, localToken };
 }
 
 const DEFAULT_CLOUD_WEB_API = 'https://xiaopang-naiwa-music.netlify.app/api';
@@ -79,14 +140,29 @@ const shouldUseCookieHeader = (urlBase: string | undefined): boolean => {
 // 请求拦截器
 request.interceptors.request.use(
   (config: CustomAxiosRequestConfig) => {
-    config.baseURL = resolveBaseURL();
-    if (isElectron) authorizeDesktopRequest(config);
-    // 访问本机内置回环代理时自动携带每进程随机鉴权令牌，防止同机外部网页/应用越权访问
-    if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
-      const localToken = getAndroidLocalAuthToken();
-      if (localToken) {
-        config.headers = config.headers || ({} as any);
-        (config.headers as any)['X-Alger-Token'] = localToken;
+    if (config.androidLocalLoopbackOnly) {
+      const trusted = resolveStrictAndroidLocalLoopbackEndpoint();
+      if (!trusted) {
+        const err: any = new Error('untrusted_endpoint');
+        err.code = 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT';
+        return Promise.reject(err);
+      }
+      config.baseURL = trusted.baseURL;
+      config.withCredentials = false;
+      config.maxRedirects = 0;
+      config.noRetry = true;
+      config.headers = config.headers || ({} as any);
+      (config.headers as any)['X-Alger-Token'] = trusted.localToken;
+    } else {
+      config.baseURL = resolveBaseURL();
+      if (isElectron) authorizeDesktopRequest(config);
+      // 访问本机内置回环代理时自动携带每进程随机鉴权令牌，防止同机外部网页/应用越权访问
+      if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
+        const localToken = getAndroidLocalAuthToken();
+        if (localToken) {
+          config.headers = config.headers || ({} as any);
+          (config.headers as any)['X-Alger-Token'] = localToken;
+        }
       }
     }
     // 只在retryCount未定义时初始化为0
@@ -179,6 +255,9 @@ request.interceptors.response.use(
     return response;
   },
   async (error) => {
+    if ((error as any)?.code === 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT') {
+      return Promise.reject(error);
+    }
     console.error('[request] error:', redactSensitiveErrorForLog(error));
     const config = error.config as CustomAxiosRequestConfig;
 
