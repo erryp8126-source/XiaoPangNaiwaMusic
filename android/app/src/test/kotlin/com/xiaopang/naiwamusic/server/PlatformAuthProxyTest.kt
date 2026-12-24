@@ -1020,6 +1020,7 @@ class PlatformAuthProxyTest {
         assertEquals("poll", pJson.get("stage").asString)
         assertEquals("http_error", pJson.get("reason").asString)
         assertEquals(403, pJson.get("upstreamStatus").asInt)
+        assertFalse("stage=poll HTTP 403 must return retryable=false", pJson.get("retryable").asBoolean)
         assertFalse(pJson.get("verified").asBoolean)
         assertFalse(pJson.toString().contains(secretTicket))
 

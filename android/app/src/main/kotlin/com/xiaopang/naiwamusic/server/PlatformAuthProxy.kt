@@ -1165,6 +1165,12 @@ class PlatformAuthProxy internal constructor(
 
         val parsed = parseQqPtuiCB(bodyText, pollResp.statusCode)
         if (parsed.status != "confirmed") {
+            val isPollHttp403 = parsed.status == "error" && pollResp.statusCode == 403
+            val isRetryable = if (isPollHttp403) {
+                false
+            } else {
+                parsed.reason in RETRYABLE_POLL_REASONS
+            }
             val payload = LinkedHashMap<String, Any>().apply {
                 put("code", 200)
                 put("status", parsed.status)
@@ -1176,7 +1182,7 @@ class PlatformAuthProxy internal constructor(
                 }
                 put("reason", parsed.reason)
                 put("ptCode", parsed.code)
-                put("retryable", parsed.reason in RETRYABLE_POLL_REASONS)
+                put("retryable", isRetryable)
                 put("verified", false)
                 put("message", parsed.message)
             }
