@@ -1,6 +1,5 @@
 package com.xiaopang.naiwamusic.server
 
-import android.util.Base64
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -23,9 +22,30 @@ import java.util.concurrent.TimeUnit
 class PlatformAuthProxy internal constructor(
     private val qqPostExecutor: ((url: String, jsonBody: String, headers: Map<String, String>) -> String)? = null,
     private val mediaProbeChecker: ((url: String, expectedDurationMs: Long, bitrateBps: Int) -> Boolean)? = null,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val qqHttpExecutor: ((Request) -> QqHttpResponse)? = null
 ) {
-    constructor() : this(null, null, { System.currentTimeMillis() })
+    constructor() : this(null, null, { System.currentTimeMillis() }, null)
+
+    internal data class QqHttpResponse(
+        val statusCode: Int,
+        val contentType: String = "",
+        val bodyBytes: ByteArray = ByteArray(0),
+        val setCookies: List<String> = emptyList()
+    )
+
+    internal enum class QqAuthVerifyOutcome {
+        VERIFIED,
+        EXPIRED,
+        RETRYABLE_UNVERIFIED
+    }
+
+    internal data class QqAuthVerifyResult(
+        val outcome: QqAuthVerifyOutcome,
+        val reason: String,
+        val httpStatus: Int,
+        val message: String
+    )
 
     internal fun hasMediaProbeChecker(): Boolean = mediaProbeChecker != null
 
@@ -84,16 +104,129 @@ class PlatformAuthProxy internal constructor(
             "euin"
         )
         private val QQ_AUTH_KEYS = setOf("qm_keyst", "qqmusic_key", "p_skey", "skey", "pt4_token")
-        private val PTUICB_REGEX = Regex("""ptuiCB\(([^)]*)\)""")
-        private val SINGLE_QUOTED_ARG_REGEX = Regex("""'((?:\\.|[^'\\])*)'""")
+        private val QQ_UNSUPPORTED_OR_DOWNLOAD_REGEX = Regex(
+            """(?:暂不支持|不支持(?:扫码|该登录|当前|此方式)|下载\s*qq\s*音乐|请下载\s*qq|前往.*客户端|下载客户端)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val QQ_EXPLICIT_SECURITY_REJECT_REGEX = Regex(
+            """(?:access\s+denied|403\s+forbidden|安全校验(?:未通过|拦截|拒绝|失败)|风控(?:拦截|限制)|安全拦截|禁止登录|异常登录|风险拦截)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val QQ_HTML_MARKER_REGEX = Regex(
+            """<!doctype\s+html|<html\b|<head\b|<body\b|<script\b|<div\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val RETRYABLE_POLL_REASONS = setOf(
+            "network_error",
+            "rate_limited",
+            "service_unavailable",
+            "empty_response",
+            "http_error"
+        )
 
         data class QqPtuiResult(
             val status: String,
             val code: String,
             val redirectUrl: String,
             val nickname: String,
-            val message: String
+            val message: String,
+            val reason: String = ""
         )
+
+        /**
+         * 严格结构化解析顶级 `ptuiCB('arg0','arg1',...)` 回调：
+         * - 必须整段为 `ptuiCB(...)`（允许前后空白与单个可选末尾分号），拒绝从任意 HTML/脚本中提取
+         * - 参数逐字符状态机解析，正确支持引号内的括号、逗号与转义引号
+         * - 至少包含 5 个合法单引号字符串参数，拒绝尾随垃圾或未闭合引号
+         */
+        internal fun parseQqPtuiArgs(rawText: String): List<String>? {
+            var trimmed = rawText.trim()
+            if (trimmed.endsWith(";")) {
+                trimmed = trimmed.dropLast(1).trimEnd()
+            }
+            if (!trimmed.startsWith("ptuiCB(") || !trimmed.endsWith(")")) return null
+            val innerStart = "ptuiCB(".length
+            val innerEnd = trimmed.length - 1
+            if (innerEnd <= innerStart) return null
+
+            val args = ArrayList<String>(6)
+            var i = innerStart
+            while (i < innerEnd) {
+                while (i < innerEnd && trimmed[i].isWhitespace()) i++
+                if (i >= innerEnd) return null
+                if (trimmed[i] != '\'') return null
+                i++ // consume opening single quote
+                val sb = StringBuilder()
+                var closed = false
+                while (i < innerEnd) {
+                    val ch = trimmed[i]
+                    if (ch == '\\' && i + 1 < innerEnd) {
+                        val next = trimmed[i + 1]
+                        when (next) {
+                            '\'' -> sb.append('\'')
+                            '\\' -> sb.append('\\')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            else -> sb.append(next)
+                        }
+                        i += 2
+                        continue
+                    }
+                    if (ch == '\'') {
+                        closed = true
+                        i++ // consume closing single quote
+                        break
+                    }
+                    sb.append(ch)
+                    i++
+                }
+                if (!closed) return null
+                args.add(sb.toString())
+                while (i < innerEnd && trimmed[i].isWhitespace()) i++
+                if (i == innerEnd) break
+                if (trimmed[i] != ',') return null
+                i++ // consume comma
+                while (i < innerEnd && trimmed[i].isWhitespace()) i++
+                if (i == innerEnd) return null // trailing comma not allowed
+            }
+            return if (args.size in 5..8) args else null
+        }
+
+        internal fun detectValidQrImageMime(contentType: String?, bytes: ByteArray): String? {
+            if (bytes.size < 32 || bytes.size > 2 * 1024 * 1024) return null
+            val ct = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (ct.isNotEmpty() && (
+                    ct.startsWith("text/") ||
+                        ct.contains("html") ||
+                        ct.contains("json") ||
+                        ct.contains("xml") ||
+                        ct.contains("javascript")
+                    )
+            ) {
+                return null
+            }
+            val isPng = bytes.size >= 8 &&
+                bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+                bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+                bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+            if (isPng) return "image/png"
+            val isJpeg = bytes.size >= 3 &&
+                bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+            if (isJpeg) return "image/jpeg"
+            val isGif = bytes.size >= 6 &&
+                bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() &&
+                bytes[2] == 0x46.toByte() && bytes[3] == 0x38.toByte()
+            if (isGif) return "image/gif"
+            val isWebp = bytes.size >= 12 &&
+                bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() &&
+                bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() &&
+                bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() &&
+                bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
+            if (isWebp) return "image/webp"
+            return null
+        }
 
         internal fun computeQqPtqrToken(qrsig: String): Int {
             var e = 0
@@ -212,39 +345,157 @@ class PlatformAuthProxy internal constructor(
             }
         }
 
-        internal fun parseQqPtuiCB(rawText: String): QqPtuiResult {
-            val m = PTUICB_REGEX.find(rawText) ?: return QqPtuiResult(
-                status = "risk_control",
-                code = "invalid",
-                redirectUrl = "",
-                nickname = "",
-                message = "QQ 安全校验暂未放行扫码，建议使用下方「手动粘贴 QQ 音乐 Cookie」完成绑定"
-            )
-            val args = SINGLE_QUOTED_ARG_REGEX.findAll(m.groupValues[1])
-                .map { it.groupValues[1].replace("\\'", "'") }
-                .toList()
+        internal fun parseQqPtuiCB(rawText: String, httpStatus: Int = 200): QqPtuiResult {
+            if (httpStatus == 429) {
+                return QqPtuiResult(
+                    status = "error",
+                    code = "http_429",
+                    redirectUrl = "",
+                    nickname = "",
+                    message = "QQ 登录服务当前访问受限，请稍后重试",
+                    reason = "rate_limited"
+                )
+            }
+            if (httpStatus in 500..599) {
+                return QqPtuiResult(
+                    status = "error",
+                    code = "http_$httpStatus",
+                    redirectUrl = "",
+                    nickname = "",
+                    message = "QQ 登录服务暂时不可用，请稍后重试",
+                    reason = "service_unavailable"
+                )
+            }
+            if (httpStatus !in 200..299) {
+                if (httpStatus == 403 && QQ_EXPLICIT_SECURITY_REJECT_REGEX.containsMatchIn(rawText)) {
+                    return QqPtuiResult(
+                        status = "risk_control",
+                        code = "http_403",
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "QQ 安全校验拒绝了本次扫码请求，请稍后再试",
+                        reason = "security_rejected"
+                    )
+                }
+                return QqPtuiResult(
+                    status = "error",
+                    code = "http_$httpStatus",
+                    redirectUrl = "",
+                    nickname = "",
+                    message = "QQ 登录状态查询异常，请稍后重试",
+                    reason = "http_error"
+                )
+            }
+
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) {
+                return QqPtuiResult(
+                    status = "error",
+                    code = "empty",
+                    redirectUrl = "",
+                    nickname = "",
+                    message = "QQ 登录服务返回空响应，请稍后重试",
+                    reason = "empty_response"
+                )
+            }
+
+            val args = parseQqPtuiArgs(trimmed)
+            if (args == null) {
+                if (QQ_UNSUPPORTED_OR_DOWNLOAD_REGEX.containsMatchIn(trimmed)) {
+                    return QqPtuiResult(
+                        status = "error",
+                        code = "unsupported",
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "当前 QQ 扫码登录通道暂不支持或跳转到了客户端下载提示",
+                        reason = "qr_unsupported_or_download_required"
+                    )
+                }
+                if (QQ_EXPLICIT_SECURITY_REJECT_REGEX.containsMatchIn(trimmed)) {
+                    return QqPtuiResult(
+                        status = "risk_control",
+                        code = "rejected",
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "QQ 安全校验拒绝了本次扫码请求，请稍后再试",
+                        reason = "security_rejected"
+                    )
+                }
+                if (QQ_HTML_MARKER_REGEX.containsMatchIn(trimmed)) {
+                    return QqPtuiResult(
+                        status = "error",
+                        code = "unexpected_html",
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "QQ 登录服务返回了非预期页面，请稍后重试",
+                        reason = "unexpected_html"
+                    )
+                }
+                return QqPtuiResult(
+                    status = "error",
+                    code = "invalid",
+                    redirectUrl = "",
+                    nickname = "",
+                    message = "QQ 登录回调格式异常，请刷新二维码后重试",
+                    reason = "invalid_callback"
+                )
+            }
+
             val code = args.getOrNull(0)?.trim().orEmpty()
             val redirectUrl = args.getOrNull(2)?.trim().orEmpty()
-            val msg = args.getOrNull(4)?.trim().orEmpty()
+            val rawMsg = args.getOrNull(4)?.trim().orEmpty()
             val nickname = args.getOrNull(5)?.trim().orEmpty()
 
             return when (code) {
-                "66" -> QqPtuiResult("waiting", code, "", "", "等待使用手机 QQ 扫码")
-                "67" -> QqPtuiResult("scanned", code, "", nickname, "已扫码，请在手机 QQ 上确认授权")
-                "65" -> QqPtuiResult("expired", code, "", "", "二维码已失效，请点击刷新")
-                "68" -> QqPtuiResult("rejected", code, "", "", "您已在手机 QQ 中取消授权")
-                "0" -> QqPtuiResult("confirmed", code, redirectUrl, nickname, "QQ 扫码成功，正在完成凭据授权")
-                else -> QqPtuiResult(
-                    status = "risk_control",
-                    code = code.ifEmpty { "unknown" },
-                    redirectUrl = "",
-                    nickname = "",
-                    message = if (msg.isNotEmpty()) {
-                        "QQ 登录暂受风控限制（$msg），建议使用下方「手动粘贴 Cookie」完成绑定"
+                "66" -> QqPtuiResult("waiting", code, "", "", "等待使用手机 QQ 扫码", "waiting")
+                "67" -> QqPtuiResult("scanned", code, "", nickname, "已扫码，请在手机 QQ 上确认授权", "scanned")
+                "65" -> QqPtuiResult("expired", code, "", "", "二维码已过期，请点击刷新", "qr_expired")
+                "68" -> QqPtuiResult("rejected", code, "", "", "您已在手机 QQ 中取消授权", "user_cancelled")
+                "0" -> {
+                    val safeRedirect = SafeHttpGuard.validateUrlSyntax(
+                        redirectUrl,
+                        SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
+                        requireHttps = true
+                    )
+                    if (safeRedirect == null) {
+                        QqPtuiResult(
+                            status = "error",
+                            code = "invalid_redirect",
+                            redirectUrl = "",
+                            nickname = "",
+                            message = "QQ 登录回调缺少可信跳转地址，请刷新重试",
+                            reason = "invalid_callback"
+                        )
                     } else {
-                        "QQ 安全校验暂未放行扫码，建议使用下方「手动粘贴 Cookie」完成绑定"
+                        QqPtuiResult("confirmed", code, redirectUrl, nickname, "QQ 扫码成功，正在核验授权状态", "confirmed")
                     }
-                )
+                }
+                else -> when {
+                    QQ_UNSUPPORTED_OR_DOWNLOAD_REGEX.containsMatchIn(rawMsg) -> QqPtuiResult(
+                        status = "error",
+                        code = code.ifEmpty { "unknown" },
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "当前 QQ 扫码登录通道暂不支持或要求前往官方客户端",
+                        reason = "qr_unsupported_or_download_required"
+                    )
+                    QQ_EXPLICIT_SECURITY_REJECT_REGEX.containsMatchIn(rawMsg) -> QqPtuiResult(
+                        status = "risk_control",
+                        code = code.ifEmpty { "unknown" },
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "QQ 安全校验暂未放行本次扫码，请稍后再试",
+                        reason = "security_rejected"
+                    )
+                    else -> QqPtuiResult(
+                        status = "error",
+                        code = code.ifEmpty { "unknown" },
+                        redirectUrl = "",
+                        nickname = "",
+                        message = "QQ 登录返回了未识别状态，请刷新二维码后重试",
+                        reason = "unknown_pt_code"
+                    )
+                }
             }
         }
 
@@ -707,6 +958,44 @@ class PlatformAuthProxy internal constructor(
         )
     }
 
+    private fun executeQqRequest(
+        req: Request,
+        maxRedirects: Int = 5,
+        onHopCookies: ((List<String>) -> Unit)? = null
+    ): QqHttpResponse {
+        val exec = qqHttpExecutor
+        if (exec != null) {
+            SafeHttpGuard.validateUrlSyntax(
+                req.url.toString(),
+                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
+                requireHttps = true
+            ) ?: throw SecurityException("Blocked unsafe QQ auth request")
+            val resp = exec.invoke(req)
+            if (resp.setCookies.isNotEmpty()) {
+                onHopCookies?.invoke(resp.setCookies)
+            }
+            return resp
+        }
+        SafeHttpGuard.executeWithSafeRedirects(
+            qqClient,
+            req,
+            SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
+            maxRedirects = maxRedirects,
+            requireHttps = true,
+            onHopResponse = { hopResp ->
+                val sc = hopResp.headers("Set-Cookie")
+                if (sc.isNotEmpty()) onHopCookies?.invoke(sc)
+            }
+        ).use { resp ->
+            return QqHttpResponse(
+                statusCode = resp.code,
+                contentType = resp.header("Content-Type").orEmpty(),
+                bodyBytes = resp.body?.bytes() ?: ByteArray(0),
+                setCookies = resp.headers("Set-Cookie")
+            )
+        }
+    }
+
     private fun generateQqQr(): String {
         val url =
             "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=${Math.random()}&daid=383&pt_3rd_aid=100497308"
@@ -714,33 +1003,90 @@ class PlatformAuthProxy internal constructor(
             .header("User-Agent", BROWSER_UA)
             .header("Referer", QQ_PTLOGIN_REFERER)
             .build()
+        val resp = try {
+            executeQqRequest(req)
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Exception) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 503,
+                    "status" to "error",
+                    "reason" to "network_error",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "网络异常，获取 QQ 登录二维码失败，请稍后重试"
+                )
+            )
+        }
+        if (resp.statusCode == 429) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 503,
+                    "status" to "error",
+                    "reason" to "rate_limited",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "QQ 登录服务当前访问受限，请稍后重试"
+                )
+            )
+        }
+        if (resp.statusCode in 500..599) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 503,
+                    "status" to "error",
+                    "reason" to "service_unavailable",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "QQ 登录服务暂时不可用，请稍后重试"
+                )
+            )
+        }
+        if (resp.statusCode !in 200..299) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 502,
+                    "status" to "error",
+                    "reason" to "qr_http_error",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "获取 QQ 登录二维码失败，请稍后重试"
+                )
+            )
+        }
         var qrsig = ""
-        val bytes: ByteArray
-        SafeHttpGuard.executeWithSafeRedirects(
-            qqClient,
-            req,
-            SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
-            requireHttps = true
-        ).use { resp ->
-            val setCookies = resp.headers("Set-Cookie")
-            for (c in setCookies) {
-                val first = c.substringBefore(';').trim()
-                if (first.startsWith("qrsig=")) {
-                    qrsig = first.substringAfter("qrsig=").trim()
+        for (c in resp.setCookies) {
+            val first = c.substringBefore(';').trim()
+            if (first.startsWith("qrsig=")) {
+                val candidate = first.substringAfter("qrsig=").trim()
+                if (candidate.isNotEmpty() && candidate.none { it == ';' || it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+                    qrsig = candidate
                 }
             }
-            bytes = resp.body?.bytes() ?: ByteArray(0)
         }
-        if (qrsig.isEmpty() || bytes.isEmpty()) {
-            return gson.toJson(mapOf("code" to 502, "message" to "获取 QQ 登录二维码失败，建议尝试手动粘贴 Cookie"))
+        val mime = detectValidQrImageMime(resp.contentType, resp.bodyBytes)
+        if (qrsig.isEmpty() || mime == null) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 502,
+                    "status" to "error",
+                    "reason" to "invalid_qr_image",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "QQ 登录二维码响应异常，请稍后重试"
+                )
+            )
         }
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val b64 = java.util.Base64.getEncoder().encodeToString(resp.bodyBytes)
         return gson.toJson(
             mapOf(
                 "code" to 200,
                 "data" to mapOf(
                     "qrsig" to qrsig,
-                    "qrImg" to "data:image/png;base64,$b64"
+                    "qrImg" to "data:$mime;base64,$b64"
                 )
             )
         )
@@ -749,12 +1095,21 @@ class PlatformAuthProxy internal constructor(
     private fun pollQqQr(params: Map<String, String>): String {
         val qrsig = params["qrsig"]?.trim().orEmpty()
         if (qrsig.isEmpty() || qrsig.any { it == ';' || it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
-            return gson.toJson(mapOf("code" to 400, "status" to "error", "message" to "缺少或非法的 qrsig"))
+            return gson.toJson(
+                mapOf(
+                    "code" to 400,
+                    "status" to "error",
+                    "reason" to "invalid_qrsig",
+                    "retryable" to false,
+                    "verified" to false,
+                    "message" to "缺少或非法的二维码会话参数"
+                )
+            )
         }
         val ptqrtoken = computeQqPtqrToken(qrsig)
         val u1 = enc("https://y.qq.com/n/ryqq/profile")
         val pollUrl =
-            "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=$u1&ptqrtoken=$ptqrtoken&ptredirect=1&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-${System.currentTimeMillis()}&js_ver=23090814&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
+            "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=$u1&ptqrtoken=$ptqrtoken&ptredirect=1&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-${clockMs()}&js_ver=23090814&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
         val req = Request.Builder().url(pollUrl).get()
             .header("User-Agent", BROWSER_UA)
             .header("Referer", QQ_PTLOGIN_REFERER)
@@ -762,24 +1117,39 @@ class PlatformAuthProxy internal constructor(
             .build()
 
         val collectedCookies = mutableListOf<String>()
-        val bodyText: String
-        SafeHttpGuard.executeWithSafeRedirects(
-            qqClient,
-            req,
-            SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
-            requireHttps = true
-        ).use { resp ->
-            collectedCookies.addAll(resp.headers("Set-Cookie"))
-            bodyText = resp.body?.string() ?: ""
+        val pollResp = try {
+            executeQqRequest(req, onHopCookies = { collectedCookies.addAll(it) })
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Exception) {
+            return gson.toJson(
+                mapOf(
+                    "code" to 200,
+                    "status" to "error",
+                    "reason" to "network_error",
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to "网络异常，暂时无法获取 QQ 扫码状态，请稍后重试"
+                )
+            )
         }
+        if (collectedCookies.isEmpty() && pollResp.setCookies.isNotEmpty()) {
+            collectedCookies.addAll(pollResp.setCookies)
+        }
+        val bodyText = pollResp.bodyBytes.toString(Charsets.UTF_8)
 
-        val parsed = parseQqPtuiCB(bodyText)
+        val parsed = parseQqPtuiCB(bodyText, pollResp.statusCode)
         if (parsed.status != "confirmed") {
             return gson.toJson(
                 mapOf(
                     "code" to 200,
                     "status" to parsed.status,
+                    "reason" to parsed.reason,
                     "ptCode" to parsed.code,
+                    "retryable" to (parsed.reason in RETRYABLE_POLL_REASONS),
+                    "verified" to false,
                     "message" to parsed.message
                 )
             )
@@ -798,16 +1168,28 @@ class PlatformAuthProxy internal constructor(
                     }
                 }
                 .build()
-            SafeHttpGuard.executeWithSafeRedirects(
-                qqClient,
-                hopReq,
-                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS,
-                maxRedirects = MAX_QQ_SIG_HOPS,
-                requireHttps = true,
-                onHopResponse = { resp ->
-                    collectedCookies.addAll(resp.headers("Set-Cookie"))
-                }
-            ).use { }
+            try {
+                executeQqRequest(
+                    hopReq,
+                    maxRedirects = MAX_QQ_SIG_HOPS,
+                    onHopCookies = { collectedCookies.addAll(it) }
+                )
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: SecurityException) {
+                throw e
+            } catch (_: Exception) {
+                return gson.toJson(
+                    mapOf(
+                        "code" to 200,
+                        "status" to "error",
+                        "reason" to "network_error",
+                        "retryable" to true,
+                        "verified" to false,
+                        "message" to "网络异常，完成 QQ 授权跳转失败，请稍后重试"
+                    )
+                )
+            }
         }
 
         val cookieMap = extractQqCookieMap(collectedCookies)
@@ -817,22 +1199,185 @@ class PlatformAuthProxy internal constructor(
             return gson.toJson(
                 mapOf(
                     "code" to 200,
-                    "status" to "risk_control",
-                    "message" to "QQ 授权回调受风控限制未能自动提取音乐凭据，请展开下方「手动粘贴 QQ 音乐 Cookie」完成绑定"
+                    "status" to "error",
+                    "reason" to "missing_auth_cookies",
+                    "retryable" to false,
+                    "verified" to false,
+                    "message" to "QQ 授权回调未返回完整登录凭据，无法确认绑定"
                 )
             )
         }
 
         val cookieStr = formatCookieMap(cookieMap)
+        val verify = verifyQqAuthSession(uid, cookieStr)
+        if (verify.outcome != QqAuthVerifyOutcome.VERIFIED) {
+            val isExpired = verify.outcome == QqAuthVerifyOutcome.EXPIRED
+            return gson.toJson(
+                mapOf(
+                    "code" to 200,
+                    "status" to "error",
+                    "reason" to verify.reason,
+                    "authExpired" to isExpired,
+                    "retryable" to (verify.outcome == QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED),
+                    "verified" to false,
+                    "message" to verify.message
+                )
+            )
+        }
+
         val profile = fetchQqProfileInternal(uid, cookieStr, parsed.nickname)
         return gson.toJson(
             mapOf(
                 "code" to 200,
                 "status" to "confirmed",
-                "message" to "QQ 音乐绑定成功",
+                "reason" to "verified",
+                "verified" to true,
+                "message" to "QQ 音乐账号授权核验通过",
                 "profile" to profile,
                 "cookie" to cookieStr
             )
+        )
+    }
+
+    internal fun verifyQqAuthSession(uid: String, normalizedCookie: String): QqAuthVerifyResult {
+        val url =
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=5&r=${clockMs()}&g_tk=5381&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        val req = Request.Builder().url(url).get()
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", QQ_REFERER)
+            .header("Cookie", normalizedCookie)
+            .build()
+        val resp = try {
+            executeQqRequest(req)
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Exception) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "network_error",
+                httpStatus = 503,
+                message = "网络异常，暂时无法确认 QQ 音乐登录状态，请稍后重试"
+            )
+        }
+
+        when {
+            resp.statusCode == 401 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.EXPIRED,
+                reason = "auth_expired",
+                httpStatus = 401,
+                message = "QQ 音乐登录态已失效，请重新授权"
+            )
+            resp.statusCode == 429 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "rate_limited",
+                httpStatus = 503,
+                message = "QQ 音乐服务当前繁忙，暂时无法确认登录状态，请稍后重试"
+            )
+            resp.statusCode in 500..599 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "service_unavailable",
+                httpStatus = 503,
+                message = "QQ 音乐服务暂时不可用，暂时无法确认登录状态，请稍后重试"
+            )
+            resp.statusCode !in 200..299 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "http_error",
+                httpStatus = 502,
+                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试"
+            )
+        }
+
+        val rawText = resp.bodyBytes.toString(Charsets.UTF_8).trim()
+        if (rawText.isEmpty()) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "invalid_response",
+                httpStatus = 502,
+                message = "QQ 音乐核验返回空响应，暂时无法确认登录状态，请稍后重试"
+            )
+        }
+        val root = runCatching { JsonParser.parseString(rawText).takeIf { it.isJsonObject }?.asJsonObject }.getOrNull()
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "invalid_response",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应格式异常，暂时无法确认登录状态，请稍后重试"
+            )
+
+        val topCode = extractOptionalInt(root, "code")
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "invalid_response",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少状态码，暂时无法确认登录状态，请稍后重试"
+            )
+        val subCode = extractOptionalInt(root, "subcode")
+        if (topCode in QQ_AUTH_EXPIRED_CODES || (subCode != null && subCode in QQ_AUTH_EXPIRED_CODES)) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.EXPIRED,
+                reason = "auth_expired",
+                httpStatus = 401,
+                message = "QQ 音乐登录态已失效，请重新授权"
+            )
+        }
+        if (topCode != 0 || (subCode != null && subCode != 0)) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unknown_verify_code",
+                httpStatus = 502,
+                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试"
+            )
+        }
+
+        val dataObj = root.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "invalid_response",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少必要数据，暂时无法确认登录状态，请稍后重试"
+            )
+        dataObj.get("disslist")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "invalid_response",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少歌单结构，暂时无法确认登录状态，请稍后重试"
+            )
+
+        // 核对响应中可得的身份字段一致性（不得把匿名 uin=0 或其他账号响应当成有效登录）
+        val rawRespUins = listOfNotNull(
+            dataObj.get("uin")?.takeIf { !it.isJsonNull }?.asString?.trim(),
+            dataObj.get("hostuin")?.takeIf { !it.isJsonNull }?.asString?.trim(),
+            dataObj.getAsJsonObject("creator")?.get("uin")?.takeIf { !it.isJsonNull }?.asString?.trim()
+        ).filter { it.isNotEmpty() }
+
+        for (rawUin in rawRespUins) {
+            if (rawUin == "0") {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.EXPIRED,
+                    reason = "auth_expired",
+                    httpStatus = 401,
+                    message = "QQ 音乐登录态已失效，请重新授权"
+                )
+            }
+            val normUin = normalizeQqUin(rawUin)
+            if (normUin.isNotEmpty() && normUin != uid) {
+                return QqAuthVerifyResult(
+                    outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                    reason = "identity_mismatch",
+                    httpStatus = 502,
+                    message = "QQ 音乐账号身份核验不一致，暂时无法确认登录状态"
+                )
+            }
+        }
+
+        return QqAuthVerifyResult(
+            outcome = QqAuthVerifyOutcome.VERIFIED,
+            reason = "verified",
+            httpStatus = 200,
+            message = "QQ 音乐登录态核验通过"
         )
     }
 
@@ -844,18 +1389,23 @@ class PlatformAuthProxy internal constructor(
         var nickname = fallbackNick.trim().ifEmpty { "QQ 音乐用户 $uid" }
         var avatar = "https://q1.qlogo.cn/g?b=qq&nk=$uid&s=140"
         runCatching {
-            val raw = executeGetText(
-                "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=${enc(uid)}&reqfrom=1&format=json&inCharset=utf8&outCharset=utf-8",
-                mapOf("Referer" to QQ_REFERER, "Cookie" to cookie),
-                qqClient,
-                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
-            )
-            val root = JsonParser.parseString(raw).asJsonObject
-            val creator = root.getAsJsonObject("data")?.getAsJsonObject("creator")
-            val nick = creator?.get("nick")?.takeIf { !it.isJsonNull }?.asString?.trim()
-            val head = upgradeHttps(creator?.get("headpic")?.takeIf { !it.isJsonNull }?.asString)
-            if (!nick.isNullOrBlank()) nickname = nick
-            if (head.isNotBlank()) avatar = head
+            val req = Request.Builder()
+                .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=${enc(uid)}&reqfrom=1&format=json&inCharset=utf8&outCharset=utf-8")
+                .get()
+                .header("User-Agent", BROWSER_UA)
+                .header("Referer", QQ_REFERER)
+                .header("Cookie", cookie)
+                .build()
+            val resp = executeQqRequest(req)
+            if (resp.statusCode in 200..299) {
+                val raw = resp.bodyBytes.toString(Charsets.UTF_8)
+                val root = JsonParser.parseString(raw).asJsonObject
+                val creator = root.getAsJsonObject("data")?.getAsJsonObject("creator")
+                val nick = creator?.get("nick")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                val head = upgradeHttps(creator?.get("headpic")?.takeIf { !it.isJsonNull }?.asString)
+                if (!nick.isNullOrBlank()) nickname = nick
+                if (head.isNotBlank()) avatar = head
+            }
         }
         return mapOf(
             "uid" to uid,
@@ -871,26 +1421,55 @@ class PlatformAuthProxy internal constructor(
         val hasAuth = QQ_AUTH_KEYS.any { !cookieMap[it].isNullOrBlank() }
         if (uid.isEmpty() || !hasAuth) {
             return 400 to gson.toJson(
-                mapOf("code" to 400, "message" to "Cookie 缺少 uin 或 qm_keyst / qqmusic_key / p_skey 等鉴权字段")
+                mapOf(
+                    "code" to 400,
+                    "status" to "error",
+                    "reason" to "invalid_cookie",
+                    "retryable" to false,
+                    "verified" to false,
+                    "message" to "Cookie 缺少 uin 或有效鉴权字段"
+                )
             )
         }
         val normalizedCookie = formatCookieMap(cookieMap)
-        val checkRaw = runCatching {
-            executeGetText(
-                "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=5&r=${System.currentTimeMillis()}&g_tk=5381&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0",
-                mapOf("Referer" to QQ_REFERER, "Cookie" to normalizedCookie),
-                qqClient,
-                SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
+        val verify = verifyQqAuthSession(uid, normalizedCookie)
+        if (verify.outcome == QqAuthVerifyOutcome.EXPIRED) {
+            return 401 to gson.toJson(
+                mapOf(
+                    "code" to 401,
+                    "status" to "error",
+                    "reason" to "auth_expired",
+                    "authExpired" to true,
+                    "retryable" to false,
+                    "verified" to false,
+                    "message" to verify.message
+                )
             )
-        }.getOrNull()
-        val checkCode = checkRaw?.let {
-            runCatching { JsonParser.parseString(it).asJsonObject.get("code")?.asInt }.getOrNull()
         }
-        if (checkCode == 1000 || checkCode == 400001) {
-            return 401 to gson.toJson(mapOf("code" to 401, "message" to "QQ 音乐 Cookie 已过期，请重新扫码或粘贴新 Cookie"))
+        if (verify.outcome != QqAuthVerifyOutcome.VERIFIED) {
+            return verify.httpStatus to gson.toJson(
+                mapOf(
+                    "code" to verify.httpStatus,
+                    "status" to "error",
+                    "reason" to verify.reason,
+                    "retryable" to true,
+                    "verified" to false,
+                    "message" to verify.message
+                )
+            )
         }
         val profile = fetchQqProfileInternal(uid, normalizedCookie)
-        return 200 to gson.toJson(mapOf("code" to 200, "profile" to profile, "cookie" to normalizedCookie))
+        return 200 to gson.toJson(
+            mapOf(
+                "code" to 200,
+                "status" to "verified",
+                "reason" to "verified",
+                "verified" to true,
+                "message" to verify.message,
+                "profile" to profile,
+                "cookie" to normalizedCookie
+            )
+        )
     }
 
     private fun fetchQqPlaylists(params: Map<String, String>): String {
