@@ -807,50 +807,30 @@ class AndroidJsBridge(
         if (raw.isEmpty()) return
         val parsed = runCatching { Uri.parse(raw) }.getOrNull() ?: return
         val scheme = parsed.scheme?.lowercase()?.trim() ?: return
-        val allowedSchemes = setOf("https", "http", "orpheus", "bilibili", "mqqapi", "qqmusic")
-        if (!allowedSchemes.contains(scheme)) return
+        if (ExternalAppLaunchPolicy.extractAllowedScheme(raw) != scheme) return
 
         mainHandler.post {
-            if (raw.equals("orpheus://", ignoreCase = true)) {
-                val launched = runCatching {
-                    val launcher = activity.packageManager
-                        .getLaunchIntentForPackage("com.netease.cloudmusic")
-                        ?: return@runCatching false
-                    activity.startActivity(launcher)
-                    true
-                }.getOrDefault(false)
-                if (!launched) {
-                    Toast.makeText(activity, "未检测到网易云音乐，可先保存二维码后手动打开扫一扫", Toast.LENGTH_SHORT).show()
-                }
-                return@post
-            }
-            val launched = runCatching {
-                activity.startActivity(Intent(Intent.ACTION_VIEW, parsed))
-                true
-            }.getOrDefault(false)
-            if (!launched && scheme != "http" && scheme != "https") {
-                val fallbackPackage = when (scheme) {
-                    "orpheus" -> "com.netease.cloudmusic"
-                    "bilibili" -> "tv.danmaku.bili"
-                    "mqqapi" -> "com.tencent.mobileqq"
-                    "qqmusic" -> "com.tencent.qqmusic"
-                    else -> null
-                }
-                val pkgLaunched = fallbackPackage?.let { pkg ->
+            ExternalAppLaunchPolicy.dispatch(
+                rawUrl = raw,
+                launchPackageHome = { pkg ->
                     runCatching {
                         val launchIntent = activity.packageManager.getLaunchIntentForPackage(pkg)
-                        if (launchIntent != null) {
-                            activity.startActivity(launchIntent)
-                            true
-                        } else {
-                            false
-                        }
+                            ?: return@runCatching false
+                        activity.startActivity(launchIntent)
+                        true
                     }.getOrDefault(false)
-                } ?: false
-                if (!pkgLaunched) {
-                    Toast.makeText(activity, "未检测到对应 App，可先保存二维码后打开扫一扫", Toast.LENGTH_SHORT).show()
+                },
+                launchImplicitView = { targetUrl ->
+                    runCatching {
+                        val targetUri = Uri.parse(targetUrl)
+                        activity.startActivity(Intent(Intent.ACTION_VIEW, targetUri))
+                        true
+                    }.getOrDefault(false)
+                },
+                showToast = { msg ->
+                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                 }
-            }
+            )
         }
     }
 

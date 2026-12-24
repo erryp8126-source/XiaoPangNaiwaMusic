@@ -32,6 +32,7 @@
 
     <queries>
         <package android:name="com.netease.cloudmusic" />
+        <package android:name="com.tencent.mobileqq" />
     </queries>
 
     <application
