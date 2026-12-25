@@ -2,11 +2,14 @@ package com.xiaopang.naiwamusic.auth
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.text.TextUtils
 import android.util.TypedValue
@@ -100,8 +103,19 @@ class QqWebLoginActivity : AppCompatActivity() {
             "https://i.y.qq.com",
             "https://u.y.qq.com",
             "https://c.y.qq.com",
-            "https://y.qq.com"
+            "https://y.qq.com",
+            "https://y.qq.com/n/ryqq/profile"
         )
+
+        internal const val DEFAULT_DESKTOP_MODE = true
+        internal const val COOKIE_DETECT_POLL_MS = 1_500L
+
+        internal fun computeDesktopInitialScalePercent(widthPx: Int, heightPx: Int): Int {
+            if (widthPx <= 0 || heightPx <= 0) return 0
+            val byWidth = (widthPx.toFloat() / 1280f) * 100f
+            val byHeight = ((heightPx.toFloat() * 0.78f) / 620f) * 100f
+            return minOf(byWidth, byHeight).toInt().coerceIn(45, 160)
+        }
 
         internal val QQ_COOKIE_CLEANUP_URLS: List<String> = listOf(
             "https://y.qq.com",
@@ -218,9 +232,11 @@ class QqWebLoginActivity : AppCompatActivity() {
     }
 
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var toolbarLayout: LinearLayout
+    private lateinit var hintBanner: TextView
     private lateinit var subtitleView: TextView
     private lateinit var modeToggleBtn: TextView
     private lateinit var confirmBtn: TextView
@@ -229,9 +245,18 @@ class QqWebLoginActivity : AppCompatActivity() {
     private lateinit var primaryWebView: WebView
     private var popupWebView: WebView? = null
 
-    private var desktopMode = false
+    private var desktopMode = DEFAULT_DESKTOP_MODE
     private var verifying = false
     private var detectedSessionReady = false
+    private var cookiePollRunning = false
+
+    private val cookiePollRunnable = object : Runnable {
+        override fun run() {
+            if (!cookiePollRunning || isFinishing || isDestroyed) return
+            refreshDetectedSessionBanner()
+            mainHandler.postDelayed(this, COOKIE_DETECT_POLL_MS)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -267,9 +292,11 @@ class QqWebLoginActivity : AppCompatActivity() {
             refreshDetectedSessionBanner()
         }
         popupWebView?.onResume()
+        startLocalCookiePoll()
     }
 
     override fun onPause() {
+        stopLocalCookiePoll()
         popupWebView?.onPause()
         if (::primaryWebView.isInitialized) {
             primaryWebView.onPause()
@@ -277,7 +304,15 @@ class QqWebLoginActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::primaryWebView.isInitialized) {
+            applyWebViewInitialScale(primaryWebView)
+        }
+    }
+
     override fun onDestroy() {
+        stopLocalCookiePoll()
         activityScope.cancel()
         clearQqWebViewCookiesOnly()
         destroyPopupWebView()
@@ -350,7 +385,7 @@ class QqWebLoginActivity : AppCompatActivity() {
         titleCol.addView(subtitleView)
 
         modeToggleBtn = TextView(this).apply {
-            text = "桌面版"
+            text = if (desktopMode) "移动版" else "桌面版"
             setTextColor(Color.parseColor("#E4E4E7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(10), dp(7), dp(10), dp(7))
@@ -396,6 +431,20 @@ class QqWebLoginActivity : AppCompatActivity() {
             )
         }
 
+        hintBanner = TextView(this).apply {
+            text = "点击网页右上角「登录」，推荐在弹窗左下角用「密码登录」或用另一台设备扫码"
+            setTextColor(Color.parseColor("#D4D4D8"))
+            setBackgroundColor(Color.parseColor("#1F1F26"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         webContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -406,6 +455,7 @@ class QqWebLoginActivity : AppCompatActivity() {
         }
 
         rootLayout.addView(toolbarLayout)
+        rootLayout.addView(hintBanner)
         rootLayout.addView(progressBar)
         rootLayout.addView(webContainer)
         setContentView(rootLayout)
@@ -465,8 +515,10 @@ class QqWebLoginActivity : AppCompatActivity() {
             displayZoomControls = false
             setSupportMultipleWindows(!isPopup)
             javaScriptCanOpenWindowsAutomatically = !isPopup
+            textZoom = 100
             userAgentString = if (desktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
         }
+        applyWebViewInitialScale(view)
         runCatching {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
@@ -586,7 +638,31 @@ class QqWebLoginActivity : AppCompatActivity() {
         modeToggleBtn.text = if (desktopMode) "移动版" else "桌面版"
         destroyPopupWebView()
         primaryWebView.settings.userAgentString = if (desktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+        applyWebViewInitialScale(primaryWebView)
         primaryWebView.loadUrl(INITIAL_LOGIN_URL)
+        refreshDetectedSessionBanner()
+    }
+
+    private fun applyWebViewInitialScale(view: WebView) {
+        if (desktopMode) {
+            val dm = resources.displayMetrics
+            val scale = computeDesktopInitialScalePercent(dm.widthPixels, dm.heightPixels)
+            view.setInitialScale(scale)
+        } else {
+            view.setInitialScale(0)
+        }
+    }
+
+    private fun startLocalCookiePoll() {
+        if (cookiePollRunning) return
+        cookiePollRunning = true
+        mainHandler.removeCallbacks(cookiePollRunnable)
+        mainHandler.postDelayed(cookiePollRunnable, COOKIE_DETECT_POLL_MS)
+    }
+
+    private fun stopLocalCookiePoll() {
+        cookiePollRunning = false
+        mainHandler.removeCallbacks(cookiePollRunnable)
     }
 
     private fun readCurrentWhitelistedQqCookie(): String {
@@ -606,10 +682,20 @@ class QqWebLoginActivity : AppCompatActivity() {
             subtitleView.text = "已检测到登录态，点击右侧「完成绑定」"
             subtitleView.setTextColor(Color.parseColor("#34D399"))
             confirmBtn.background = buildConfirmButtonDrawable(highlighted = true)
+            hintBanner.text = "已检测到 QQ 音乐登录会话，点击右上角绿色「完成绑定」即可核验保存"
+            hintBanner.setTextColor(Color.parseColor("#6EE7B7"))
+            hintBanner.setBackgroundColor(Color.parseColor("#064E3B"))
         } else {
             subtitleView.text = "登录后点击右上角「完成绑定」"
             subtitleView.setTextColor(Color.parseColor("#A1A1AA"))
             confirmBtn.background = buildConfirmButtonDrawable(highlighted = false)
+            hintBanner.text = if (desktopMode) {
+                "点击网页右上角「登录」，推荐在弹窗左下角用「密码登录」或用另一台设备扫码"
+            } else {
+                "移动版一键登录可能跳去系统浏览器，建议点右上角切回「桌面版」使用密码登录或扫码"
+            }
+            hintBanner.setTextColor(Color.parseColor("#D4D4D8"))
+            hintBanner.setBackgroundColor(Color.parseColor("#1F1F26"))
         }
     }
 

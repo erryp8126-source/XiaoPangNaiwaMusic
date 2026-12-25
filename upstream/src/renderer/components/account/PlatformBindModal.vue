@@ -68,8 +68,8 @@
           <div
             class="w-full rounded-xl bg-white dark:bg-[#131316] border border-slate-200/80 dark:border-white/[0.08] px-3 py-2.5 text-left space-y-1 text-[11px] text-slate-600 dark:text-zinc-300"
           >
-            <p>1. 点击下方按钮进入 QQ 音乐官方登录页（顶部可切换桌面版 / 移动版）</p>
-            <p>2. 在页面内亲自完成登录后，点击右上角「完成绑定」即可自动核验并加密保存</p>
+            <p>1. 默认打开官方桌面登录页，点击网页右上角「登录」，使用左下角「密码登录」或另一台设备扫码</p>
+            <p>2. 登录成功后顶部变绿提示「已检测到登录态」，点击右上角「完成绑定」即可自动核验并加密保存</p>
           </div>
 
           <button

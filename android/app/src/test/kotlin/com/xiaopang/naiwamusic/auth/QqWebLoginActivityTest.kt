@@ -93,4 +93,16 @@ class QqWebLoginActivityTest {
         )
         assertTrue(neteaseDirectives.isEmpty())
     }
+
+    @Test
+    fun desktopModeIsDefaultAndInitialScaleFitsPortraitAndLandscapeCleanly() {
+        assertTrue(QqWebLoginActivity.DEFAULT_DESKTOP_MODE)
+        // Portrait 1080x2388 -> scales to fit 1280px desktop width (~84%)
+        val portraitScale = QqWebLoginActivity.computeDesktopInitialScalePercent(1080, 2388)
+        assertTrue("portraitScale=$portraitScale", portraitScale in 75..95)
+        // Landscape 2388x1080 -> constrained by height so login modal isn't vertically clipped (~135%)
+        val landscapeScale = QqWebLoginActivity.computeDesktopInitialScalePercent(2388, 1080)
+        assertTrue("landscapeScale=$landscapeScale", landscapeScale in 120..150)
+        assertEquals(0, QqWebLoginActivity.computeDesktopInitialScalePercent(0, 1080))
+    }
 }
