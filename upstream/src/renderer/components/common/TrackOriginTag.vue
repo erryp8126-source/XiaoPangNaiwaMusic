@@ -19,7 +19,13 @@ import {
 const props = withDefaults(
   defineProps<{
     origin?: TrackOriginType;
-    song?: { id?: string | number; playMusicUrl?: string; isDownloadedTrack?: boolean } | null;
+    song?: {
+      id?: string | number;
+      playMusicUrl?: string;
+      isDownloadedTrack?: boolean;
+      source?: string;
+      selfHostedTrack?: { serverType?: string } | null;
+    } | null;
     showOnline?: boolean;
     size?: 'xs' | 'sm';
   }>(),
@@ -49,6 +55,12 @@ const label = computed(() => {
       return '已下载';
     case 'cached':
       return '已缓存';
+    case 'selfhosted': {
+      const t = props.song?.selfHostedTrack?.serverType;
+      if (t === 'webdav') return 'WebDAV';
+      if (t === 'subsonic') return 'Navidrome';
+      return '私有库';
+    }
     default:
       return '在线';
   }
@@ -96,6 +108,12 @@ const label = computed(() => {
     border: 1px solid rgba(14, 165, 233, 0.24);
   }
 
+  &.origin-selfhosted {
+    background: rgba(99, 102, 241, 0.12);
+    color: #4338ca;
+    border: 1px solid rgba(99, 102, 241, 0.25);
+  }
+
   &.origin-online {
     background: rgba(100, 116, 139, 0.1);
     color: #64748b;
@@ -120,6 +138,12 @@ html.dark .track-origin-tag {
     background: rgba(56, 189, 248, 0.14);
     color: #7dd3fc;
     border-color: rgba(56, 189, 248, 0.26);
+  }
+
+  &.origin-selfhosted {
+    background: rgba(129, 140, 248, 0.16);
+    color: #a5b4fc;
+    border-color: rgba(129, 140, 248, 0.3);
   }
 
   &.origin-online {

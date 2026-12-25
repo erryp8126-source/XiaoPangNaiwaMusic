@@ -1,6 +1,7 @@
 package com.xiaopang.naiwamusic.server
 
 import com.google.gson.JsonParser
+import com.xiaopang.naiwamusic.download.NativeDownloadManager
 import com.xiaopang.naiwamusic.player.MusicPlaybackService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -483,6 +484,111 @@ class SelfHostedLibraryManagerTest {
         assertFalse(
             MusicPlaybackService.isTrustedSelfHostedLoopbackCoverUrl(
                 "http://127.0.0.1:30488/selfhosted/stream?serverId=sh_1234",
+                30488
+            )
+        )
+    }
+
+    @Test
+    fun subsonicAlbumsArtistsAndLyricsParsingAndDownloadUrlGuard() {
+        val cfgStore = FakeConfigStore()
+        val secStore = FakeSecretStore()
+
+        val mgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                val path = req.url.encodedPath
+                when {
+                    path.endsWith("/rest/getAlbumList2.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","albumList2":{"album":[{"id":"alb-1","name":"叶惠美","artist":"周杰伦","songCount":11,"year":2003,"coverArt":"al-cov-1"}]}}}"""
+                    )
+                    path.endsWith("/rest/getArtists.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"Z","artist":[{"id":"ar-1","name":"周杰伦","albumCount":15,"coverArt":"ar-cov-1"}]}]}}}"""
+                    )
+                    path.endsWith("/rest/getArtist.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","artist":{"id":"ar-1","name":"周杰伦","album":[{"id":"alb-1","name":"叶惠美","artist":"周杰伦","songCount":11,"year":2003}]}}}"""
+                    )
+                    path.endsWith("/rest/getAlbum.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","album":{"id":"alb-1","name":"叶惠美","song":[{"id":"tr-9","title":"以父之名","artist":"周杰伦","album":"叶惠美","duration":340,"suffix":"flac","bitRate":980}]}}}"""
+                    )
+                    path.endsWith("/rest/getLyricsBySongId.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","lyricsList":{"structuredLyrics":[{"synced":true,"offset":0,"line":[{"start":12500,"value":"微凉的晨露"},{"start":65340,"value":"沾湿黑礼服"}]}]}}}"""
+                    )
+                    else -> fakeResponse(req, 404, """{"subsonic-response":{"status":"failed"}}""")
+                }
+            },
+            saltGenerator = { "fixedsalt123" }
+        )
+
+        val (_, saveBody) = mgr.saveServer(
+            mapOf(
+                "type" to "subsonic",
+                "name" to "Nav",
+                "baseUrl" to "https://nav.example.com",
+                "username" to "bob",
+                "password" to "pw"
+            )
+        )
+        val serverId = JsonParser.parseString(saveBody).asJsonObject.getAsJsonObject("server").get("id").asString
+
+        // 1. 最近添加 / 专辑列表
+        val (newestCode, newestBody) = mgr.browse(mapOf("serverId" to serverId, "view" to "newest"))
+        assertEquals(200, newestCode)
+        val albumsArr = JsonParser.parseString(newestBody).asJsonObject.getAsJsonArray("albums")
+        assertEquals(1, albumsArr.size())
+        assertEquals("叶惠美", albumsArr[0].asJsonObject.get("name").asString)
+
+        // 2. 歌手列表 & 歌手专辑下钻 & 专辑歌曲下钻
+        val (artCode, artBody) = mgr.browse(mapOf("serverId" to serverId, "view" to "artists"))
+        assertEquals(200, artCode)
+        val artistsArr = JsonParser.parseString(artBody).asJsonObject.getAsJsonArray("artists")
+        assertEquals("周杰伦", artistsArr[0].asJsonObject.get("name").asString)
+
+        val (arAlbCode, arAlbBody) = mgr.browse(mapOf("serverId" to serverId, "artistId" to "ar-1"))
+        assertEquals(200, arAlbCode)
+        assertEquals(1, JsonParser.parseString(arAlbBody).asJsonObject.getAsJsonArray("albums").size())
+
+        val (albTrCode, albTrBody) = mgr.browse(mapOf("serverId" to serverId, "albumId" to "alb-1"))
+        assertEquals(200, albTrCode)
+        assertEquals("以父之名", JsonParser.parseString(albTrBody).asJsonObject.getAsJsonArray("tracks")[0].asJsonObject.get("title").asString)
+
+        // 3. OpenSubsonic 结构化同步歌词格式化为标准 LRC
+        val lrc = mgr.fetchLyric(serverId, "tr-9", "以父之名", "周杰伦")
+        assertEquals("[00:12.50]微凉的晨露\n[01:05.34]沾湿黑礼服", lrc)
+
+        // 4. 原生自托管离线下载 URL 严格白名单
+        assertTrue(
+            NativeDownloadManager.isTrustedSelfHostedDownloadUrl(
+                "http://127.0.0.1:30488/selfhosted/stream?serverId=sh_1&item=tr-9",
+                30488
+            )
+        )
+        assertFalse(
+            NativeDownloadManager.isTrustedSelfHostedDownloadUrl(
+                "http://127.0.0.1:30488/local-file?path=/etc/passwd",
+                30488
+            )
+        )
+        assertFalse(
+            NativeDownloadManager.isTrustedSelfHostedDownloadUrl(
+                "http://192.168.1.10:30488/selfhosted/stream?serverId=sh_1&item=tr-9",
+                30488
+            )
+        )
+        assertFalse(
+            NativeDownloadManager.isTrustedSelfHostedDownloadUrl(
+                "http://127.0.0.1:30488/selfhosted/stream?serverId=sh_1",
                 30488
             )
         )

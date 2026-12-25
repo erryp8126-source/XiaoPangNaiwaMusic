@@ -9,7 +9,7 @@ import {
 } from '@/utils/androidBridge';
 
 export type OfflineBadgeType = 'downloaded' | 'cached' | 'local' | null;
-export type TrackOriginType = 'local' | 'downloaded' | 'cached' | 'online';
+export type TrackOriginType = 'local' | 'downloaded' | 'cached' | 'selfhosted' | 'online';
 
 export const useOfflineAvailabilityStore = defineStore('offlineAvailability', () => {
   const downloadedIds = ref<Set<string>>(new Set());
@@ -192,9 +192,24 @@ export const useOfflineAvailabilityStore = defineStore('offlineAvailability', ()
   };
 
   const getTrackOrigin = (
-    song: { id?: string | number; playMusicUrl?: string; isDownloadedTrack?: boolean } | null | undefined
+    song: {
+      id?: string | number;
+      playMusicUrl?: string;
+      isDownloadedTrack?: boolean;
+      source?: string;
+      selfHostedTrack?: { serverType?: string } | null;
+    } | null | undefined
   ): TrackOriginType => {
-    return getOfflineBadge(song) ?? 'online';
+    const offline = getOfflineBadge(song);
+    if (offline) return offline;
+    if (
+      song?.source === 'selfhosted' ||
+      Boolean(song?.selfHostedTrack) ||
+      String(song?.id ?? '').startsWith('sh_')
+    ) {
+      return 'selfhosted';
+    }
+    return 'online';
   };
 
   const isTrackUnavailableOffline = (

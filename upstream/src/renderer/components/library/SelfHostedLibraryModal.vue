@@ -113,6 +113,7 @@
                       : '筛选当前目录曲名或歌手'
                   "
                   class="w-full h-9 pl-8 pr-8 rounded-full text-xs bg-slate-100/90 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
+                  @input="scheduleDebouncedSearch"
                   @keyup.enter="handleSearchSubmit"
                 />
                 <button
@@ -135,37 +136,62 @@
               </button>
             </div>
 
-            <!-- Navidrome 歌单快捷条 -->
-            <div
-              v-if="activeServer.type === 'subsonic' && browseState.playlists.length > 0"
-              class="flex items-center gap-1.5 flex-wrap"
-            >
-              <button
-                type="button"
-                class="px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors"
-                :class="
-                  !selectedPlaylistId
-                    ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#FFC533] dark:text-[#1E1404] dark:border-[#FFC533]'
-                    : 'bg-white dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
-                "
-                @click="selectSubsonicPlaylist('')"
+            <!-- Navidrome 视图切换与歌单快捷条 -->
+            <div v-if="activeServer.type === 'subsonic'" class="space-y-1.5">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button
+                  v-for="v in subsonicViewTabs"
+                  :key="v.id"
+                  type="button"
+                  class="px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors"
+                  :class="
+                    !selectedPlaylistId && !selectedAlbumId && !selectedArtistId && subsonicView === v.id
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#FFC533] dark:text-[#1E1404] dark:border-[#FFC533]'
+                      : 'bg-white dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
+                  "
+                  @click="selectSubsonicView(v.id)"
+                >
+                  {{ v.label }}
+                </button>
+                <button
+                  v-for="pl in browseState.playlists"
+                  :key="pl.id"
+                  type="button"
+                  class="px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors max-w-[180px] truncate"
+                  :class="
+                    selectedPlaylistId === pl.id
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#FFC533] dark:text-[#1E1404] dark:border-[#FFC533]'
+                      : 'bg-white dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
+                  "
+                  @click="selectSubsonicPlaylist(pl.id)"
+                >
+                  {{ pl.name }} ({{ pl.songCount }})
+                </button>
+              </div>
+
+              <!-- 专辑 / 歌手下钻返回条 -->
+              <div
+                v-if="selectedAlbumId || selectedArtistId"
+                class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#16161B] border border-slate-200/70 dark:border-white/[0.08] text-xs"
               >
-                随机推荐
-              </button>
-              <button
-                v-for="pl in browseState.playlists"
-                :key="pl.id"
-                type="button"
-                class="px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors max-w-[180px] truncate"
-                :class="
-                  selectedPlaylistId === pl.id
-                    ? 'bg-slate-900 text-white border-slate-900 dark:bg-[#FFC533] dark:text-[#1E1404] dark:border-[#FFC533]'
-                    : 'bg-white dark:bg-[#1C1C22] border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-[#A1A1AA]'
-                "
-                @click="selectSubsonicPlaylist(pl.id)"
-              >
-                {{ pl.name }} ({{ pl.songCount }})
-              </button>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <i
+                    :class="selectedAlbumId ? 'ri-album-line text-sky-500' : 'ri-user-voice-line text-indigo-500'"
+                    class="flex-shrink-0"
+                  ></i>
+                  <span class="font-bold text-slate-800 dark:text-[#FAFAFA] truncate">
+                    {{ selectedAlbumId ? selectedAlbumName || '专辑详情' : selectedArtistName || '歌手专辑' }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white dark:bg-[#1C1C22] text-slate-700 dark:text-zinc-200 border border-slate-200/80 dark:border-white/[0.08] whitespace-nowrap flex-shrink-0"
+                  @click="navigateSubsonicBack"
+                >
+                  <i class="ri-arrow-left-line mr-0.5"></i>
+                  返回
+                </button>
+              </div>
             </div>
 
             <!-- WebDAV 目录路径面包屑 -->
@@ -271,6 +297,56 @@
                 <i class="ri-arrow-right-s-line text-slate-400"></i>
               </div>
 
+              <!-- Navidrome 歌手列表 -->
+              <div
+                v-for="artist in browseState.artists"
+                :key="`artist-${artist.id}`"
+                class="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white dark:bg-[#16161B] hover:bg-slate-50 dark:hover:bg-[#1F1F26] border border-slate-200/70 dark:border-white/[0.06] cursor-pointer transition-colors"
+                @click="openSubsonicArtist(artist)"
+              >
+                <div class="w-9 h-9 rounded-full bg-indigo-500/12 text-indigo-500 flex items-center justify-center flex-shrink-0">
+                  <i class="ri-user-voice-line text-base"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs font-bold text-slate-900 dark:text-[#FAFAFA] truncate">
+                    {{ artist.name }}
+                  </div>
+                  <div class="text-[11px] text-slate-500 dark:text-[#A1A1AA]">
+                    {{ artist.albumCount }} 张专辑
+                  </div>
+                </div>
+                <i class="ri-arrow-right-s-line text-slate-400"></i>
+              </div>
+
+              <!-- Navidrome 专辑列表 -->
+              <div
+                v-for="alb in browseState.albums"
+                :key="`album-${alb.id}`"
+                class="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-white dark:bg-[#16161B] hover:bg-slate-50 dark:hover:bg-[#1F1F26] border border-slate-200/70 dark:border-white/[0.06] cursor-pointer transition-colors"
+                @click="openSubsonicAlbum(alb)"
+              >
+                <div class="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-[#23232B] flex items-center justify-center flex-shrink-0">
+                  <img
+                    v-if="coverUrlById(alb.coverId) && !failedCovers.has(`alb_${alb.id}`)"
+                    :src="coverUrlById(alb.coverId)"
+                    alt=""
+                    class="w-full h-full object-cover"
+                    @error="failedCovers.add(`alb_${alb.id}`)"
+                  />
+                  <i v-else class="ri-album-line text-base text-sky-500"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs font-bold text-slate-900 dark:text-[#FAFAFA] truncate">
+                    {{ alb.name }}
+                  </div>
+                  <div class="text-[11px] text-slate-500 dark:text-[#A1A1AA] truncate mt-0.5">
+                    {{ alb.artist }} · {{ alb.songCount }} 首
+                    <template v-if="alb.year && alb.year > 0"> · {{ alb.year }}</template>
+                  </div>
+                </div>
+                <i class="ri-arrow-right-s-line text-slate-400"></i>
+              </div>
+
               <!-- 音频曲目 -->
               <div
                 v-for="(track, idx) in browseState.tracks"
@@ -332,14 +408,37 @@
                   >
                     <i class="ri-play-list-2-line text-sm"></i>
                   </button>
+                  <button
+                    type="button"
+                    :title="isTrackDownloaded(track) ? '已离线下载' : '离线下载到手机'"
+                    :aria-label="isTrackDownloaded(track) ? '已离线下载' : '离线下载到手机'"
+                    class="w-7 h-7 rounded-full flex items-center justify-center transition-colors"
+                    :class="
+                      isTrackDownloaded(track)
+                        ? 'text-emerald-500'
+                        : 'text-slate-500 hover:text-sky-600 hover:bg-sky-500/10 dark:text-[#A1A1AA] dark:hover:text-sky-300'
+                    "
+                    :disabled="isTrackDownloading(track)"
+                    @click.stop="downloadTrackOffline(track)"
+                  >
+                    <i v-if="isTrackDownloading(track)" class="ri-loader-4-line text-sm animate-spin text-sky-500"></i>
+                    <i v-else-if="isTrackDownloaded(track)" class="ri-checkbox-circle-fill text-sm"></i>
+                    <i v-else class="ri-download-line text-sm"></i>
+                  </button>
                 </div>
               </div>
 
               <div
-                v-if="!browseError && browseState.folders.length === 0 && browseState.tracks.length === 0"
+                v-if="
+                  !browseError &&
+                  browseState.folders.length === 0 &&
+                  browseState.albums.length === 0 &&
+                  browseState.artists.length === 0 &&
+                  browseState.tracks.length === 0
+                "
                 class="py-8 text-center text-xs text-slate-400"
               >
-                当前目录或搜索条件下没有音频文件
+                当前目录或搜索条件下没有内容
               </div>
             </div>
           </n-scrollbar>
@@ -590,12 +689,15 @@
 
 <script setup lang="ts">
 import { useMessage } from 'naive-ui';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
+import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayerStore } from '@/store/modules/player';
+import { getNativeIpc, offAndroidEvent, onAndroidEvent } from '@/utils/androidBridge';
 import {
   browseSelfHostedLibrary,
   buildSelfHostedCoverUrl,
+  buildSelfHostedDownloadPayload,
   buildWebDavBreadcrumbs,
   deleteSelfHostedServer,
   detectLanHttpHint,
@@ -607,9 +709,12 @@ import {
   testSelfHostedServer,
   toSelfHostedSongResult,
   validateSelfHostedServerForm,
+  type SelfHostedAlbumItem,
+  type SelfHostedArtistItem,
   type SelfHostedBrowseResponse,
   type SelfHostedServerFormInput,
   type SelfHostedServerSummary,
+  type SelfHostedSubsonicView,
   type SelfHostedTrackItem
 } from '@/utils/selfHostedLibrary';
 
@@ -627,6 +732,14 @@ const emit = defineEmits<{
 
 const message = useMessage();
 const playerStore = usePlayerStore();
+const offlineStore = useOfflineAvailabilityStore();
+
+const subsonicViewTabs: Array<{ id: SelfHostedSubsonicView; label: string }> = [
+  { id: 'random', label: '随机推荐' },
+  { id: 'newest', label: '最近添加' },
+  { id: 'albums', label: '专辑' },
+  { id: 'artists', label: '歌手' }
+];
 
 const visible = computed({
   get: () => props.show,
@@ -638,12 +751,19 @@ const servers = ref<SelfHostedServerSummary[]>([]);
 const loadingServers = ref(false);
 const selectedServerId = ref('');
 const searchQuery = ref('');
+const subsonicView = ref<SelfHostedSubsonicView>('random');
 const selectedPlaylistId = ref('');
+const selectedAlbumId = ref('');
+const selectedAlbumName = ref('');
+const selectedArtistId = ref('');
+const selectedArtistName = ref('');
 const currentWebDavPath = ref('');
 const browsing = ref(false);
 const browseError = ref('');
 const browseAuthError = ref(false);
 const failedCovers = reactive(new Set<string>());
+const downloadingIds = reactive(new Set<string>());
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const browseState = ref<SelfHostedBrowseResponse>({
   code: 200,
@@ -653,6 +773,8 @@ const browseState = ref<SelfHostedBrowseResponse>({
   parentPath: null,
   folders: [],
   playlists: [],
+  albums: [],
+  artists: [],
   tracks: []
 });
 
@@ -686,6 +808,12 @@ const webDavBreadcrumbs = computed(() => {
   return buildWebDavBreadcrumbs(browseState.value.currentPath || srv.rootPath, srv.rootPath);
 });
 
+const trackSongId = (track: SelfHostedTrackItem): string => {
+  const srv = activeServer.value;
+  if (!srv) return '';
+  return `sh_${srv.id}_${stableSelfHostedTrackHash(track.itemId)}`;
+};
+
 const isCurrentTrack = (track: SelfHostedTrackItem): boolean => {
   const srv = activeServer.value;
   const cur = playerStore.playMusic;
@@ -693,8 +821,73 @@ const isCurrentTrack = (track: SelfHostedTrackItem): boolean => {
   if (cur.selfHostedTrack?.serverId === srv.id && cur.selfHostedTrack?.itemId === track.itemId) {
     return true;
   }
-  return String(cur.id || '') === `sh_${srv.id}_${stableSelfHostedTrackHash(track.itemId)}`;
+  return String(cur.id || '') === trackSongId(track);
 };
+
+const isTrackDownloaded = (track: SelfHostedTrackItem): boolean => {
+  const id = trackSongId(track);
+  return Boolean(id && offlineStore.downloadedIds.has(id));
+};
+
+const isTrackDownloading = (track: SelfHostedTrackItem): boolean => {
+  const id = trackSongId(track);
+  return Boolean(id && downloadingIds.has(id));
+};
+
+const downloadTrackOffline = async (track: SelfHostedTrackItem) => {
+  const srv = activeServer.value;
+  if (!srv) return;
+  const songId = trackSongId(track);
+  if (offlineStore.downloadedIds.has(songId)) {
+    message.info('该曲目已离线下载，可在「我的音乐 → 已下载」中离线播放');
+    return;
+  }
+  if (downloadingIds.has(songId)) return;
+  const payload = buildSelfHostedDownloadPayload(srv, track);
+  const ipc = getNativeIpc();
+  if (!payload || !ipc) {
+    message.error('当前环境不支持离线下载');
+    return;
+  }
+  downloadingIds.add(songId);
+  try {
+    const res = await ipc.invoke('download-selfhosted-music', payload);
+    if (res && res.queued === false) {
+      downloadingIds.delete(songId);
+      message.error('未能启动离线下载任务');
+    } else {
+      message.info(`开始离线下载：${track.title}`);
+    }
+  } catch (err: any) {
+    downloadingIds.delete(songId);
+    message.error(err?.message || '离线下载失败');
+  }
+};
+
+const onNativeDownloadComplete = (_: unknown, payload: any) => {
+  const songId = String(payload?.songInfo?.id || '').trim();
+  if (!songId || !downloadingIds.has(songId)) return;
+  downloadingIds.delete(songId);
+  if (payload?.success) {
+    offlineStore.markDownloaded(songId);
+    message.success(`离线下载完成：${payload?.songInfo?.name || payload?.filename || '音频'}`);
+  } else {
+    message.error(`离线下载失败：${payload?.error || '请检查网络连接'}`);
+  }
+};
+
+onMounted(() => {
+  offlineStore.ensureInitialized();
+  onAndroidEvent('music-download-complete', onNativeDownloadComplete);
+});
+
+onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  offAndroidEvent('music-download-complete', onNativeDownloadComplete);
+});
 
 const jumpToEditActiveServer = () => {
   if (!activeServer.value) {
@@ -753,12 +946,14 @@ const formatDuration = (ms: number): string => {
   return `${min}:${sec.toString().padStart(2, '0')}`;
 };
 
-const trackCoverUrl = (track: SelfHostedTrackItem): string => {
-  if (!track.coverId || !activeServer.value) return '';
+const coverUrlById = (coverId?: string): string => {
+  if (!coverId || !activeServer.value) return '';
   const endpoint = getLocalSelfHostedEndpoint();
   if (!endpoint) return '';
-  return buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, activeServer.value.id, track.coverId);
+  return buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, activeServer.value.id, coverId);
 };
+
+const trackCoverUrl = (track: SelfHostedTrackItem): string => coverUrlById(track.coverId);
 
 const loadServers = async () => {
   loadingServers.value = true;
@@ -793,11 +988,22 @@ const runBrowse = async () => {
       serverId: srv.id,
       ...(srv.type === 'webdav' ? { path: currentWebDavPath.value || srv.rootPath || '/' } : {}),
       ...(searchQuery.value.trim() ? { query: searchQuery.value.trim() } : {}),
-      ...(srv.type === 'subsonic' && selectedPlaylistId.value ? { playlistId: selectedPlaylistId.value } : {})
+      ...(srv.type === 'subsonic' && selectedPlaylistId.value ? { playlistId: selectedPlaylistId.value } : {}),
+      ...(srv.type === 'subsonic' && selectedAlbumId.value ? { albumId: selectedAlbumId.value } : {}),
+      ...(srv.type === 'subsonic' && !selectedAlbumId.value && selectedArtistId.value
+        ? { artistId: selectedArtistId.value }
+        : {}),
+      ...(srv.type === 'subsonic' &&
+      !selectedPlaylistId.value &&
+      !selectedAlbumId.value &&
+      !selectedArtistId.value &&
+      !searchQuery.value.trim()
+        ? { view: subsonicView.value }
+        : {})
     });
-    // 切换歌单时保留已有歌单栏，方便继续切换其他 Navidrome 歌单
+    // 切换视图/歌单/专辑时保留已有歌单栏，方便随时一键切回歌单
     const keepPlaylists =
-      srv.type === 'subsonic' && res.playlists.length === 0 && (selectedPlaylistId.value || searchQuery.value.trim())
+      srv.type === 'subsonic' && res.playlists.length === 0 && browseState.value.playlists.length > 0
         ? browseState.value.playlists
         : res.playlists;
     browseState.value = { ...res, playlists: keepPlaylists };
@@ -815,6 +1021,8 @@ const runBrowse = async () => {
       parentPath: null,
       folders: [],
       playlists: browseState.value.playlists,
+      albums: [],
+      artists: [],
       tracks: []
     };
   } finally {
@@ -822,10 +1030,23 @@ const runBrowse = async () => {
   }
 };
 
+const cancelSearchDebounce = () => {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+};
+
 const selectServer = (serverId: string) => {
+  cancelSearchDebounce();
   selectedServerId.value = serverId;
   searchQuery.value = '';
+  subsonicView.value = 'random';
   selectedPlaylistId.value = '';
+  selectedAlbumId.value = '';
+  selectedAlbumName.value = '';
+  selectedArtistId.value = '';
+  selectedArtistName.value = '';
   const srv = servers.value.find((s) => s.id === serverId);
   currentWebDavPath.value = srv?.type === 'webdav' ? srv.rootPath || '/' : '';
   browseState.value.playlists = [];
@@ -841,21 +1062,90 @@ const refreshBrowse = () => {
   void runBrowse();
 };
 
+const scheduleDebouncedSearch = () => {
+  cancelSearchDebounce();
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    if (activeServer.value?.type === 'subsonic' && searchQuery.value.trim()) {
+      selectedPlaylistId.value = '';
+      selectedAlbumId.value = '';
+      selectedAlbumName.value = '';
+      selectedArtistId.value = '';
+      selectedArtistName.value = '';
+    }
+    void runBrowse();
+  }, 350);
+};
+
 const handleSearchSubmit = () => {
+  cancelSearchDebounce();
   if (activeServer.value?.type === 'subsonic') {
     selectedPlaylistId.value = '';
+    selectedAlbumId.value = '';
+    selectedAlbumName.value = '';
+    selectedArtistId.value = '';
+    selectedArtistName.value = '';
   }
   void runBrowse();
 };
 
 const clearSearch = () => {
+  cancelSearchDebounce();
+  searchQuery.value = '';
+  void runBrowse();
+};
+
+const selectSubsonicView = (view: SelfHostedSubsonicView) => {
+  cancelSearchDebounce();
+  subsonicView.value = view;
+  selectedPlaylistId.value = '';
+  selectedAlbumId.value = '';
+  selectedAlbumName.value = '';
+  selectedArtistId.value = '';
+  selectedArtistName.value = '';
   searchQuery.value = '';
   void runBrowse();
 };
 
 const selectSubsonicPlaylist = (playlistId: string) => {
+  cancelSearchDebounce();
   selectedPlaylistId.value = playlistId;
+  selectedAlbumId.value = '';
+  selectedAlbumName.value = '';
+  selectedArtistId.value = '';
+  selectedArtistName.value = '';
   searchQuery.value = '';
+  void runBrowse();
+};
+
+const openSubsonicArtist = (artist: SelfHostedArtistItem) => {
+  cancelSearchDebounce();
+  selectedArtistId.value = artist.id;
+  selectedArtistName.value = artist.name;
+  selectedAlbumId.value = '';
+  selectedAlbumName.value = '';
+  selectedPlaylistId.value = '';
+  searchQuery.value = '';
+  void runBrowse();
+};
+
+const openSubsonicAlbum = (album: SelfHostedAlbumItem) => {
+  cancelSearchDebounce();
+  selectedAlbumId.value = album.id;
+  selectedAlbumName.value = album.name;
+  selectedPlaylistId.value = '';
+  searchQuery.value = '';
+  void runBrowse();
+};
+
+const navigateSubsonicBack = () => {
+  if (selectedAlbumId.value) {
+    selectedAlbumId.value = '';
+    selectedAlbumName.value = '';
+  } else if (selectedArtistId.value) {
+    selectedArtistId.value = '';
+    selectedArtistName.value = '';
+  }
   void runBrowse();
 };
 
@@ -890,9 +1180,11 @@ const importCurrentTracksAsPlaylist = () => {
       : '';
   const playlistName = plObj
     ? `${srv.name} · ${plObj.name}`
-    : pathTail
-      ? `${srv.name} · ${pathTail}`
-      : `${srv.name} 曲库`;
+    : selectedAlbumName.value
+      ? `${srv.name} · ${selectedAlbumName.value}`
+      : pathTail
+        ? `${srv.name} · ${pathTail}`
+        : `${srv.name} 曲库`;
 
   try {
     const raw = localStorage.getItem(CUSTOM_PLAYLISTS_STORAGE_KEY);

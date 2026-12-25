@@ -55,6 +55,8 @@ export const androidIpcAdapter: NativeIpcAdapter = {
       }
       case 'download-music':
         return invokeAndroidAsync('download-music', args[0] || {});
+      case 'download-selfhosted-music':
+        return invokeAndroidAsync('download-selfhosted-music', args[0] || {});
       case 'get-downloads-path':
         return invokeAndroidAsync('get-downloads-path', {});
       case 'get-downloaded-music':

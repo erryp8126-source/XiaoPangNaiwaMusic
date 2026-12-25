@@ -19,6 +19,7 @@ import {
 } from '@/utils/lyricQuality';
 import { notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
+import { fetchSelfHostedLyric, isSelfHostedSong } from '@/utils/selfHostedLibrary';
 import { parseTtmlLyrics } from '@/utils/ttmlParser';
 import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
@@ -410,9 +411,50 @@ export const loadLrc = async (id: string | number, songData?: SongResult): Promi
     const idStr = String(id || '');
     const numericId = typeof id === 'string' ? parseInt(id, 10) : id;
     const isExtTrack = isExternalSong(songData) || isExternalTrackId(idStr);
+    const isSelfHosted = isSelfHostedSong(songData) || idStr.startsWith('sh_');
     let lyricData: any;
 
-    if (isExtTrack) {
+    if (isSelfHosted) {
+      const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
+      const cacheKey = `sh_lrc_${idStr}`;
+      try {
+        const cached = await musicDB.getData('music_lyric', cacheKey as any);
+        if (cached?.createTime && Date.now() - cached.createTime < TEN_DAYS_MS) {
+          lyricData = cached.data;
+        }
+      } catch {
+        // ignore cache read errors
+      }
+      if (!lyricData) {
+        const artistRaw = songData ? getSongArtistText(songData).replace(/\s*\/\s*/g, ' ').trim() : '';
+        const cleanArtist =
+          artistRaw === 'Navidrome' || artistRaw === 'WebDAV' || artistRaw === '未知歌手'
+            ? ''
+            : artistRaw;
+        try {
+          const resp = await fetchSelfHostedLyric({
+            serverId: songData?.selfHostedTrack?.serverId,
+            itemId: songData?.selfHostedTrack?.itemId,
+            title: songData?.name || '',
+            artist: cleanArtist
+          });
+          lyricData = resp ?? {};
+          if (lyricData?.lrc?.lyric) {
+            try {
+              await musicDB.saveData('music_lyric', {
+                id: cacheKey,
+                data: lyricData,
+                createTime: Date.now()
+              });
+            } catch {
+              // ignore cache write errors
+            }
+          }
+        } catch {
+          lyricData = {};
+        }
+      }
+    } else if (isExtTrack) {
       const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
       const cacheKey = idStr;
       try {

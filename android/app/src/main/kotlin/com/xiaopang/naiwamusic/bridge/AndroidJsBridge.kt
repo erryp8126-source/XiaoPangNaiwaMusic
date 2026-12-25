@@ -217,6 +217,14 @@ class AndroidJsBridge(
                         val queued = downloadManager.enqueueDownload(payload)
                         callbackDispatcher(callbackId, true, """{"queued":$queued}""")
                     }
+                    "download-selfhosted-music" -> {
+                        val queued = downloadManager.enqueueSelfHostedDownload(
+                            payload = payload,
+                            localPort = app.localServerPort,
+                            localAuthToken = app.localAuthToken
+                        )
+                        callbackDispatcher(callbackId, true, """{"queued":$queued}""")
+                    }
                     "get-downloaded-music" -> {
                         val list = downloadManager.getDownloadedList()
                         callbackDispatcher(callbackId, true, gson.toJson(list))

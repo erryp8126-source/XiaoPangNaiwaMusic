@@ -89,9 +89,11 @@ import {
 } from '../src/renderer/utils/playbackSourceDiagnostics.ts';
 import {
   buildSelfHostedCoverUrl,
+  buildSelfHostedDownloadPayload,
   buildSelfHostedStreamUrl,
   buildWebDavBreadcrumbs,
   detectLanHttpHint,
+  fetchSelfHostedLyric,
   isRfc1918Ipv4Host,
   isSelfHostedSong,
   listSelfHostedServers,
@@ -100,6 +102,7 @@ import {
   toSelfHostedSongResult,
   validateSelfHostedServerForm
 } from '../src/renderer/utils/selfHostedLibrary.ts';
+import { compactStoredTrackRecord } from '../src/renderer/utils/storageQuota.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -7979,7 +7982,62 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
     { label: '2026', path: '/flac/2026' }
   ]);
 
-  // 6) 静态安全红线检查：无 v-html、无 :global(.dark)、模态框 z-index=12000、禁用系统密码自动填充
+  // 6) 离线下载载荷构造（URL 绝不携带会话 token）+ 已下载曲目不覆盖 local:// + 历史精简保留 selfHostedTrack 且剥离回环 token 封面
+  const dlPayload = buildSelfHostedDownloadPayload(
+    { id: 'sh_1', name: 'Home Nav', type: 'subsonic' },
+    {
+      itemId: 'tr-99',
+      title: '晴天',
+      artist: '周杰伦',
+      album: '叶惠美',
+      durationMs: 269000,
+      sizeBytes: 9000000,
+      suffix: 'flac',
+      bitRateKbps: 960,
+      coverId: 'cov-99'
+    },
+    { baseUrl: 'http://127.0.0.1:30488', token: 'secretTok' }
+  );
+  assert.ok(dlPayload);
+  assert.equal(dlPayload.filename, '周杰伦 - 晴天');
+  assert.equal(dlPayload.type, 'flac');
+  assert.equal(dlPayload.url.includes('secretTok'), false, 'download URL must omit query token');
+  assert.equal(dlPayload.songInfo.picUrl, '');
+
+  const localDownloadedSh = { ...song, playMusicUrl: 'local:///music/a.flac', isDownloadedTrack: true };
+  assert.equal(
+    refreshSelfHostedTrackUrls(localDownloadedSh, { baseUrl: 'http://127.0.0.1:30488', token: 'tok2' }).playMusicUrl,
+    'local:///music/a.flac'
+  );
+
+  const compactedSh = compactStoredTrackRecord(song);
+  assert.equal(compactedSh.source, 'selfhosted');
+  assert.equal(compactedSh.selfHostedTrack?.serverId, 'sh_1');
+  assert.equal(compactedSh.selfHostedTrack?.itemId, 'tr-99');
+  assert.equal(compactedSh.picUrl, undefined, 'must strip ephemeral loopback cover URL with token');
+  assert.equal(compactedSh.al?.picUrl, undefined);
+
+  // 7) 私有曲库歌词请求接口
+  const lyricCalls = [];
+  const lrcRes = await fetchSelfHostedLyric(
+    { serverId: 'sh_1', itemId: 'tr-99', title: '晴天', artist: '周杰伦' },
+    {
+      baseUrl: 'http://127.0.0.1:30488',
+      token: 'hdrTok',
+      fetchImpl: async (url, init) => {
+        lyricCalls.push({ url, headers: init?.headers });
+        return new Response(
+          JSON.stringify({ code: 200, source: 'subsonic', lrc: { lyric: '[00:01.00]晴天' }, tlyric: { lyric: '' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+  );
+  assert.equal(lrcRes.source, 'subsonic');
+  assert.equal(lrcRes.lrc.lyric, '[00:01.00]晴天');
+  assert.ok(lyricCalls[0].url.startsWith('http://127.0.0.1:30488/selfhosted/lyric?'));
+
+  // 8) 静态安全红线检查：无 v-html、无 :global(.dark)、模态框 z-index=12000、禁用系统密码自动填充
   const modalSrc = await readFile(
     new URL('../src/renderer/components/library/SelfHostedLibraryModal.vue', import.meta.url),
     'utf8'

@@ -8,6 +8,7 @@
 import type { SongResult } from '../types/music';
 
 export type SelfHostedServerType = 'subsonic' | 'webdav';
+export type SelfHostedSubsonicView = 'random' | 'newest' | 'albums' | 'artists';
 
 export interface SelfHostedServerSummary {
   id: string;
@@ -44,6 +45,22 @@ export interface SelfHostedPlaylistItem {
   coverId?: string;
 }
 
+export interface SelfHostedAlbumItem {
+  id: string;
+  name: string;
+  artist: string;
+  songCount: number;
+  year?: number;
+  coverId?: string;
+}
+
+export interface SelfHostedArtistItem {
+  id: string;
+  name: string;
+  albumCount: number;
+  coverId?: string;
+}
+
 export interface SelfHostedTrackItem {
   itemId: string;
   title: string;
@@ -64,8 +81,17 @@ export interface SelfHostedBrowseResponse {
   parentPath: string | null;
   folders: SelfHostedFolderItem[];
   playlists: SelfHostedPlaylistItem[];
+  albums: SelfHostedAlbumItem[];
+  artists: SelfHostedArtistItem[];
   tracks: SelfHostedTrackItem[];
   message?: string;
+}
+
+export interface SelfHostedLyricResponse {
+  code: number;
+  source: 'subsonic' | 'external' | 'none';
+  lrc: { lyric: string };
+  tlyric: { lyric: string };
 }
 
 export interface SelfHostedTestResult {
@@ -407,6 +433,10 @@ export function refreshSelfHostedTrackUrls<T extends SongResult>(
   song: T,
   override?: SelfHostedEndpointOverride
 ): T {
+  // 已离线下载到本地磁盘的曲目继续优先播放本地文件，不得覆盖回网络流
+  if (song?.isDownloadedTrack || song?.playMusicUrl?.startsWith('local://')) {
+    return song;
+  }
   const meta = song?.selfHostedTrack;
   if (!meta?.serverId || !meta?.itemId) return song;
   const endpoint = getLocalSelfHostedEndpoint(override);
@@ -589,6 +619,9 @@ export async function browseSelfHostedLibrary(
     path?: string;
     query?: string;
     playlistId?: string;
+    albumId?: string;
+    artistId?: string;
+    view?: SelfHostedSubsonicView;
   },
   override?: SelfHostedEndpointOverride
 ): Promise<SelfHostedBrowseResponse> {
@@ -596,6 +629,9 @@ export async function browseSelfHostedLibrary(
   if (params.path) qs.set('path', params.path);
   if (params.query?.trim()) qs.set('query', params.query.trim());
   if (params.playlistId?.trim()) qs.set('playlistId', params.playlistId.trim());
+  if (params.albumId?.trim()) qs.set('albumId', params.albumId.trim());
+  if (params.artistId?.trim()) qs.set('artistId', params.artistId.trim());
+  if (params.view && params.view !== 'random') qs.set('view', params.view);
 
   const { status, data } = await requestLocalSelfHostedJson<
     SelfHostedBrowseResponse & { authError?: boolean }
@@ -621,6 +657,79 @@ export async function browseSelfHostedLibrary(
     parentPath: data.parentPath ?? null,
     folders: Array.isArray(data.folders) ? data.folders : [],
     playlists: Array.isArray(data.playlists) ? data.playlists : [],
+    albums: Array.isArray(data.albums) ? data.albums : [],
+    artists: Array.isArray(data.artists) ? data.artists : [],
     tracks: Array.isArray(data.tracks) ? data.tracks : []
+  };
+}
+
+export async function fetchSelfHostedLyric(
+  params: {
+    serverId?: string;
+    itemId?: string;
+    title?: string;
+    artist?: string;
+  },
+  override?: SelfHostedEndpointOverride
+): Promise<SelfHostedLyricResponse> {
+  const qs = new URLSearchParams();
+  if (params.serverId?.trim()) qs.set('serverId', params.serverId.trim());
+  if (params.itemId?.trim()) qs.set('itemId', params.itemId.trim());
+  if (params.title?.trim()) qs.set('title', params.title.trim());
+  if (params.artist?.trim()) qs.set('artist', params.artist.trim());
+
+  const { data } = await requestLocalSelfHostedJson<SelfHostedLyricResponse>(
+    `/selfhosted/lyric?${qs.toString()}`,
+    { method: 'GET', timeoutMs: 10000 },
+    override
+  );
+  return {
+    code: Number(data?.code) || 200,
+    source: data?.source || 'none',
+    lrc: { lyric: String(data?.lrc?.lyric || '') },
+    tlyric: { lyric: String(data?.tlyric?.lyric || '') }
+  };
+}
+
+/**
+ * 构造原生离线下载载荷（URL 不携带临时会话 token，由原生 NativeDownloadManager 附带 X-Alger-Token 鉴权头）
+ */
+export function buildSelfHostedDownloadPayload(
+  server: Pick<SelfHostedServerSummary, 'id' | 'name' | 'type'>,
+  track: SelfHostedTrackItem,
+  override?: SelfHostedEndpointOverride
+): {
+  url: string;
+  filename: string;
+  type: string;
+  songInfo: Record<string, unknown>;
+} | null {
+  const endpoint = getLocalSelfHostedEndpoint(override);
+  if (!endpoint || !server.id.trim() || !track.itemId.trim()) return null;
+  const streamUrl = buildSelfHostedStreamUrl(endpoint.baseUrl, '', server.id, track.itemId);
+  if (!streamUrl) return null;
+
+  const song = toSelfHostedSongResult(server, track, { includeAuthInUrls: false });
+  const artistText = song.ar?.map((a) => a.name).filter(Boolean).join(' & ') || '';
+  const cleanTitle = song.name.trim() || '未命名音频';
+  const filename = artistText && artistText !== 'Navidrome' && artistText !== 'WebDAV'
+    ? `${artistText} - ${cleanTitle}`
+    : cleanTitle;
+  const suffix = String(track.suffix || '').trim().toLowerCase() || 'mp3';
+
+  return {
+    url: streamUrl,
+    filename,
+    type: suffix,
+    songInfo: {
+      id: song.id,
+      name: cleanTitle,
+      picUrl: '',
+      ar: song.ar,
+      al: song.al,
+      dt: song.dt || 0,
+      source: 'selfhosted',
+      selfHostedTrack: song.selfHostedTrack
+    }
   };
 }

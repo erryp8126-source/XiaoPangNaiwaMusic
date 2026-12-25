@@ -130,6 +130,22 @@ class SelfHostedLibraryManager internal constructor(
         val coverId: String = ""
     )
 
+    data class SelfHostedAlbum(
+        val id: String,
+        val name: String,
+        val artist: String,
+        val songCount: Int,
+        val year: Int = 0,
+        val coverId: String = ""
+    )
+
+    data class SelfHostedArtist(
+        val id: String,
+        val name: String,
+        val albumCount: Int,
+        val coverId: String = ""
+    )
+
     data class SelfHostedTrack(
         val itemId: String,
         val title: String,
@@ -381,6 +397,131 @@ class SelfHostedLibraryManager internal constructor(
                 out.add(SelfHostedPlaylist(id = id, name = name, songCount = count.coerceAtLeast(0), coverId = coverId))
             }
             return out
+        }
+
+        internal fun parseSubsonicAlbumList(rawJson: String): List<SelfHostedAlbum> {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
+            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
+            if (sub.get("status")?.asString != "ok") return emptyList()
+            val arr = sub.getAsJsonObject("albumList2")?.getAsJsonArray("album")
+                ?: sub.getAsJsonObject("artist")?.getAsJsonArray("album")
+                ?: sub.getAsJsonObject("searchResult3")?.getAsJsonArray("album")
+                ?: return emptyList()
+            val out = ArrayList<SelfHostedAlbum>(arr.size())
+            for (el in arr) {
+                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
+                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    .ifEmpty { o.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty() }
+                if (id.isEmpty() || name.isEmpty()) continue
+                val artist = o.get("artist")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val count = o.get("songCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toIntOrNull() ?: 0
+                val year = o.get("year")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toIntOrNull() ?: 0
+                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                out.add(
+                    SelfHostedAlbum(
+                        id = id,
+                        name = name,
+                        artist = artist.ifEmpty { "未知歌手" },
+                        songCount = count.coerceAtLeast(0),
+                        year = year.coerceAtLeast(0),
+                        coverId = coverId
+                    )
+                )
+            }
+            return out
+        }
+
+        internal fun parseSubsonicArtists(rawJson: String): List<SelfHostedArtist> {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
+            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
+            if (sub.get("status")?.asString != "ok") return emptyList()
+            val indexArr = sub.getAsJsonObject("artists")?.getAsJsonArray("index") ?: return emptyList()
+            val out = ArrayList<SelfHostedArtist>()
+            for (idxEl in indexArr) {
+                val idxObj = runCatching { idxEl.asJsonObject }.getOrNull() ?: continue
+                val artistArr = idxObj.getAsJsonArray("artist") ?: continue
+                for (aEl in artistArr) {
+                    val o = runCatching { aEl.asJsonObject }.getOrNull() ?: continue
+                    val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    if (id.isEmpty() || name.isEmpty()) continue
+                    val albumCount = o.get("albumCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                        ?.asString?.toIntOrNull() ?: 0
+                    val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    out.add(
+                        SelfHostedArtist(
+                            id = id,
+                            name = name,
+                            albumCount = albumCount.coerceAtLeast(0),
+                            coverId = coverId
+                        )
+                    )
+                }
+            }
+            return out.take(200)
+        }
+
+        internal fun formatLrcTimestampMs(ms: Long): String {
+            val clamped = ms.coerceAtLeast(0L)
+            val totalSeconds = clamped / 1000L
+            val minutes = totalSeconds / 60L
+            val seconds = totalSeconds % 60L
+            val centis = (clamped % 1000L) / 10L
+            return String.format(Locale.ROOT, "[%02d:%02d.%02d]", minutes, seconds, centis)
+        }
+
+        internal fun parseSubsonicStructuredLyrics(rawJson: String): String {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return ""
+            val sub = root.getAsJsonObject("subsonic-response") ?: return ""
+            if (sub.get("status")?.asString != "ok") return ""
+            val list = sub.getAsJsonObject("lyricsList")?.getAsJsonArray("structuredLyrics") ?: return ""
+            if (list.size() == 0) return ""
+
+            // 优先选择带时间戳的 synced 歌词，否则回退纯文本歌词
+            val candidates = list.mapNotNull { runCatching { it.asJsonObject }.getOrNull() }
+            val chosen = candidates.firstOrNull {
+                it.get("synced")?.takeIf { s -> !s.isJsonNull }?.asBoolean == true
+            } ?: candidates.firstOrNull() ?: return ""
+
+            val synced = chosen.get("synced")?.takeIf { !it.isJsonNull }?.asBoolean == true
+            val offsetMs = chosen.get("offset")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                ?.asString?.toLongOrNull() ?: 0L
+            val lines = chosen.getAsJsonArray("line") ?: return ""
+            val sb = StringBuilder()
+            for (lineEl in lines) {
+                val lo = runCatching { lineEl.asJsonObject }.getOrNull() ?: continue
+                val value = lo.get("value")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (value.isEmpty()) continue
+                val startMs = lo.get("start")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toLongOrNull()
+                if (sb.isNotEmpty()) sb.append('\n')
+                if (synced && startMs != null) {
+                    sb.append(formatLrcTimestampMs((startMs + offsetMs).coerceAtLeast(0L))).append(value)
+                } else {
+                    sb.append(value)
+                }
+            }
+            return sb.toString().trim()
+        }
+
+        internal fun parseSubsonicLegacyLyrics(rawJson: String): String {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return ""
+            val sub = root.getAsJsonObject("subsonic-response") ?: return ""
+            if (sub.get("status")?.asString != "ok") return ""
+            val lyricsEl = sub.get("lyrics") ?: return ""
+            return when {
+                lyricsEl.isJsonPrimitive -> lyricsEl.asString.trim()
+                lyricsEl.isJsonObject -> {
+                    val obj = lyricsEl.asJsonObject
+                    obj.get("value")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                        ?: obj.get("content")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                        ?: ""
+                }
+                else -> ""
+            }
         }
 
         internal fun parseWebDavPropfindXml(
@@ -784,9 +925,36 @@ class SelfHostedLibraryManager internal constructor(
     ): Pair<Int, String> {
         val query = params["query"]?.trim()?.take(80).orEmpty()
         val playlistId = params["playlistId"]?.trim()?.take(80).orEmpty()
+        val albumId = params["albumId"]?.trim()?.take(80).orEmpty()
+        val artistId = params["artistId"]?.trim()?.take(80).orEmpty()
+        val view = params["view"]?.trim()?.lowercase(Locale.ROOT).orEmpty().ifEmpty { "random" }
         val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
 
-        val playlists = if (query.isEmpty() && playlistId.isEmpty()) {
+        val fetchJson: (String) -> Pair<Int, String>? = { url ->
+            executeRequest(Request.Builder().url(url).get().build(), serverUri, server.allowLanHttp).use { r ->
+                if (!r.isSuccessful) {
+                    return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回异常（HTTP ${r.code}）"))
+                }
+                val bodyStr = r.body?.string().orEmpty()
+                val subErr = parseSubsonicError(bodyStr)
+                if (subErr != null) {
+                    val (errCode, errMsg) = subErr
+                    if (isSubsonicAuthErrorCode(errCode)) {
+                        return@use 401 to gson.toJson(
+                            mapOf(
+                                "code" to 401,
+                                "authError" to true,
+                                "message" to "Navidrome 认证失败（$errMsg），请检查用户名或密码"
+                            )
+                        )
+                    }
+                    return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回错误：$errMsg"))
+                }
+                200 to bodyStr
+            }
+        }
+
+        val playlists = if (query.isEmpty() && playlistId.isEmpty() && albumId.isEmpty() && artistId.isEmpty() && view == "random") {
             val plUrl = "${server.baseUrl}/rest/getPlaylists.view?$authQuery"
             runCatching {
                 executeRequest(Request.Builder().url(plUrl).get().build(), serverUri, server.allowLanHttp).use { r ->
@@ -797,36 +965,60 @@ class SelfHostedLibraryManager internal constructor(
             emptyList()
         }
 
-        val tracksUrl = when {
-            playlistId.isNotEmpty() -> "${server.baseUrl}/rest/getPlaylist.view?$authQuery&id=${enc(playlistId)}"
-            query.isNotEmpty() -> "${server.baseUrl}/rest/search3.view?$authQuery&query=${enc(query)}&songCount=60&albumCount=0&artistCount=0"
-            else -> "${server.baseUrl}/rest/getRandomSongs.view?$authQuery&size=60"
-        }
-        val tracks = executeRequest(Request.Builder().url(tracksUrl).get().build(), serverUri, server.allowLanHttp).use { r ->
-            if (!r.isSuccessful) {
-                return 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回异常（HTTP ${r.code}）"))
+        var tracks: List<SelfHostedTrack> = emptyList()
+        var albums: List<SelfHostedAlbum> = emptyList()
+        var artists: List<SelfHostedArtist> = emptyList()
+
+        when {
+            query.isNotEmpty() -> {
+                val url = "${server.baseUrl}/rest/search3.view?$authQuery&query=${enc(query)}&songCount=60&albumCount=10&artistCount=0"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "搜索失败"))
+                if (code != 200) return code to body
+                tracks = parseSubsonicTrackList(body)
+                albums = parseSubsonicAlbumList(body)
             }
-            val bodyStr = r.body?.string().orEmpty()
-            val subErr = parseSubsonicError(bodyStr)
-            if (subErr != null) {
-                val (errCode, errMsg) = subErr
-                if (isSubsonicAuthErrorCode(errCode)) {
-                    return 401 to gson.toJson(
-                        mapOf(
-                            "code" to 401,
-                            "authError" to true,
-                            "message" to "Navidrome 认证失败（$errMsg），请检查用户名或密码"
-                        )
-                    )
-                }
-                return 502 to gson.toJson(
-                    mapOf(
-                        "code" to 502,
-                        "message" to "Navidrome 返回错误：$errMsg"
-                    )
-                )
+            playlistId.isNotEmpty() -> {
+                val url = "${server.baseUrl}/rest/getPlaylist.view?$authQuery&id=${enc(playlistId)}"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载歌单失败"))
+                if (code != 200) return code to body
+                tracks = parseSubsonicTrackList(body)
             }
-            parseSubsonicTrackList(bodyStr)
+            albumId.isNotEmpty() -> {
+                val url = "${server.baseUrl}/rest/getAlbum.view?$authQuery&id=${enc(albumId)}"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载专辑失败"))
+                if (code != 200) return code to body
+                tracks = parseSubsonicTrackList(body)
+            }
+            artistId.isNotEmpty() -> {
+                val url = "${server.baseUrl}/rest/getArtist.view?$authQuery&id=${enc(artistId)}"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载歌手专辑失败"))
+                if (code != 200) return code to body
+                albums = parseSubsonicAlbumList(body)
+            }
+            view == "newest" -> {
+                val url = "${server.baseUrl}/rest/getAlbumList2.view?$authQuery&type=newest&size=24"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载最近添加失败"))
+                if (code != 200) return code to body
+                albums = parseSubsonicAlbumList(body)
+            }
+            view == "albums" -> {
+                val url = "${server.baseUrl}/rest/getAlbumList2.view?$authQuery&type=alphabeticalByName&size=40"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载专辑列表失败"))
+                if (code != 200) return code to body
+                albums = parseSubsonicAlbumList(body)
+            }
+            view == "artists" -> {
+                val url = "${server.baseUrl}/rest/getArtists.view?$authQuery"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载歌手列表失败"))
+                if (code != 200) return code to body
+                artists = parseSubsonicArtists(body)
+            }
+            else -> {
+                val url = "${server.baseUrl}/rest/getRandomSongs.view?$authQuery&size=60"
+                val (code, body) = fetchJson(url) ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "加载随机推荐失败"))
+                if (code != 200) return code to body
+                tracks = parseSubsonicTrackList(body)
+            }
         }
 
         return 200 to gson.toJson(
@@ -838,6 +1030,8 @@ class SelfHostedLibraryManager internal constructor(
                 "parentPath" to null,
                 "folders" to emptyList<Any>(),
                 "playlists" to playlists,
+                "albums" to albums,
+                "artists" to artists,
                 "tracks" to tracks
             )
         )
@@ -897,6 +1091,8 @@ class SelfHostedLibraryManager internal constructor(
                 "parentPath" to result.parentPath,
                 "folders" to result.folders,
                 "playlists" to emptyList<Any>(),
+                "albums" to emptyList<Any>(),
+                "artists" to emptyList<Any>(),
                 "tracks" to filteredTracks
             )
         )
@@ -996,5 +1192,43 @@ class SelfHostedLibraryManager internal constructor(
                 mime to bytes
             }
         }.getOrNull()
+    }
+
+    /**
+     * 优先从 OpenSubsonic / Navidrome 读取内嵌或服务器托管歌词（getLyricsBySongId -> getLyrics）。
+     * WebDAV 或服务器无歌词时返回空字符串，由上层按歌名+歌手回退在线歌词匹配。
+     */
+    fun fetchLyric(serverId: String, itemId: String, title: String, artist: String): String {
+        val cleanId = serverId.trim().lowercase(Locale.ROOT)
+        if (!SERVER_ID_REGEX.matches(cleanId)) return ""
+        val server = synchronized(lock) { configStore.loadServers().firstOrNull { it.id == cleanId } } ?: return ""
+        if (server.type != TYPE_SUBSONIC) return ""
+        val serverUri = validateServerUrlSyntax(server.baseUrl, server.allowLanHttp) ?: return ""
+        val secret = secretStore.getSecret(secretKeyFor(server.id))
+        val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
+
+        val cleanItem = itemId.trim()
+        if (cleanItem.isNotEmpty()) {
+            val byIdUrl = "${server.baseUrl}/rest/getLyricsBySongId.view?$authQuery&id=${enc(cleanItem)}"
+            val structured = runCatching {
+                executeRequest(Request.Builder().url(byIdUrl).get().build(), serverUri, server.allowLanHttp, 8L).use { r ->
+                    if (r.isSuccessful) parseSubsonicStructuredLyrics(r.body?.string().orEmpty()) else ""
+                }
+            }.getOrDefault("")
+            if (structured.isNotEmpty()) return structured
+        }
+
+        val cleanTitle = title.trim().take(80)
+        val cleanArtist = artist.trim().take(80)
+        if (cleanTitle.isNotEmpty()) {
+            val legacyUrl = "${server.baseUrl}/rest/getLyrics.view?$authQuery&artist=${enc(cleanArtist)}&title=${enc(cleanTitle)}"
+            val legacy = runCatching {
+                executeRequest(Request.Builder().url(legacyUrl).get().build(), serverUri, server.allowLanHttp, 8L).use { r ->
+                    if (r.isSuccessful) parseSubsonicLegacyLyrics(r.body?.string().orEmpty()) else ""
+                }
+            }.getOrDefault("")
+            if (legacy.isNotEmpty()) return legacy
+        }
+        return ""
     }
 }

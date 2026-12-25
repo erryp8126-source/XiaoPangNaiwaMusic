@@ -68,6 +68,22 @@ class NativeDownloadManager(
         internal fun acceptsAudio(hasAudio: Boolean, actualMs: Long, expectedMs: Long, podcast: Boolean): Boolean =
             hasAudio && actualMs > 0 && (podcast || expectedMs < 90_000L || actualMs.toDouble() / expectedMs >= 0.55)
 
+        internal fun isTrustedSelfHostedDownloadUrl(rawUrl: String?, expectedPort: Int): Boolean {
+            if (expectedPort !in 1..65535) return false
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return false
+            val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            if (!parsed.scheme.equals("http", ignoreCase = true) ||
+                parsed.host != "127.0.0.1" ||
+                parsed.port != expectedPort ||
+                parsed.path != "/selfhosted/stream"
+            ) {
+                return false
+            }
+            val query = parsed.rawQuery.orEmpty()
+            return query.contains("serverId=") && query.contains("item=")
+        }
+
         internal fun buildDownloadRecord(
             safeName: String,
             targetFile: File,
@@ -129,6 +145,14 @@ class NativeDownloadManager(
         .dns(SafeHttpGuard.createSafeDns(SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS))
         .build()
 
+    /** 仅用于从本机内置回环代理下载自托管私有曲库单曲（严格限定 127.0.0.1:<port>/selfhosted/stream，禁止重定向） */
+    private val selfHostedLoopbackClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     fun getDownloadDir(): File {
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "AlgerMusicPlayer")
         if (!dir.exists()) dir.mkdirs()
@@ -166,15 +190,12 @@ class NativeDownloadManager(
         )
 
         scope.launch {
-            var partFile: File? = null
-            try {
-                val safeName = sanitizeFilename(rawFilename)
-                val ext = resolveExt(url, typeHint)
-                val downloadDir = getDownloadDir()
-                val requestedFile = File(downloadDir, "$safeName.$ext")
-                val tempFile = File.createTempFile("music-", ".$ext.part", downloadDir)
-                partFile = tempFile
-
+            runDownloadJob(
+                rawFilename = rawFilename,
+                url = url,
+                typeHint = typeHint,
+                songInfo = songInfo
+            ) {
                 val reqBuilder = Request.Builder()
                     .url(url)
                     .header(
@@ -184,139 +205,211 @@ class NativeDownloadManager(
                 if (url.contains("bilivideo") || url.contains("bilibili")) {
                     reqBuilder.header("Referer", "https://www.bilibili.com/")
                 }
-
                 SafeHttpGuard.executeWithSafeRedirects(
                     client,
                     reqBuilder.build(),
                     SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
-                ).use { resp ->
-                    if (!acceptsResponse(resp.code, resp.header("Content-Range"), resp.header("Content-Type"))) {
-                        throw IllegalStateException("HTTP ${resp.code}")
-                    }
-                    val body = resp.body ?: throw IllegalStateException("Empty response body")
-                    val totalBytes = body.contentLength()
-                    var downloaded = 0L
-                    var lastReportTime = 0L
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                downloaded += read
-                                if (downloaded > MAX_DOWNLOAD_BYTES) {
-                                    throw IllegalStateException("文件体积超过 200MB 安全上限")
-                                }
-                                output.write(buf, 0, read)
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportTime >= 250) {
-                                    lastReportTime = now
-                                    val progress = if (totalBytes > 0) {
-                                        ((downloaded * 100.0) / totalBytes).coerceIn(0.0, 99.5)
-                                    } else 50.0
-                                    eventEmitter(
-                                        "music-download-progress",
-                                        gson.toJson(
-                                            mapOf(
-                                                "filename" to rawFilename,
-                                                "progress" to progress,
-                                                "loaded" to downloaded,
-                                                "total" to if (totalBytes > 0) totalBytes else downloaded,
-                                                "path" to "",
-                                                "status" to "downloading",
-                                                "songInfo" to songInfo
-                                            )
-                                        )
-                                    )
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
-                    if (downloaded <= 0L) {
-                        throw IllegalStateException("下载内容为空")
-                    }
-                    if (totalBytes >= 0L && downloaded != totalBytes) {
-                        throw IllegalStateException("下载流提前中断 ($downloaded/$totalBytes)")
-                    }
-
-                    val metadata = MediaMetadataRetriever()
-                    try {
-                        metadata.setDataSource(tempFile.absolutePath)
-                        val hasAudio = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-                        val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        val expected = songInfo?.get("dt")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
-                        val podcast = songInfo?.get("isPodcast")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
-                        check(acceptsAudio(hasAudio, duration, expected, podcast)) { "下载的音频无效或为试听片段" }
-                    } finally {
-                        metadata.release()
-                    }
-
-                    val targetFile = synchronized(indexLock) {
-                        val destination = uniqueTarget(requestedFile)
-                        // 先独占创建目标，原子替换只针对本次下载的空占位文件。
-                        Files.createFile(destination.toPath())
-                        try {
-                            try {
-                                Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                            } catch (_: AtomicMoveNotSupportedException) {
-                                Files.delete(destination.toPath())
-                                Files.move(tempFile.toPath(), destination.toPath())
-                            }
-                        } catch (failure: Exception) {
-                            if (destination.length() == 0L) destination.delete()
-                            throw failure
-                        }
-                        saveRecord(buildDownloadRecord(destination.nameWithoutExtension, destination, songInfo))
-                        destination
-                    }
-                    runCatching { exportCopyToPublicMusic(targetFile, ext) }
-
-                    eventEmitter(
-                        "music-download-progress",
-                        gson.toJson(
-                            mapOf(
-                                "filename" to rawFilename,
-                                "progress" to 100.0,
-                                "loaded" to targetFile.length(),
-                                "total" to targetFile.length(),
-                                "path" to targetFile.absolutePath,
-                                "status" to "completed",
-                                "songInfo" to songInfo
-                            )
-                        )
-                    )
-                    eventEmitter(
-                        "music-download-complete",
-                        gson.toJson(
-                            mapOf(
-                                "success" to true,
-                                "filename" to rawFilename,
-                                "path" to targetFile.absolutePath,
-                                "size" to targetFile.length(),
-                                "songInfo" to songInfo
-                            )
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Download failed for $rawFilename: ${e.message}")
-                emitError(rawFilename, e.message ?: "下载失败")
-            } finally {
-                runCatching { partFile?.takeIf { it.exists() }?.delete() }
+                )
             }
         }
         return true
     }
 
+    /**
+     * 离线下载个人自托管曲库（Navidrome / WebDAV）单曲到手机本地下载目录：
+     * 仅放行本机内置回环代理 http://127.0.0.1:<localPort>/selfhosted/stream，通过 X-Alger-Token 鉴权，
+     * 复用完全一致的 200MB 上限、音频真实性校验、原子落盘与「我的音乐 → 已下载」索引。
+     */
+    fun enqueueSelfHostedDownload(
+        payload: JsonObject,
+        localPort: Int,
+        localAuthToken: String
+    ): Boolean {
+        val url = payload.get("url")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim() ?: ""
+        val rawFilename = payload.get("filename")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+            ?: "selfhosted_${System.currentTimeMillis()}"
+        val songInfo = payload.get("songInfo")?.takeIf { it.isJsonObject }?.asJsonObject
+        val typeHint = payload.get("type")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+
+        if (localAuthToken.isBlank() || !isTrustedSelfHostedDownloadUrl(url, localPort)) {
+            emitError(rawFilename, "无效的自托管下载地址")
+            return false
+        }
+
+        eventEmitter(
+            "music-download-queued",
+            gson.toJson(mapOf("filename" to rawFilename, "songInfo" to songInfo))
+        )
+
+        scope.launch {
+            runDownloadJob(
+                rawFilename = rawFilename,
+                url = url,
+                typeHint = typeHint,
+                songInfo = songInfo
+            ) {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("X-Alger-Token", localAuthToken)
+                    .header("Accept-Encoding", "identity")
+                    .get()
+                    .build()
+                selfHostedLoopbackClient.newCall(req).execute()
+            }
+        }
+        return true
+    }
+
+    private fun runDownloadJob(
+        rawFilename: String,
+        url: String,
+        typeHint: String?,
+        songInfo: JsonObject?,
+        openResponse: () -> okhttp3.Response
+    ) {
+        var partFile: File? = null
+        try {
+            val safeName = sanitizeFilename(rawFilename)
+            val ext = resolveExt(url, typeHint)
+            val downloadDir = getDownloadDir()
+            val requestedFile = File(downloadDir, "$safeName.$ext")
+            val tempFile = File.createTempFile("music-", ".$ext.part", downloadDir)
+            partFile = tempFile
+
+            openResponse().use { resp ->
+                if (!acceptsResponse(resp.code, resp.header("Content-Range"), resp.header("Content-Type"))) {
+                    throw IllegalStateException("HTTP ${resp.code}")
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty response body")
+                val totalBytes = body.contentLength()
+                var downloaded = 0L
+                var lastReportTime = 0L
+
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            downloaded += read
+                            if (downloaded > MAX_DOWNLOAD_BYTES) {
+                                throw IllegalStateException("文件体积超过 200MB 安全上限")
+                            }
+                            output.write(buf, 0, read)
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportTime >= 250) {
+                                lastReportTime = now
+                                val progress = if (totalBytes > 0) {
+                                    ((downloaded * 100.0) / totalBytes).coerceIn(0.0, 99.5)
+                                } else 50.0
+                                eventEmitter(
+                                    "music-download-progress",
+                                    gson.toJson(
+                                        mapOf(
+                                            "filename" to rawFilename,
+                                            "progress" to progress,
+                                            "loaded" to downloaded,
+                                            "total" to if (totalBytes > 0) totalBytes else downloaded,
+                                            "path" to "",
+                                            "status" to "downloading",
+                                            "songInfo" to songInfo
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (downloaded <= 0L) {
+                    throw IllegalStateException("下载内容为空")
+                }
+                if (totalBytes >= 0L && downloaded != totalBytes) {
+                    throw IllegalStateException("下载流提前中断 ($downloaded/$totalBytes)")
+                }
+
+                val metadata = MediaMetadataRetriever()
+                try {
+                    metadata.setDataSource(tempFile.absolutePath)
+                    val hasAudio = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+                    val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    val expected = songInfo?.get("dt")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
+                    val podcast = songInfo?.get("isPodcast")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+                    check(acceptsAudio(hasAudio, duration, expected, podcast)) { "下载的音频无效或为试听片段" }
+                } finally {
+                    metadata.release()
+                }
+
+                val targetFile = synchronized(indexLock) {
+                    val destination = uniqueTarget(requestedFile)
+                    // 先独占创建目标，原子替换只针对本次下载的空占位文件。
+                    Files.createFile(destination.toPath())
+                    try {
+                        try {
+                            Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        } catch (_: AtomicMoveNotSupportedException) {
+                            Files.delete(destination.toPath())
+                            Files.move(tempFile.toPath(), destination.toPath())
+                        }
+                    } catch (failure: Exception) {
+                        if (destination.length() == 0L) destination.delete()
+                        throw failure
+                    }
+                    saveRecord(buildDownloadRecord(destination.nameWithoutExtension, destination, songInfo))
+                    destination
+                }
+                runCatching { exportCopyToPublicMusic(targetFile, ext) }
+
+                eventEmitter(
+                    "music-download-progress",
+                    gson.toJson(
+                        mapOf(
+                            "filename" to rawFilename,
+                            "progress" to 100.0,
+                            "loaded" to targetFile.length(),
+                            "total" to targetFile.length(),
+                            "path" to targetFile.absolutePath,
+                            "status" to "completed",
+                            "songInfo" to songInfo
+                        )
+                    )
+                )
+                eventEmitter(
+                    "music-download-complete",
+                    gson.toJson(
+                        mapOf(
+                            "success" to true,
+                            "filename" to rawFilename,
+                            "path" to targetFile.absolutePath,
+                            "size" to targetFile.length(),
+                            "songInfo" to songInfo
+                        )
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Download failed for $rawFilename: ${e.message}")
+            emitError(rawFilename, e.message ?: "下载失败")
+        } finally {
+            runCatching { partFile?.takeIf { it.exists() }?.delete() }
+        }
+    }
+
     private fun exportCopyToPublicMusic(sourceFile: File, ext: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mime = when (ext.lowercase()) {
+                "flac" -> "audio/flac"
+                "wav" -> "audio/wav"
+                "m4a", "aac" -> "audio/mp4"
+                "ogg", "oga" -> "audio/ogg"
+                "opus" -> "audio/opus"
+                else -> "audio/mpeg"
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, sourceFile.name)
-                put(MediaStore.Audio.Media.MIME_TYPE, if (ext == "flac") "audio/flac" else "audio/mpeg")
+                put(MediaStore.Audio.Media.MIME_TYPE, mime)
                 put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/AlgerMusicPlayer")
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }

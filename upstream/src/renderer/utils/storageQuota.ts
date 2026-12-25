@@ -98,19 +98,28 @@ export function compactStoredTrackRecord(item: any): any {
     })
     .filter((a: any) => Boolean(a && a.name));
 
+  const stripEphemeralLoopbackUrl = (raw: unknown): string => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^http:\/\/127\.0\.0\.1:\d+\/selfhosted\//i.test(s)) return '';
+    return s;
+  };
+
   const rawAlbum = item.al || item.album || item.song?.album;
+  const rawAlbumPic = rawAlbum && typeof rawAlbum === 'object' ? stripEphemeralLoopbackUrl(rawAlbum.picUrl) : '';
+  const safeItemPic = stripEphemeralLoopbackUrl(item.picUrl);
   const compactAlbum =
     rawAlbum && typeof rawAlbum === 'object'
       ? {
           ...(Number.isFinite(Number(rawAlbum.id)) ? { id: Number(rawAlbum.id) } : { id: 0 }),
           name: String(rawAlbum.name || '').trim(),
-          ...(rawAlbum.picUrl ? { picUrl: String(rawAlbum.picUrl) } : {})
+          ...(rawAlbumPic ? { picUrl: rawAlbumPic } : {})
         }
       : typeof rawAlbum === 'string' && rawAlbum.trim()
-        ? { id: 0, name: rawAlbum.trim(), ...(item.picUrl ? { picUrl: String(item.picUrl) } : {}) }
+        ? { id: 0, name: rawAlbum.trim(), ...(safeItemPic ? { picUrl: safeItemPic } : {}) }
         : undefined;
 
-  const picUrl = String(item.picUrl || compactAlbum?.picUrl || '').trim();
+  const picUrl = safeItemPic || compactAlbum?.picUrl || '';
   const duration = Number(item.dt || item.duration || item.song?.duration) || 0;
   const isLocalUrl =
     typeof item.playMusicUrl === 'string' && item.playMusicUrl.startsWith('local://');
@@ -128,6 +137,19 @@ export function compactStoredTrackRecord(item: any): any {
   if (item.source) compact.source = item.source;
   if (item.externalTrack && typeof item.externalTrack === 'object') {
     compact.externalTrack = { ...item.externalTrack };
+  }
+  if (item.selfHostedTrack && typeof item.selfHostedTrack === 'object') {
+    compact.selfHostedTrack = {
+      serverId: String(item.selfHostedTrack.serverId || ''),
+      itemId: String(item.selfHostedTrack.itemId || ''),
+      serverType: item.selfHostedTrack.serverType === 'webdav' ? 'webdav' : 'subsonic',
+      serverName: String(item.selfHostedTrack.serverName || ''),
+      ...(item.selfHostedTrack.coverId ? { coverId: String(item.selfHostedTrack.coverId) } : {}),
+      ...(item.selfHostedTrack.suffix ? { suffix: String(item.selfHostedTrack.suffix) } : {}),
+      ...(Number(item.selfHostedTrack.bitRateKbps) > 0
+        ? { bitRateKbps: Number(item.selfHostedTrack.bitRateKbps) }
+        : {})
+    };
   }
   if (item.bvid) compact.bvid = item.bvid;
   if (item.cid) compact.cid = item.cid;

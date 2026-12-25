@@ -275,6 +275,7 @@ class EmbeddedHttpServer(
                 uri == "/selfhosted/browse" -> handleSelfHostedBrowse(session)
                 uri == "/selfhosted/stream" -> return handleSelfHostedStream(session) // 私有曲库音频流不开放 CORS
                 uri == "/selfhosted/cover" -> handleSelfHostedCover(session)
+                uri == "/selfhosted/lyric" -> handleSelfHostedLyric(session)
                 uri.startsWith("/bind/") -> handlePlatformBind(session, uri)
                 else -> handleNeteaseApi(session, uri)
             }
@@ -455,6 +456,46 @@ class EmbeddedHttpServer(
             ByteArrayInputStream(bytes),
             bytes.size.toLong()
         )
+    }
+
+    private fun handleSelfHostedLyric(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val serverId = params["serverId"]?.trim().orEmpty()
+        val itemId = params["itemId"]?.trim()?.take(240).orEmpty()
+        val title = params["title"]?.trim()?.take(80).orEmpty()
+        val artist = params["artist"]?.trim()?.take(80).orEmpty()
+
+        var lyric = ""
+        var tlyric = ""
+        var source = "none"
+        if (serverId.isNotEmpty()) {
+            val nativeLrc = runCatching {
+                selfHostedLibrary.fetchLyric(serverId, itemId, title, artist)
+            }.getOrDefault("")
+            if (nativeLrc.isNotBlank()) {
+                lyric = nativeLrc
+                source = "subsonic"
+            }
+        }
+        if (lyric.isBlank() && title.isNotBlank()) {
+            val (extLrc, extTlrc) = runCatching {
+                unblockEngine.fetchExternalLyric("selfhosted", "", title, artist)
+            }.getOrDefault("" to "")
+            if (extLrc.isNotBlank()) {
+                lyric = extLrc
+                tlyric = extTlrc
+                source = "external"
+            }
+        }
+        val json = gson.toJson(
+            mapOf(
+                "code" to 200,
+                "source" to source,
+                "lrc" to mapOf("lyric" to lyric),
+                "tlyric" to mapOf("lyric" to tlyric)
+            )
+        )
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
     }
 
     private val externalCatalog = ExternalCatalogSearch()
