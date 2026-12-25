@@ -752,6 +752,36 @@ class SelfHostedLibraryManagerTest {
         assertEquals("/音乐/A+B Live.flac", parsed.tracks[0].itemId)
         assertEquals("flac", parsed.tracks[0].suffix)
         assertEquals("A+B Live", parsed.tracks[0].title)
+
+        // 模拟 Android Harmony DocumentBuilderFactoryImpl 在 setXIncludeAware(false) 抛出 UnsupportedOperationException
+        val baseFactory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        val androidLikeFactory = object : javax.xml.parsers.DocumentBuilderFactory() {
+            override fun setNamespaceAware(awareness: Boolean) {
+                super.setNamespaceAware(awareness)
+                baseFactory.isNamespaceAware = awareness
+            }
+            override fun setXIncludeAware(state: Boolean) {
+                throw UnsupportedOperationException("Android Harmony does not support XInclude")
+            }
+            override fun setExpandEntityReferences(expandEntityRef: Boolean) {
+                super.setExpandEntityReferences(expandEntityRef)
+                baseFactory.isExpandEntityReferences = expandEntityRef
+            }
+            override fun newDocumentBuilder() = baseFactory.newDocumentBuilder()
+            override fun setAttribute(name: String?, value: Any?) = baseFactory.setAttribute(name, value)
+            override fun getAttribute(name: String?) = baseFactory.getAttribute(name)
+            override fun setFeature(name: String?, value: Boolean) = baseFactory.setFeature(name, value)
+            override fun getFeature(name: String?) = baseFactory.getFeature(name)
+        }
+        val androidParsed = SelfHostedLibraryManager.parseWebDavPropfindXml(
+            xml = xml,
+            baseUrl = "https://nas.example.com/dav",
+            currentPath = "/音乐",
+            rootPath = "/音乐",
+            factoryProvider = { androidLikeFactory }
+        )
+        assertEquals(1, androidParsed.tracks.size)
+        assertEquals("/音乐/A+B Live.flac", androidParsed.tracks[0].itemId)
     }
 
     @Test

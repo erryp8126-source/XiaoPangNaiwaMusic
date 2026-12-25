@@ -4,12 +4,19 @@
     :z-index="12000"
     preset="card"
     title="个人自托管曲库"
-    style="width: min(640px, 95vw); max-height: 92vh"
-    :content-style="{ padding: '10px 14px 14px' }"
+    style="width: min(640px, 95vw); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden"
+    :content-style="{
+      padding: '10px 14px 14px',
+      display: 'flex',
+      flexDirection: 'column',
+      flex: '1 1 auto',
+      minHeight: 0,
+      overflow: 'hidden'
+    }"
   >
-    <div class="space-y-3">
+    <div class="flex flex-col gap-3 flex-1 min-h-0 overflow-hidden">
       <!-- 顶部视图切换 -->
-      <div class="flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center justify-between gap-2 flex-wrap flex-shrink-0">
         <div class="inline-flex items-center p-1 rounded-full bg-slate-100 dark:bg-[#1C1C22]">
           <button
             type="button"
@@ -50,7 +57,7 @@
       </div>
 
       <!-- ==================== 浏览曲库 ==================== -->
-      <div v-if="activeTab === 'browse'" class="space-y-3">
+      <div v-if="activeTab === 'browse'" class="flex flex-col gap-3 flex-1 min-h-0 overflow-hidden">
         <!-- 错误提示（含加载服务器失败与认证/连接异常，始终置于空态之前可见） -->
         <div
           v-if="browseError"
@@ -276,7 +283,7 @@
           </div>
 
           <!-- 内容滚动列表 -->
-          <n-scrollbar style="max-height: min(50vh, 440px)">
+          <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain pr-1 selfhosted-scroll-area">
             <div v-if="browsing" class="py-10 text-center text-xs text-slate-400">
               <i class="ri-loader-4-line text-xl animate-spin inline-block mb-1"></i>
               <div>正在读取曲库...</div>
@@ -441,15 +448,14 @@
                 当前目录或搜索条件下没有内容
               </div>
             </div>
-          </n-scrollbar>
+          </div>
         </template>
       </div>
 
       <!-- ==================== 服务器管理 ==================== -->
-      <div v-else class="space-y-3">
-        <n-scrollbar style="max-height: min(62vh, 520px)">
-          <div class="space-y-3 pr-1">
-            <!-- 已保存服务器列表 -->
+      <div v-else class="flex-1 min-h-0 overflow-y-auto overscroll-contain pr-1 selfhosted-scroll-area">
+        <div class="space-y-3 pb-2">
+          <!-- 已保存服务器列表 -->
             <div v-if="servers.length > 0" class="space-y-2">
               <div
                 v-for="srv in servers"
@@ -607,20 +613,35 @@
                     :placeholder="form.type === 'subsonic' ? '用户名（必填）' : '用户名（匿名可留空）'"
                     class="w-full h-9 px-3 rounded-xl text-xs bg-slate-50 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
                   />
-                  <input
-                    v-model="form.password"
-                    type="password"
-                    name="sh_secret"
-                    autocomplete="off"
-                    :placeholder="
-                      editingServerId && form.hasSecret
-                        ? '已存密，留空保持不变'
-                        : form.type === 'subsonic'
-                          ? '密码或 API 口令（必填）'
-                          : '密码 / 应用专用密码'
-                    "
-                    class="w-full h-9 px-3 rounded-xl text-xs bg-slate-50 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
-                  />
+                  <div class="relative">
+                    <input
+                      v-model="form.password"
+                      type="text"
+                      name="sh_secret"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      autocorrect="off"
+                      spellcheck="false"
+                      :placeholder="
+                        editingServerId && form.hasSecret
+                          ? '已存密，留空保持不变'
+                          : form.type === 'subsonic'
+                            ? '密码或 API 口令（必填）'
+                            : '密码 / 应用专用密码'
+                      "
+                      class="w-full h-9 pl-3 pr-9 rounded-xl text-xs bg-slate-50 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
+                      :class="{ 'sh-secret-masked': !showPassword }"
+                    />
+                    <button
+                      type="button"
+                      tabindex="-1"
+                      :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+                      class="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200"
+                      @click="showPassword = !showPassword"
+                    >
+                      <i :class="showPassword ? 'ri-eye-off-line' : 'ri-eye-line'" class="text-sm"></i>
+                    </button>
+                  </div>
                 </div>
                 <input
                   v-if="form.type === 'webdav'"
@@ -680,8 +701,7 @@
                 <span>密码仅使用 Android Keystore 加密存储，绝不写入明文缓存或播放链接。</span>
               </div>
             </div>
-          </div>
-        </n-scrollbar>
+        </div>
       </div>
     </div>
   </n-modal>
@@ -730,6 +750,7 @@ const emit = defineEmits<{
   (e: 'update:show', value: boolean): void;
   (e: 'playlist-imported'): void;
   (e: 'servers-changed', count: number): void;
+  (e: 'track-downloaded'): void;
 }>();
 
 const message = useMessage();
@@ -785,6 +806,7 @@ const browseState = ref<SelfHostedBrowseResponse>({
 });
 
 const editingServerId = ref('');
+const showPassword = ref(false);
 const testingForm = ref(false);
 const savingForm = ref(false);
 const testingId = ref('');
@@ -892,6 +914,7 @@ const onNativeDownloadComplete = (_: unknown, payload: any) => {
   downloadingFilenameById.delete(songId);
   if (payload?.success) {
     offlineStore.markDownloaded(songId);
+    emit('track-downloaded');
     message.success(`离线下载完成：${payload?.songInfo?.name || payload?.filename || '音频'}`);
   } else {
     message.error(`离线下载失败：${payload?.error || '请检查网络连接'}`);
@@ -941,6 +964,7 @@ const enqueueNextTrack = (track: SelfHostedTrackItem) => {
 
 const resetForm = () => {
   editingServerId.value = '';
+  showPassword.value = false;
   form.name = '';
   form.type = 'subsonic';
   form.baseUrl = '';
@@ -960,6 +984,7 @@ const openAddServerForm = () => {
 
 const editServer = (srv: SelfHostedServerSummary) => {
   editingServerId.value = srv.id;
+  showPassword.value = false;
   form.name = srv.name;
   form.type = srv.type;
   form.baseUrl = srv.baseUrl;
@@ -1385,6 +1410,7 @@ watch(
       abortActiveBrowse();
       activeBrowseReqId++;
       browsing.value = false;
+      showPassword.value = false;
       return;
     }
     await loadServers();
@@ -1395,3 +1421,14 @@ watch(
   }
 );
 </script>
+
+<style scoped>
+.selfhosted-scroll-area {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+
+.sh-secret-masked {
+  -webkit-text-security: disc;
+}
+</style>

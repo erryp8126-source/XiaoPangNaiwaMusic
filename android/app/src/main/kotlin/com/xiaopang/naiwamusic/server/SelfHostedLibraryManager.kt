@@ -660,7 +660,8 @@ class SelfHostedLibraryManager internal constructor(
             xml: String,
             baseUrl: String,
             currentPath: String,
-            rootPath: String = "/"
+            rootPath: String = "/",
+            factoryProvider: () -> DocumentBuilderFactory = { DocumentBuilderFactory.newInstance() }
         ): WebDavBrowseResult {
             val normCurrent = normalizeWebDavPath(currentPath)
             val normRoot = normalizeWebDavPath(rootPath)
@@ -677,15 +678,17 @@ class SelfHostedLibraryManager internal constructor(
                 )
             }
 
-            val dbf = DocumentBuilderFactory.newInstance().apply {
+            // Android Harmony DocumentBuilderFactoryImpl 在 setXIncludeAware(false) 会抛 UnsupportedOperationException，
+            // 必须逐项 runCatching 容错，同时由前置正则 + 抛错 EntityResolver 兜底阻断一切 DOCTYPE/XXE。
+            val dbf = factoryProvider().apply {
                 isNamespaceAware = true
                 runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
                 runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
                 runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
                 runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
                 runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
-                isXIncludeAware = false
-                isExpandEntityReferences = false
+                runCatching { isXIncludeAware = false }
+                runCatching { isExpandEntityReferences = false }
             }
 
             val doc = runCatching {

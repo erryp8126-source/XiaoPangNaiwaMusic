@@ -649,6 +649,7 @@
       v-model:show="showSelfHostedLibraryModal"
       @playlist-imported="handlePlatformPlaylistImported"
       @servers-changed="handleSelfHostedServersChanged"
+      @track-downloaded="handleSelfHostedTrackDownloaded"
     />
   </div>
 </template>
@@ -748,6 +749,10 @@ const showSelfHostedLibraryModal = ref(false);
 const selfHostedServerCount = ref(0);
 const handleSelfHostedServersChanged = (count: number) => {
   selfHostedServerCount.value = Math.max(0, Number(count) || 0);
+};
+const handleSelfHostedTrackDownloaded = () => {
+  void loadDownloadedFiles();
+  void offlineStore.refresh();
 };
 const refreshSelfHostedServerCount = async () => {
   if (!showSelfHostedEntry) return;

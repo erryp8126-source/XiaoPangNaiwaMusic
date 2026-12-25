@@ -8052,6 +8052,10 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
   assert.equal(modalSrc.includes(':global(.dark)'), false, 'SelfHostedLibraryModal must not use :global(.dark)');
   assert.ok(modalSrc.includes(':z-index="12000"'), 'SelfHostedLibraryModal must set z-index=12000');
   assert.equal(modalSrc.includes('autocomplete="current-password"'), false, 'avoid OS password autofill overlay');
+  assert.equal(modalSrc.includes('type="password"'), false, 'use masked text input to prevent OriginOS cipherchain hijack');
+  assert.ok(modalSrc.includes('sh-secret-masked'), 'password input must stay visually masked');
+  assert.ok(modalSrc.includes('overflow-y-auto overscroll-contain'), 'modal must use native touch-scrollable flex container');
+  assert.ok(modalSrc.includes("emit('track-downloaded')"), 'modal must notify MyMusicLibrary on offline download completion');
 
   // 9) 审查加固回归：非规范 IPv4 / query / fragment / IANA 文档网段拦截、端口范围、iOS 误判拦截、封面动态重建、收藏统一与 AbortSignal 透传
   for (const adversarialUrl of [
