@@ -529,6 +529,9 @@ export function isLocalFavoriteSupportedSong(
   if (isLocalFileUrl) {
     const isOnlineBackedDownload =
       songIdStr.startsWith('ext_') ||
+      songIdStr.startsWith('sh_') ||
+      song.source === 'selfhosted' ||
+      Boolean((song as any).selfHostedTrack) ||
       Boolean(song.externalTrack) ||
       (song.isDownloadedTrack === true && /^\d+$/.test(songIdStr));
     if (!isOnlineBackedDownload) {

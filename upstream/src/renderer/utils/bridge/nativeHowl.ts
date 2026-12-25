@@ -589,13 +589,17 @@ export function syncAndroidPlaybackQueue(params: {
       const shMeta = song?.selfHostedTrack;
       let resolvedUrl = song?.playMusicUrl || '';
       let resolvedCover = song?.picUrl || song?.al?.picUrl || '';
+      const isLocalOrDownloaded =
+        song?.isDownloadedTrack === true || resolvedUrl.startsWith('local://');
       if (shMeta?.serverId && shMeta?.itemId && localServerBase.startsWith('http://127.0.0.1:')) {
-        const streamQs = new URLSearchParams({
-          serverId: String(shMeta.serverId),
-          item: String(shMeta.itemId)
-        });
-        if (localAuthToken) streamQs.set('token', localAuthToken);
-        resolvedUrl = `${localServerBase}/selfhosted/stream?${streamQs.toString()}`;
+        if (!isLocalOrDownloaded) {
+          const streamQs = new URLSearchParams({
+            serverId: String(shMeta.serverId),
+            item: String(shMeta.itemId)
+          });
+          if (localAuthToken) streamQs.set('token', localAuthToken);
+          resolvedUrl = `${localServerBase}/selfhosted/stream?${streamQs.toString()}`;
+        }
         if (shMeta.coverId) {
           const coverQs = new URLSearchParams({
             serverId: String(shMeta.serverId),

@@ -86,8 +86,14 @@ export const usePlayHistoryStore = defineStore(
         const existing = musicHistory.value.splice(index, 1)[0] as SongResult & {
           lastPlayTime?: number;
         };
-        const compacted = stripHeavySongFields(existing) as SongResult & { lastPlayTime?: number };
-        compacted.count = (compacted.count || 0) + 1;
+        const merged = {
+          ...existing,
+          ...(music.source ? { source: music.source } : {}),
+          ...(music.selfHostedTrack ? { selfHostedTrack: music.selfHostedTrack } : {}),
+          ...(music.externalTrack ? { externalTrack: music.externalTrack } : {})
+        };
+        const compacted = stripHeavySongFields(merged) as SongResult & { lastPlayTime?: number };
+        compacted.count = (existing.count || 0) + 1;
         compacted.lastPlayTime = now;
         musicHistory.value.unshift(compacted);
       } else {

@@ -103,16 +103,52 @@ export interface SelfHostedEndpointOverride {
   baseUrl?: string;
   token?: string;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 const BLOCKED_HOSTS = new Set(['localhost', 'localhost.localdomain']);
 const BLOCKED_SUFFIXES = ['.local', '.internal', '.localhost'];
+const CANONICAL_IPV4_RE = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+const NUMERIC_OR_HEX_LABEL_RE = /^(?:\d+|0[xX][0-9a-fA-F]+)$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const AUTHORITY_USERINFO_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*@/;
-const LOOPBACK_BASE_RE = /^http:\/\/127\.0\.0\.1:(\d{2,5})$/;
+const LOOPBACK_BASE_RE = /^http:\/\/127\.0\.0\.1:(\d{4,5})$/;
+const EPHEMERAL_SELFHOSTED_LOOPBACK_RE = /^http:\/\/127\.0\.0\.1:\d+\/selfhosted\//i;
 const MAX_URL_LENGTH = 512;
 
+function isValidLoopbackBaseUrl(raw: string): boolean {
+  const m = LOOPBACK_BASE_RE.exec(raw);
+  if (!m) return false;
+  const port = Number(m[1]);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+export function isEphemeralSelfHostedLoopbackUrl(raw: unknown): boolean {
+  return EPHEMERAL_SELFHOSTED_LOOPBACK_RE.test(String(raw || '').trim());
+}
+
+export function sanitizeSelfHostedTrackMeta(meta: unknown): SongResult['selfHostedTrack'] | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const m = meta as Record<string, unknown>;
+  const serverId = String(m.serverId || '').trim();
+  const itemId = String(m.itemId || '').trim();
+  if (!serverId || !itemId) return undefined;
+  const coverId = String(m.coverId || '').trim();
+  const suffix = String(m.suffix || '').trim().toLowerCase();
+  const bitRateKbps = Number(m.bitRateKbps) || 0;
+  return {
+    serverId,
+    itemId,
+    serverType: m.serverType === 'webdav' ? 'webdav' : 'subsonic',
+    serverName: String(m.serverName || '').trim(),
+    ...(coverId ? { coverId } : {}),
+    ...(suffix ? { suffix } : {}),
+    ...(bitRateKbps > 0 ? { bitRateKbps } : {})
+  };
+}
+
 export function isRfc1918Ipv4Host(host: string): boolean {
+  if (!CANONICAL_IPV4_RE.test(host.trim())) return false;
   const m = IPV4_RE.exec(host.trim());
   if (!m) return false;
   const octets = m.slice(1).map((v) => Number(v));
@@ -122,15 +158,20 @@ export function isRfc1918Ipv4Host(host: string): boolean {
 }
 
 function isBlockedIpv4Literal(host: string): boolean {
+  if (!CANONICAL_IPV4_RE.test(host.trim())) return true;
   const m = IPV4_RE.exec(host.trim());
   if (!m) return false;
   const octets = m.slice(1).map((v) => Number(v));
   if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [b0, b1] = octets;
-  // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4+
+  const [b0, b1, b2] = octets;
+  // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10, 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4+
   if (b0 === 0 || b0 === 127 || b0 >= 224) return true;
   if (b0 === 169 && b1 === 254) return true;
   if (b0 === 100 && b1 >= 64 && b1 <= 127) return true;
+  if (b0 === 192 && b1 === 0 && (b2 === 0 || b2 === 2)) return true;
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true;
+  if (b0 === 198 && b1 === 51 && b2 === 100) return true;
+  if (b0 === 203 && b1 === 0 && b2 === 113) return true;
   return false;
 }
 
@@ -156,7 +197,8 @@ export function detectLanHttpHint(rawUrl: string, allowLanHttp: boolean): boolea
   if (!trimmed || AUTHORITY_USERINFO_RE.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol.toLowerCase() !== 'http:') return false;
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     return isRfc1918Ipv4Host(host);
   } catch {
@@ -218,13 +260,23 @@ export function validateSelfHostedServerForm(
     return { valid: false, error: '服务器地址格式不正确（示例：https://music.example.com）' };
   }
 
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: '服务器地址中不可内嵌用户名或密码，请在下方表单单独填写' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { valid: false, error: '服务器基础地址不应包含查询参数（?）或锚点（#）' };
+  }
+
   const protocol = parsed.protocol.toLowerCase();
   if (protocol !== 'https:' && protocol !== 'http:') {
     return { valid: false, error: '仅支持 HTTPS（或局域网 RFC1918 HTTP）协议' };
   }
 
+  // 同时提取原始主机名，防止 new URL() 把 2130706433 / 0177.0.0.1 等非规范数字 IP 静默改写
+  const rawAuthority = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '').split(/[/?#]/)[0] || '';
+  const rawHost = rawAuthority.replace(/:\d+$/, '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host) {
+  if (!host || !rawHost) {
     return { valid: false, error: '服务器地址缺少主机名' };
   }
   if (BLOCKED_HOSTS.has(host) || BLOCKED_SUFFIXES.some((s) => host.endsWith(s))) {
@@ -233,9 +285,12 @@ export function validateSelfHostedServerForm(
   if (host.includes(':')) {
     return { valid: false, error: '暂不支持 IPv6 字面量地址，请使用域名或 IPv4 地址' };
   }
-  if (IPV4_RE.test(host)) {
-    if (isBlockedIpv4Literal(host)) {
-      return { valid: false, error: '安全限制：禁止访问回环、链路本地或保留网段地址' };
+
+  const rawLabels = rawHost.split('.').filter(Boolean);
+  const looksNumericOrHex = rawLabels.length > 0 && rawLabels.every((l) => NUMERIC_OR_HEX_LABEL_RE.test(l));
+  if (looksNumericOrHex || IPV4_RE.test(host)) {
+    if (!CANONICAL_IPV4_RE.test(rawHost) || rawHost !== host || isBlockedIpv4Literal(host)) {
+      return { valid: false, error: '安全限制：禁止访问回环、非规范 IP、链路本地或保留网段地址' };
     }
     const isLan = isRfc1918Ipv4Host(host);
     if (isLan && !input.allowLanHttp) {
@@ -244,8 +299,12 @@ export function validateSelfHostedServerForm(
     if (!isLan && protocol === 'http:') {
       return { valid: false, error: '公网地址必须使用 HTTPS，禁止明文 HTTP' };
     }
-  } else if (protocol === 'http:') {
-    if (!input.allowLanHttp) {
+  } else {
+    const tld = rawLabels[rawLabels.length - 1] || '';
+    if (rawLabels.length < 2 || !/[a-z]/i.test(tld)) {
+      return { valid: false, error: '请填写完整的公网域名或局域网 IPv4 地址' };
+    }
+    if (protocol === 'http:' && !input.allowLanHttp) {
       return {
         valid: false,
         error: '公网默认仅支持 HTTPS；如需连接局域网 HTTP NAS，请勾选「允许局域网 HTTP」'
@@ -265,9 +324,10 @@ export function validateSelfHostedServerForm(
     }
   }
 
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
   return {
     valid: true,
-    normalizedBaseUrl: rawUrl.replace(/\/+$/, ''),
+    normalizedBaseUrl: `${parsed.origin}${cleanPath}`,
     normalizedRootPath: type === 'webdav' ? normalizeWebDavRootPath(input.rootPath) : '/'
   };
 }
@@ -277,15 +337,20 @@ export function getLocalSelfHostedEndpoint(
 ): { baseUrl: string; token: string } | null {
   if (override?.baseUrl) {
     const clean = override.baseUrl.trim().replace(/\/+$/, '');
-    if (!LOOPBACK_BASE_RE.test(clean)) return null;
+    if (!isValidLoopbackBaseUrl(clean)) return null;
     return { baseUrl: clean, token: String(override.token || '').trim() };
   }
   const win = (globalThis as any)?.window;
   const bridge = win?.AlgerAndroid;
   if (!bridge) return null;
   try {
-    const platform = typeof bridge.getPlatform === 'function' ? String(bridge.getPlatform() || '') : '';
-    if (platform.toLowerCase() === 'ios') return null;
+    const platformFlag = String(win.__ALGER_PLATFORM__ || '').toLowerCase();
+    const ua = String(win.navigator?.userAgent || (globalThis as any)?.navigator?.userAgent || '');
+    const bridgePlatform =
+      typeof bridge.getPlatform === 'function' ? String(bridge.getPlatform() || '').toLowerCase() : '';
+    if (platformFlag === 'ios' || bridgePlatform === 'ios' || /AlgerIOS/i.test(ua)) {
+      return null;
+    }
     const rawCfg = typeof bridge.getServerConfig === 'function' ? bridge.getServerConfig() : '';
     if (!rawCfg) return null;
     const cfg = JSON.parse(rawCfg);
@@ -312,7 +377,7 @@ export function buildSelfHostedStreamUrl(
   itemId: string
 ): string {
   const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!LOOPBACK_BASE_RE.test(cleanBase) || !serverId.trim() || !itemId.trim()) return '';
+  if (!isValidLoopbackBaseUrl(cleanBase) || !serverId.trim() || !itemId.trim()) return '';
   const params = new URLSearchParams({
     serverId: serverId.trim(),
     item: itemId.trim()
@@ -331,7 +396,7 @@ export function buildSelfHostedCoverUrl(
 ): string {
   const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
   const cleanCover = String(coverId || '').trim();
-  if (!LOOPBACK_BASE_RE.test(cleanBase) || !serverId.trim() || !cleanCover) return '';
+  if (!isValidLoopbackBaseUrl(cleanBase) || !serverId.trim() || !cleanCover) return '';
   const params = new URLSearchParams({
     serverId: serverId.trim(),
     coverId: cleanCover
@@ -340,6 +405,22 @@ export function buildSelfHostedCoverUrl(
     params.set('token', token.trim());
   }
   return `${cleanBase}/selfhosted/cover?${params.toString()}`;
+}
+
+export function resolveSelfHostedCoverUrl(
+  song: Pick<SongResult, 'picUrl' | 'al' | 'selfHostedTrack'> | null | undefined,
+  override?: SelfHostedEndpointOverride
+): string {
+  const existing = String(song?.picUrl || song?.al?.picUrl || '').trim();
+  const isEphemeral = isEphemeralSelfHostedLoopbackUrl(existing);
+  if (existing && !isEphemeral) {
+    return existing;
+  }
+  const meta = song?.selfHostedTrack;
+  if (!meta?.serverId || !meta?.coverId) return isEphemeral ? '' : existing;
+  const endpoint = getLocalSelfHostedEndpoint(override);
+  if (!endpoint) return '';
+  return buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, meta.serverId, meta.coverId);
 }
 
 export function stableSelfHostedTrackHash(input: string): string {
@@ -450,7 +531,9 @@ export function refreshSelfHostedTrackUrls<T extends SongResult>(
   );
   const freshCoverUrl = meta.coverId
     ? buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, meta.serverId, meta.coverId)
-    : song.picUrl || '';
+    : isEphemeralSelfHostedLoopbackUrl(song.picUrl)
+      ? ''
+      : song.picUrl || '';
 
   return {
     ...song,
@@ -488,6 +571,15 @@ async function requestLocalSelfHostedJson<T>(
   }
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const externalSignal = override?.signal;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller?.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
   const timer = controller
     ? setTimeout(() => controller.abort(), init.timeoutMs ?? 15000)
     : null;
@@ -520,6 +612,7 @@ async function requestLocalSelfHostedJson<T>(
     return { status: res.status, data: parsed as T };
   } finally {
     if (timer !== null) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 

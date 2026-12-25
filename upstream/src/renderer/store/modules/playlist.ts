@@ -52,15 +52,28 @@ const isOfflineNow = (): boolean => {
  * 精简 SongResult 对象，只保留持久化必要字段
  * 排除大体积字段：lyric, song, playMusicUrl, backgroundColor, primaryColor
  */
-const minifySong = (s: SongResult) => ({
-  id: s.id,
-  name: s.name,
-  picUrl: s.picUrl,
-  ar: s.ar?.map((a) => ({ id: a.id, name: a.name })),
-  al: s.al,
-  source: s.source,
-  dt: s.dt
-});
+const minifySong = (s: SongResult) => {
+  const isEphemeralLoopback = (u: unknown) =>
+    /^http:\/\/127\.0\.0\.1:\d+\/selfhosted\//i.test(String(u || '').trim());
+  const safePic = isEphemeralLoopback(s.picUrl) ? '' : s.picUrl;
+  const safeAl = s.al
+    ? {
+        ...s.al,
+        ...(isEphemeralLoopback(s.al.picUrl) ? { picUrl: '' } : {})
+      }
+    : s.al;
+  return {
+    id: s.id,
+    name: s.name,
+    picUrl: safePic,
+    ar: s.ar?.map((a) => ({ id: a.id, name: a.name })),
+    al: safeAl,
+    source: s.source,
+    dt: s.dt,
+    ...(s.externalTrack ? { externalTrack: { ...s.externalTrack } } : {}),
+    ...(s.selfHostedTrack ? { selfHostedTrack: { ...s.selfHostedTrack } } : {})
+  };
+};
 
 const minifySongList = (list: SongResult[] | undefined) => list?.map(minifySong) ?? [];
 

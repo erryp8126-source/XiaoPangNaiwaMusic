@@ -125,6 +125,14 @@ class AndroidJsBridge(
             return ""
         }
 
+        internal fun isBridgeAccessibleSecretKey(key: String): Boolean {
+            val clean = key.trim()
+            if (clean.isEmpty()) return false
+            // 严禁前端 JS 通过通用凭据桥读写原生自托管曲库专属密钥
+            if (clean.startsWith("sh_lib_secret_", ignoreCase = true)) return false
+            return true
+        }
+
         internal fun isExternalAudioDeviceType(type: Int): Boolean {
             return when (type) {
                 AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -302,17 +310,17 @@ class AndroidJsBridge(
                     "secure-set-secret" -> {
                         val key = payload.get("key")?.asString ?: ""
                         val value = payload.get("value")?.asString ?: ""
-                        val ok = secureStore.setSecret(key, value)
+                        val ok = if (isBridgeAccessibleSecretKey(key)) secureStore.setSecret(key, value) else false
                         callbackDispatcher(callbackId, true, if (ok) "true" else "false")
                     }
                     "secure-get-secret" -> {
                         val key = payload.get("key")?.asString ?: ""
-                        val secret = secureStore.getSecret(key)
+                        val secret = if (isBridgeAccessibleSecretKey(key)) secureStore.getSecret(key) else ""
                         callbackDispatcher(callbackId, true, gson.toJson(secret))
                     }
                     "secure-remove-secret" -> {
                         val key = payload.get("key")?.asString ?: ""
-                        val ok = secureStore.removeSecret(key)
+                        val ok = if (isBridgeAccessibleSecretKey(key)) secureStore.removeSecret(key) else false
                         callbackDispatcher(callbackId, true, if (ok) "true" else "false")
                     }
                     "clear-netease-cookies" -> {
@@ -984,17 +992,17 @@ class AndroidJsBridge(
 
     @JavascriptInterface
     fun secureSetSecret(key: String, value: String): Boolean {
-        return secureStore.setSecret(key, value)
+        return if (isBridgeAccessibleSecretKey(key)) secureStore.setSecret(key, value) else false
     }
 
     @JavascriptInterface
     fun secureGetSecret(key: String): String {
-        return secureStore.getSecret(key)
+        return if (isBridgeAccessibleSecretKey(key)) secureStore.getSecret(key) else ""
     }
 
     @JavascriptInterface
     fun secureRemoveSecret(key: String): Boolean {
-        return secureStore.removeSecret(key)
+        return if (isBridgeAccessibleSecretKey(key)) secureStore.removeSecret(key) else false
     }
 
     @JavascriptInterface

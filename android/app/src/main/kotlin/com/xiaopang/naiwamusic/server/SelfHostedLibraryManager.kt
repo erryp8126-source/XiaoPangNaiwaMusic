@@ -4,30 +4,40 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.xiaopang.naiwamusic.config.SecureCredentialStore
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import org.w3c.dom.Element
+import org.xml.sax.EntityResolver
+import org.xml.sax.InputSource
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.SocketFactory
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -48,7 +58,9 @@ class SelfHostedLibraryManager internal constructor(
 ) {
     constructor(context: Context) : this(
         configStore = PrefsConfigStore(context.applicationContext),
-        secretStore = KeystoreSecretStore(SecureCredentialStore(context.applicationContext))
+        secretStore = KeystoreSecretStore(
+            SecureCredentialStore(context.applicationContext, SELFHOSTED_SECRETS_PREFS_NAME)
+        )
     )
 
     internal interface ConfigStore {
@@ -177,12 +189,14 @@ class SelfHostedLibraryManager internal constructor(
 
     companion object {
         private const val PREFS_NAME = "alger_selfhosted_library_v1"
+        private const val SELFHOSTED_SECRETS_PREFS_NAME = "alger_selfhosted_secure_secrets"
         private const val KEY_SERVERS = "servers_json"
         private const val SECRET_KEY_PREFIX = "sh_lib_secret_"
         const val TYPE_SUBSONIC = "subsonic"
         const val TYPE_WEBDAV = "webdav"
         const val MAX_SERVERS = 4
         private const val MAX_COVER_BYTES = 2 * 1024 * 1024
+        private const val MAX_TEXT_BODY_BYTES = 4 * 1024 * 1024
         private const val SUBSONIC_API_VERSION = "1.16.1"
         private const val SUBSONIC_CLIENT_NAME = "XiaoPangNaiwaMusic"
         private const val PROPFIND_BODY =
@@ -190,10 +204,85 @@ class SelfHostedLibraryManager internal constructor(
 
         private val SERVER_ID_REGEX = Regex("^[a-z0-9_-]{4,24}$")
         private val AUTHORITY_USERINFO_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@""")
+        private val CANONICAL_IPV4_REGEX = Regex("""^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$""")
+        private val NUMERIC_OR_HEX_LABEL_REGEX = Regex("""^(?:\d+|0[xX][0-9a-fA-F]+)$""")
+        private val SINGLE_BYTE_RANGE_REGEX = Regex("""^bytes=(?:\d+-\d*|\d*-\d+)$""")
+        private val XML_DOCTYPE_OR_ENTITY_REGEX = Regex("""<!(?:DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
         private val BLOCKED_HOSTNAMES = setOf("localhost", "localhost.localdomain")
         private val BLOCKED_HOST_SUFFIXES = setOf(".local", ".internal", ".localhost")
         private val AUDIO_EXTS = setOf("mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav")
+        private val ALLOWED_COVER_MIMES = setOf("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif")
         private val LEADING_TRACK_NUM_REGEX = Regex("""^\s*(?:\d{1,3}\s*[-._、)\]]\s*)+""")
+
+        private fun JsonObject.objOrNull(key: String): JsonObject? =
+            get(key)?.takeIf { !it.isJsonNull && it.isJsonObject }?.asJsonObject
+
+        private fun JsonObject.arrOrNull(key: String): JsonArray? =
+            get(key)?.takeIf { !it.isJsonNull && it.isJsonArray }?.asJsonArray
+
+        private fun JsonObject.strOrEmpty(key: String): String =
+            get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim().orEmpty()
+
+        private fun JsonObject.intOrZero(key: String): Int =
+            get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()?.toDoubleOrNull()?.toInt() ?: 0
+
+        private fun JsonObject.longOrZero(key: String): Long =
+            get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()?.toDoubleOrNull()?.toLong() ?: 0L
+
+        internal fun readBoundedBytes(body: ResponseBody, maxBytes: Int): ByteArray? {
+            val declared = body.contentLength()
+            if (declared > maxBytes.toLong()) return null
+            val out = ByteArrayOutputStream(minOf(if (declared > 0) declared.toInt() else 8192, maxBytes))
+            val buf = ByteArray(8192)
+            var total = 0
+            body.byteStream().use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+            }
+            return out.toByteArray()
+        }
+
+        internal fun readBoundedString(body: ResponseBody, maxBytes: Int = MAX_TEXT_BODY_BYTES): String? {
+            val bytes = readBoundedBytes(body, maxBytes) ?: return null
+            return String(bytes, Charsets.UTF_8)
+        }
+
+        internal fun decodeUriPathPercent(raw: String): String {
+            if (!raw.contains('%')) return raw
+            val out = ByteArrayOutputStream(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (ch == '%' && i + 2 < raw.length) {
+                    val hi = Character.digit(raw[i + 1], 16)
+                    val lo = Character.digit(raw[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                val encodedChar = ch.toString().toByteArray(Charsets.UTF_8)
+                out.write(encodedChar)
+                i++
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
+        internal fun sameServerOrigin(a: URI, b: URI): Boolean {
+            val schemeA = a.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val schemeB = b.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val hostA = a.host?.lowercase(Locale.ROOT)?.trim()?.trimEnd('.').orEmpty()
+            val hostB = b.host?.lowercase(Locale.ROOT)?.trim()?.trimEnd('.').orEmpty()
+            val portA = if (a.port > 0) a.port else if (schemeA == "https") 443 else 80
+            val portB = if (b.port > 0) b.port else if (schemeB == "https") 443 else 80
+            return schemeA.isNotEmpty() && schemeA == schemeB && hostA == hostB && portA == portB
+        }
 
         internal fun secretKeyFor(serverId: String): String = "$SECRET_KEY_PREFIX$serverId"
 
@@ -234,45 +323,86 @@ class SelfHostedLibraryManager internal constructor(
             return false
         }
 
+        private fun parseCanonicalIpv4OrNull(host: String): InetAddress? {
+            if (!CANONICAL_IPV4_REGEX.matches(host)) return null
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val bytes = ByteArray(4)
+            for (i in 0 until 4) {
+                val n = parts[i].toIntOrNull() ?: return null
+                if (n !in 0..255) return null
+                bytes[i] = n.toByte()
+            }
+            return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+        }
+
         internal fun validateServerUrlSyntax(rawUrl: String, allowLanHttp: Boolean): URI? {
             val trimmed = rawUrl.trim()
             if (trimmed.isEmpty() || trimmed.length > 512) return null
             if (AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return null
+            val httpUrl = trimmed.toHttpUrlOrNull() ?: return null
+            if (httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty()) return null
+            if (httpUrl.encodedQuery != null || httpUrl.encodedFragment != null) return null
             val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
-            if (parsed.rawUserInfo != null) return null
-            val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (parsed.rawUserInfo != null || parsed.rawQuery != null || parsed.rawFragment != null) return null
+            val scheme = httpUrl.scheme.lowercase(Locale.ROOT)
             if (scheme != "https" && !(allowLanHttp && scheme == "http")) return null
-            val host = parsed.host?.lowercase(Locale.ROOT)?.trim()?.trimEnd('.') ?: return null
-            if (host.isEmpty()) return null
-            if (host in BLOCKED_HOSTNAMES || BLOCKED_HOST_SUFFIXES.any { host.endsWith(it) }) return null
-            // IP 字面量立即可判，避免非 RFC1918 私网或云元数据地址入库
-            val cleanLiteral = host.removePrefix("[").removeSuffix("]")
-            val isIpLiteral = cleanLiteral.contains(':') || Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""").matches(cleanLiteral)
-            if (isIpLiteral) {
+            val rawHost = (parsed.host ?: httpUrl.host).lowercase(Locale.ROOT).trim().trimEnd('.')
+            if (rawHost.isEmpty()) return null
+            if (rawHost in BLOCKED_HOSTNAMES || BLOCKED_HOST_SUFFIXES.any { rawHost.endsWith(it) }) return null
+
+            val cleanLiteral = rawHost.removePrefix("[").removeSuffix("]")
+            val isIpv6Literal = cleanLiteral.contains(':')
+            val canonicalIpv4 = parseCanonicalIpv4OrNull(cleanLiteral)
+            val labels = cleanLiteral.split('.').filter { it.isNotEmpty() }
+
+            if (isIpv6Literal) {
                 val addrs = runCatching { InetAddress.getAllByName(cleanLiteral) }.getOrNull() ?: return null
                 if (addrs.isEmpty()) return null
+                if (scheme == "http") return null
+                if (addrs.any { !isAllowedTargetAddress(it, allowLanHttp) }) return null
+            } else if (canonicalIpv4 != null) {
                 if (scheme == "http") {
-                    if (!allowLanHttp || addrs.any { !isPrivateRfc1918Ipv4(it) }) return null
+                    if (!allowLanHttp || !isPrivateRfc1918Ipv4(canonicalIpv4)) return null
                 } else {
-                    if (addrs.any { !isAllowedTargetAddress(it, allowLanHttp) }) return null
+                    if (!isAllowedTargetAddress(canonicalIpv4, allowLanHttp)) return null
                 }
+            } else {
+                // 公网或域名地址强制要求 HTTPS；明文 HTTP 仅允许已显式放行的 RFC1918 规范 IPv4 字面量
+                if (scheme == "http") return null
+                // 拒绝一切非规范数字/八进制/十六进制 IPv4 字面量（如 2130706433、0177.0.0.1、0x7f.0.0.1）
+                if (labels.isEmpty() || labels.all { NUMERIC_OR_HEX_LABEL_REGEX.matches(it) }) {
+                    return null
+                }
+                // 域名必须至少包含两段且顶级域含字母，防止纯数字伪造或 OkHttp RouteSelector 跳过 DNS 校验
+                val tld = labels.last()
+                if (labels.size < 2 || !tld.any { it in 'a'..'z' }) {
+                    return null
+                }
+                // 同时检查 OkHttp 归一化后的 host 与原始 host 一致
+                val okHost = httpUrl.host.lowercase(Locale.ROOT).trimEnd('.')
+                if (okHost != cleanLiteral) return null
             }
             return parsed
         }
 
-        internal fun normalizeWebDavPath(rawPath: String?): String {
-            val trimmed = rawPath?.trim().orEmpty()
-            if (trimmed.isEmpty() || trimmed == "/") return "/"
-            val decoded = runCatching { URLDecoder.decode(trimmed, "UTF-8") }.getOrDefault(trimmed)
-            val segments = decoded.split('/').map { it.trim() }.filter { it.isNotEmpty() }
-            if (segments.any { it == "." || it == ".." || it.contains('\\') || it.any { ch -> ch.code < 0x20 } }) {
-                return "/"
+        internal fun normalizeWebDavPathOrNull(rawPath: String?): String? {
+            if (rawPath == null) return "/"
+            val s = rawPath.trim()
+            if (s.isEmpty() || s == "/") return "/"
+            if (s.contains('\\') || s.any { it.code < 0x20 }) return null
+            val segments = s.split('/').filter { it.isNotEmpty() }
+            if (segments.any { it == "." || it == ".." }) {
+                return null
             }
             return "/" + segments.joinToString("/")
         }
 
+        internal fun normalizeWebDavPath(rawPath: String?): String =
+            normalizeWebDavPathOrNull(rawPath) ?: "/"
+
         internal fun parentWebDavPath(currentPath: String, rootPath: String): String? {
-            val normCur = normalizeWebDavPath(currentPath)
+            val normCur = normalizeWebDavPathOrNull(currentPath) ?: return null
             val normRoot = normalizeWebDavPath(rootPath)
             if (normCur == normRoot || normCur == "/") return null
             if (normRoot != "/" && !normCur.startsWith("$normRoot/")) return null
@@ -282,9 +412,9 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun isWithinWebDavRoot(path: String, rootPath: String): Boolean {
+            val normPath = normalizeWebDavPathOrNull(path) ?: return false
             val normRoot = normalizeWebDavPath(rootPath)
             if (normRoot == "/") return true
-            val normPath = normalizeWebDavPath(path)
             return normPath == normRoot || normPath.startsWith("$normRoot/")
         }
 
@@ -323,46 +453,51 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun parseSubsonicError(rawJson: String): Pair<Int, String>? {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return null
-            val sub = root.getAsJsonObject("subsonic-response") ?: return null
-            if (sub.get("status")?.asString == "ok") return null
-            val errObj = sub.getAsJsonObject("error")
-            val code = errObj?.get("code")?.takeIf { !it.isJsonNull }?.asInt ?: 0
-            val msg = errObj?.get("message")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                .ifEmpty { "服务返回失败状态" }
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+            val sub = root.objOrNull("subsonic-response") ?: return null
+            if (sub.strOrEmpty("status") == "ok") return null
+            val errObj = sub.objOrNull("error")
+            val code = errObj?.intOrZero("code") ?: 0
+            val msg = errObj?.strOrEmpty("message").orEmpty().ifEmpty { "服务返回失败状态" }
             return code to msg
+        }
+
+        internal fun isValidSubsonicOkEnvelope(rawJson: String): Boolean {
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return false
+            val sub = root.objOrNull("subsonic-response") ?: return false
+            return sub.strOrEmpty("status") == "ok"
         }
 
         internal fun isSubsonicAuthErrorCode(code: Int): Boolean =
             code in setOf(40, 41, 42, 43, 44, 50)
 
         internal fun parseSubsonicTrackList(rawJson: String): List<SelfHostedTrack> {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
-            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
-            if (sub.get("status")?.asString != "ok") return emptyList()
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
+            val sub = root.objOrNull("subsonic-response") ?: return emptyList()
+            if (sub.strOrEmpty("status") != "ok") return emptyList()
 
-            val songArray = sub.getAsJsonObject("randomSongs")?.getAsJsonArray("song")
-                ?: sub.getAsJsonObject("searchResult3")?.getAsJsonArray("song")
-                ?: sub.getAsJsonObject("playlist")?.getAsJsonArray("entry")
-                ?: sub.getAsJsonObject("album")?.getAsJsonArray("song")
+            val songArray = sub.objOrNull("randomSongs")?.arrOrNull("song")
+                ?: sub.objOrNull("searchResult3")?.arrOrNull("song")
+                ?: sub.objOrNull("playlist")?.arrOrNull("entry")
+                ?: sub.objOrNull("album")?.arrOrNull("song")
                 ?: return emptyList()
 
             val out = ArrayList<SelfHostedTrack>(songArray.size())
             for (el in songArray) {
-                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
-                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val title = o.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val o = el?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val id = o.strOrEmpty("id")
+                val title = o.strOrEmpty("title")
                 if (id.isEmpty() || title.isEmpty()) continue
-                val artist = o.get("artist")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val album = o.get("album")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val durationSec = o.get("duration")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toLongOrNull() ?: 0L
-                val size = o.get("size")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toLongOrNull() ?: 0L
-                val suffix = o.get("suffix")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                val bitRate = o.get("bitRate")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toIntOrNull() ?: 0
-                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val artist = o.strOrEmpty("artist")
+                val album = o.strOrEmpty("album")
+                val durationSec = o.longOrZero("duration")
+                val size = o.longOrZero("size")
+                val suffix = o.strOrEmpty("suffix").lowercase(Locale.ROOT)
+                val bitRate = o.intOrZero("bitRate")
+                val coverId = o.strOrEmpty("coverArt")
                 out.add(
                     SelfHostedTrack(
                         itemId = id,
@@ -381,45 +516,43 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun parseSubsonicPlaylists(rawJson: String): List<SelfHostedPlaylist> {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
-            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
-            if (sub.get("status")?.asString != "ok") return emptyList()
-            val arr = sub.getAsJsonObject("playlists")?.getAsJsonArray("playlist") ?: return emptyList()
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
+            val sub = root.objOrNull("subsonic-response") ?: return emptyList()
+            if (sub.strOrEmpty("status") != "ok") return emptyList()
+            val arr = sub.objOrNull("playlists")?.arrOrNull("playlist") ?: return emptyList()
             val out = ArrayList<SelfHostedPlaylist>(arr.size())
             for (el in arr) {
-                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
-                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val o = el?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val id = o.strOrEmpty("id")
+                val name = o.strOrEmpty("name")
                 if (id.isEmpty() || name.isEmpty()) continue
-                val count = o.get("songCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toIntOrNull() ?: 0
-                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val count = o.intOrZero("songCount")
+                val coverId = o.strOrEmpty("coverArt")
                 out.add(SelfHostedPlaylist(id = id, name = name, songCount = count.coerceAtLeast(0), coverId = coverId))
             }
             return out
         }
 
         internal fun parseSubsonicAlbumList(rawJson: String): List<SelfHostedAlbum> {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
-            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
-            if (sub.get("status")?.asString != "ok") return emptyList()
-            val arr = sub.getAsJsonObject("albumList2")?.getAsJsonArray("album")
-                ?: sub.getAsJsonObject("artist")?.getAsJsonArray("album")
-                ?: sub.getAsJsonObject("searchResult3")?.getAsJsonArray("album")
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
+            val sub = root.objOrNull("subsonic-response") ?: return emptyList()
+            if (sub.strOrEmpty("status") != "ok") return emptyList()
+            val arr = sub.objOrNull("albumList2")?.arrOrNull("album")
+                ?: sub.objOrNull("artist")?.arrOrNull("album")
+                ?: sub.objOrNull("searchResult3")?.arrOrNull("album")
                 ?: return emptyList()
             val out = ArrayList<SelfHostedAlbum>(arr.size())
             for (el in arr) {
-                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
-                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                    .ifEmpty { o.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty() }
+                val o = el?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val id = o.strOrEmpty("id")
+                val name = o.strOrEmpty("name").ifEmpty { o.strOrEmpty("title") }
                 if (id.isEmpty() || name.isEmpty()) continue
-                val artist = o.get("artist")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val count = o.get("songCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toIntOrNull() ?: 0
-                val year = o.get("year")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toIntOrNull() ?: 0
-                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val artist = o.strOrEmpty("artist")
+                val count = o.intOrZero("songCount")
+                val year = o.intOrZero("year")
+                val coverId = o.strOrEmpty("coverArt")
                 out.add(
                     SelfHostedAlbum(
                         id = id,
@@ -435,22 +568,22 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun parseSubsonicArtists(rawJson: String): List<SelfHostedArtist> {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
-            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
-            if (sub.get("status")?.asString != "ok") return emptyList()
-            val indexArr = sub.getAsJsonObject("artists")?.getAsJsonArray("index") ?: return emptyList()
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
+            val sub = root.objOrNull("subsonic-response") ?: return emptyList()
+            if (sub.strOrEmpty("status") != "ok") return emptyList()
+            val indexArr = sub.objOrNull("artists")?.arrOrNull("index") ?: return emptyList()
             val out = ArrayList<SelfHostedArtist>()
             for (idxEl in indexArr) {
-                val idxObj = runCatching { idxEl.asJsonObject }.getOrNull() ?: continue
-                val artistArr = idxObj.getAsJsonArray("artist") ?: continue
+                val idxObj = idxEl?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val artistArr = idxObj.arrOrNull("artist") ?: continue
                 for (aEl in artistArr) {
-                    val o = runCatching { aEl.asJsonObject }.getOrNull() ?: continue
-                    val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                    val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    val o = aEl?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val id = o.strOrEmpty("id")
+                    val name = o.strOrEmpty("name")
                     if (id.isEmpty() || name.isEmpty()) continue
-                    val albumCount = o.get("albumCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                        ?.asString?.toIntOrNull() ?: 0
-                    val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    val albumCount = o.intOrZero("albumCount")
+                    val coverId = o.strOrEmpty("coverArt")
                     out.add(
                         SelfHostedArtist(
                             id = id,
@@ -474,29 +607,29 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun parseSubsonicStructuredLyrics(rawJson: String): String {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return ""
-            val sub = root.getAsJsonObject("subsonic-response") ?: return ""
-            if (sub.get("status")?.asString != "ok") return ""
-            val list = sub.getAsJsonObject("lyricsList")?.getAsJsonArray("structuredLyrics") ?: return ""
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return ""
+            val sub = root.objOrNull("subsonic-response") ?: return ""
+            if (sub.strOrEmpty("status") != "ok") return ""
+            val list = sub.objOrNull("lyricsList")?.arrOrNull("structuredLyrics") ?: return ""
             if (list.size() == 0) return ""
 
             // 优先选择带时间戳的 synced 歌词，否则回退纯文本歌词
-            val candidates = list.mapNotNull { runCatching { it.asJsonObject }.getOrNull() }
+            val candidates = list.mapNotNull { it?.takeIf { el -> el.isJsonObject }?.asJsonObject }
             val chosen = candidates.firstOrNull {
-                it.get("synced")?.takeIf { s -> !s.isJsonNull }?.asBoolean == true
+                it.get("synced")?.takeIf { s -> !s.isJsonNull && s.isJsonPrimitive }?.asBoolean == true
             } ?: candidates.firstOrNull() ?: return ""
 
-            val synced = chosen.get("synced")?.takeIf { !it.isJsonNull }?.asBoolean == true
-            val offsetMs = chosen.get("offset")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                ?.asString?.toLongOrNull() ?: 0L
-            val lines = chosen.getAsJsonArray("line") ?: return ""
+            val synced = chosen.get("synced")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asBoolean == true
+            val offsetMs = chosen.longOrZero("offset")
+            val lines = chosen.arrOrNull("line") ?: return ""
             val sb = StringBuilder()
             for (lineEl in lines) {
-                val lo = runCatching { lineEl.asJsonObject }.getOrNull() ?: continue
-                val value = lo.get("value")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val lo = lineEl?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val value = lo.strOrEmpty("value")
                 if (value.isEmpty()) continue
                 val startMs = lo.get("start")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
-                    ?.asString?.toLongOrNull()
+                    ?.asString?.trim()?.toDoubleOrNull()?.toLong()
                 if (sb.isNotEmpty()) sb.append('\n')
                 if (synced && startMs != null) {
                     sb.append(formatLrcTimestampMs((startMs + offsetMs).coerceAtLeast(0L))).append(value)
@@ -508,17 +641,16 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         internal fun parseSubsonicLegacyLyrics(rawJson: String): String {
-            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return ""
-            val sub = root.getAsJsonObject("subsonic-response") ?: return ""
-            if (sub.get("status")?.asString != "ok") return ""
-            val lyricsEl = sub.get("lyrics") ?: return ""
+            val root = runCatching { JsonParser.parseString(rawJson) }
+                .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return ""
+            val sub = root.objOrNull("subsonic-response") ?: return ""
+            if (sub.strOrEmpty("status") != "ok") return ""
+            val lyricsEl = sub.get("lyrics")?.takeIf { !it.isJsonNull } ?: return ""
             return when {
                 lyricsEl.isJsonPrimitive -> lyricsEl.asString.trim()
                 lyricsEl.isJsonObject -> {
                     val obj = lyricsEl.asJsonObject
-                    obj.get("value")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                        ?: obj.get("content")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                        ?: ""
+                    obj.strOrEmpty("value").ifEmpty { obj.strOrEmpty("content") }
                 }
                 else -> ""
             }
@@ -532,8 +664,18 @@ class SelfHostedLibraryManager internal constructor(
         ): WebDavBrowseResult {
             val normCurrent = normalizeWebDavPath(currentPath)
             val normRoot = normalizeWebDavPath(rootPath)
-            val basePath = runCatching { URI(baseUrl).rawPath?.trimEnd('/').orEmpty() }.getOrDefault("")
-            val fullCurrentComparable = (basePath + if (normCurrent == "/") "" else normCurrent).trimEnd('/').ifEmpty { "/" }
+            val rawBasePath = runCatching { URI(baseUrl).rawPath.orEmpty() }.getOrDefault("")
+            val decodedBasePath = decodeUriPathPercent(rawBasePath).trimEnd('/')
+            val fullCurrentComparable = (decodedBasePath + if (normCurrent == "/") "" else normCurrent).trimEnd('/').ifEmpty { "/" }
+
+            if (XML_DOCTYPE_OR_ENTITY_REGEX.containsMatchIn(xml)) {
+                return WebDavBrowseResult(
+                    currentPath = normCurrent,
+                    parentPath = parentWebDavPath(normCurrent, normRoot),
+                    folders = emptyList(),
+                    tracks = emptyList()
+                )
+            }
 
             val dbf = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
@@ -547,7 +689,11 @@ class SelfHostedLibraryManager internal constructor(
             }
 
             val doc = runCatching {
-                dbf.newDocumentBuilder().parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+                val builder = dbf.newDocumentBuilder()
+                builder.setEntityResolver(EntityResolver { _, _ ->
+                    throw SecurityException("External XML entities are forbidden")
+                })
+                builder.parse(InputSource(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8))))
             }.getOrNull() ?: return WebDavBrowseResult(
                 currentPath = normCurrent,
                 parentPath = parentWebDavPath(normCurrent, normRoot),
@@ -569,8 +715,7 @@ class SelfHostedLibraryManager internal constructor(
                 } else {
                     rawHref.substringBefore('?')
                 }
-                val decodedFullPath = runCatching { URLDecoder.decode(hrefPathRaw, "UTF-8") }
-                    .getOrDefault(hrefPathRaw)
+                val decodedFullPath = decodeUriPathPercent(hrefPathRaw)
                     .trimEnd('/')
                     .ifEmpty { "/" }
 
@@ -578,27 +723,36 @@ class SelfHostedLibraryManager internal constructor(
                     continue
                 }
 
-                val relPathRaw = if (basePath.isNotEmpty() && decodedFullPath.startsWith(basePath)) {
-                    decodedFullPath.removePrefix(basePath).ifEmpty { "/" }
+                val relPathRaw = if (decodedBasePath.isNotEmpty()) {
+                    when {
+                        decodedFullPath == decodedBasePath -> "/"
+                        decodedFullPath.startsWith("$decodedBasePath/") -> decodedFullPath.removePrefix(decodedBasePath)
+                        else -> continue
+                    }
                 } else {
                     decodedFullPath
                 }
-                val normItemPath = normalizeWebDavPath(relPathRaw)
+                val normItemPath = normalizeWebDavPathOrNull(relPathRaw) ?: continue
                 if (normItemPath == normCurrent || normItemPath == "/") continue
-                if (normRoot != "/" && !normItemPath.startsWith("$normRoot/") && normItemPath != normRoot) continue
+                if (!isWithinWebDavRoot(normItemPath, normRoot)) continue
 
                 val isCollection = respEl.getElementsByTagNameNS("*", "collection").length > 0 || rawHref.endsWith("/")
+                val hrefLeafName = normItemPath.substringAfterLast('/')
                 val displayName = firstChildText(respEl, "displayname").trim()
-                val leafName = displayName.ifEmpty { normItemPath.substringAfterLast('/') }.trim()
-                if (leafName.isEmpty() || leafName.startsWith(".")) continue
+                val leafName = displayName.ifEmpty { hrefLeafName }.trim()
+                if (leafName.isEmpty() || leafName.startsWith(".") || hrefLeafName.startsWith(".")) continue
 
                 if (isCollection) {
                     folders.add(SelfHostedFolder(name = leafName, path = normItemPath))
                 } else {
-                    val ext = leafName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    // 优先从 href 真实文件名提取扩展名，避免 Nextcloud/NAS displayname 省略扩展名导致误过滤
+                    val hrefExt = hrefLeafName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    val dispExt = leafName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    val ext = if (hrefExt in AUDIO_EXTS) hrefExt else dispExt
                     if (ext !in AUDIO_EXTS) continue
                     val sizeBytes = firstChildText(respEl, "getcontentlength").trim().toLongOrNull() ?: 0L
-                    val (title, artist) = parseAudioFilenameMeta(leafName)
+                    val metaSource = if (displayName.isNotEmpty()) displayName else hrefLeafName
+                    val (title, artist) = parseAudioFilenameMeta(metaSource)
                     val album = normCurrent.substringAfterLast('/').takeIf { it.isNotBlank() }.orEmpty()
                     tracks.add(
                         SelfHostedTrack(
@@ -630,7 +784,11 @@ class SelfHostedLibraryManager internal constructor(
             return nodes.item(0)?.textContent?.trim().orEmpty()
         }
 
-        internal fun encodeWebDavRelativeUrl(baseUrl: String, relPath: String): String {
+        internal fun encodeWebDavRelativeUrl(
+            baseUrl: String,
+            relPath: String,
+            trailingSlash: Boolean = false
+        ): String {
             val cleanBase = baseUrl.trimEnd('/')
             val normPath = normalizeWebDavPath(relPath)
             if (normPath == "/") return "$cleanBase/"
@@ -640,7 +798,7 @@ class SelfHostedLibraryManager internal constructor(
                 .joinToString("/") { seg ->
                     URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
                 }
-            return "$cleanBase/$encodedSegments"
+            return if (trailingSlash) "$cleanBase/$encodedSegments/" else "$cleanBase/$encodedSegments"
         }
 
         internal fun guessAudioMimeForSuffix(suffix: String): String = when (suffix.lowercase(Locale.ROOT)) {
@@ -657,6 +815,69 @@ class SelfHostedLibraryManager internal constructor(
 
     private val gson = Gson()
     private val lock = Any()
+
+    // 复用单个共享 ConnectionPool 与 Dispatcher，避免高频封面/浏览请求重复建池泄露线程
+    private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private class SafeValidatingSocketFactory(
+        private val delegate: SocketFactory,
+        private val scheme: String,
+        private val allowLanHttp: Boolean
+    ) : SocketFactory() {
+        private fun checkAddress(addr: InetAddress) {
+            val valid = if (scheme == "http") {
+                allowLanHttp && isPrivateRfc1918Ipv4(addr)
+            } else {
+                isAllowedTargetAddress(addr, allowLanHttp)
+            }
+            if (!valid) {
+                throw IOException("Blocked disallowed destination IP address")
+            }
+        }
+
+        override fun createSocket(): Socket = object : Socket() {
+            override fun connect(endpoint: SocketAddress?) {
+                val inet = (endpoint as? InetSocketAddress)?.address
+                    ?: throw IOException("Blocked unresolved self-hosted socket endpoint")
+                checkAddress(inet)
+                super.connect(endpoint)
+            }
+
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                val inet = (endpoint as? InetSocketAddress)?.address
+                    ?: throw IOException("Blocked unresolved self-hosted socket endpoint")
+                checkAddress(inet)
+                super.connect(endpoint, timeout)
+            }
+        }
+
+        override fun createSocket(host: String, port: Int): Socket {
+            val addr = InetAddress.getByName(host)
+            checkAddress(addr)
+            return delegate.createSocket(addr, port)
+        }
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+            val addr = InetAddress.getByName(host)
+            checkAddress(addr)
+            return delegate.createSocket(addr, port, localHost, localPort)
+        }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            checkAddress(host)
+            return delegate.createSocket(host, port)
+        }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+            checkAddress(address)
+            return delegate.createSocket(address, port, localAddress, localPort)
+        }
+    }
 
     private fun buildClient(serverUri: URI, allowLanHttp: Boolean, readTimeoutSec: Long = 20L): OkHttpClient {
         val expectedHost = serverUri.host.lowercase(Locale.ROOT).trimEnd('.')
@@ -682,10 +903,11 @@ class SelfHostedLibraryManager internal constructor(
                 return resolved
             }
         }
-        return OkHttpClient.Builder()
+        return baseHttpClient.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .dns(safeDns)
+            .socketFactory(SafeValidatingSocketFactory(SocketFactory.getDefault(), scheme, allowLanHttp))
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -750,20 +972,34 @@ class SelfHostedLibraryManager internal constructor(
             if (existingIdx < 0 && current.size >= MAX_SERVERS) {
                 return@synchronized 400 to gson.toJson(mapOf("code" to 400, "message" to "最多保存 $MAX_SERVERS 个自托管曲库服务器"))
             }
-            val serverId = if (existingIdx >= 0) {
-                current[existingIdx].id
+            val existingCfg = if (existingIdx >= 0) current[existingIdx] else null
+            val serverId = existingCfg?.id ?: "sh_${defaultRandomSalt().take(8)}"
+            val existingUri = existingCfg?.let { validateServerUrlSyntax(it.baseUrl, it.allowLanHttp) }
+            val originAndTypeUnchanged = existingCfg != null &&
+                existingCfg.type == type &&
+                existingUri != null &&
+                sameServerOrigin(existingUri, parsedUri)
+            val existingSecret = if (originAndTypeUnchanged) {
+                secretStore.getSecret(secretKeyFor(serverId))
             } else {
-                "sh_${defaultRandomSalt().take(8)}"
+                ""
             }
-            val existingSecret = secretStore.getSecret(secretKeyFor(serverId))
             if (type == TYPE_SUBSONIC && password.isEmpty() && existingSecret.isEmpty()) {
-                return@synchronized 400 to gson.toJson(mapOf("code" to 400, "message" to "请填写 Navidrome 登录密码或口令"))
+                val msg = if (existingCfg != null && !originAndTypeUnchanged) {
+                    "修改服务器地址或类型后请重新输入登录密码"
+                } else {
+                    "请填写 Navidrome 登录密码或口令"
+                }
+                return@synchronized 400 to gson.toJson(mapOf("code" to 400, "message" to msg))
             }
             if (password.isNotEmpty()) {
                 val saved = secretStore.setSecret(secretKeyFor(serverId), password)
                 if (!saved) {
                     return@synchronized 500 to gson.toJson(mapOf("code" to 500, "message" to "系统安全存储写入密码失败"))
                 }
+            } else if (existingCfg != null && !originAndTypeUnchanged) {
+                // 更改目标源或协议类型且未提供新密码时，清除旧密码防止凭据串发到新主机
+                secretStore.removeSecret(secretKeyFor(serverId))
             }
             val cfg = SelfHostedServerConfig(
                 id = serverId,
@@ -826,9 +1062,18 @@ class SelfHostedLibraryManager internal constructor(
         val baseUrl = (params["baseUrl"]?.trim()?.takeIf { it.isNotEmpty() } ?: savedServer?.baseUrl.orEmpty()).trimEnd('/')
         val serverUri = validateServerUrlSyntax(baseUrl, allowLanHttp)
             ?: return 400 to gson.toJson(mapOf("code" to 400, "ok" to false, "message" to "服务器地址不符合安全要求"))
+        val savedUri = savedServer?.let { validateServerUrlSyntax(it.baseUrl, it.allowLanHttp) }
+        val canReuseSavedSecret = savedServer != null &&
+            savedServer.type == type &&
+            savedUri != null &&
+            sameServerOrigin(savedUri, serverUri)
         val username = params["username"]?.trim()?.takeIf { it.isNotEmpty() } ?: savedServer?.username.orEmpty()
-        val password = params["password"]?.takeIf { it.isNotEmpty() }
-            ?: savedServer?.let { secretStore.getSecret(secretKeyFor(it.id)) }.orEmpty()
+        val suppliedPassword = params["password"].orEmpty()
+        if (suppliedPassword.isEmpty() && savedServer != null && !canReuseSavedSecret && type == TYPE_SUBSONIC) {
+            return 400 to gson.toJson(mapOf("code" to 400, "ok" to false, "message" to "修改服务器地址或类型后请重新输入密码再测试"))
+        }
+        val password = suppliedPassword.takeIf { it.isNotEmpty() }
+            ?: if (canReuseSavedSecret) secretStore.getSecret(secretKeyFor(savedServer!!.id)) else ""
         val rootPath = if (type == TYPE_WEBDAV) {
             normalizeWebDavPath(params["rootPath"]?.takeIf { it.isNotBlank() } ?: savedServer?.rootPath)
         } else "/"
@@ -842,12 +1087,13 @@ class SelfHostedLibraryManager internal constructor(
                     if (!resp.isSuccessful) {
                         return 200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "连接失败（HTTP ${resp.code}）"))
                     }
-                    val body = resp.body?.string().orEmpty()
-                    val sub = runCatching { JsonParser.parseString(body).asJsonObject.getAsJsonObject("subsonic-response") }.getOrNull()
-                    if (sub?.get("status")?.asString == "ok") {
-                        val ver = sub.get("serverVersion")?.takeIf { !it.isJsonNull }?.asString
-                            ?: sub.get("version")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-                        val serverType = sub.get("type")?.takeIf { !it.isJsonNull }?.asString ?: "OpenSubsonic"
+                    val body = resp.body?.let { readBoundedString(it) }.orEmpty()
+                    val rootObj = runCatching { JsonParser.parseString(body) }
+                        .getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                    val sub = rootObj?.objOrNull("subsonic-response")
+                    if (sub?.strOrEmpty("status") == "ok") {
+                        val ver = sub.strOrEmpty("serverVersion").ifEmpty { sub.strOrEmpty("version") }
+                        val serverType = sub.strOrEmpty("type").ifEmpty { "OpenSubsonic" }
                         200 to gson.toJson(
                             mapOf(
                                 "code" to 200,
@@ -855,13 +1101,15 @@ class SelfHostedLibraryManager internal constructor(
                                 "message" to "连接成功（$serverType ${ver.ifBlank { "" }}）".trim()
                             )
                         )
-                    } else {
-                        val errMsg = sub?.getAsJsonObject("error")?.get("message")?.asString ?: "账号或口令校验未通过"
+                    } else if (sub != null) {
+                        val errMsg = sub.objOrNull("error")?.strOrEmpty("message").orEmpty().ifEmpty { "账号或口令校验未通过" }
                         200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "认证失败：$errMsg"))
+                    } else {
+                        200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "目标地址返回的不是有效的 OpenSubsonic 接口响应"))
                     }
                 }
             } else {
-                val targetUrl = encodeWebDavRelativeUrl(baseUrl, rootPath)
+                val targetUrl = encodeWebDavRelativeUrl(baseUrl, rootPath, trailingSlash = true)
                 val reqBuilder = Request.Builder()
                     .url(targetUrl)
                     .method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()))
@@ -871,7 +1119,7 @@ class SelfHostedLibraryManager internal constructor(
                 }
                 executeRequest(reqBuilder.build(), serverUri, allowLanHttp, 10L).use { resp ->
                     if (resp.code == 207 || resp.isSuccessful) {
-                        val xml = resp.body?.string().orEmpty()
+                        val xml = resp.body?.let { readBoundedString(it) }.orEmpty()
                         val parsed = parseWebDavPropfindXml(xml, baseUrl, rootPath, rootPath)
                         200 to gson.toJson(
                             mapOf(
@@ -935,7 +1183,8 @@ class SelfHostedLibraryManager internal constructor(
                 if (!r.isSuccessful) {
                     return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回异常（HTTP ${r.code}）"))
                 }
-                val bodyStr = r.body?.string().orEmpty()
+                val bodyStr = r.body?.let { readBoundedString(it) }
+                    ?: return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 响应内容过大或无法读取"))
                 val subErr = parseSubsonicError(bodyStr)
                 if (subErr != null) {
                     val (errCode, errMsg) = subErr
@@ -950,6 +1199,9 @@ class SelfHostedLibraryManager internal constructor(
                     }
                     return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回错误：$errMsg"))
                 }
+                if (!isValidSubsonicOkEnvelope(bodyStr)) {
+                    return@use 502 to gson.toJson(mapOf("code" to 502, "message" to "服务器返回的不是有效的 OpenSubsonic 响应"))
+                }
                 200 to bodyStr
             }
         }
@@ -958,7 +1210,9 @@ class SelfHostedLibraryManager internal constructor(
             val plUrl = "${server.baseUrl}/rest/getPlaylists.view?$authQuery"
             runCatching {
                 executeRequest(Request.Builder().url(plUrl).get().build(), serverUri, server.allowLanHttp).use { r ->
-                    if (r.isSuccessful) parseSubsonicPlaylists(r.body?.string().orEmpty()) else emptyList()
+                    if (r.isSuccessful) {
+                        r.body?.let { readBoundedString(it) }?.let { parseSubsonicPlaylists(it) } ?: emptyList()
+                    } else emptyList()
                 }
             }.getOrDefault(emptyList())
         } else {
@@ -1044,13 +1298,14 @@ class SelfHostedLibraryManager internal constructor(
         params: Map<String, String>
     ): Pair<Int, String> {
         val requestedPath = params["path"]?.takeIf { it.isNotBlank() } ?: server.rootPath
-        val normPath = normalizeWebDavPath(requestedPath)
+        val normPath = normalizeWebDavPathOrNull(requestedPath)
+            ?: return 400 to gson.toJson(mapOf("code" to 400, "message" to "无效的 WebDAV 目录路径"))
         val effectivePath = if (!isWithinWebDavRoot(normPath, server.rootPath)) {
             server.rootPath
         } else {
             normPath
         }
-        val targetUrl = encodeWebDavRelativeUrl(server.baseUrl, effectivePath)
+        val targetUrl = encodeWebDavRelativeUrl(server.baseUrl, effectivePath, trailingSlash = true)
         val reqBuilder = Request.Builder()
             .url(targetUrl)
             .method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()))
@@ -1071,7 +1326,9 @@ class SelfHostedLibraryManager internal constructor(
             if (r.code != 207 && !r.isSuccessful) {
                 return 502 to gson.toJson(mapOf("code" to 502, "message" to "WebDAV 目录读取失败（HTTP ${r.code}）"))
             }
-            parseWebDavPropfindXml(r.body?.string().orEmpty(), server.baseUrl, effectivePath, server.rootPath)
+            val xml = r.body?.let { readBoundedString(it) }
+                ?: return 502 to gson.toJson(mapOf("code" to 502, "message" to "WebDAV 目录响应过大"))
+            parseWebDavPropfindXml(xml, server.baseUrl, effectivePath, server.rootPath)
         }
         val query = params["query"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val filteredTracks = if (query.isEmpty()) {
@@ -1107,15 +1364,16 @@ class SelfHostedLibraryManager internal constructor(
         val secret = secretStore.getSecret(secretKeyFor(server.id))
 
         val reqBuilder = Request.Builder().get().header("Accept-Encoding", "identity")
-        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-            reqBuilder.header("Range", rangeHeader)
+        val cleanRange = rangeHeader?.trim().orEmpty()
+        if (cleanRange.isNotEmpty() && SINGLE_BYTE_RANGE_REGEX.matches(cleanRange)) {
+            reqBuilder.header("Range", cleanRange)
         }
         val targetUrl = if (server.type == TYPE_SUBSONIC) {
             val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
             "${server.baseUrl}/rest/stream.view?$authQuery&id=${enc(cleanItem)}"
         } else {
-            val normPath = normalizeWebDavPath(cleanItem)
-            if (!isWithinWebDavRoot(normPath, server.rootPath)) return null
+            val normPath = normalizeWebDavPathOrNull(cleanItem) ?: return null
+            if (normPath == "/" || !isWithinWebDavRoot(normPath, server.rootPath)) return null
             if (server.username.isNotEmpty() || secret.isNotEmpty()) {
                 reqBuilder.header("Authorization", buildBasicAuthHeader(server.username, secret))
             }
@@ -1133,13 +1391,18 @@ class SelfHostedLibraryManager internal constructor(
         }
 
         val suffix = cleanItem.substringAfterLast('.', "")
-        val rawMime = resp.header("Content-Type")
-            ?: body.contentType()?.let { "${it.type}/${it.subtype}" }
-        val contentType = rawMime
+        val rawMime = (resp.header("Content-Type")
+            ?: body.contentType()?.let { "${it.type}/${it.subtype}" })
             ?.substringBefore(';')
             ?.trim()
-            ?.takeIf { it.startsWith("audio/") || it == "application/octet-stream" }
-            ?: guessAudioMimeForSuffix(suffix)
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        // 拒绝 Subsonic HTTP 200 JSON 报错体、代理 HTML 页或 multipart 响应伪装为音频流
+        if (rawMime.isNotEmpty() && !rawMime.startsWith("audio/") && rawMime != "application/octet-stream") {
+            runCatching { resp.close() }
+            return null
+        }
+        val contentType = rawMime.takeIf { it.isNotEmpty() } ?: guessAudioMimeForSuffix(suffix)
 
         val closed = AtomicBoolean(false)
         val closeResponseOnce = {
@@ -1185,10 +1448,10 @@ class SelfHostedLibraryManager internal constructor(
                 val body = resp.body ?: return@use null
                 val rawMime = resp.header("Content-Type")
                     ?: body.contentType()?.let { "${it.type}/${it.subtype}" }
-                val mime = rawMime?.substringBefore(';')?.trim().orEmpty()
-                if (!mime.startsWith("image/")) return@use null
-                val bytes = body.bytes()
-                if (bytes.isEmpty() || bytes.size > MAX_COVER_BYTES) return@use null
+                val mime = rawMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (mime !in ALLOWED_COVER_MIMES) return@use null
+                val bytes = readBoundedBytes(body, MAX_COVER_BYTES) ?: return@use null
+                if (bytes.isEmpty()) return@use null
                 mime to bytes
             }
         }.getOrNull()
@@ -1212,7 +1475,9 @@ class SelfHostedLibraryManager internal constructor(
             val byIdUrl = "${server.baseUrl}/rest/getLyricsBySongId.view?$authQuery&id=${enc(cleanItem)}"
             val structured = runCatching {
                 executeRequest(Request.Builder().url(byIdUrl).get().build(), serverUri, server.allowLanHttp, 8L).use { r ->
-                    if (r.isSuccessful) parseSubsonicStructuredLyrics(r.body?.string().orEmpty()) else ""
+                    if (r.isSuccessful) {
+                        r.body?.let { readBoundedString(it) }?.let { parseSubsonicStructuredLyrics(it) }.orEmpty()
+                    } else ""
                 }
             }.getOrDefault("")
             if (structured.isNotEmpty()) return structured
@@ -1224,7 +1489,9 @@ class SelfHostedLibraryManager internal constructor(
             val legacyUrl = "${server.baseUrl}/rest/getLyrics.view?$authQuery&artist=${enc(cleanArtist)}&title=${enc(cleanTitle)}"
             val legacy = runCatching {
                 executeRequest(Request.Builder().url(legacyUrl).get().build(), serverUri, server.allowLanHttp, 8L).use { r ->
-                    if (r.isSuccessful) parseSubsonicLegacyLyrics(r.body?.string().orEmpty()) else ""
+                    if (r.isSuccessful) {
+                        r.body?.let { readBoundedString(it) }?.let { parseSubsonicLegacyLyrics(it) }.orEmpty()
+                    } else ""
                 }
             }.getOrDefault("")
             if (legacy.isNotEmpty()) return legacy

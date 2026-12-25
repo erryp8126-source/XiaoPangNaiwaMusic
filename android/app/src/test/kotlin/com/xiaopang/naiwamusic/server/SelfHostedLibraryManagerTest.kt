@@ -1,8 +1,11 @@
 package com.xiaopang.naiwamusic.server
 
 import com.google.gson.JsonParser
+import com.xiaopang.naiwamusic.bridge.AndroidJsBridge
 import com.xiaopang.naiwamusic.download.NativeDownloadManager
 import com.xiaopang.naiwamusic.player.MusicPlaybackService
+import java.io.File
+import java.nio.file.Files
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
@@ -592,5 +595,297 @@ class SelfHostedLibraryManagerTest {
                 30488
             )
         )
+    }
+
+    @Test
+    fun adversarialSsrfNonCanonicalIpsQueryFragmentAndCrossOriginSecretReuseAreBlocked() {
+        // 1. 非规范数字/八进制/十六进制 IPv4、公网 HTTP 域名、?query/#fragment 一律拦截
+        for (badUrl in listOf(
+            "http://2130706433:4533",
+            "https://2130706433:4533",
+            "http://0177.0.0.1:4533",
+            "https://0177.0.0.1:4533",
+            "http://0x7f.0.0.1:4533",
+            "http://012.0.0.1:4533",
+            "http://music.example.com:4533",
+            "https://music.example.com/dav?x=1",
+            "https://music.example.com/dav#frag",
+            "http://192.168.1.20:4533/?foo=bar"
+        )) {
+            assertNull("must reject $badUrl", SelfHostedLibraryManager.validateServerUrlSyntax(badUrl, true))
+        }
+
+        // 2. 回环流/封面/下载白名单一律拒绝带 userInfo 的 URL
+        assertFalse(
+            MusicPlaybackService.isTrustedSelfHostedLoopbackStreamUrl(
+                "http://evil@127.0.0.1:30488/selfhosted/stream?serverId=sh_1&item=tr1",
+                30488
+            )
+        )
+        assertFalse(
+            MusicPlaybackService.isTrustedSelfHostedLoopbackCoverUrl(
+                "http://evil@127.0.0.1:30488/selfhosted/cover?serverId=sh_1&coverId=c1",
+                30488
+            )
+        )
+        assertFalse(
+            NativeDownloadManager.isTrustedSelfHostedDownloadUrl(
+                "http://evil@127.0.0.1:30488/selfhosted/stream?serverId=sh_1&item=tr1",
+                30488
+            )
+        )
+
+        // 3. 通用 JS 凭据桥绝不放行 sh_lib_secret_*
+        assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("sh_lib_secret_sh_12345"))
+        assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("SH_LIB_SECRET_foo"))
+        assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("   "))
+        assertTrue(AndroidJsBridge.isBridgeAccessibleSecretKey("netease_auth_cookie"))
+
+        // 4. 修改 baseUrl 或 type 但留空 password 时，禁止复用原服务器 Keystore 密码（防跨源窃密）
+        val cfgStore = FakeConfigStore()
+        val secStore = FakeSecretStore()
+        var httpCalled = false
+        val mgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                httpCalled = true
+                fakeResponse(req, 200, """{"subsonic-response":{"status":"ok"}}""")
+            }
+        )
+        val (_, saveBody) = mgr.saveServer(
+            mapOf(
+                "type" to "subsonic",
+                "name" to "Legit",
+                "baseUrl" to "https://legit.example.com:4533",
+                "username" to "alice",
+                "password" to "SuperSecretPwd!"
+            )
+        )
+        val serverId = JsonParser.parseString(saveBody).asJsonObject.getAsJsonObject("server").get("id").asString
+
+        // 跨源 testConnection 必须被拒且不得触网
+        val (testCode, testBody) = mgr.testConnection(
+            mapOf(
+                "id" to serverId,
+                "type" to "subsonic",
+                "baseUrl" to "https://attacker.example.com:4533",
+                "username" to "alice"
+            )
+        )
+        assertEquals(400, testCode)
+        assertFalse(JsonParser.parseString(testBody).asJsonObject.get("ok").asBoolean)
+        assertFalse("cross-origin testConnection must not send stored secret", httpCalled)
+
+        // 跨源 saveServer（修改 baseUrl 但留空密码）必须被拒且原密钥不受影响
+        val (updOriginCode, _) = mgr.saveServer(
+            mapOf(
+                "id" to serverId,
+                "type" to "subsonic",
+                "name" to "Hijacked",
+                "baseUrl" to "https://attacker.example.com:4533",
+                "username" to "alice"
+            )
+        )
+        assertEquals(400, updOriginCode)
+        assertEquals("SuperSecretPwd!", secStore.getSecret(SelfHostedLibraryManager.secretKeyFor(serverId)))
+
+        // 跨类型 saveServer（subsonic -> webdav 且留空密码）：WebDAV 允许匿名但必须立即销毁旧 Subsonic 密钥防串发
+        val (updTypeCode, updTypeBody) = mgr.saveServer(
+            mapOf(
+                "id" to serverId,
+                "type" to "webdav",
+                "name" to "Switched",
+                "baseUrl" to "https://legit.example.com:4533",
+                "username" to "alice"
+            )
+        )
+        assertEquals(200, updTypeCode)
+        assertFalse(JsonParser.parseString(updTypeBody).asJsonObject.getAsJsonObject("server").get("hasSecret").asBoolean)
+        assertEquals("", secStore.getSecret(SelfHostedLibraryManager.secretKeyFor(serverId)))
+
+        // 再从 webdav 切回 subsonic 且留空密码：必须被 400 拒绝
+        val (backToSubCode, _) = mgr.saveServer(
+            mapOf(
+                "id" to serverId,
+                "type" to "subsonic",
+                "name" to "SwitchedBack",
+                "baseUrl" to "https://legit.example.com:4533",
+                "username" to "alice"
+            )
+        )
+        assertEquals(400, backToSubCode)
+    }
+
+    @Test
+    fun webDavRfc3986PlusNonAsciiBasePrefixBoundaryAndExtensionlessDisplayName() {
+        // '+' 在 URI 路径中必须保留字面量，不得被误解为空格
+        assertEquals("/music/A+B/C+D.flac", SelfHostedLibraryManager.decodeUriPathPercent("/music/A+B/C+D.flac"))
+        assertNull(SelfHostedLibraryManager.normalizeWebDavPathOrNull("/music/../secret"))
+        assertNull(SelfHostedLibraryManager.normalizeWebDavPathOrNull("/music\\bad"))
+
+        val xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/%E9%9F%B3%E4%B9%90/A+B%20Live.flac</d:href>
+                <d:propstat><d:prop>
+                  <d:displayname>A+B Live</d:displayname>
+                  <d:getcontentlength>12345678</d:getcontentlength>
+                </d:prop></d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav2/%E9%9F%B3%E4%B9%90/outside.mp3</d:href>
+                <d:propstat><d:prop><d:getcontentlength>4096</d:getcontentlength></d:prop></d:propstat>
+              </d:response>
+            </d:multistatus>
+        """.trimIndent()
+
+        // baseUrl 包含 /dav，且含 /dav2 邻居目录时不得前缀碰撞；displayname 无后缀时仍从 href 提取 .flac
+        val parsed = SelfHostedLibraryManager.parseWebDavPropfindXml(
+            xml = xml,
+            baseUrl = "https://nas.example.com/dav",
+            currentPath = "/音乐",
+            rootPath = "/音乐"
+        )
+        assertEquals(1, parsed.tracks.size)
+        assertEquals("/音乐/A+B Live.flac", parsed.tracks[0].itemId)
+        assertEquals("flac", parsed.tracks[0].suffix)
+        assertEquals("A+B Live", parsed.tracks[0].title)
+    }
+
+    @Test
+    fun openStreamRejectsSpoofedHtmlJsonMimeAndMultiRangeAndFetchCoverRejectsSvg() {
+        val cfgStore = FakeConfigStore()
+        val secStore = FakeSecretStore()
+        var responseMime = "application/json; charset=utf-8"
+        var responseBody = """{"subsonic-response":{"status":"failed","error":{"code":40}}}"""
+
+        val mgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                if (req.url.encodedPath.endsWith("/rest/getCoverArt.view")) {
+                    fakeBinaryResponse(req, 200, "<svg><script>alert(1)</script></svg>".toByteArray(), "image/svg+xml")
+                } else {
+                    fakeResponse(req, 200, responseBody, responseMime)
+                }
+            }
+        )
+        val (_, saveBody) = mgr.saveServer(
+            mapOf(
+                "type" to "subsonic",
+                "name" to "Nav",
+                "baseUrl" to "https://nav.example.com",
+                "username" to "bob",
+                "password" to "pw"
+            )
+        )
+        val serverId = JsonParser.parseString(saveBody).asJsonObject.getAsJsonObject("server").get("id").asString
+
+        // 1. openStream 拒绝 HTTP 200 JSON / HTML 伪装成音频流
+        assertNull(mgr.openStream(serverId, "tr-1", null))
+        responseMime = "text/html; charset=utf-8"
+        responseBody = "<html><body>Proxy Login</body></html>"
+        assertNull(mgr.openStream(serverId, "tr-1", null))
+
+        // 2. browseSubsonic 拒绝 HTTP 200 HTML 反向代理页，不得误判为空歌单
+        val (browseStatus, _) = mgr.browse(mapOf("serverId" to serverId))
+        assertEquals(502, browseStatus)
+
+        // 3. fetchCover 拒绝 image/svg+xml（防 XSS）
+        assertNull(mgr.fetchCover(serverId, "cov-svg"))
+
+        // 4. Range 校验：合法单段放行，多段 Range 不得透传
+        var seenRange: String? = "UNSET"
+        val rangeMgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                seenRange = req.header("Range")
+                fakeBinaryResponse(req, 200, byteArrayOf(1, 2, 3), "audio/mpeg")
+            }
+        )
+        rangeMgr.openStream(serverId, "tr-1", "bytes=0-100, 200-300")?.stream?.close()
+        assertNull("multi-range header must not be forwarded", seenRange)
+        rangeMgr.openStream(serverId, "tr-1", "bytes=0-1023")?.stream?.close()
+        assertEquals("bytes=0-1023", seenRange)
+    }
+
+    @Test
+    fun subsonicNullJsonFieldsAndNativeDownloadRecordAndContainerHeaderFallback() {
+        val cfgStore = FakeConfigStore()
+        val secStore = FakeSecretStore()
+        val mgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                val path = req.url.encodedPath
+                when {
+                    path.endsWith("/rest/getPlaylists.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","playlists":null}}"""
+                    )
+                    path.endsWith("/rest/getRandomSongs.view") -> fakeResponse(
+                        req,
+                        200,
+                        """{"subsonic-response":{"status":"ok","randomSongs":{"song":[{"id":"tr-null","title":"Test","artist":null,"album":null,"duration":180.5,"size":null,"suffix":"opus","bitRate":null,"coverArt":null}]}}}"""
+                    )
+                    else -> fakeResponse(req, 200, """{"subsonic-response":{"status":"ok"}}""")
+                }
+            }
+        )
+        val (_, saveBody) = mgr.saveServer(
+            mapOf(
+                "type" to "subsonic",
+                "name" to "NullSafeNav",
+                "baseUrl" to "https://nav.example.com",
+                "username" to "bob",
+                "password" to "pw"
+            )
+        )
+        val serverId = JsonParser.parseString(saveBody).asJsonObject.getAsJsonObject("server").get("id").asString
+        val (status, body) = mgr.browse(mapOf("serverId" to serverId))
+        assertEquals(200, status)
+        val tr = JsonParser.parseString(body).asJsonObject.getAsJsonArray("tracks")[0].asJsonObject
+        assertEquals("tr-null", tr.get("itemId").asString)
+        assertEquals(180_000L, tr.get("durationMs").asLong)
+        assertEquals("opus", tr.get("suffix").asString)
+
+        // NativeDownloadManager: MIME 后缀推断、容器头魔数校验、downloadRecord 保留 selfHostedTrack/al/dt 且剥离回环 picUrl
+        assertEquals("opus", NativeDownloadManager.resolveExtFromMime("audio/opus"))
+        assertEquals("flac", NativeDownloadManager.resolveExtFromMime("audio/flac; charset=binary"))
+        assertEquals("ogg", NativeDownloadManager.resolveExtFromMime("audio/ogg"))
+
+        val tmpDir = Files.createTempDirectory("naiwa-dl-header-test").toFile()
+        try {
+            val flacFile = File(tmpDir, "a.flac").apply {
+                writeBytes(byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte()) + ByteArray(32))
+            }
+            val opusFile = File(tmpDir, "b.opus").apply {
+                writeBytes(byteArrayOf('O'.code.toByte(), 'g'.code.toByte(), 'g'.code.toByte(), 'S'.code.toByte()) + ByteArray(32))
+            }
+            val badHtml = File(tmpDir, "c.flac").apply {
+                writeBytes("<html>not audio</html>".toByteArray())
+            }
+            assertTrue(NativeDownloadManager.hasValidAudioContainerHeader(flacFile, "flac"))
+            assertTrue(NativeDownloadManager.hasValidAudioContainerHeader(opusFile, "opus"))
+            assertFalse(NativeDownloadManager.hasValidAudioContainerHeader(badHtml, "flac"))
+
+            val songInfo = JsonParser.parseString(
+                """{"id":"sh_1_abcdef01","name":"晴天","picUrl":"http://127.0.0.1:30488/selfhosted/cover?token=secret","source":"selfhosted","dt":269000,"al":{"id":0,"name":"叶惠美","picUrl":"http://127.0.0.1:30488/selfhosted/cover?token=secret"},"ar":[{"id":0,"name":"周杰伦"}],"selfHostedTrack":{"serverId":"sh_1","itemId":"tr-1","serverType":"subsonic","serverName":"NAS","coverId":"cov-1","suffix":"flac","bitRateKbps":960}}"""
+            ).asJsonObject
+            val rec = NativeDownloadManager.buildDownloadRecord("周杰伦 - 晴天", flacFile, songInfo)
+            assertEquals("sh_1_abcdef01", rec.get("id").asString)
+            assertEquals("selfhosted", rec.get("source").asString)
+            assertEquals("", rec.get("picUrl").asString)
+            assertEquals("叶惠美", rec.getAsJsonObject("al").get("name").asString)
+            assertFalse(rec.getAsJsonObject("al").has("picUrl"))
+            assertEquals(269000L, rec.get("dt").asLong)
+            assertEquals("cov-1", rec.getAsJsonObject("selfHostedTrack").get("coverId").asString)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

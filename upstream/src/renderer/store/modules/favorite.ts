@@ -19,6 +19,10 @@ import {
   type ExternalFavoriteSnapshot
 } from '@/utils/externalTrack';
 import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
+import {
+  isEphemeralSelfHostedLoopbackUrl,
+  sanitizeSelfHostedTrackMeta
+} from '@/utils/selfHostedLibrary';
 import { showBottomToast } from '@/utils/shortcutToast';
 import { safeSetStorageString } from '@/utils/storageQuota';
 import { registerTombstoneStorageQuotaHandler, syncTombstoneStore } from '@/utils/syncTombstones';
@@ -61,25 +65,32 @@ function compactFavoriteSnapshotForStorage(track: SongResult): Record<string, an
       }))
     : [];
   const rawAlbum = track.al || track.album || track.song?.album;
+  const rawAlbumPic =
+    rawAlbum && typeof rawAlbum === 'object' ? String((rawAlbum as any).picUrl || '') : '';
+  const safeAlbumPic = isEphemeralSelfHostedLoopbackUrl(rawAlbumPic) ? '' : rawAlbumPic;
   const album =
     rawAlbum && typeof rawAlbum === 'object'
       ? {
           id: Number((rawAlbum as any).id) || 0,
           name: String((rawAlbum as any).name || ''),
-          picUrl: String((rawAlbum as any).picUrl || '')
+          picUrl: safeAlbumPic
         }
       : { id: 0, name: typeof rawAlbum === 'string' ? rawAlbum : '', picUrl: '' };
+  const rawPic = String(track.picUrl || '');
+  const safePic = isEphemeralSelfHostedLoopbackUrl(rawPic) ? '' : rawPic;
+  const selfHostedMeta = sanitizeSelfHostedTrackMeta(track.selfHostedTrack);
   const duration = Number(track.dt || track.duration || track.song?.duration || 0) || 0;
   return {
     id: safeId,
     name: String(track.name || '未知歌曲'),
-    picUrl: String(track.picUrl || album.picUrl || ''),
+    picUrl: safePic || album.picUrl || '',
     ar: artists,
     al: album,
     dt: duration,
     ...(Number(track.count) > 0 ? { count: Number(track.count) } : {}),
     ...(track.source ? { source: track.source } : {}),
     ...(track.externalTrack ? { externalTrack: { ...track.externalTrack } } : {}),
+    ...(selfHostedMeta ? { selfHostedTrack: selfHostedMeta } : {}),
     ...((track as any).bvid ? { bvid: (track as any).bvid } : {}),
     ...((track as any).cid ? { cid: (track as any).cid } : {})
   };
@@ -93,15 +104,21 @@ function expandFavoriteSnapshot(raw: any): SongResult | null {
   }
   const artists = raw.ar || raw.artists || raw.song?.artists || [];
   const rawAlbum = raw.al || raw.album || raw.song?.album;
+  const rawAlbumPic =
+    rawAlbum && typeof rawAlbum === 'object' ? String(rawAlbum.picUrl || '') : '';
+  const safeAlbumPic = isEphemeralSelfHostedLoopbackUrl(rawAlbumPic) ? '' : rawAlbumPic;
+  const rawPic = String(raw.picUrl || '');
+  const safePic = isEphemeralSelfHostedLoopbackUrl(rawPic) ? '' : rawPic;
   const album =
     rawAlbum && typeof rawAlbum === 'object'
-      ? rawAlbum
-      : { id: 0, name: typeof rawAlbum === 'string' ? rawAlbum : '', picUrl: String(raw.picUrl || '') };
+      ? { ...rawAlbum, picUrl: safeAlbumPic }
+      : { id: 0, name: typeof rawAlbum === 'string' ? rawAlbum : '', picUrl: safePic };
+  const selfHostedMeta = sanitizeSelfHostedTrackMeta(raw.selfHostedTrack);
   const duration = Number(raw.dt || raw.duration || raw.song?.duration || 0) || 0;
   return {
     id: safeId,
     name: String(raw.name || '未知歌曲'),
-    picUrl: String(raw.picUrl || album?.picUrl || ''),
+    picUrl: safePic || album?.picUrl || '',
     ar: artists,
     artists,
     al: album,
@@ -111,6 +128,7 @@ function expandFavoriteSnapshot(raw: any): SongResult | null {
     count: Number(raw.count) || 0,
     source: raw.source,
     ...(raw.externalTrack ? { externalTrack: { ...raw.externalTrack } } : {}),
+    ...(selfHostedMeta ? { selfHostedTrack: selfHostedMeta } : {}),
     ...(raw.bvid ? { bvid: raw.bvid } : {}),
     ...(raw.cid ? { cid: raw.cid } : {}),
     song: {

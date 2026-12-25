@@ -27,6 +27,7 @@ import { getTextColors } from '@/utils/linearColor';
 import { readPlayingTrack } from '@/utils/bridge/playingTrack';
 import { inferPlaybackMetaFromUrl, withAndroidStreamQuality } from '@/utils/playbackMeta';
 import { preloadNextTrackCover } from '@/utils/playerUtils';
+import { isSelfHostedSong } from '@/utils/selfHostedLibrary';
 import { resolvePlaybackVersionDiffHint } from '@/utils/playbackVersionHint';
 import {
   notifyPlaybackBufferingRetry,
@@ -194,6 +195,7 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
     const hitDiskCache =
       isAndroid &&
       !isLocalUrl &&
+      !isSelfHostedSong(matchedSong) &&
       isAndroidAudioCached(matchedSong.id, savedQuality);
 
     const inferredMeta = inferPlaybackMetaFromUrl(resolvedUrl, {
@@ -248,7 +250,7 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
         if (!(updatedSong.lyric && updatedSong.lyric.lrcTimeArray?.length > 0)) {
           const { useLyrics } = await import('@/hooks/usePlayerHooks');
           const { loadLrc } = useLyrics();
-          const lyric = await loadLrc(updatedSong.id);
+          const lyric = await loadLrc(updatedSong.id, updatedSong);
           if (String(store.playMusic?.id) === String(updatedSong.id)) {
             store.playMusic = { ...store.playMusic, lyric };
             lrcArray.value = lyric.lrcArray || [];

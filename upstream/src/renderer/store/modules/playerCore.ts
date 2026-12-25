@@ -63,13 +63,20 @@ import {
   type TrackSourceLearnerHandle
 } from '@/services/trackSourcePreference';
 import type { AudioOutputDevice } from '@/types/audio';
-import { isSelfHostedSong, refreshSelfHostedTrackUrls } from '@/utils/selfHostedLibrary';
+import {
+  isEphemeralSelfHostedLoopbackUrl,
+  isSelfHostedSong,
+  refreshSelfHostedTrackUrls,
+  resolveSelfHostedCoverUrl,
+  sanitizeSelfHostedTrackMeta
+} from '@/utils/selfHostedLibrary';
 import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { preferDownloadedTrack } from '@/services/downloadClient';
 import {
   getActiveNativeHowl,
   getNativeCapabilities,
+  getNativeIpc,
   isAndroid,
   isAndroidAudioCached,
   isExternalAudioOutputConnected,
@@ -1257,7 +1264,12 @@ export const usePlayerCoreStore = defineStore(
       lastPlaybackError.value = '';
       lastFailureCode.value = '';
       const loadingMusic = { ...music, playLoading: true };
-      playbackPhase.value = music.playMusicUrl ? 'starting' : 'resolving';
+      if (isSelfHostedSong(originalMusic)) {
+        loadingMusic.playMusicUrl = originalMusic.playMusicUrl;
+        loadingMusic.picUrl = originalMusic.picUrl;
+        if (originalMusic.al) loadingMusic.al = originalMusic.al;
+      }
+      playbackPhase.value = originalMusic.playMusicUrl ? 'starting' : 'resolving';
       playMusic.value = loadingMusic;
       play.value = shouldPlay;
       isPlay.value = shouldPlay;
@@ -1355,6 +1367,30 @@ export const usePlayerCoreStore = defineStore(
           if (!playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
+          }
+        } else if (
+          isAndroid() &&
+          isSelfHostedSong(originalMusic) &&
+          !originalMusic.isDownloadedTrack &&
+          !originalMusic.playMusicUrl?.startsWith('local://') &&
+          useOfflineAvailabilityStore().downloadedIds.has(idStr)
+        ) {
+          try {
+            const nativeIpc = getNativeIpc();
+            const list = await nativeIpc?.invoke('get-downloaded-music');
+            if (!playbackRequestManager.isRequestValid(requestId)) {
+              lastPlaybackOutcome.value = 'cancelled';
+              return 'cancelled';
+            }
+            const matched = Array.isArray(list)
+              ? list.find((entry: any) => String(entry?.id || '').trim() === idStr && entry?.path)
+              : null;
+            if (matched?.path) {
+              originalMusic.playMusicUrl = `local:///${encodeURIComponent(String(matched.path))}`;
+              originalMusic.isDownloadedTrack = true;
+            }
+          } catch {
+            // 查本地下载索引失败时回退自托管回环流
           }
         }
         const isLocalInput =
@@ -3002,8 +3038,15 @@ export const usePlayerCoreStore = defineStore(
             // ignore corrupted storage
           }
 
+          const restoredSelfHostedCover = isSelfHostedSong(playMusic.value)
+            ? resolveSelfHostedCoverUrl(playMusic.value)
+            : playMusic.value.picUrl;
           playMusic.value = {
             ...playMusic.value,
+            picUrl: restoredSelfHostedCover,
+            al: playMusic.value.al
+              ? { ...playMusic.value.al, picUrl: restoredSelfHostedCover || playMusic.value.al.picUrl }
+              : playMusic.value.al,
             isFirstPlay: true,
             playLoading: false,
             playMusicUrl: isLocalMusic ? playMusic.value.playMusicUrl : undefined,
@@ -3143,7 +3186,34 @@ export const usePlayerCoreStore = defineStore(
     persist: {
       key: 'player-core-store',
       storage: localStorage,
-      pick: ['playMusic', 'playMusicUrl', 'playbackRate', 'volume', 'isPlay', 'audioOutputDeviceId']
+      pick: ['playMusic', 'playMusicUrl', 'playbackRate', 'volume', 'isPlay', 'audioOutputDeviceId'],
+      serializer: {
+        serialize: (state: Record<string, any>) => {
+          const safeState: Record<string, any> = { ...state };
+          if (isEphemeralSelfHostedLoopbackUrl(safeState.playMusicUrl)) {
+            safeState.playMusicUrl = '';
+          }
+          if (safeState.playMusic && typeof safeState.playMusic === 'object') {
+            const pm = { ...safeState.playMusic };
+            if (isEphemeralSelfHostedLoopbackUrl(pm.playMusicUrl)) {
+              pm.playMusicUrl = undefined;
+            }
+            if (isEphemeralSelfHostedLoopbackUrl(pm.picUrl)) {
+              pm.picUrl = '';
+            }
+            if (pm.al && typeof pm.al === 'object' && isEphemeralSelfHostedLoopbackUrl(pm.al.picUrl)) {
+              pm.al = { ...pm.al, picUrl: '' };
+            }
+            if (pm.selfHostedTrack) {
+              const cleanMeta = sanitizeSelfHostedTrackMeta(pm.selfHostedTrack);
+              pm.selfHostedTrack = cleanMeta;
+            }
+            safeState.playMusic = pm;
+          }
+          return JSON.stringify(safeState);
+        },
+        deserialize: (raw: string) => JSON.parse(raw)
+      }
     }
   }
 );

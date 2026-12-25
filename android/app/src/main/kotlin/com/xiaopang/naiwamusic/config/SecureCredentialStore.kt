@@ -18,7 +18,10 @@ import javax.crypto.spec.GCMParameterSpec
  * - 密钥由系统硬件 Keystore 托管，不可导出
  * - 密文以 v1:<iv_b64>:<cipher_b64> 存入专用 SharedPreferences，杜绝 WebView localStorage 明文泄露
  */
-class SecureCredentialStore(context: Context) {
+class SecureCredentialStore(
+    context: Context,
+    prefsName: String = PREFS_NAME
+) {
     companion object {
         private const val TAG = "SecureCredentialStore"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -30,7 +33,7 @@ class SecureCredentialStore(context: Context) {
     }
 
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     private val lock = Any()
 
     private fun isValidKey(key: String): Boolean {

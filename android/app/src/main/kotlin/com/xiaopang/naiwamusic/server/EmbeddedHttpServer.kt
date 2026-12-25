@@ -435,7 +435,9 @@ class EmbeddedHttpServer(
             newChunkedResponse(status, proxied.contentType, proxied.stream)
         }
         resp.addHeader("Accept-Ranges", proxied.acceptRanges ?: "bytes")
-        proxied.contentRange?.takeIf { it.isNotBlank() }?.let { resp.addHeader("Content-Range", it) }
+        if (proxied.statusCode == 206) {
+            proxied.contentRange?.takeIf { it.isNotBlank() }?.let { resp.addHeader("Content-Range", it) }
+        }
         resp.addHeader("Cache-Control", "no-store")
         return resp
     }
@@ -450,12 +452,14 @@ class EmbeddedHttpServer(
         val result = selfHostedLibrary.fetchCover(serverId, coverId)
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "No cover")
         val (mime, bytes) = result
-        return newFixedLengthResponse(
+        val resp = newFixedLengthResponse(
             Response.Status.OK,
             mime,
             ByteArrayInputStream(bytes),
             bytes.size.toLong()
         )
+        resp.addHeader("X-Content-Type-Options", "nosniff")
+        return resp
     }
 
     private fun handleSelfHostedLyric(session: IHTTPSession): Response {

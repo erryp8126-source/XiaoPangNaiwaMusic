@@ -551,6 +551,7 @@ import {
   type DownloadTab
 } from '@/utils/downloadPageHelpers';
 import { buildPlaybackMeta } from '@/utils/playbackMeta';
+import { resolveSelfHostedCoverUrl } from '@/utils/selfHostedLibrary';
 
 const offlineStore = useOfflineAvailabilityStore();
 const nativeIpc = getNativeIpc();
@@ -693,42 +694,59 @@ const handlePlayMusic = async (item: DownloadedItem) => {
       return;
     }
 
-    const toDownloadedSong = (dlItem: DownloadedItem): SongResult => ({
-      id: dlItem.id || 'dl_' + dlItem.path,
-      name: dlItem.displayName || dlItem.filename,
-      ar:
-        dlItem.ar?.map((a) => ({
-          id: 0,
-          name: a.name,
-          picId: 0,
-          img1v1Id: 0,
-          briefDesc: '',
-          picUrl: '',
-          img1v1Url: '',
-          albumSize: 0,
-          alias: [],
-          trans: '',
-          musicSize: 0,
-          topicPerson: 0
-        })) || [],
-      al: {
-        name: dlItem.filename,
-        id: 0,
-        picUrl: dlItem.picUrl,
-        pic: 0,
-        picId: 0
-      } as any,
-      picUrl: dlItem.picUrl || '',
-      // 使用本地文件协议
-      playMusicUrl: getLocalFilePath(dlItem.path),
-      isDownloadedTrack: true,
-      playbackMeta: buildPlaybackMeta({
-        url: dlItem.path || dlItem.filename,
-        isDownloaded: true
-      }),
-      source: 'netease' as 'netease',
-      count: 0
-    });
+    const toDownloadedSong = (dlItem: DownloadedItem): SongResult => {
+      const songSource = (dlItem.source || 'netease') as SongResult['source'];
+      const resolvedCover = resolveSelfHostedCoverUrl({
+        picUrl: dlItem.picUrl || '',
+        al: dlItem.al as any,
+        selfHostedTrack: dlItem.selfHostedTrack
+      });
+      return {
+        id: dlItem.id || 'dl_' + dlItem.path,
+        name: dlItem.displayName || dlItem.filename,
+        ar:
+          dlItem.ar?.map((a) => ({
+            id: 0,
+            name: a.name,
+            picId: 0,
+            img1v1Id: 0,
+            briefDesc: '',
+            picUrl: '',
+            img1v1Url: '',
+            albumSize: 0,
+            alias: [],
+            trans: '',
+            musicSize: 0,
+            topicPerson: 0
+          })) || [],
+        al: {
+          name: dlItem.al?.name || dlItem.filename,
+          id: Number(dlItem.al?.id) || 0,
+          picUrl: resolvedCover,
+          pic: 0,
+          picId: 0
+        } as any,
+        picUrl: resolvedCover,
+        dt: Number(dlItem.dt || dlItem.duration || 0) || undefined,
+        // 使用本地文件协议
+        playMusicUrl: getLocalFilePath(dlItem.path),
+        isDownloadedTrack: true,
+        playbackMeta: buildPlaybackMeta({
+          url: dlItem.path || dlItem.filename,
+          isDownloaded: true
+        }),
+        source: songSource,
+        ...(dlItem.selfHostedTrack
+          ? {
+              selfHostedTrack: {
+                ...dlItem.selfHostedTrack,
+                serverName: dlItem.selfHostedTrack.serverName || ''
+              }
+            }
+          : {}),
+        count: 0
+      };
+    };
 
     // 转换下载项为播放所需的歌曲对象，并将全部已下载歌曲加入播放队列
     const song = toDownloadedSong(item);

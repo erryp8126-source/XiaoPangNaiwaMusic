@@ -7,8 +7,19 @@ export interface DownloadedItem {
   name?: string;
   artist?: string;
   picUrl?: string;
-  al?: { name?: string; picUrl?: string };
+  al?: { id?: number; name?: string; picUrl?: string };
   ar?: { name: string }[];
+  dt?: number;
+  duration?: number;
+  selfHostedTrack?: {
+    serverId: string;
+    itemId: string;
+    serverType: 'subsonic' | 'webdav';
+    serverName: string;
+    coverId?: string;
+    suffix?: string;
+    bitRateKbps?: number;
+  };
   displayName?: string;
 }
 

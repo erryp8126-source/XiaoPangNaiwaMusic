@@ -73,7 +73,8 @@ class NativeDownloadManager(
             val trimmed = rawUrl?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
             val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
-            if (!parsed.scheme.equals("http", ignoreCase = true) ||
+            if (parsed.rawUserInfo != null ||
+                !parsed.scheme.equals("http", ignoreCase = true) ||
                 parsed.host != "127.0.0.1" ||
                 parsed.port != expectedPort ||
                 parsed.path != "/selfhosted/stream"
@@ -82,6 +83,37 @@ class NativeDownloadManager(
             }
             val query = parsed.rawQuery.orEmpty()
             return query.contains("serverId=") && query.contains("item=")
+        }
+
+        internal fun hasValidAudioContainerHeader(file: File, ext: String): Boolean {
+            if (!file.exists() || file.length() < 16L) return false
+            val head = ByteArray(16)
+            val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+            if (n < 12) return false
+            return when (ext.lowercase()) {
+                "flac" -> head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() &&
+                    head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()
+                "ogg", "oga", "opus" -> head[0] == 'O'.code.toByte() && head[1] == 'g'.code.toByte() &&
+                    head[2] == 'g'.code.toByte() && head[3] == 'S'.code.toByte()
+                "wav" -> head[0] == 'R'.code.toByte() && head[1] == 'I'.code.toByte() &&
+                    head[2] == 'F'.code.toByte() && head[3] == 'F'.code.toByte() &&
+                    head[8] == 'W'.code.toByte() && head[9] == 'A'.code.toByte() &&
+                    head[10] == 'V'.code.toByte() && head[11] == 'E'.code.toByte()
+                else -> false
+            }
+        }
+
+        internal fun resolveExtFromMime(mime: String?): String? {
+            val clean = mime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            return when (clean) {
+                "audio/flac", "audio/x-flac" -> "flac"
+                "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+                "audio/opus" -> "opus"
+                "audio/ogg", "application/ogg" -> "ogg"
+                "audio/mp4", "audio/x-m4a", "audio/aac" -> "m4a"
+                "audio/mpeg", "audio/mp3" -> "mp3"
+                else -> null
+            }
         }
 
         internal fun buildDownloadRecord(
@@ -116,10 +148,11 @@ class NativeDownloadManager(
                     ?.asString
                     ?.takeIf { it.isNotBlank() }
                     ?: safeName
-                val picUrlVal = songInfo?.get("picUrl")
+                val rawPicUrl = songInfo?.get("picUrl")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asString
                     ?: ""
+                val picUrlVal = if (rawPicUrl.startsWith("http://127.0.0.1:")) "" else rawPicUrl
                 addProperty("name", nameVal)
                 addProperty("picUrl", picUrlVal)
                 songInfo?.get("source")?.takeIf { it.isJsonPrimitive }?.let { add("source", it) }
@@ -127,6 +160,25 @@ class NativeDownloadManager(
                 val arEl = songInfo?.get("ar")
                 if (arEl != null && !arEl.isJsonNull) {
                     add("ar", arEl)
+                }
+                val alEl = songInfo?.get("al")?.takeIf { it.isJsonObject }?.asJsonObject
+                if (alEl != null) {
+                    val cleanAl = JsonObject()
+                    alEl.get("id")?.takeIf { !it.isJsonNull }?.let { cleanAl.add("id", it) }
+                    alEl.get("name")?.takeIf { !it.isJsonNull }?.let { cleanAl.add("name", it) }
+                    val alPic = alEl.get("picUrl")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+                    if (alPic.isNotEmpty() && !alPic.startsWith("http://127.0.0.1:")) {
+                        cleanAl.addProperty("picUrl", alPic)
+                    }
+                    add("al", cleanAl)
+                }
+                val dtVal = songInfo?.get("dt")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.toLongOrNull()
+                if (dtVal != null && dtVal > 0L) {
+                    addProperty("dt", dtVal)
+                }
+                val shEl = songInfo?.get("selfHostedTrack")?.takeIf { it.isJsonObject }?.asJsonObject
+                if (shEl != null) {
+                    add("selfHostedTrack", shEl)
                 }
                 addProperty("downloadTime", System.currentTimeMillis())
             }
@@ -179,7 +231,7 @@ class NativeDownloadManager(
         val typeHint = payload.get("type")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
 
         if (url.isBlank() || !isSafePublicHttpUrl(url)) {
-            emitError(rawFilename, "无效或不安全的下载地址")
+            emitError(rawFilename, "无效或不安全的下载地址", songInfo)
             return false
         }
 
@@ -232,7 +284,7 @@ class NativeDownloadManager(
         val typeHint = payload.get("type")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
 
         if (localAuthToken.isBlank() || !isTrustedSelfHostedDownloadUrl(url, localPort)) {
-            emitError(rawFilename, "无效的自托管下载地址")
+            emitError(rawFilename, "无效的自托管下载地址", songInfo)
             return false
         }
 
@@ -246,7 +298,8 @@ class NativeDownloadManager(
                 rawFilename = rawFilename,
                 url = url,
                 typeHint = typeHint,
-                songInfo = songInfo
+                songInfo = songInfo,
+                allowContainerHeaderFallback = true
             ) {
                 val req = Request.Builder()
                     .url(url)
@@ -265,21 +318,22 @@ class NativeDownloadManager(
         url: String,
         typeHint: String?,
         songInfo: JsonObject?,
+        allowContainerHeaderFallback: Boolean = false,
         openResponse: () -> okhttp3.Response
     ) {
         var partFile: File? = null
         try {
             val safeName = sanitizeFilename(rawFilename)
-            val ext = resolveExt(url, typeHint)
             val downloadDir = getDownloadDir()
-            val requestedFile = File(downloadDir, "$safeName.$ext")
-            val tempFile = File.createTempFile("music-", ".$ext.part", downloadDir)
-            partFile = tempFile
 
             openResponse().use { resp ->
                 if (!acceptsResponse(resp.code, resp.header("Content-Range"), resp.header("Content-Type"))) {
                     throw IllegalStateException("HTTP ${resp.code}")
                 }
+                val ext = resolveExt(url, typeHint, resp.header("Content-Type"))
+                val requestedFile = File(downloadDir, "$safeName.$ext")
+                val tempFile = File.createTempFile("music-", ".$ext.part", downloadDir)
+                partFile = tempFile
                 val body = resp.body ?: throw IllegalStateException("Empty response body")
                 val totalBytes = body.contentLength()
                 var downloaded = 0L
@@ -330,6 +384,7 @@ class NativeDownloadManager(
                     throw IllegalStateException("下载流提前中断 ($downloaded/$totalBytes)")
                 }
 
+                var audioValid = false
                 val metadata = MediaMetadataRetriever()
                 try {
                     metadata.setDataSource(tempFile.absolutePath)
@@ -337,10 +392,16 @@ class NativeDownloadManager(
                     val duration = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                     val expected = songInfo?.get("dt")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull() ?: 0L
                     val podcast = songInfo?.get("isPodcast")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
-                    check(acceptsAudio(hasAudio, duration, expected, podcast)) { "下载的音频无效或为试听片段" }
+                    audioValid = acceptsAudio(hasAudio, duration, expected, podcast)
+                } catch (_: Exception) {
+                    audioValid = false
                 } finally {
-                    metadata.release()
+                    runCatching { metadata.release() }
                 }
+                if (!audioValid && allowContainerHeaderFallback && hasValidAudioContainerHeader(tempFile, ext)) {
+                    audioValid = true
+                }
+                check(audioValid) { "下载的音频无效或为试听片段" }
 
                 val targetFile = synchronized(indexLock) {
                     val destination = uniqueTarget(requestedFile)
@@ -348,10 +409,15 @@ class NativeDownloadManager(
                     Files.createFile(destination.toPath())
                     try {
                         try {
-                            Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                            Files.move(
+                                tempFile.toPath(),
+                                destination.toPath(),
+                                StandardCopyOption.ATOMIC_MOVE,
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
                         } catch (_: AtomicMoveNotSupportedException) {
                             Files.delete(destination.toPath())
-                            Files.move(tempFile.toPath(), destination.toPath())
+                            Files.move(tempFile.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
                         }
                     } catch (failure: Exception) {
                         if (destination.length() == 0L) destination.delete()
@@ -391,7 +457,7 @@ class NativeDownloadManager(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Download failed for $rawFilename: ${e.message}")
-            emitError(rawFilename, e.message ?: "下载失败")
+            emitError(rawFilename, e.message ?: "下载失败", songInfo)
         } finally {
             runCatching { partFile?.takeIf { it.exists() }?.delete() }
         }
@@ -610,8 +676,15 @@ class NativeDownloadManager(
         replaceIndex(getIndexFile(), arr)
     }
 
-    private fun emitError(filename: String, errorMsg: String) {
-        val payload = gson.toJson(mapOf("success" to false, "filename" to filename, "error" to errorMsg))
+    private fun emitError(filename: String, errorMsg: String, songInfo: JsonObject? = null) {
+        val map = LinkedHashMap<String, Any>()
+        map["success"] = false
+        map["filename"] = filename
+        map["error"] = errorMsg
+        if (songInfo != null) {
+            map["songInfo"] = songInfo
+        }
+        val payload = gson.toJson(map)
         eventEmitter("music-download-complete", payload)
         eventEmitter("music-download-error", payload)
     }
@@ -620,15 +693,18 @@ class NativeDownloadManager(
         return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120).ifEmpty { "song" }
     }
 
-    private fun resolveExt(url: String, hint: String?): String {
+    internal fun resolveExt(url: String, hint: String?, responseMime: String? = null): String {
         val cleanHint = hint?.lowercase()?.removePrefix(".")
-        if (cleanHint in listOf("mp3", "flac", "m4a", "aac", "ogg", "wav")) return cleanHint!!
+        if (cleanHint in listOf("mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav")) return cleanHint!!
+        resolveExtFromMime(responseMime)?.let { return it }
         val lower = url.substringBefore("?").lowercase()
         return when {
             lower.endsWith(".flac") -> "flac"
             lower.endsWith(".m4a") -> "m4a"
             lower.endsWith(".aac") -> "aac"
             lower.endsWith(".ogg") -> "ogg"
+            lower.endsWith(".oga") -> "oga"
+            lower.endsWith(".opus") -> "opus"
             lower.endsWith(".wav") -> "wav"
             else -> "mp3"
         }

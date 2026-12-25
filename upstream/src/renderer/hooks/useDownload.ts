@@ -11,6 +11,11 @@ import {
 import { getSongUrl } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { getNativeIpc } from '@/utils/androidBridge';
+import {
+  buildSelfHostedDownloadPayload,
+  fetchSelfHostedLyric,
+  isSelfHostedSong
+} from '@/utils/selfHostedLibrary';
 
 const ipcRenderer = getNativeIpc();
 
@@ -33,6 +38,44 @@ export const useDownload = () => {
       return sendDesktopDownload
         ? { success: true, alreadyDownloaded: true }
         : { success: false, error: t('favorite.alreadyDownloaded') };
+    }
+    if (isSelfHostedSong(songData)) {
+      const meta = songData.selfHostedTrack;
+      if (!meta?.serverId || !meta?.itemId || !ipcRenderer || sendDesktopDownload) {
+        return { success: false, error: t('songItem.message.getUrlFailed') };
+      }
+      const artistText = (songData.ar || songData.song?.artists)?.map((a) => a.name).filter(Boolean).join(' / ') || '';
+      const payload = buildSelfHostedDownloadPayload(
+        {
+          id: meta.serverId,
+          name: meta.serverName || (meta.serverType === 'webdav' ? 'WebDAV' : 'Navidrome'),
+          type: meta.serverType === 'webdav' ? 'webdav' : 'subsonic'
+        },
+        {
+          itemId: meta.itemId,
+          title: songData.name || '未命名音频',
+          artist: artistText,
+          album: songData.al?.name || songData.album?.name || '',
+          durationMs: Number(songData.dt || songData.duration || songData.song?.duration || 0) || 0,
+          sizeBytes: 0,
+          coverId: meta.coverId || '',
+          suffix: meta.suffix || '',
+          bitRateKbps: Number(meta.bitRateKbps) || 0
+        }
+      );
+      if (!payload) {
+        return { success: false, error: t('songItem.message.getUrlFailed') };
+      }
+      try {
+        const res = await ipcRenderer.invoke('download-selfhosted-music', payload);
+        if (res?.queued === true) {
+          queued?.();
+          return { success: true };
+        }
+        return { success: false, error: t('songItem.message.downloadFailed') };
+      } catch (err: any) {
+        return { success: false, error: err?.message || t('songItem.message.downloadFailed') };
+      }
     }
     const source = await getSongUrl(song.id, songData, true);
     const url = typeof source === 'string' ? source : source?.url;
@@ -100,8 +143,20 @@ export const useDownload = () => {
    */
   const downloadLyric = async (song: SongResult) => {
     try {
-      const res = await getMusicLrc(song.id as number);
-      const lyricData = res?.data;
+      let lyricData: { lrc?: { lyric?: string }; tlyric?: { lyric?: string } } | undefined;
+      if (isSelfHostedSong(song)) {
+        const artistName =
+          (song.ar || song.song?.artists)?.map((a) => a.name).filter(Boolean).join(' / ') || '';
+        lyricData = await fetchSelfHostedLyric({
+          serverId: song.selfHostedTrack?.serverId,
+          itemId: song.selfHostedTrack?.itemId,
+          title: song.name,
+          artist: artistName
+        });
+      } else {
+        const res = await getMusicLrc(song.id as number);
+        lyricData = res?.data;
+      }
 
       if (!lyricData?.lrc?.lyric) {
         message.warning(t('songItem.message.noLyric'));

@@ -661,4 +661,31 @@ class AudioCacheManagerTest {
         registry.clear()
         assertFalse(registry.isValidPrefix("song_3_higher"))
     }
+
+    @Test
+    fun precacheRegistryAndActiveHandleCancelBehaviorPreventCrossUrlSplicing() {
+        val registry = AudioCacheManager.PrecachedPrefixRegistry(ttlMs = 300_000L, maxEntries = 8)
+        val urlOld = "https://cdn.example.invalid/old.mp3"
+        val urlNew = "https://cdn.example.invalid/new.flac"
+
+        registry.record("song_88_higher", urlOld, 512L * 1024L)
+        assertTrue(registry.isValidPrefix("song_88_higher", urlOld))
+        assertFalse(registry.isValidPrefix("song_88_higher", urlNew))
+        assertTrue(registry.hasMismatchedPrefix("song_88_higher", urlNew))
+
+        // 覆盖写入新 URL 后旧不匹配状态自动解除
+        registry.record("song_88_higher", urlNew, 768L * 1024L)
+        assertTrue(registry.isValidPrefix("song_88_higher", urlNew))
+        assertFalse(registry.hasMismatchedPrefix("song_88_higher", urlNew))
+        assertTrue(registry.hasMismatchedPrefix("song_88_higher", urlOld))
+
+        // 活跃预缓存句柄取消时立即触发网络回调且幂等
+        var cancelCalls = 0
+        val handle = AudioCacheManager.ActivePrecacheHandle { cancelCalls++ }
+        assertFalse(handle.cancelled.get())
+        handle.cancel()
+        handle.cancel()
+        assertTrue(handle.cancelled.get())
+        assertEquals(1, cancelCalls)
+    }
 }

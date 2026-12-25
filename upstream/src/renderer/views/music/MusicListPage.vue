@@ -370,6 +370,7 @@ import { triggerHaptic } from '@/utils/androidBridge';
 import { getLoginErrorMessage, hasPermission } from '@/utils/auth';
 import { isKnownBlankCoverUrl } from '@/utils/imageUrl';
 import { isOfflineQuietError } from '@/utils/playbackFeedback';
+import { resolveSelfHostedCoverUrl } from '@/utils/selfHostedLibrary';
 
 defineOptions({
   name: 'MusicList'
@@ -572,8 +573,12 @@ const resetListState = () => {
 
 const formatSong = (item: any) => {
   if (!item) return null;
-  // 专辑歌曲的 al.picUrl 可能为空，使用专辑封面兜底
-  const picUrl = item.al?.picUrl || item.picUrl || (isAlbum.value ? getCoverImgUrl.value : '');
+  // 专辑歌曲的 al.picUrl 可能为空，使用专辑封面兜底；自托管曲目动态重建当前会话封面地址
+  const picUrl =
+    resolveSelfHostedCoverUrl(item) ||
+    item.al?.picUrl ||
+    item.picUrl ||
+    (isAlbum.value ? getCoverImgUrl.value : '');
   return {
     ...item,
     picUrl,

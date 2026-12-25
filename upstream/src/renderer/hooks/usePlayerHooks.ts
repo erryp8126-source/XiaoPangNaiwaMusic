@@ -19,7 +19,11 @@ import {
 } from '@/utils/lyricQuality';
 import { notifyPlaybackBufferingRetry } from '@/utils/playbackFeedback';
 import { buildPlaybackMeta, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
-import { fetchSelfHostedLyric, isSelfHostedSong } from '@/utils/selfHostedLibrary';
+import {
+  fetchSelfHostedLyric,
+  isSelfHostedSong,
+  refreshSelfHostedTrackUrls
+} from '@/utils/selfHostedLibrary';
 import { parseTtmlLyrics } from '@/utils/ttmlParser';
 import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
@@ -143,8 +147,26 @@ export const getSongUrl = async (
       return await resolveCachedPlaybackUrl(songData.playMusicUrl, songData);
     }
 
-    // 已绑定/来自 B 站的音频直接走 B 站音频源解析（附带安全托管的 B 站凭据）
+    // 自托管曲库曲目：实时用当前回环服务端口与会话 token 重建直连流地址，绝不回退到网易云/多源解析
     const idStr = String(id || '');
+    if (isSelfHostedSong(songData) || idStr.startsWith('sh_')) {
+      const refreshed = refreshSelfHostedTrackUrls(songData);
+      if (refreshed.playMusicUrl) {
+        songData.playMusicUrl = refreshed.playMusicUrl;
+        songData.picUrl = refreshed.picUrl;
+        if (refreshed.al) songData.al = refreshed.al;
+        if (!songData.playbackMeta) {
+          songData.playbackMeta = inferPlaybackMetaFromUrl(refreshed.playMusicUrl, {
+            isDownloaded: Boolean(songData.isDownloadedTrack),
+            fallbackQuality: settingsStore.setData.musicQuality || 'higher'
+          });
+        }
+        return refreshed.playMusicUrl;
+      }
+      return null;
+    }
+
+    // 已绑定/来自 B 站的音频直接走 B 站音频源解析（附带安全托管的 B 站凭据）
     const isBiliTrack =
       songData.source === 'bilibili' ||
       Boolean((songData as any)?.bvid) ||

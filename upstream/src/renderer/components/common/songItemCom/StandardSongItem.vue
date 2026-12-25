@@ -23,12 +23,12 @@
     <!-- 图片插槽 -->
     <template #image>
       <n-image
-        v-if="item.picUrl || item.source === 'external'"
+        v-if="resolvedCoverUrl || item.source === 'external' || item.source === 'selfhosted'"
         :fallback-src="coverPlaceholder"
-        :src="item.picUrl ? getImgUrl(item.picUrl, '100y100') : coverPlaceholder"
+        :src="resolvedCoverUrl ? getImgUrl(resolvedCoverUrl, '100y100') : coverPlaceholder"
         class="song-item-img"
         preview-disabled
-        :img-props="resolveCoverImgProps(item.picUrl)"
+        :img-props="resolveCoverImgProps(resolvedCoverUrl)"
         @load="onImageLoad"
       />
     </template>
@@ -100,6 +100,7 @@ import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import { usePlayerStore } from '@/store';
 import type { SongResult } from '@/types/music';
 import { getImgUrl, resolveCoverImgProps } from '@/utils';
+import { resolveSelfHostedCoverUrl } from '@/utils/selfHostedLibrary';
 
 import BaseSongItem from './BaseSongItem.vue';
 
@@ -138,6 +139,7 @@ const playLoading = computed(() => baseItem.value?.playLoading || false);
 const isFavorite = computed(() => baseItem.value?.isFavorite || false);
 const isOffline = computed(() => baseItem.value?.isOffline || false);
 const artists = computed(() => baseItem.value?.artists || []);
+const resolvedCoverUrl = computed(() => resolveSelfHostedCoverUrl(props.item));
 
 // 包装方法，避免直接访问可能为undefined的ref
 const onToggleSelect = () => {

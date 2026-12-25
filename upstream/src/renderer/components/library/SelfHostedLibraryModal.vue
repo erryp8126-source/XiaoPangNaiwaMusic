@@ -51,6 +51,22 @@
 
       <!-- ==================== 浏览曲库 ==================== -->
       <div v-if="activeTab === 'browse'" class="space-y-3">
+        <!-- 错误提示（含加载服务器失败与认证/连接异常，始终置于空态之前可见） -->
+        <div
+          v-if="browseError"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs bg-rose-500/10 text-rose-600 dark:text-rose-300 border border-rose-500/20"
+        >
+          <span class="min-w-0 flex-1 leading-snug">{{ browseError }}</span>
+          <button
+            v-if="activeServer"
+            type="button"
+            class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500 text-white whitespace-nowrap flex-shrink-0 active:scale-95 transition-all"
+            @click="jumpToEditActiveServer"
+          >
+            {{ browseAuthError ? '去更新密码' : '编辑配置' }}
+          </button>
+        </div>
+
         <!-- 无服务器空态 -->
         <div
           v-if="!loadingServers && servers.length === 0"
@@ -257,22 +273,6 @@
                 </button>
               </div>
             </div>
-          </div>
-
-          <!-- 错误提示（认证/连接异常提供一键跳转编辑） -->
-          <div
-            v-if="browseError"
-            class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs bg-rose-500/10 text-rose-600 dark:text-rose-300 border border-rose-500/20"
-          >
-            <span class="min-w-0 flex-1 leading-snug">{{ browseError }}</span>
-            <button
-              v-if="activeServer"
-              type="button"
-              class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500 text-white whitespace-nowrap flex-shrink-0 active:scale-95 transition-all"
-              @click="jumpToEditActiveServer"
-            >
-              {{ browseAuthError ? '去更新密码' : '编辑配置' }}
-            </button>
           </div>
 
           <!-- 内容滚动列表 -->
@@ -589,7 +589,7 @@
                   v-if="needsLanHttpHint"
                   class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-[11px] bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-400/30"
                 >
-                  <span>检测到局域网 HTTP 地址，需开启内网访问开关</span>
+                  <span>检测到局域网内网地址，需开启内网访问开关</span>
                   <button
                     type="button"
                     class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500 text-white whitespace-nowrap active:scale-95 transition-all"
@@ -694,6 +694,8 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import { usePlayerStore } from '@/store/modules/player';
 import { getNativeIpc, offAndroidEvent, onAndroidEvent } from '@/utils/androidBridge';
+import { safeSetStorageString } from '@/utils/storageQuota';
+import { syncTombstoneStore } from '@/utils/syncTombstones';
 import {
   browseSelfHostedLibrary,
   buildSelfHostedCoverUrl,
@@ -763,7 +765,11 @@ const browseError = ref('');
 const browseAuthError = ref(false);
 const failedCovers = reactive(new Set<string>());
 const downloadingIds = reactive(new Set<string>());
+const downloadingFilenameById = new Map<string, string>();
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let activeLoadServersReqId = 0;
+let activeBrowseReqId = 0;
+let browseAbortController: AbortController | null = null;
 
 const browseState = ref<SelfHostedBrowseResponse>({
   code: 200,
@@ -850,29 +856,56 @@ const downloadTrackOffline = async (track: SelfHostedTrackItem) => {
     return;
   }
   downloadingIds.add(songId);
+  downloadingFilenameById.set(songId, payload.filename);
   try {
     const res = await ipc.invoke('download-selfhosted-music', payload);
-    if (res && res.queued === false) {
+    if (res?.queued !== true) {
       downloadingIds.delete(songId);
+      downloadingFilenameById.delete(songId);
       message.error('未能启动离线下载任务');
     } else {
       message.info(`开始离线下载：${track.title}`);
     }
   } catch (err: any) {
     downloadingIds.delete(songId);
+    downloadingFilenameById.delete(songId);
     message.error(err?.message || '离线下载失败');
   }
 };
 
 const onNativeDownloadComplete = (_: unknown, payload: any) => {
-  const songId = String(payload?.songInfo?.id || '').trim();
+  let songId = String(payload?.songInfo?.id || '').trim();
+  if (!songId || !downloadingIds.has(songId)) {
+    const rawFile = String(payload?.filename || '').trim();
+    if (rawFile) {
+      const normalizedFile = rawFile.replace(/\.[^.]+$/, '');
+      for (const [candidateId, expectedName] of downloadingFilenameById.entries()) {
+        if (rawFile === expectedName || normalizedFile === expectedName) {
+          songId = candidateId;
+          break;
+        }
+      }
+    }
+  }
   if (!songId || !downloadingIds.has(songId)) return;
   downloadingIds.delete(songId);
+  downloadingFilenameById.delete(songId);
   if (payload?.success) {
     offlineStore.markDownloaded(songId);
     message.success(`离线下载完成：${payload?.songInfo?.name || payload?.filename || '音频'}`);
   } else {
     message.error(`离线下载失败：${payload?.error || '请检查网络连接'}`);
+  }
+};
+
+const abortActiveBrowse = () => {
+  if (browseAbortController) {
+    try {
+      browseAbortController.abort();
+    } catch {
+      // ignore
+    }
+    browseAbortController = null;
   }
 };
 
@@ -882,10 +915,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  if (searchDebounceTimer !== null) {
-    clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
-  }
+  cancelSearchDebounce();
+  abortActiveBrowse();
+  downloadingIds.clear();
+  downloadingFilenameById.clear();
   offAndroidEvent('music-download-complete', onNativeDownloadComplete);
 });
 
@@ -956,10 +989,14 @@ const coverUrlById = (coverId?: string): string => {
 const trackCoverUrl = (track: SelfHostedTrackItem): string => coverUrlById(track.coverId);
 
 const loadServers = async () => {
+  const reqId = ++activeLoadServersReqId;
   loadingServers.value = true;
   try {
     const list = await listSelfHostedServers();
+    if (reqId !== activeLoadServersReqId) return;
     servers.value = list;
+    browseError.value = '';
+    browseAuthError.value = false;
     emit('servers-changed', list.length);
     if (list.length === 0) {
       selectedServerId.value = '';
@@ -970,40 +1007,54 @@ const loadServers = async () => {
       selectedServerId.value = list[0].id;
     }
   } catch (err: any) {
+    if (reqId !== activeLoadServersReqId) return;
     browseError.value = err?.message || '读取服务器列表失败';
   } finally {
-    loadingServers.value = false;
+    if (reqId === activeLoadServersReqId) {
+      loadingServers.value = false;
+    }
   }
 };
 
 const runBrowse = async () => {
   const srv = activeServer.value;
   if (!srv) return;
+  abortActiveBrowse();
+  const reqId = ++activeBrowseReqId;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  browseAbortController = controller;
   browsing.value = true;
   browseError.value = '';
   browseAuthError.value = false;
   failedCovers.clear();
   try {
-    const res = await browseSelfHostedLibrary({
-      serverId: srv.id,
-      ...(srv.type === 'webdav' ? { path: currentWebDavPath.value || srv.rootPath || '/' } : {}),
-      ...(searchQuery.value.trim() ? { query: searchQuery.value.trim() } : {}),
-      ...(srv.type === 'subsonic' && selectedPlaylistId.value ? { playlistId: selectedPlaylistId.value } : {}),
-      ...(srv.type === 'subsonic' && selectedAlbumId.value ? { albumId: selectedAlbumId.value } : {}),
-      ...(srv.type === 'subsonic' && !selectedAlbumId.value && selectedArtistId.value
-        ? { artistId: selectedArtistId.value }
-        : {}),
-      ...(srv.type === 'subsonic' &&
-      !selectedPlaylistId.value &&
-      !selectedAlbumId.value &&
-      !selectedArtistId.value &&
-      !searchQuery.value.trim()
-        ? { view: subsonicView.value }
-        : {})
-    });
-    // 切换视图/歌单/专辑时保留已有歌单栏，方便随时一键切回歌单
+    const res = await browseSelfHostedLibrary(
+      {
+        serverId: srv.id,
+        ...(srv.type === 'webdav' ? { path: currentWebDavPath.value || srv.rootPath || '/' } : {}),
+        ...(searchQuery.value.trim() ? { query: searchQuery.value.trim() } : {}),
+        ...(srv.type === 'subsonic' && selectedPlaylistId.value ? { playlistId: selectedPlaylistId.value } : {}),
+        ...(srv.type === 'subsonic' && selectedAlbumId.value ? { albumId: selectedAlbumId.value } : {}),
+        ...(srv.type === 'subsonic' && !selectedAlbumId.value && selectedArtistId.value
+          ? { artistId: selectedArtistId.value }
+          : {}),
+        ...(srv.type === 'subsonic' &&
+        !selectedPlaylistId.value &&
+        !selectedAlbumId.value &&
+        !selectedArtistId.value &&
+        !searchQuery.value.trim()
+          ? { view: subsonicView.value }
+          : {})
+      },
+      controller ? { signal: controller.signal } : undefined
+    );
+    if (reqId !== activeBrowseReqId) return;
+    // 切换视图/歌单/专辑时仅保留同一服务器的已有歌单栏，防止跨服歌单错位
     const keepPlaylists =
-      srv.type === 'subsonic' && res.playlists.length === 0 && browseState.value.playlists.length > 0
+      srv.type === 'subsonic' &&
+      res.playlists.length === 0 &&
+      browseState.value.serverId === srv.id &&
+      browseState.value.playlists.length > 0
         ? browseState.value.playlists
         : res.playlists;
     browseState.value = { ...res, playlists: keepPlaylists };
@@ -1011,6 +1062,7 @@ const runBrowse = async () => {
       currentWebDavPath.value = res.currentPath || srv.rootPath || '/';
     }
   } catch (err: any) {
+    if (reqId !== activeBrowseReqId || err?.name === 'AbortError') return;
     browseError.value = err?.message || '读取曲库失败';
     browseAuthError.value = Boolean(err?.authError || err?.statusCode === 401);
     browseState.value = {
@@ -1020,13 +1072,18 @@ const runBrowse = async () => {
       currentPath: currentWebDavPath.value || srv.rootPath || '/',
       parentPath: null,
       folders: [],
-      playlists: browseState.value.playlists,
+      playlists: browseState.value.serverId === srv.id ? browseState.value.playlists : [],
       albums: [],
       artists: [],
       tracks: []
     };
   } finally {
-    browsing.value = false;
+    if (reqId === activeBrowseReqId) {
+      browsing.value = false;
+      if (browseAbortController === controller) {
+        browseAbortController = null;
+      }
+    }
   }
 };
 
@@ -1139,6 +1196,7 @@ const openSubsonicAlbum = (album: SelfHostedAlbumItem) => {
 };
 
 const navigateSubsonicBack = () => {
+  cancelSearchDebounce();
   if (selectedAlbumId.value) {
     selectedAlbumId.value = '';
     selectedAlbumName.value = '';
@@ -1150,6 +1208,7 @@ const navigateSubsonicBack = () => {
 };
 
 const navigateWebDavPath = (path: string) => {
+  cancelSearchDebounce();
   currentWebDavPath.value = path;
   searchQuery.value = '';
   void runBrowse();
@@ -1190,13 +1249,28 @@ const importCurrentTracksAsPlaylist = () => {
     const raw = localStorage.getItem(CUSTOM_PLAYLISTS_STORAGE_KEY);
     const existing = raw ? JSON.parse(raw) : [];
     const list = Array.isArray(existing) ? existing : [];
-    list.unshift({
-      id: `custom_sh_${Date.now()}`,
+    const now = Date.now();
+    const newPlaylist = {
+      id: `custom_sh_${now}`,
       name: playlistName,
-      updatedAt: Date.now(),
+      updatedAt: now,
       tracks: songs
-    });
-    localStorage.setItem(CUSTOM_PLAYLISTS_STORAGE_KEY, JSON.stringify(list));
+    };
+    list.unshift(newPlaylist);
+    const saved = safeSetStorageString(
+      localStorage,
+      CUSTOM_PLAYLISTS_STORAGE_KEY,
+      JSON.stringify(list.slice(0, 100))
+    );
+    if (!saved) {
+      message.error('保存歌单失败，请检查本地存储空间');
+      return;
+    }
+    syncTombstoneStore.recordPlaylistUpsert(
+      newPlaylist.id,
+      songs.map((s) => s.id),
+      now
+    );
     emit('playlist-imported');
     message.success(`已将 ${songs.length} 首歌曲保存到自定义歌单「${playlistName}」`);
   } catch {
@@ -1306,8 +1380,15 @@ const removeServer = async (srv: SelfHostedServerSummary) => {
 watch(
   () => props.show,
   async (open) => {
-    if (!open) return;
+    if (!open) {
+      cancelSearchDebounce();
+      abortActiveBrowse();
+      activeBrowseReqId++;
+      browsing.value = false;
+      return;
+    }
     await loadServers();
+    if (!props.show) return;
     if (servers.value.length > 0 && activeTab.value === 'browse') {
       void runBrowse();
     }

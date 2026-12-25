@@ -171,6 +171,7 @@ import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import type { SongResult } from '@/types/music';
 import { getNativeIpc } from '@/utils/androidBridge';
 import { isElectron, setAnimationClass, setAnimationDelay } from '@/utils';
+import { resolveSelfHostedCoverUrl } from '@/utils/selfHostedLibrary';
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
@@ -330,16 +331,26 @@ const getFavoriteSongs = async () => {
       neteaseSongs: neteaseSongs.length
     });
 
-    // 合并数据（含网易云曲目与外部全网曲库快照），保持原有顺序
+    // 合并数据（含网易云曲目、外部全网曲库与自托管曲库快照），保持原有顺序
     const newSongs = currentIds
       .map((id) => {
         if (typeof id === 'object') return id;
         const strId = String(id);
         const found = neteaseSongs.find((song) => String(song.id) === strId);
         if (found) return found;
-        const snapshot = favoriteStore.getFavoriteTrackSnapshot(strId);
-        if (snapshot) return snapshot;
-        return playHistoryStore.musicHistory.find((song) => String(song.id) === strId);
+        const candidate =
+          favoriteStore.getFavoriteTrackSnapshot(strId) ||
+          playHistoryStore.musicHistory.find((song) => String(song.id) === strId);
+        if (!candidate) return undefined;
+        const liveCover = resolveSelfHostedCoverUrl(candidate);
+        if (liveCover && liveCover !== candidate.picUrl) {
+          return {
+            ...candidate,
+            picUrl: liveCover,
+            al: candidate.al ? { ...candidate.al, picUrl: liveCover } : candidate.al
+          };
+        }
+        return candidate;
       })
       .filter((song): song is SongResult => !!song);
 

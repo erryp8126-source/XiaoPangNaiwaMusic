@@ -772,7 +772,8 @@ class MusicPlaybackService : MediaSessionService() {
             val trimmed = rawUrl?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
             val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
-            return parsed.scheme.equals("http", ignoreCase = true) &&
+            return parsed.rawUserInfo == null &&
+                parsed.scheme.equals("http", ignoreCase = true) &&
                 parsed.host == "127.0.0.1" &&
                 parsed.port == expectedPort &&
                 parsed.path == "/selfhosted/stream"
@@ -783,7 +784,8 @@ class MusicPlaybackService : MediaSessionService() {
             val trimmed = rawUrl?.trim().orEmpty()
             if (trimmed.isEmpty()) return false
             val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
-            return parsed.scheme.equals("http", ignoreCase = true) &&
+            return parsed.rawUserInfo == null &&
+                parsed.scheme.equals("http", ignoreCase = true) &&
                 parsed.host == "127.0.0.1" &&
                 parsed.port == expectedPort &&
                 parsed.path == "/selfhosted/cover"
@@ -2931,9 +2933,14 @@ class MusicPlaybackService : MediaSessionService() {
         accountKey: String = accountCacheFingerprint(nativeUserCookie)
     ): String? {
         val cacheKey = defaultRemoteCacheKey(songId, url) ?: return null
+        AudioCacheManager.cancelActivePrecache(cacheKey)
+        val precacheMismatch = AudioCacheManager.precachedPrefixes.hasMismatchedPrefix(cacheKey, url)
         val replacePartial = cacheKey == rejectedCacheKey ||
-            (discardPartialCache && AudioCacheManager.hasPartialCache(this, cacheKey))
-        if (allowRecentStream && playedStreams.matchesStream(songId, nativeMusicQuality, url, source, accountKey)) {
+            precacheMismatch ||
+            (discardPartialCache && AudioCacheManager.hasPartialCache(this, cacheKey, url))
+        if (!precacheMismatch && allowRecentStream &&
+            playedStreams.matchesStream(songId, nativeMusicQuality, url, source, accountKey)
+        ) {
             if (replacePartial) Log.i(TAG, "Reusing verified prefix for recent queue item")
             return cacheKey
         }
@@ -3261,6 +3268,22 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    private suspend fun hasEnoughRemainingTimeForPrecache(): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        val posted = uiHandler.post {
+            if (!::exoPlayer.isInitialized) {
+                deferred.complete(false)
+                return@post
+            }
+            val dur = exoPlayer.duration
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            // 临近切歌（剩余不足 15 秒）时避让，防止与 ExoPlayer 无缝切歌读取同一 cacheKey 发生锁竞争
+            val ok = dur == C.TIME_UNSET || dur <= 0L || (dur - pos) >= 15_000L
+            deferred.complete(ok)
+        }
+        return if (posted) deferred.await() else false
+    }
+
     private suspend fun precacheNextTrackPrefixIfAllowed(
         item: NativeQueueItem,
         resolvedUrl: String,
@@ -3272,14 +3295,31 @@ class MusicPlaybackService : MediaSessionService() {
         if (!readPreloadEnvironment().allowsExtraPreload()) return
         delay(1_000L)
         if (cancelCheck() || !readPreloadEnvironment().allowsExtraPreload()) return
-        val bytes = withContext(Dispatchers.IO) {
-            AudioCacheManager.precacheSegment(
-                context = this@MusicPlaybackService,
-                httpFactory = OkHttpDataSource.Factory(httpClient),
-                url = resolvedUrl,
-                cacheKey = cacheKey,
-                isCancelled = { cancelCheck() || !readPreloadEnvironment().allowsExtraPreload() }
-            )
+        if (!hasEnoughRemainingTimeForPrecache()) return
+        val activeCallRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+        val trackingCallFactory = okhttp3.Call.Factory { request ->
+            val call = httpClient.newCall(request)
+            activeCallRef.set(call)
+            call
+        }
+        val parentJob = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+        val cancelHandle = parentJob?.invokeOnCompletion {
+            AudioCacheManager.cancelActivePrecache(cacheKey)
+            runCatching { activeCallRef.get()?.cancel() }
+        }
+        val bytes = try {
+            withContext(Dispatchers.IO) {
+                AudioCacheManager.precacheSegment(
+                    context = this@MusicPlaybackService,
+                    httpFactory = OkHttpDataSource.Factory(trackingCallFactory),
+                    url = resolvedUrl,
+                    cacheKey = cacheKey,
+                    isCancelled = { cancelCheck() || !readPreloadEnvironment().allowsExtraPreload() },
+                    onCancelNetwork = { runCatching { activeCallRef.get()?.cancel() } }
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
         }
         if (bytes >= AudioCacheManager.MIN_PRECACHE_READY_BYTES && !cancelCheck()) {
             playedStreams.put(item.id, quality, resolvedUrl, item.source, accountKey)

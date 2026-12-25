@@ -88,20 +88,25 @@ import {
   sanitizeNativeDiagnosticsPayload
 } from '../src/renderer/utils/playbackSourceDiagnostics.ts';
 import {
+  browseSelfHostedLibrary,
   buildSelfHostedCoverUrl,
   buildSelfHostedDownloadPayload,
   buildSelfHostedStreamUrl,
   buildWebDavBreadcrumbs,
   detectLanHttpHint,
   fetchSelfHostedLyric,
+  isEphemeralSelfHostedLoopbackUrl,
   isRfc1918Ipv4Host,
+  isSelfHostedLibrarySupported,
   isSelfHostedSong,
   listSelfHostedServers,
   refreshSelfHostedTrackUrls,
+  resolveSelfHostedCoverUrl,
   stripSelfHostedSessionTokensForStorage,
   toSelfHostedSongResult,
   validateSelfHostedServerForm
 } from '../src/renderer/utils/selfHostedLibrary.ts';
+import { isLocalFavoriteSupportedSong } from '../src/renderer/utils/bridge/core.ts';
 import { compactStoredTrackRecord } from '../src/renderer/utils/storageQuota.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
@@ -7960,11 +7965,12 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
   assert.equal(seenFetch[0].url, 'http://127.0.0.1:30488/selfhosted/servers');
   assert.equal(seenFetch[0].headers['X-Alger-Token'], 'hdrTok');
 
-  // 5) 局域网 HTTP 一键引导与 WebDAV 面包屑工具
+  // 5) 局域网内网访问一键引导与 WebDAV 面包屑工具
   assert.equal(detectLanHttpHint('http://192.168.1.20:4533', false), true);
   assert.equal(detectLanHttpHint('http://10.0.0.8:5244/dav', false), true);
+  assert.equal(detectLanHttpHint('https://192.168.1.20:4533', false), true);
   assert.equal(detectLanHttpHint('http://192.168.1.20:4533', true), false);
-  assert.equal(detectLanHttpHint('https://192.168.1.20:4533', false), false);
+  assert.equal(detectLanHttpHint('https://192.168.1.20:4533', true), false);
   assert.equal(detectLanHttpHint('http://127.0.0.1:4533', false), false);
   assert.equal(detectLanHttpHint('http://8.8.8.8:4533', false), false);
 
@@ -8046,4 +8052,111 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
   assert.equal(modalSrc.includes(':global(.dark)'), false, 'SelfHostedLibraryModal must not use :global(.dark)');
   assert.ok(modalSrc.includes(':z-index="12000"'), 'SelfHostedLibraryModal must set z-index=12000');
   assert.equal(modalSrc.includes('autocomplete="current-password"'), false, 'avoid OS password autofill overlay');
+
+  // 9) 审查加固回归：非规范 IPv4 / query / fragment / IANA 文档网段拦截、端口范围、iOS 误判拦截、封面动态重建、收藏统一与 AbortSignal 透传
+  for (const adversarialUrl of [
+    'http://2130706433:4533',
+    'https://0177.0.0.1:4533',
+    'http://0x7f.0.0.1:4533',
+    'https://192.0.2.1:4533',
+    'https://198.51.100.2:4533',
+    'https://203.0.113.5:4533',
+    'https://198.18.0.1:4533',
+    'https://music.example.com/dav?x=1',
+    'https://music.example.com/dav#frag'
+  ]) {
+    const chk = validateSelfHostedServerForm({
+      name: 'Adv',
+      type: 'subsonic',
+      baseUrl: adversarialUrl,
+      username: 'alice',
+      password: 'pw',
+      allowLanHttp: true
+    });
+    assert.equal(chk.valid, false, `must reject adversarial URL ${adversarialUrl}`);
+  }
+
+  // 端口越界拦截
+  assert.equal(buildSelfHostedStreamUrl('http://127.0.0.1:80', 'tok', 'sh_1', 'tr1'), '');
+  assert.equal(buildSelfHostedStreamUrl('http://127.0.0.1:70000', 'tok', 'sh_1', 'tr1'), '');
+
+  // 动态封面重建：剥离过期回环封面并用当前会话重建
+  assert.equal(
+    isEphemeralSelfHostedLoopbackUrl('http://127.0.0.1:30488/selfhosted/cover?serverId=sh_1&coverId=c1&token=old'),
+    true
+  );
+  const liveCover = resolveSelfHostedCoverUrl(
+    {
+      picUrl: 'http://127.0.0.1:30488/selfhosted/cover?serverId=sh_1&coverId=c1&token=stale',
+      selfHostedTrack: { serverId: 'sh_1', itemId: 'tr1', serverType: 'subsonic', coverId: 'c1' }
+    },
+    { baseUrl: 'http://127.0.0.1:31999', token: 'freshTok' }
+  );
+  assert.ok(liveCover.startsWith('http://127.0.0.1:31999/selfhosted/cover?'));
+  assert.ok(liveCover.includes('token=freshTok'));
+  // 无 coverId 时绝不返回过期回环 URL
+  assert.equal(
+    resolveSelfHostedCoverUrl({
+      picUrl: 'http://127.0.0.1:30488/selfhosted/cover?serverId=sh_1&coverId=c1&token=stale',
+      selfHostedTrack: { serverId: 'sh_1', itemId: 'tr1', serverType: 'webdav', coverId: '' }
+    }),
+    ''
+  );
+
+  // 已离线下载的自托管曲目仍走统一在线/快照收藏池（避免重复喜欢）
+  assert.equal(
+    isLocalFavoriteSupportedSong({
+      id: 'sh_1_abcdef01',
+      source: 'selfhosted',
+      isDownloadedTrack: true,
+      playMusicUrl: 'local:///music/sh.flac',
+      selfHostedTrack: { serverId: 'sh_1', itemId: 'tr1', serverType: 'subsonic' }
+    }),
+    true
+  );
+
+  // iOS WebView 即使注入 AlgerAndroid.getServerConfig() 也必须识别为不支持自托管回环服务
+  const prevWin = globalThis.window;
+  const prevNav = globalThis.navigator;
+  try {
+    globalThis.window = {
+      __ALGER_PLATFORM__: 'ios',
+      AlgerAndroid: { getServerConfig: () => JSON.stringify({ localPort: 30488, localToken: 't' }) }
+    };
+    assert.equal(isSelfHostedLibrarySupported(), false);
+    globalThis.window = {
+      AlgerAndroid: { getServerConfig: () => JSON.stringify({ localPort: 30488, localToken: 't' }) }
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'Mozilla/5.0 AlgerIOS/1.1.5' },
+      configurable: true
+    });
+    assert.equal(isSelfHostedLibrarySupported(), false);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+  }
+
+  // browseSelfHostedLibrary 支持外部 AbortSignal 取消过时请求
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    browseSelfHostedLibrary(
+      { serverId: 'sh_1' },
+      {
+        baseUrl: 'http://127.0.0.1:30488',
+        token: 'tok',
+        signal: ac.signal,
+        fetchImpl: async (_url, init) => {
+          if (init?.signal?.aborted) {
+            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+          }
+          return new Response('{}', { status: 200 });
+        }
+      }
+    ),
+    { name: 'AbortError' }
+  );
 });

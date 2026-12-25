@@ -480,7 +480,7 @@
             @click="playRecentSong(song)"
           >
             <div class="w-11 h-11 rounded-xl overflow-hidden bg-slate-100 dark:bg-[#1C1C22] flex-shrink-0">
-              <playlist-cover :src="song.picUrl || song.al?.picUrl" size="100y100" compact />
+              <playlist-cover :src="resolveSelfHostedCoverUrl(song)" size="100y100" compact />
             </div>
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -666,7 +666,11 @@ import PlaylistCover from '@/components/common/PlaylistCover.vue';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import CrossPlatformImportModal from '@/components/playlist/CrossPlatformImportModal.vue';
 import SelfHostedLibraryModal from '@/components/library/SelfHostedLibraryModal.vue';
-import { isSelfHostedLibrarySupported, listSelfHostedServers } from '@/utils/selfHostedLibrary';
+import {
+  isSelfHostedLibrarySupported,
+  listSelfHostedServers,
+  resolveSelfHostedCoverUrl
+} from '@/utils/selfHostedLibrary';
 import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import { useLocalMusicStore } from '@/store/modules/localMusic';
@@ -893,17 +897,26 @@ const downloadedItems = computed<LibraryFileRow[]>(() =>
     const timestamp =
       Number(item.downloadTime || item.downloadedAt || item.modifiedTime || item.mtime || 0) || 0;
     const isInvalid = !filePath || size <= 0 || invalidPathSet.value.has(filePath);
+    const songSource = (item.source || 'netease') as SongResult['source'];
+    const resolvedCover = resolveSelfHostedCoverUrl({
+      picUrl: item.picUrl || '',
+      al: item.al,
+      selfHostedTrack: item.selfHostedTrack
+    });
     const rawSong: SongResult = {
       id: item.id || `dl_${idx}_${name}`,
       name,
-      picUrl: item.picUrl || '',
+      picUrl: resolvedCover,
       ar: item.ar || [{ id: 0, name: item.artist || '已下载音乐' }],
-      al: item.al || { id: 0, name: album || '已下载', picUrl: item.picUrl || '' },
+      al: item.al
+        ? { ...item.al, picUrl: resolvedCover || item.al.picUrl || '' }
+        : { id: 0, name: album || '已下载', picUrl: resolvedCover },
       dt: Number(item.duration || item.dt || 0),
       count: 0,
       playMusicUrl: playUrl,
       isDownloadedTrack: true,
-      source: 'netease'
+      source: songSource,
+      ...(item.selfHostedTrack ? { selfHostedTrack: { ...item.selfHostedTrack } } : {})
     };
     return {
       key: `dl:${filePath || rawSong.id}`,
