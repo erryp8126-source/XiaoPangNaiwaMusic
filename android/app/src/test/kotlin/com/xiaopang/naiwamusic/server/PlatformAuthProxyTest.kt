@@ -1300,4 +1300,82 @@ class PlatformAuthProxyTest {
         assertEquals(503, bJson.get("upstreamStatus").asInt)
         assertEquals(1, budgetVerifyCalls)
     }
+
+    @Test
+    fun verifyQqAuthSessionUsesParameterlessSelfHomepageWhenRealDissOmitsUinAndRejectsExpiredCookie() {
+        val synthCookie = "uin=o987654321; qm_keyst=SYNTH_REAL_VIP_KEY; p_skey=SYNTH_PSKEY"
+        val seenUrls = mutableListOf<String>()
+
+        // 1. Real Tencent fcg_user_created_diss returns encrypt_uin + disslist without data.uin,
+        //    then parameterless fcg_get_profile_homepage returns code=0 + creator + mydiss -> VERIFIED with real nick
+        val okProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            val u = req.url.toString()
+            seenUrls.add(u)
+            if (u.contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"message":"ok","data":{"encrypt_uin":"oKnzoe6*","hostname":"RealNick","disslist":[]}}""".toByteArray()
+                )
+            } else {
+                assertTrue("must call fcg_get_profile_homepage", u.contains("fcg_get_profile_homepage.fcg"))
+                assertFalse("must NOT pass userid query param on self-profile verify", u.contains("userid="))
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"creator":{"encrypt_uin":"oKnzoe6*","nick":"真实VIP用户","headpic":"https://q1.qlogo.cn/g?b=qq&nk=987654321&s=140"},"mydiss":{"num":3},"mymusic":[]}}""".toByteArray()
+                )
+            }
+        })
+        val (okStatus, okJson) = parseBody(okProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(200, okStatus)
+        assertTrue(okJson.get("verified").asBoolean)
+        assertEquals("987654321", okJson.getAsJsonObject("profile").get("uid").asString)
+        assertEquals("真实VIP用户", okJson.getAsJsonObject("profile").get("nickname").asString)
+        assertEquals(2, seenUrls.size)
+
+        // 2. Fake/expired cookie: fcg_user_created_diss still returns public code=0,
+        //    but parameterless fcg_get_profile_homepage returns code=1000 -> 401 auth_expired (NEVER fake success!)
+        val expiredProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"encrypt_uin":"oKnzoe6*","disslist":[]}}""".toByteArray()
+                )
+            } else {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":1000,"subcode":1000,"msg":"","data":{}}""".toByteArray()
+                )
+            }
+        })
+        val (expStatus, expJson) = parseBody(expiredProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(401, expStatus)
+        assertEquals("auth_expired", expJson.get("reason").asString)
+        assertTrue(expJson.get("authExpired").asBoolean)
+        assertFalse(expJson.get("verified").asBoolean)
+
+        // 3. Conflicting creator.uin on self-profile -> 502 identity_mismatch
+        val mismatchProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            if (req.url.toString().contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"encrypt_uin":"oKnzoe6*","disslist":[]}}""".toByteArray()
+                )
+            } else {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"creator":{"uin":"111222333","nick":"Other"},"mydiss":{"num":1}}}""".toByteArray()
+                )
+            }
+        })
+        val (mmStatus, mmJson) = parseBody(mismatchProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(502, mmStatus)
+        assertEquals("identity_mismatch", mmJson.get("reason").asString)
+        assertFalse(mmJson.get("verified").asBoolean)
+    }
 }

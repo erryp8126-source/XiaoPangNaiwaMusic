@@ -249,6 +249,7 @@ class QqWebLoginActivity : AppCompatActivity() {
     private var verifying = false
     private var detectedSessionReady = false
     private var cookiePollRunning = false
+    private var lastVerifyError: String? = null
 
     private val cookiePollRunnable = object : Runnable {
         override fun run() {
@@ -677,7 +678,18 @@ class QqWebLoginActivity : AppCompatActivity() {
     private fun refreshDetectedSessionBanner() {
         if (verifying) return
         val ready = readCurrentWhitelistedQqCookie().isNotEmpty()
+        val becameReady = ready && !detectedSessionReady
         detectedSessionReady = ready
+        if (becameReady) {
+            lastVerifyError = null
+        }
+        val stickyError = lastVerifyError
+        if (stickyError != null && ready) {
+            subtitleView.text = stickyError
+            subtitleView.setTextColor(Color.parseColor("#FB7185"))
+            confirmBtn.background = buildConfirmButtonDrawable(highlighted = true)
+            return
+        }
         if (ready) {
             subtitleView.text = "已检测到登录态，点击右侧「完成绑定」"
             subtitleView.setTextColor(Color.parseColor("#34D399"))
@@ -709,6 +721,7 @@ class QqWebLoginActivity : AppCompatActivity() {
             return
         }
 
+        lastVerifyError = null
         verifying = true
         confirmBtn.isEnabled = false
         confirmBtn.text = "核验中..."
@@ -748,10 +761,14 @@ class QqWebLoginActivity : AppCompatActivity() {
                 ?.takeIf { it.isNotEmpty() }
                 ?: "登录态核验未通过，请确认已在页面内完成登录并重试"
             verifying = false
+            lastVerifyError = errMsg
             confirmBtn.isEnabled = true
             confirmBtn.text = "完成绑定"
             subtitleView.text = errMsg
             subtitleView.setTextColor(Color.parseColor("#FB7185"))
+            hintBanner.text = errMsg
+            hintBanner.setTextColor(Color.parseColor("#FDA4AF"))
+            hintBanner.setBackgroundColor(Color.parseColor("#4C0519"))
             Toast.makeText(this@QqWebLoginActivity, errMsg, Toast.LENGTH_LONG).show()
         }
     }

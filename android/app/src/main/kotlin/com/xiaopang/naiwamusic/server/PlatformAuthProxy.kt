@@ -46,7 +46,9 @@ class PlatformAuthProxy internal constructor(
         val reason: String,
         val httpStatus: Int,
         val message: String,
-        val upstreamStatus: Int? = null
+        val upstreamStatus: Int? = null,
+        val verifiedNickname: String = "",
+        val verifiedAvatar: String = ""
     )
 
     internal fun hasMediaProbeChecker(): Boolean = mediaProbeChecker != null
@@ -564,6 +566,19 @@ class PlatformAuthProxy internal constructor(
                 }
             }
             return filtered
+        }
+
+        internal fun computeQqGtk(cookieMap: Map<String, String>): Long {
+            val secret = cookieMap["p_skey"]?.takeIf { it.isNotBlank() }
+                ?: cookieMap["skey"]?.takeIf { it.isNotBlank() }
+                ?: cookieMap["qm_keyst"]?.takeIf { it.isNotBlank() }
+                ?: cookieMap["qqmusic_key"]?.takeIf { it.isNotBlank() }
+                ?: return 5381L
+            var hash = 5381L
+            for (ch in secret) {
+                hash += (hash shl 5) + ch.code.toLong()
+            }
+            return hash and 0x7fffffffL
         }
 
         internal fun normalizeQqUin(rawUin: String?): String {
@@ -1333,7 +1348,12 @@ class PlatformAuthProxy internal constructor(
             }
             val remainingBeforeMs = deadlineMs - clockMs()
             val callBudgetMs = remainingBeforeMs.coerceIn(QQ_VERIFY_CALL_TIMEOUT_MIN_MS, QQ_VERIFY_CALL_TIMEOUT_MAX_MS)
-            val result = verifyQqAuthSession(uid, normalizedCookie, callTimeoutMs = callBudgetMs)
+            val result = verifyQqAuthSession(
+                uid = uid,
+                normalizedCookie = normalizedCookie,
+                callTimeoutMs = callBudgetMs,
+                allowSelfProfileFallbackOnDiss = false
+            )
             lastResult = result
             attempt++
             if (result.outcome == QqAuthVerifyOutcome.VERIFIED) {
@@ -1354,10 +1374,13 @@ class PlatformAuthProxy internal constructor(
     internal fun verifyQqAuthSession(
         uid: String,
         normalizedCookie: String,
-        callTimeoutMs: Long? = null
+        callTimeoutMs: Long? = null,
+        allowSelfProfileFallbackOnDiss: Boolean = true
     ): QqAuthVerifyResult {
+        val cookieMap = extractQqCookieMap(emptyList(), normalizedCookie)
+        val gtk = computeQqGtk(cookieMap)
         val url =
-            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=5&r=${clockMs()}&g_tk=5381&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=5&r=${clockMs()}&g_tk=$gtk&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
         val req = Request.Builder().url(url).get()
             .header("User-Agent", BROWSER_UA)
             .header("Referer", QQ_REFERER)
@@ -1519,15 +1542,6 @@ class PlatformAuthProxy internal constructor(
             hasPositiveSessionIdentity = true
         }
 
-        if (!hasPositiveSessionIdentity) {
-            return QqAuthVerifyResult(
-                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
-                reason = "unverified_identity",
-                httpStatus = 502,
-                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
-            )
-        }
-
         // 若附带公开查询字段 hostuin 或 creator.uin，仅作冲突拦截（不得作为正向登录证据）
         val secondaryUinPairs = listOf(
             extractStrictPrimitiveText(dataObj, "hostuin"),
@@ -1563,11 +1577,200 @@ class PlatformAuthProxy internal constructor(
             }
         }
 
+        if (!hasPositiveSessionIdentity) {
+            val hasEncryptUin = !dataObj.get("encrypt_uin")
+                ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                ?.asString?.trim().isNullOrEmpty()
+            if (allowSelfProfileFallbackOnDiss || hasEncryptUin) {
+                return verifyQqSelfProfileHomepage(uid, normalizedCookie, gtk, callTimeoutMs)
+            }
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+        }
+
         return QqAuthVerifyResult(
             outcome = QqAuthVerifyOutcome.VERIFIED,
             reason = "verified",
             httpStatus = 200,
             message = "QQ 音乐登录态核验通过"
+        )
+    }
+
+    /**
+     * 无 userid 参数的本人主页自查核验：
+     * - 真实 fcg_user_created_diss 不返回 data.uin，且对假 Cookie 也会返回公开歌单；
+     * - 本接口不传 userid/hostuin，仅依赖 Cookie 鉴权，无效或过期 Cookie 会直接返回 code=1000（401 auth_expired）
+     */
+    private fun verifyQqSelfProfileHomepage(
+        uid: String,
+        normalizedCookie: String,
+        gtk: Long,
+        callTimeoutMs: Long? = null
+    ): QqAuthVerifyResult {
+        val url =
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&reqfrom=1&g_tk=$gtk&format=json&inCharset=utf8&outCharset=utf-8"
+        val req = Request.Builder().url(url).get()
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", QQ_REFERER)
+            .header("Cookie", normalizedCookie)
+            .build()
+        val resp = try {
+            executeQqRequest(req, callTimeoutMs = callTimeoutMs)
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Exception) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "network_error",
+                httpStatus = 503,
+                message = "网络异常，暂时无法确认 QQ 音乐登录状态，请稍后重试",
+                upstreamStatus = null
+            )
+        }
+
+        when {
+            resp.statusCode == 401 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.EXPIRED,
+                reason = "auth_expired",
+                httpStatus = 401,
+                message = "QQ 音乐登录态已失效，请重新授权",
+                upstreamStatus = 401
+            )
+            resp.statusCode == 429 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "rate_limited",
+                httpStatus = 503,
+                message = "QQ 音乐服务当前繁忙，暂时无法确认登录状态，请稍后重试",
+                upstreamStatus = 429
+            )
+            resp.statusCode in 500..599 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "service_unavailable",
+                httpStatus = 503,
+                message = "QQ 音乐服务暂时不可用，暂时无法确认登录状态，请稍后重试",
+                upstreamStatus = resp.statusCode
+            )
+            resp.statusCode !in 200..299 -> return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "http_error",
+                httpStatus = 502,
+                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试",
+                upstreamStatus = resp.statusCode
+            )
+        }
+
+        val rawText = resp.bodyBytes.toString(Charsets.UTF_8).trim()
+        val root = runCatching { JsonParser.parseString(rawText).takeIf { it.isJsonObject }?.asJsonObject }.getOrNull()
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+
+        val topCode = extractStrictInt(root, "code")
+        val subCode = if (root.has("subcode") && !root.get("subcode").isJsonNull) {
+            extractStrictInt(root, "subcode")
+        } else {
+            null
+        }
+        if (topCode in QQ_AUTH_EXPIRED_CODES || (subCode != null && subCode in QQ_AUTH_EXPIRED_CODES)) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.EXPIRED,
+                reason = "auth_expired",
+                httpStatus = 401,
+                message = "QQ 音乐登录态已失效，请重新授权"
+            )
+        }
+        if (topCode != 0 || (subCode != null && subCode != 0)) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unknown_verify_code",
+                httpStatus = 502,
+                message = "暂时无法确认 QQ 音乐登录状态，请稍后重试"
+            )
+        }
+
+        val dataObj = root.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+
+        val hasSelfHomepageStructure =
+            dataObj.get("mydiss")?.isJsonObject == true || dataObj.get("mymusic")?.isJsonArray == true
+        val creatorObj = dataObj.get("creator")?.takeIf { it.isJsonObject }?.asJsonObject
+        if (!hasSelfHomepageStructure || creatorObj == null) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+        }
+
+        val encryptUin = creatorObj.get("encrypt_uin")
+            ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+            ?.asString?.trim().orEmpty()
+        val nick = creatorObj.get("nick")
+            ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+            ?.asString?.trim().orEmpty()
+        val headpic = upgradeHttps(
+            creatorObj.get("headpic")
+                ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                ?.asString?.trim()
+        )
+
+        val (uinPresent, rawCreatorUin) = extractStrictPrimitiveText(creatorObj, "uin")
+        var matchedCreatorUin = false
+        if (uinPresent && !rawCreatorUin.isNullOrEmpty()) {
+            if (rawCreatorUin == "0") {
+                if (encryptUin.isEmpty()) {
+                    return QqAuthVerifyResult(
+                        outcome = QqAuthVerifyOutcome.EXPIRED,
+                        reason = "auth_expired",
+                        httpStatus = 401,
+                        message = "QQ 音乐登录态已失效，请重新授权"
+                    )
+                }
+            } else {
+                val normUin = normalizeQqUin(rawCreatorUin)
+                if (normUin.isEmpty() || normUin != uid) {
+                    return QqAuthVerifyResult(
+                        outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                        reason = "identity_mismatch",
+                        httpStatus = 502,
+                        message = "QQ 音乐账号身份核验不一致，暂时无法确认登录状态"
+                    )
+                }
+                matchedCreatorUin = true
+            }
+        }
+
+        if (!matchedCreatorUin && encryptUin.isEmpty() && nick.isEmpty()) {
+            return QqAuthVerifyResult(
+                outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
+                reason = "unverified_identity",
+                httpStatus = 502,
+                message = "QQ 音乐核验响应缺少有效登录身份证据，暂时无法确认登录状态，请稍后重试"
+            )
+        }
+
+        return QqAuthVerifyResult(
+            outcome = QqAuthVerifyOutcome.VERIFIED,
+            reason = "verified",
+            httpStatus = 200,
+            message = "QQ 音乐登录态核验通过",
+            verifiedNickname = nick,
+            verifiedAvatar = headpic
         )
     }
 
@@ -1654,7 +1857,15 @@ class PlatformAuthProxy internal constructor(
             }
             return verify.httpStatus to gson.toJson(payload)
         }
-        val profile = fetchQqProfileInternal(uid, normalizedCookie)
+        val profile = if (verify.verifiedNickname.isNotBlank()) {
+            mapOf(
+                "uid" to uid,
+                "nickname" to verify.verifiedNickname,
+                "avatar" to verify.verifiedAvatar.ifBlank { "https://q1.qlogo.cn/g?b=qq&nk=$uid&s=140" }
+            )
+        } else {
+            fetchQqProfileInternal(uid, normalizedCookie)
+        }
         return 200 to gson.toJson(
             mapOf(
                 "code" to 200,
@@ -1677,8 +1888,9 @@ class PlatformAuthProxy internal constructor(
         if (uid.isEmpty() || normalizedCookie.isEmpty()) {
             return gson.toJson(mapOf("code" to 401, "playlists" to emptyList<Any>(), "message" to "QQ 音乐尚未绑定"))
         }
+        val gtk = computeQqGtk(cookieMap)
         val raw = executeGetText(
-            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=50&r=${System.currentTimeMillis()}&g_tk=5381&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0",
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${enc(uid)}&sin=0&size=50&r=${System.currentTimeMillis()}&g_tk=$gtk&loginUin=${enc(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0",
             mapOf("Referer" to QQ_REFERER, "Cookie" to normalizedCookie),
             qqClient,
             SafeHttpGuard.QQ_AUTH_ALLOWED_DOMAINS
