@@ -309,6 +309,52 @@ class SelfHostedLibraryManagerTest {
     }
 
     @Test
+    fun subsonicBrowsePropagatesAuthAndServiceErrorsInsteadOfEmptyList() {
+        val cfgStore = FakeConfigStore()
+        val secStore = FakeSecretStore()
+        var mockCode = 40
+        var mockMsg = "Wrong username or password"
+
+        val mgr = SelfHostedLibraryManager(
+            configStore = cfgStore,
+            secretStore = secStore,
+            httpExecutor = { req, _ ->
+                fakeResponse(
+                    req,
+                    200,
+                    """{"subsonic-response":{"status":"failed","error":{"code":$mockCode,"message":"$mockMsg"}}}"""
+                )
+            },
+            saltGenerator = { "fixedsalt123" }
+        )
+        val (_, saveBody) = mgr.saveServer(
+            mapOf(
+                "type" to "subsonic",
+                "name" to "AuthFailNav",
+                "baseUrl" to "https://nav.example.com",
+                "username" to "bob",
+                "password" to "wrong"
+            )
+        )
+        val serverId = JsonParser.parseString(saveBody).asJsonObject.getAsJsonObject("server").get("id").asString
+
+        // 认证失败（code=40）必须返回 401 + authError=true + 错误文案
+        val (authStatus, authBody) = mgr.browse(mapOf("serverId" to serverId))
+        assertEquals(401, authStatus)
+        val authJson = JsonParser.parseString(authBody).asJsonObject
+        assertTrue(authJson.get("authError").asBoolean)
+        assertTrue(authJson.get("message").asString.contains("Wrong username or password"))
+
+        // 服务端普通错误（code=70）必须返回 502 + 错误文案
+        mockCode = 70
+        mockMsg = "The requested data was not found."
+        val (errStatus, errBody) = mgr.browse(mapOf("serverId" to serverId))
+        assertEquals(502, errStatus)
+        val errJson = JsonParser.parseString(errBody).asJsonObject
+        assertTrue(errJson.get("message").asString.contains("The requested data was not found."))
+    }
+
+    @Test
     fun webDavPropfindParsesFoldersAndTracksBlocksXxeAndEnforcesRootBoundary() {
         val xml = """
             <?xml version="1.0" encoding="utf-8"?>

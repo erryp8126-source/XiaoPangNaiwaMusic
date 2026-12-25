@@ -90,6 +90,8 @@ import {
 import {
   buildSelfHostedCoverUrl,
   buildSelfHostedStreamUrl,
+  buildWebDavBreadcrumbs,
+  detectLanHttpHint,
   isRfc1918Ipv4Host,
   isSelfHostedSong,
   listSelfHostedServers,
@@ -7955,7 +7957,29 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
   assert.equal(seenFetch[0].url, 'http://127.0.0.1:30488/selfhosted/servers');
   assert.equal(seenFetch[0].headers['X-Alger-Token'], 'hdrTok');
 
-  // 5) 静态安全红线检查：无 v-html、无 :global(.dark)、模态框 z-index=12000、Keystore 存储密码
+  // 5) 局域网 HTTP 一键引导与 WebDAV 面包屑工具
+  assert.equal(detectLanHttpHint('http://192.168.1.20:4533', false), true);
+  assert.equal(detectLanHttpHint('http://10.0.0.8:5244/dav', false), true);
+  assert.equal(detectLanHttpHint('http://192.168.1.20:4533', true), false);
+  assert.equal(detectLanHttpHint('https://192.168.1.20:4533', false), false);
+  assert.equal(detectLanHttpHint('http://127.0.0.1:4533', false), false);
+  assert.equal(detectLanHttpHint('http://8.8.8.8:4533', false), false);
+
+  assert.deepEqual(buildWebDavBreadcrumbs('/music/Lossless/Jay', '/music'), [
+    { label: 'music', path: '/music' },
+    { label: 'Lossless', path: '/music/Lossless' },
+    { label: 'Jay', path: '/music/Lossless/Jay' }
+  ]);
+  assert.deepEqual(buildWebDavBreadcrumbs('/music2/other', '/music'), [
+    { label: 'music', path: '/music' }
+  ]);
+  assert.deepEqual(buildWebDavBreadcrumbs('/flac/2026', '/'), [
+    { label: '根目录', path: '/' },
+    { label: 'flac', path: '/flac' },
+    { label: '2026', path: '/flac/2026' }
+  ]);
+
+  // 6) 静态安全红线检查：无 v-html、无 :global(.dark)、模态框 z-index=12000、禁用系统密码自动填充
   const modalSrc = await readFile(
     new URL('../src/renderer/components/library/SelfHostedLibraryModal.vue', import.meta.url),
     'utf8'
@@ -7963,4 +7987,5 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
   assert.equal(modalSrc.includes('v-html'), false, 'SelfHostedLibraryModal must not use v-html');
   assert.equal(modalSrc.includes(':global(.dark)'), false, 'SelfHostedLibraryModal must not use :global(.dark)');
   assert.ok(modalSrc.includes(':z-index="12000"'), 'SelfHostedLibraryModal must set z-index=12000');
+  assert.equal(modalSrc.includes('autocomplete="current-password"'), false, 'avoid OS password autofill overlay');
 });

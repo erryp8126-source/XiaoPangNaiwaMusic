@@ -4,8 +4,8 @@
     :z-index="12000"
     preset="card"
     title="个人自托管曲库"
-    style="width: min(640px, 95vw)"
-    :content-style="{ padding: '12px 16px 16px' }"
+    style="width: min(640px, 95vw); max-height: 92vh"
+    :content-style="{ padding: '10px 14px 14px' }"
   >
     <div class="space-y-3">
       <!-- 顶部视图切换 -->
@@ -168,26 +168,39 @@
               </button>
             </div>
 
-            <!-- WebDAV 目录路径条 -->
+            <!-- WebDAV 目录路径面包屑 -->
             <div
               v-if="activeServer.type === 'webdav'"
               class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#16161B] border border-slate-200/70 dark:border-white/[0.08] text-xs"
             >
-              <div class="flex items-center gap-1.5 min-w-0">
+              <div class="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
                 <i class="ri-folder-open-line text-amber-500 flex-shrink-0"></i>
-                <span class="font-mono text-[11px] text-slate-600 dark:text-[#A1A1AA] truncate">
-                  {{ browseState.currentPath || '/' }}
-                </span>
+                <template v-for="(crumb, idx) in webDavBreadcrumbs" :key="crumb.path">
+                  <span v-if="idx > 0" class="text-slate-400 select-none">/</span>
+                  <button
+                    type="button"
+                    class="px-1.5 py-0.5 rounded text-[11px] whitespace-nowrap transition-colors"
+                    :class="
+                      idx === webDavBreadcrumbs.length - 1
+                        ? 'font-bold text-slate-800 dark:text-[#FAFAFA]'
+                        : 'text-slate-500 dark:text-[#A1A1AA] hover:text-sky-600 dark:hover:text-sky-400'
+                    "
+                    :disabled="browsing || idx === webDavBreadcrumbs.length - 1"
+                    @click="navigateWebDavPath(crumb.path)"
+                  >
+                    {{ crumb.label }}
+                  </button>
+                </template>
               </div>
               <button
                 v-if="browseState.parentPath"
                 type="button"
-                class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white dark:bg-[#1C1C22] text-slate-700 dark:text-zinc-200 border border-slate-200/80 dark:border-white/[0.08] whitespace-nowrap"
+                class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white dark:bg-[#1C1C22] text-slate-700 dark:text-zinc-200 border border-slate-200/80 dark:border-white/[0.08] whitespace-nowrap flex-shrink-0"
                 :disabled="browsing"
                 @click="navigateWebDavPath(browseState.parentPath)"
               >
                 <i class="ri-arrow-up-line mr-0.5"></i>
-                上级目录
+                上级
               </button>
             </div>
 
@@ -220,16 +233,24 @@
             </div>
           </div>
 
-          <!-- 错误提示 -->
+          <!-- 错误提示（认证/连接异常提供一键跳转编辑） -->
           <div
             v-if="browseError"
-            class="px-3 py-2 rounded-xl text-xs bg-rose-500/10 text-rose-600 dark:text-rose-300 border border-rose-500/20"
+            class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs bg-rose-500/10 text-rose-600 dark:text-rose-300 border border-rose-500/20"
           >
-            {{ browseError }}
+            <span class="min-w-0 flex-1 leading-snug">{{ browseError }}</span>
+            <button
+              v-if="activeServer"
+              type="button"
+              class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500 text-white whitespace-nowrap flex-shrink-0 active:scale-95 transition-all"
+              @click="jumpToEditActiveServer"
+            >
+              {{ browseAuthError ? '去更新密码' : '编辑配置' }}
+            </button>
           </div>
 
           <!-- 内容滚动列表 -->
-          <n-scrollbar style="max-height: 46vh">
+          <n-scrollbar style="max-height: min(50vh, 440px)">
             <div v-if="browsing" class="py-10 text-center text-xs text-slate-400">
               <i class="ri-loader-4-line text-xl animate-spin inline-block mb-1"></i>
               <div>正在读取曲库...</div>
@@ -254,10 +275,15 @@
               <div
                 v-for="(track, idx) in browseState.tracks"
                 :key="track.itemId"
-                class="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-white dark:bg-[#16161B] hover:bg-slate-50 dark:hover:bg-[#1F1F26] border border-slate-200/70 dark:border-white/[0.06] cursor-pointer transition-colors"
+                class="flex items-center gap-2.5 px-3 py-2 rounded-xl border cursor-pointer transition-colors"
+                :class="
+                  isCurrentTrack(track)
+                    ? 'bg-sky-500/10 border-sky-400/50 dark:bg-sky-500/15 dark:border-sky-400/40'
+                    : 'bg-white dark:bg-[#16161B] hover:bg-slate-50 dark:hover:bg-[#1F1F26] border-slate-200/70 dark:border-white/[0.06]'
+                "
                 @click="playTrackAt(idx)"
               >
-                <div class="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-[#23232B] flex items-center justify-center flex-shrink-0">
+                <div class="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-[#23232B] flex items-center justify-center flex-shrink-0 relative">
                   <img
                     v-if="trackCoverUrl(track) && !failedCovers.has(track.itemId)"
                     :src="trackCoverUrl(track)"
@@ -265,11 +291,19 @@
                     class="w-full h-full object-cover"
                     @error="failedCovers.add(track.itemId)"
                   />
-                  <i v-else class="ri-music-2-line text-base text-sky-500"></i>
+                  <i
+                    v-else
+                    :class="isCurrentTrack(track) ? 'ri-rhythm-line text-sky-500' : 'ri-music-2-line text-sky-500'"
+                    class="text-base"
+                  ></i>
                 </div>
                 <div class="flex-1 min-w-0">
-                  <div class="text-xs font-bold text-slate-900 dark:text-[#FAFAFA] truncate">
-                    {{ track.title }}
+                  <div
+                    class="text-xs font-bold truncate flex items-center gap-1"
+                    :class="isCurrentTrack(track) ? 'text-sky-600 dark:text-sky-300' : 'text-slate-900 dark:text-[#FAFAFA]'"
+                  >
+                    <i v-if="isCurrentTrack(track)" class="ri-volume-up-line text-xs flex-shrink-0"></i>
+                    <span class="truncate">{{ track.title }}</span>
                   </div>
                   <div class="text-[11px] text-slate-500 dark:text-[#A1A1AA] truncate mt-0.5">
                     {{ track.artist || (activeServer?.type === 'subsonic' ? 'Navidrome' : 'WebDAV') }}
@@ -289,6 +323,15 @@
                   >
                     {{ formatDuration(track.durationMs) }}
                   </span>
+                  <button
+                    type="button"
+                    title="下一首播放"
+                    aria-label="加入下一首播放"
+                    class="w-7 h-7 rounded-full flex items-center justify-center text-slate-500 hover:text-sky-600 hover:bg-sky-500/10 dark:text-[#A1A1AA] dark:hover:text-sky-300 transition-colors"
+                    @click.stop="enqueueNextTrack(track)"
+                  >
+                    <i class="ri-play-list-2-line text-sm"></i>
+                  </button>
                 </div>
               </div>
 
@@ -305,7 +348,7 @@
 
       <!-- ==================== 服务器管理 ==================== -->
       <div v-else class="space-y-3">
-        <n-scrollbar style="max-height: 58vh">
+        <n-scrollbar style="max-height: min(62vh, 520px)">
           <div class="space-y-3 pr-1">
             <!-- 已保存服务器列表 -->
             <div v-if="servers.length > 0" class="space-y-2">
@@ -443,18 +486,33 @@
                   "
                   class="w-full h-9 px-3 rounded-xl text-xs font-mono bg-slate-50 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
                 />
+                <div
+                  v-if="needsLanHttpHint"
+                  class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-[11px] bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-400/30"
+                >
+                  <span>检测到局域网 HTTP 地址，需开启内网访问开关</span>
+                  <button
+                    type="button"
+                    class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500 text-white whitespace-nowrap active:scale-95 transition-all"
+                    @click="form.allowLanHttp = true"
+                  >
+                    一键开启
+                  </button>
+                </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     v-model="form.username"
                     type="text"
-                    autocomplete="username"
+                    name="sh_account"
+                    autocomplete="off"
                     :placeholder="form.type === 'subsonic' ? '用户名（必填）' : '用户名（匿名可留空）'"
                     class="w-full h-9 px-3 rounded-xl text-xs bg-slate-50 dark:bg-[#1C1C22] text-slate-800 dark:text-[#FAFAFA] border border-slate-200/80 dark:border-white/[0.08] focus:outline-none focus:border-sky-400"
                   />
                   <input
                     v-model="form.password"
                     type="password"
-                    autocomplete="current-password"
+                    name="sh_secret"
+                    autocomplete="off"
                     :placeholder="
                       editingServerId && form.hasSecret
                         ? '已存密，留空保持不变'
@@ -538,10 +596,13 @@ import { usePlayerStore } from '@/store/modules/player';
 import {
   browseSelfHostedLibrary,
   buildSelfHostedCoverUrl,
+  buildWebDavBreadcrumbs,
   deleteSelfHostedServer,
+  detectLanHttpHint,
   getLocalSelfHostedEndpoint,
   listSelfHostedServers,
   saveSelfHostedServer,
+  stableSelfHostedTrackHash,
   stripSelfHostedSessionTokensForStorage,
   testSelfHostedServer,
   toSelfHostedSongResult,
@@ -581,6 +642,7 @@ const selectedPlaylistId = ref('');
 const currentWebDavPath = ref('');
 const browsing = ref(false);
 const browseError = ref('');
+const browseAuthError = ref(false);
 const failedCovers = reactive(new Set<string>());
 
 const browseState = ref<SelfHostedBrowseResponse>({
@@ -615,6 +677,41 @@ const form = reactive<SelfHostedServerFormInput>({
 const activeServer = computed(
   () => servers.value.find((s) => s.id === selectedServerId.value) || null
 );
+
+const needsLanHttpHint = computed(() => detectLanHttpHint(form.baseUrl, form.allowLanHttp));
+
+const webDavBreadcrumbs = computed(() => {
+  const srv = activeServer.value;
+  if (!srv || srv.type !== 'webdav') return [];
+  return buildWebDavBreadcrumbs(browseState.value.currentPath || srv.rootPath, srv.rootPath);
+});
+
+const isCurrentTrack = (track: SelfHostedTrackItem): boolean => {
+  const srv = activeServer.value;
+  const cur = playerStore.playMusic;
+  if (!srv || !cur) return false;
+  if (cur.selfHostedTrack?.serverId === srv.id && cur.selfHostedTrack?.itemId === track.itemId) {
+    return true;
+  }
+  return String(cur.id || '') === `sh_${srv.id}_${stableSelfHostedTrackHash(track.itemId)}`;
+};
+
+const jumpToEditActiveServer = () => {
+  if (!activeServer.value) {
+    activeTab.value = 'servers';
+    return;
+  }
+  editServer(activeServer.value);
+  activeTab.value = 'servers';
+};
+
+const enqueueNextTrack = (track: SelfHostedTrackItem) => {
+  const srv = activeServer.value;
+  if (!srv) return;
+  const song = toSelfHostedSongResult(srv, track);
+  playerStore.addToNextPlay(song);
+  message.success(`已添加到下一首播放：${song.name}`);
+};
 
 const resetForm = () => {
   editingServerId.value = '';
@@ -689,6 +786,7 @@ const runBrowse = async () => {
   if (!srv) return;
   browsing.value = true;
   browseError.value = '';
+  browseAuthError.value = false;
   failedCovers.clear();
   try {
     const res = await browseSelfHostedLibrary({
@@ -708,6 +806,7 @@ const runBrowse = async () => {
     }
   } catch (err: any) {
     browseError.value = err?.message || '读取曲库失败';
+    browseAuthError.value = Boolean(err?.authError || err?.statusCode === 401);
     browseState.value = {
       code: 500,
       serverId: srv.id,

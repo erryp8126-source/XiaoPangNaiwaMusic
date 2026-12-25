@@ -121,6 +121,53 @@ export function normalizeWebDavRootPath(rawPath: string | null | undefined): str
   return '/' + segments.join('/');
 }
 
+/**
+ * 识别用户是否填写了局域网 RFC1918 HTTP 地址但尚未打开 allowLanHttp，用于表单一键引导开启
+ */
+export function detectLanHttpHint(rawUrl: string, allowLanHttp: boolean): boolean {
+  if (allowLanHttp) return false;
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || AUTHORITY_USERINFO_RE.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol.toLowerCase() !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    return isRfc1918Ipv4Host(host);
+  } catch {
+    return false;
+  }
+}
+
+export interface WebDavBreadcrumbItem {
+  label: string;
+  path: string;
+}
+
+/**
+ * 将 WebDAV 当前目录切分为可点击面包屑（严格限定在 rootPath 目录树之内）
+ */
+export function buildWebDavBreadcrumbs(
+  currentPath: string | null | undefined,
+  rootPath: string | null | undefined
+): WebDavBreadcrumbItem[] {
+  const normRoot = normalizeWebDavRootPath(rootPath);
+  const normCur = normalizeWebDavRootPath(currentPath);
+  const rootLabel = normRoot === '/' ? '根目录' : normRoot.split('/').filter(Boolean).pop() || '根目录';
+  const crumbs: WebDavBreadcrumbItem[] = [{ label: rootLabel, path: normRoot }];
+
+  if (normCur === normRoot) return crumbs;
+  if (normRoot !== '/' && !normCur.startsWith(`${normRoot}/`)) return crumbs;
+
+  const rel = normRoot === '/' ? normCur.slice(1) : normCur.slice(normRoot.length + 1);
+  const parts = rel.split('/').filter(Boolean);
+  let acc = normRoot === '/' ? '' : normRoot;
+  for (const part of parts) {
+    acc = `${acc}/${part}`;
+    crumbs.push({ label: part, path: acc });
+  }
+  return crumbs;
+}
+
 export function validateSelfHostedServerForm(
   input: SelfHostedServerFormInput,
   editingExisting = false
@@ -550,13 +597,21 @@ export async function browseSelfHostedLibrary(
   if (params.query?.trim()) qs.set('query', params.query.trim());
   if (params.playlistId?.trim()) qs.set('playlistId', params.playlistId.trim());
 
-  const { status, data } = await requestLocalSelfHostedJson<SelfHostedBrowseResponse>(
+  const { status, data } = await requestLocalSelfHostedJson<
+    SelfHostedBrowseResponse & { authError?: boolean }
+  >(
     `/selfhosted/browse?${qs.toString()}`,
     { method: 'GET', timeoutMs: 15000 },
     override
   );
   if (status < 200 || status >= 300 || data?.code !== 200) {
-    throw new Error(data?.message || `读取曲库失败（HTTP ${status}）`);
+    const err = new Error(data?.message || `读取曲库失败（HTTP ${status}）`) as Error & {
+      authError?: boolean;
+      statusCode?: number;
+    };
+    err.authError = Boolean(data?.authError || status === 401 || data?.code === 401);
+    err.statusCode = status;
+    throw err;
   }
   return {
     code: 200,

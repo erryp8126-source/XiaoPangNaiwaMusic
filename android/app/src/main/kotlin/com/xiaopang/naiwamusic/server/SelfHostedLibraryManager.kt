@@ -306,6 +306,20 @@ class SelfHostedLibraryManager internal constructor(
             return stripped to ""
         }
 
+        internal fun parseSubsonicError(rawJson: String): Pair<Int, String>? {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return null
+            val sub = root.getAsJsonObject("subsonic-response") ?: return null
+            if (sub.get("status")?.asString == "ok") return null
+            val errObj = sub.getAsJsonObject("error")
+            val code = errObj?.get("code")?.takeIf { !it.isJsonNull }?.asInt ?: 0
+            val msg = errObj?.get("message")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                .ifEmpty { "服务返回失败状态" }
+            return code to msg
+        }
+
+        internal fun isSubsonicAuthErrorCode(code: Int): Boolean =
+            code in setOf(40, 41, 42, 43, 44, 50)
+
         internal fun parseSubsonicTrackList(rawJson: String): List<SelfHostedTrack> {
             val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
             val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
@@ -792,7 +806,27 @@ class SelfHostedLibraryManager internal constructor(
             if (!r.isSuccessful) {
                 return 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回异常（HTTP ${r.code}）"))
             }
-            parseSubsonicTrackList(r.body?.string().orEmpty())
+            val bodyStr = r.body?.string().orEmpty()
+            val subErr = parseSubsonicError(bodyStr)
+            if (subErr != null) {
+                val (errCode, errMsg) = subErr
+                if (isSubsonicAuthErrorCode(errCode)) {
+                    return 401 to gson.toJson(
+                        mapOf(
+                            "code" to 401,
+                            "authError" to true,
+                            "message" to "Navidrome 认证失败（$errMsg），请检查用户名或密码"
+                        )
+                    )
+                }
+                return 502 to gson.toJson(
+                    mapOf(
+                        "code" to 502,
+                        "message" to "Navidrome 返回错误：$errMsg"
+                    )
+                )
+            }
+            parseSubsonicTrackList(bodyStr)
         }
 
         return 200 to gson.toJson(
@@ -832,7 +866,13 @@ class SelfHostedLibraryManager internal constructor(
         }
         val result = executeRequest(reqBuilder.build(), serverUri, server.allowLanHttp).use { r ->
             if (r.code == 401 || r.code == 403) {
-                return 401 to gson.toJson(mapOf("code" to 401, "message" to "WebDAV 认证失败，请更新密码"))
+                return 401 to gson.toJson(
+                    mapOf(
+                        "code" to 401,
+                        "authError" to true,
+                        "message" to "WebDAV 认证失败（HTTP ${r.code}），请到「服务器管理」更新密码"
+                    )
+                )
             }
             if (r.code != 207 && !r.isSuccessful) {
                 return 502 to gson.toJson(mapOf("code" to 502, "message" to "WebDAV 目录读取失败（HTTP ${r.code}）"))
