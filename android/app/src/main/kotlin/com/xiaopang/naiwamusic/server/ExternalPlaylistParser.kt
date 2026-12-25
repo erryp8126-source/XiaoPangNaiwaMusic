@@ -18,9 +18,11 @@ import java.util.concurrent.TimeUnit
  * - 强制域名白名单 `SafeHttpGuard.EXTERNAL_PLAYLIST_ALLOWED_DOMAINS` + 公网 DNS + 最多 4 跳重定向校验
  * - 单次响应体强制上限 2MB，仅提取公开歌单名称与 {title, artist} 并执行纯文本转义防 XSS
  */
-class ExternalPlaylistParser(
-    private val ncmClient: NeteaseApiClient? = null
+class ExternalPlaylistParser internal constructor(
+    private val ncmClient: NeteaseApiClient? = null,
+    private val customFetcher: ((String, Map<String, String>) -> Pair<String, String>)? = null
 ) {
+    constructor(ncmClient: NeteaseApiClient? = null) : this(ncmClient, null)
     data class ParsedTrack(
         val title: String,
         val artist: String,
@@ -64,7 +66,7 @@ class ExternalPlaylistParser(
         private val HTML_TITLE_REGEX = Regex("""<title[^>]*>([^<]{1,160})</title>""", RegexOption.IGNORE_CASE)
         private val FILENAME_JSON_REGEX = Regex(""""filename"\s*:\s*"([^"]{2,160})"""")
         private val STATE_ASSIGN_REGEX = Regex(
-            """(?:window\.__INITIAL_STATE__|window\._ROUTER_DATA|window\.__DATA__|dataFromSmarty)\s*="""
+            """(?:window\.__INITIAL_STATE__|window\.__INIT_DATA__|window\.firstPageData|window\.g_initialData|window\._ROUTER_DATA|window\.__DATA__|firstPageData|dataFromSmarty)\s*="""
         )
 
         private fun extractAssignedJsonObjects(html: String): List<String> {
@@ -249,7 +251,8 @@ class ExternalPlaylistParser(
                             }
                         if (!candTitle.isNullOrBlank()) {
                             val artist = extractArtistField(obj)
-                            tracks.add(ParsedTrack(title = candTitle, artist = artist))
+                            val durationMs = extractDurationMsField(obj)
+                            tracks.add(ParsedTrack(title = candTitle, artist = artist, durationMs = durationMs))
                         }
                         if (playlistName.isEmpty()) {
                             val candPl = strOrNull(obj, "dissname")
@@ -275,6 +278,29 @@ class ExternalPlaylistParser(
             if (!el.isJsonPrimitive) return null
             val p = el.asJsonPrimitive
             return if (p.isString) p.asString else null
+        }
+
+        internal fun longOrZero(obj: JsonObject, key: String): Long {
+            val el = obj.get(key) ?: return 0L
+            if (el.isJsonNull || !el.isJsonPrimitive) return 0L
+            val p = el.asJsonPrimitive
+            return when {
+                p.isNumber -> runCatching { p.asLong }.getOrDefault(0L)
+                p.isString -> p.asString.trim().toLongOrNull() ?: 0L
+                else -> 0L
+            }
+        }
+
+        private fun extractDurationMsField(obj: JsonObject): Long {
+            val dt = longOrZero(obj, "dt")
+            if (dt > 0L) return dt
+            val intervalSec = longOrZero(obj, "interval")
+            if (intervalSec > 0L) return intervalSec * 1000L
+            val rawDur = longOrZero(obj, "duration")
+            if (rawDur > 0L) {
+                return if (rawDur >= 10_000L) rawDur else rawDur * 1000L
+            }
+            return 0L
         }
 
         private fun extractArtistField(obj: JsonObject): String {
@@ -359,19 +385,19 @@ class ExternalPlaylistParser(
                                 pl.getAsJsonArray("tracks")?.forEach { el ->
                                     if (rawTracks.size < MAX_TRACKS && el.isJsonObject) {
                                         val t = el.asJsonObject
-                                        val tid = t.get("id")?.asLong ?: 0L
+                                        val tid = longOrZero(t, "id")
                                         val name = strOrNull(t, "name").orEmpty()
                                         val artist = t.getAsJsonArray("ar")?.mapNotNull { a ->
                                             if (a.isJsonObject) strOrNull(a.asJsonObject, "name") else null
                                         }?.joinToString(" / ").orEmpty()
                                         val album = t.getAsJsonObject("al")?.let { strOrNull(it, "name") }.orEmpty()
-                                        val dt = t.get("dt")?.asLong ?: 0L
+                                        val dt = longOrZero(t, "dt")
                                         if (tid > 0L) seenIds.add(tid)
                                         rawTracks.add(ParsedTrack(name, artist, album, dt, tid))
                                     }
                                 }
                                 val missingIds = pl.getAsJsonArray("trackIds")?.mapNotNull { el ->
-                                    if (el.isJsonObject) el.asJsonObject.get("id")?.asLong else null
+                                    if (el.isJsonObject) longOrZero(el.asJsonObject, "id").takeIf { it > 0L } else null
                                 }?.filter { it > 0L && it !in seenIds }
                                     ?.take((MAX_TRACKS - rawTracks.size).coerceAtLeast(0))
                                     .orEmpty()
@@ -385,13 +411,13 @@ class ExternalPlaylistParser(
                                     songsArr?.forEach { el ->
                                         if (el.isJsonObject) {
                                             val s = el.asJsonObject
-                                            val tid = s.get("id")?.asLong ?: 0L
+                                            val tid = longOrZero(s, "id")
                                             val name = strOrNull(s, "name").orEmpty()
                                             val artist = s.getAsJsonArray("ar")?.mapNotNull { a ->
                                                 if (a.isJsonObject) strOrNull(a.asJsonObject, "name") else null
                                             }?.joinToString(" / ").orEmpty()
                                             val album = s.getAsJsonObject("al")?.let { strOrNull(it, "name") }.orEmpty()
-                                            val dt = s.get("dt")?.asLong ?: 0L
+                                            val dt = longOrZero(s, "dt")
                                             rawTracks.add(ParsedTrack(name, artist, album, dt, tid))
                                         }
                                     }
@@ -403,9 +429,9 @@ class ExternalPlaylistParser(
                 }
 
                 "qq" -> {
-                    val disstid = Regex("""[?&](?:id|disstid)=(\d{4,16})""").find(finalUrl)?.groupValues?.getOrNull(1)
+                    val disstid = Regex("""[?&](?:id|disstid|tid|taoge_id)=(\d{4,16})""").find(finalUrl)?.groupValues?.getOrNull(1)
                         ?: Regex("""/playlist/(\d{4,16})""").find(finalUrl)?.groupValues?.getOrNull(1)
-                        ?: Regex(""""disstid"\s*:\s*"?(\d{4,16})"?""").find(initialHtml)?.groupValues?.getOrNull(1)
+                        ?: Regex(""""(?:disstid|tid|taoge_id)"\s*:\s*"?(\d{4,16})"?""").find(initialHtml)?.groupValues?.getOrNull(1)
                     if (!disstid.isNullOrEmpty()) {
                         runCatching {
                             val apiUrl =
@@ -430,7 +456,7 @@ class ExternalPlaylistParser(
                                             val album = s.getAsJsonObject("album")?.let { strOrNull(it, "name") }
                                                 ?: strOrNull(s, "albumname")
                                                 ?: ""
-                                            val dt = (s.get("interval")?.asLong ?: 0L) * 1000L
+                                            val dt = longOrZero(s, "interval") * 1000L
                                             rawTracks.add(ParsedTrack(name, artist, album, dt))
                                         }
                                     }
@@ -464,7 +490,7 @@ class ExternalPlaylistParser(
                                             title = strOrNull(m, "name").orEmpty(),
                                             artist = strOrNull(m, "artist").orEmpty(),
                                             album = strOrNull(m, "album").orEmpty(),
-                                            durationMs = (m.get("duration")?.asLong ?: 0L) * 1000L
+                                            durationMs = longOrZero(m, "duration") * 1000L
                                         )
                                     )
                                 }
@@ -497,7 +523,7 @@ class ExternalPlaylistParser(
                                 if (rawTracks.size < MAX_TRACKS && el.isJsonObject) {
                                     val item = el.asJsonObject
                                     val filename = strOrNull(item, "filename").orEmpty()
-                                    val dt = (item.get("duration")?.asLong ?: 0L) * 1000L
+                                    val dt = longOrZero(item, "duration") * 1000L
                                     val dashIdx = filename.indexOf(" - ")
                                     if (dashIdx > 0) {
                                         rawTracks.add(
@@ -577,6 +603,7 @@ class ExternalPlaylistParser(
     }
 
     private fun fetchBoundedText(url: String, extraHeaders: Map<String, String>): Pair<String, String> {
+        customFetcher?.let { return it.invoke(url, extraHeaders) }
         val req = Request.Builder().url(url).get().apply {
             header("User-Agent", BROWSER_UA)
             header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")

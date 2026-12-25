@@ -258,10 +258,32 @@ function splitOutsideBrackets(
   return null;
 }
 
+function unwrapOuterTitleBrackets(title: string): string {
+  const trimmed = title.trim();
+  const pairs: ReadonlyArray<[string, string]> = [
+    ['《', '》'],
+    ['「', '」'],
+    ['『', '』']
+  ];
+  for (const [open, close] of pairs) {
+    if (
+      trimmed.length >= 3 &&
+      trimmed.startsWith(open) &&
+      trimmed.endsWith(close) &&
+      trimmed.indexOf(close, 1) === trimmed.length - 1
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
 function parseSingleTrackLine(rawLine: string): ImportedRawTrack | null {
   const cleanedRaw = rawLine.trim();
   if (!cleanedRaw) return null;
   if (/^[=\-*~_·•\s]{3,}$/.test(cleanedRaw)) return null;
+  // 忽略误粘入文本框的纯分享链接行
+  if (/^https?:\/\/\S+$/i.test(cleanedRaw)) return null;
 
   const stripped = stripLeadingTrackNumber(cleanedRaw);
   if (!stripped) return null;
@@ -288,7 +310,7 @@ function parseSingleTrackLine(rawLine: string): ImportedRawTrack | null {
     }
   }
 
-  const safeTitle = sanitizePlainText(title, 120);
+  const safeTitle = sanitizePlainText(unwrapOuterTitleBrackets(title), 120);
   const safeArtist = sanitizePlainText(artist, 80);
   if (!safeTitle) return null;
 

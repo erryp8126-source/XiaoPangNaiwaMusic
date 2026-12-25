@@ -80,6 +80,7 @@ import {
   extractVerifiedQqMidFromTrack,
   isValidQqSongMid
 } from '../src/renderer/utils/externalTrack.ts';
+import { parsePlaylistTextLines } from '../src/renderer/utils/playlistImport.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -7664,4 +7665,33 @@ test('R118 排队中未启动 pyncmd 于 3.5s 复查接住 R102 已验证预取�
     assert.equal(calls, 0);
     assert.equal(pc.getEarlyPrefetchCheckCount(), 0);
   }
+});
+
+test('歌单文本导入：跳过纯分享链接行，拆包独立外层书名号/直角引号，并保留复合标题中的内部书名号', () => {
+  const input = [
+    'https://y.qq.com/n/ryqq/playlist/7654321',
+    '  http://music.163.com/playlist?id=998877  ',
+    '1. 《晴天》 - 周杰伦',
+    '2. 「七里香」 / 周杰伦',
+    '3. 『夜曲』 - 周杰伦',
+    '4. 贝多芬: 《月光奏鸣曲》第一乐章 - 郎朗',
+    '5. 《红楼梦》插曲《枉凝眉》 - 陈力',
+    '6. 晴天 - 周杰伦',
+    '7. 稻香-周杰伦'
+  ].join('\n');
+
+  const res = parsePlaylistTextLines(input);
+  assert.equal(res.duplicateCount, 1);
+  assert.equal(res.truncatedCount, 0);
+  assert.deepEqual(
+    res.tracks.map(t => ({ title: t.title, artist: t.artist })),
+    [
+      { title: '晴天', artist: '周杰伦' },
+      { title: '七里香', artist: '周杰伦' },
+      { title: '夜曲', artist: '周杰伦' },
+      { title: '贝多芬: 《月光奏鸣曲》第一乐章', artist: '郎朗' },
+      { title: '《红楼梦》插曲《枉凝眉》', artist: '陈力' },
+      { title: '稻香', artist: '周杰伦' }
+    ]
+  );
 });
