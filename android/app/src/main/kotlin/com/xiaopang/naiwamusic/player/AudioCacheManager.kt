@@ -15,12 +15,15 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import com.xiaopang.naiwamusic.config.AppPrefs
 import java.io.File
 import java.io.IOException
+import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 原生 ExoPlayer 边听边缓存管理器（支持配置 200 / 500 / 1024 / 2048 MB LRU 磁盘缓存，默认 500 MB）
@@ -33,8 +36,129 @@ object AudioCacheManager {
     private const val CACHE_DIR_NAME = "media_audio_cache"
     const val BYTES_PER_MB: Long = 1024L * 1024L
     const val MIN_VALID_CACHED_BYTES: Long = 800L * 1024L
+    const val NEXT_TRACK_PRECACHE_BYTES: Long = 768L * 1024L
+    const val MIN_PRECACHE_READY_BYTES: Long = 128L * 1024L
+    internal const val PRECACHE_PREFIX_TTL_MS: Long = 5L * 60L * 1000L
     internal const val TEMP_DOWNGRADE_NOCACHE_PREFIX = "__tmp_downgrade_nocache__:"
     internal const val MANUAL_SOURCE_NOCACHE_PREFIX = "__manual_source_nocache__:"
+
+    internal class PrecachedPrefixRegistry(
+        private val ttlMs: Long = PRECACHE_PREFIX_TTL_MS,
+        private val maxEntries: Int = 16,
+        private val clockMs: () -> Long = { System.currentTimeMillis() }
+    ) {
+        private data class Entry(
+            val url: String,
+            val cachedBytes: Long,
+            val updatedAtMs: Long
+        )
+
+        private val lock = Any()
+        private val entries = LinkedHashMap<String, Entry>()
+
+        fun record(cacheKey: String, url: String, cachedBytes: Long) {
+            val cleanKey = cacheKey.trim()
+            val cleanUrl = url.trim()
+            if (cleanKey.isEmpty() || cleanUrl.isEmpty() || cachedBytes < MIN_PRECACHE_READY_BYTES) return
+            synchronized(lock) {
+                val now = clockMs()
+                pruneExpiredLocked(now)
+                entries.remove(cleanKey)
+                entries[cleanKey] = Entry(cleanUrl, cachedBytes, now)
+                while (entries.size > maxEntries) {
+                    val oldest = entries.keys.firstOrNull() ?: break
+                    entries.remove(oldest)
+                }
+            }
+        }
+
+        fun isValidPrefix(cacheKey: String?, expectedUrl: String? = null): Boolean {
+            val cleanKey = cacheKey?.trim().orEmpty()
+            if (cleanKey.isEmpty()) return false
+            synchronized(lock) {
+                val now = clockMs()
+                val entry = entries[cleanKey] ?: return false
+                if (now - entry.updatedAtMs >= ttlMs) {
+                    entries.remove(cleanKey)
+                    return false
+                }
+                if (expectedUrl != null && entry.url != expectedUrl.trim()) {
+                    return false
+                }
+                return entry.cachedBytes >= MIN_PRECACHE_READY_BYTES
+            }
+        }
+
+        fun hasMismatchedPrefix(cacheKey: String?, incomingUrl: String): Boolean {
+            val cleanKey = cacheKey?.trim().orEmpty()
+            val cleanIncoming = incomingUrl.trim()
+            if (cleanKey.isEmpty() || cleanIncoming.isEmpty()) return false
+            synchronized(lock) {
+                val now = clockMs()
+                val entry = entries[cleanKey] ?: return false
+                if (now - entry.updatedAtMs >= ttlMs) {
+                    entries.remove(cleanKey)
+                    return false
+                }
+                return entry.url != cleanIncoming
+            }
+        }
+
+        fun invalidate(cacheKey: String?) {
+            val cleanKey = cacheKey?.trim().orEmpty()
+            if (cleanKey.isEmpty()) return
+            synchronized(lock) { entries.remove(cleanKey) }
+        }
+
+        fun clear() {
+            synchronized(lock) { entries.clear() }
+        }
+
+        private fun pruneExpiredLocked(now: Long) {
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                if (now - iter.next().value.updatedAtMs >= ttlMs) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    internal val precachedPrefixes = PrecachedPrefixRegistry()
+    private val precacheSuccessCount = AtomicLong(0L)
+    private val precacheBytesTotal = AtomicLong(0L)
+
+    fun getPrecacheSuccessCount(): Long = precacheSuccessCount.get()
+    fun getPrecacheBytesTotal(): Long = precacheBytesTotal.get()
+
+    internal fun isRemoteCacheableHttpUrlString(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase() ?: ""
+        val host = parsed.host?.lowercase() ?: ""
+        return (scheme == "http" || scheme == "https") &&
+            host.isNotEmpty() &&
+            host != "127.0.0.1" &&
+            host != "localhost"
+    }
+
+    internal fun shouldStartNextTrackPrecache(
+        allowsExtraPreload: Boolean,
+        cacheKey: String?,
+        rawUrl: String?,
+        alreadyComplete: Boolean,
+        alreadyCachedPrefixBytes: Long,
+        targetBytes: Long = NEXT_TRACK_PRECACHE_BYTES
+    ): Boolean {
+        if (!allowsExtraPreload) return false
+        val cleanKey = cacheKey?.trim().orEmpty()
+        if (cleanKey.isEmpty() || isNoCacheKey(cleanKey)) return false
+        if (!isRemoteCacheableHttpUrlString(rawUrl)) return false
+        if (alreadyComplete) return false
+        if (targetBytes <= 0L || alreadyCachedPrefixBytes >= targetBytes) return false
+        return true
+    }
 
     internal fun buildTemporaryDowngradeNoCacheKey(songId: String, effectiveQuality: String): String =
         "${TEMP_DOWNGRADE_NOCACHE_PREFIX}${songId.trim()}_${effectiveQuality.trim().ifBlank { "standard" }}"
@@ -270,14 +394,104 @@ object AudioCacheManager {
 
     fun hasPartialCache(context: Context, cacheKey: String): Boolean {
         if (cacheKey.isBlank()) return false
+        if (precachedPrefixes.isValidPrefix(cacheKey)) return false
         val cache = getCache(context) ?: return false
         return runCatching {
             cache.getCachedSpans(cacheKey).isNotEmpty() && !hasCompleteCache(cache, cacheKey)
         }.getOrDefault(false)
     }
 
+    /**
+     * 使用 Media3 CacheWriter 在后台静默预缓存下一首音频流的前缀分片（默认 768 KB），
+     * 直接写入既有 SimpleCache（LRU 统一管理），切歌时无缝命中磁盘缓存减少首播缓冲。
+     * 调用方需先确认处于未计费 Wi-Fi 且允许额外预加载的环境。
+     */
+    fun precacheSegment(
+        context: Context,
+        httpFactory: DataSource.Factory,
+        url: String,
+        cacheKey: String,
+        maxBytes: Long = NEXT_TRACK_PRECACHE_BYTES,
+        isCancelled: () -> Boolean = { false }
+    ): Long {
+        if (isCancelled() || Thread.currentThread().isInterrupted) return 0L
+        val safeMaxBytes = maxBytes.coerceIn(MIN_PRECACHE_READY_BYTES, 2L * BYTES_PER_MB)
+        val cache = getCache(context) ?: return 0L
+        val complete = runCatching { hasCompleteCache(cache, cacheKey) }.getOrDefault(false)
+        val existingPrefix = runCatching { cache.getCachedLength(cacheKey, 0L, safeMaxBytes) }.getOrDefault(0L)
+        if (!shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = cacheKey,
+                rawUrl = url,
+                alreadyComplete = complete,
+                alreadyCachedPrefixBytes = existingPrefix,
+                targetBytes = safeMaxBytes
+            )
+        ) {
+            if (!complete && existingPrefix >= MIN_PRECACHE_READY_BYTES && isRemoteCacheableHttpUrlString(url)) {
+                precachedPrefixes.record(cacheKey, url, existingPrefix)
+            }
+            return existingPrefix
+        }
+
+        val cacheSinkFactory = CacheDataSink.Factory()
+            .setCache(cache)
+            .setFragmentSize(CacheDataSink.DEFAULT_FRAGMENT_SIZE)
+
+        val cacheDataSource = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(httpFactory)
+            .setCacheReadDataSourceFactory(FileDataSource.Factory())
+            .setCacheWriteDataSinkFactory(cacheSinkFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .createDataSource()
+
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(url))
+            .setPosition(0L)
+            .setLength(safeMaxBytes)
+            .setKey(cacheKey)
+            .build()
+
+        var latestCachedBytes = existingPrefix
+        var writerRef: CacheWriter? = null
+        val writer = CacheWriter(
+            cacheDataSource,
+            dataSpec,
+            ByteArray(64 * 1024)
+        ) { _, bytesCached, _ ->
+            latestCachedBytes = maxOf(latestCachedBytes, bytesCached)
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
+                writerRef?.cancel()
+            }
+        }
+        writerRef = writer
+
+        return try {
+            if (isCancelled() || Thread.currentThread().isInterrupted) return 0L
+            writer.cache()
+            val finalPrefix = runCatching { cache.getCachedLength(cacheKey, 0L, safeMaxBytes) }
+                .getOrDefault(latestCachedBytes)
+            val effective = maxOf(finalPrefix, latestCachedBytes)
+            if (effective >= MIN_PRECACHE_READY_BYTES) {
+                precachedPrefixes.record(cacheKey, url, effective)
+                precacheSuccessCount.incrementAndGet()
+                val added = (effective - existingPrefix).coerceAtLeast(0L)
+                if (added > 0L) precacheBytesTotal.addAndGet(added)
+            }
+            effective
+        } catch (_: Throwable) {
+            val partial = runCatching { cache.getCachedLength(cacheKey, 0L, safeMaxBytes) }.getOrDefault(0L)
+            if (partial >= MIN_PRECACHE_READY_BYTES) {
+                precachedPrefixes.record(cacheKey, url, partial)
+            }
+            0L
+        }
+    }
+
     fun evictCacheKey(context: Context, cacheKey: String, canEvict: () -> Boolean = { true }): Boolean {
         if (cacheKey.isBlank()) return false
+        precachedPrefixes.invalidate(cacheKey)
         val cache = getCache(context) ?: return false
         return synchronized(lock) {
             runCatching {
@@ -327,6 +541,7 @@ object AudioCacheManager {
 
     fun clearCache(context: Context): Boolean {
         return synchronized(lock) {
+            precachedPrefixes.clear()
             runCatching {
                 val active = simpleCache
                 if (active != null) {

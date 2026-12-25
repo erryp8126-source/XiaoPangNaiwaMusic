@@ -543,4 +543,122 @@ class AudioCacheManagerTest {
         assertFalse(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(500))
         assertFalse(MusicPlaybackService.shouldInvalidateResolvedUrlOnResponseCode(503))
     }
+
+    @Test
+    fun nextTrackPrecacheGateRespectsWifiNoCacheKeysAndExistingCoverage() {
+        val remoteUrl = "https://cdn.example.invalid/track-next.mp3"
+        assertTrue(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = "song_1001_higher",
+                rawUrl = remoteUrl,
+                alreadyComplete = false,
+                alreadyCachedPrefixBytes = 0L
+            )
+        )
+        // Metered / data-saver / power-save / slow-net (allowsExtraPreload=false) -> blocked
+        assertFalse(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = false,
+                cacheKey = "song_1001_higher",
+                rawUrl = remoteUrl,
+                alreadyComplete = false,
+                alreadyCachedPrefixBytes = 0L
+            )
+        )
+        // Local, loopback, or no-cache keys -> blocked
+        for (badUrl in listOf(
+            "http://127.0.0.1:30488/local-file?path=a.mp3",
+            "http://localhost:30488/selfhosted/stream",
+            "local:///storage/emulated/0/Music/a.mp3",
+            "content://media/external/audio/media/1",
+            ""
+        )) {
+            assertFalse(
+                "must block $badUrl",
+                AudioCacheManager.shouldStartNextTrackPrecache(
+                    allowsExtraPreload = true,
+                    cacheKey = "song_1001_higher",
+                    rawUrl = badUrl,
+                    alreadyComplete = false,
+                    alreadyCachedPrefixBytes = 0L
+                )
+            )
+        }
+        assertFalse(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = AudioCacheManager.buildTemporaryDowngradeNoCacheKey("1001", "standard"),
+                rawUrl = remoteUrl,
+                alreadyComplete = false,
+                alreadyCachedPrefixBytes = 0L
+            )
+        )
+        assertFalse(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = AudioCacheManager.buildManualSourceNoCacheKey("1001", 7),
+                rawUrl = remoteUrl,
+                alreadyComplete = false,
+                alreadyCachedPrefixBytes = 0L
+            )
+        )
+        // Already complete or already >= targetBytes -> skip
+        assertFalse(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = "song_1001_higher",
+                rawUrl = remoteUrl,
+                alreadyComplete = true,
+                alreadyCachedPrefixBytes = 0L
+            )
+        )
+        assertFalse(
+            AudioCacheManager.shouldStartNextTrackPrecache(
+                allowsExtraPreload = true,
+                cacheKey = "song_1001_higher",
+                rawUrl = remoteUrl,
+                alreadyComplete = false,
+                alreadyCachedPrefixBytes = AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES
+            )
+        )
+    }
+
+    @Test
+    fun precachedPrefixRegistryTracksExactUrlMatchesDetectsMismatchesAndRespectsTtl() {
+        var nowMs = 5_000_000L
+        val registry = AudioCacheManager.PrecachedPrefixRegistry(ttlMs = 300_000L, maxEntries = 2) { nowMs }
+        val urlA = "https://cdn.example.invalid/song-a-320k.mp3"
+        val urlB = "https://cdn.example.invalid/song-a-flac.flac"
+
+        // Undersized writes below MIN_PRECACHE_READY_BYTES are ignored
+        registry.record("song_1_higher", urlA, AudioCacheManager.MIN_PRECACHE_READY_BYTES - 1L)
+        assertFalse(registry.isValidPrefix("song_1_higher"))
+
+        // Valid write matches exact URL and flags mismatched URLs so different streams are never spliced
+        registry.record("song_1_higher", urlA, AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES)
+        assertTrue(registry.isValidPrefix("song_1_higher"))
+        assertTrue(registry.isValidPrefix("song_1_higher", urlA))
+        assertFalse(registry.isValidPrefix("song_1_higher", urlB))
+        assertFalse(registry.hasMismatchedPrefix("song_1_higher", urlA))
+        assertTrue(registry.hasMismatchedPrefix("song_1_higher", urlB))
+
+        // TTL expiration clears validity & mismatch
+        nowMs += 300_000L
+        assertFalse(registry.isValidPrefix("song_1_higher"))
+        assertFalse(registry.hasMismatchedPrefix("song_1_higher", urlB))
+
+        // Capacity bound evicts oldest entry
+        registry.record("song_1_higher", urlA, AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES)
+        registry.record("song_2_higher", "https://cdn.example.invalid/2.mp3", AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES)
+        registry.record("song_3_higher", "https://cdn.example.invalid/3.mp3", AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES)
+        assertFalse(registry.isValidPrefix("song_1_higher"))
+        assertTrue(registry.isValidPrefix("song_2_higher"))
+        assertTrue(registry.isValidPrefix("song_3_higher"))
+
+        registry.invalidate("song_2_higher")
+        assertFalse(registry.isValidPrefix("song_2_higher"))
+        registry.clear()
+        assertFalse(registry.isValidPrefix("song_3_higher"))
+    }
 }

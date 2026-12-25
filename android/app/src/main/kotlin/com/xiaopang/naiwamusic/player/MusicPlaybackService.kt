@@ -76,6 +76,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -3068,8 +3069,12 @@ class MusicPlaybackService : MediaSessionService() {
                             item.id, resolvedUrl, discardPartialCache = item.id != snapshotSongId,
                             allowRecentStream = true, source = item.source, accountKey = snapshotAccount
                         )
-                        uiHandler.post {
-                            if (stale()) return@post
+                        val fmEnqueued = CompletableDeferred<Boolean>()
+                        val postedFm = uiHandler.post {
+                            if (stale()) {
+                                fmEnqueued.complete(false)
+                                return@post
+                            }
                             clearPrequeuedMediaItems()
                             exoPlayer.addMediaItem(
                                 buildMediaItemWithMeta(item, resolvedUrl, 0, true, customCacheKey = prequeueCacheKey)
@@ -3077,6 +3082,17 @@ class MusicPlaybackService : MediaSessionService() {
                             prequeuedForInstanceId = tokenInstanceId
                             prequeuedNextSongId = item.id
                             Log.i(TAG, "Gapless pre-queued FM track: [${item.name}]")
+                            fmEnqueued.complete(true)
+                        }
+                        if (postedFm && fmEnqueued.await() && !cancelCheck() && !prequeueCacheKey.isNullOrBlank()) {
+                            precacheNextTrackPrefixIfAllowed(
+                                item = item,
+                                resolvedUrl = resolvedUrl,
+                                cacheKey = prequeueCacheKey,
+                                quality = snapshotQuality,
+                                accountKey = snapshotAccount,
+                                cancelCheck = cancelCheck
+                            )
                         }
                         return@launch
                     }
@@ -3145,6 +3161,16 @@ class MusicPlaybackService : MediaSessionService() {
             }
             if (!posted) return@launch
             val firstQueued = enqueued.await()
+            if (firstQueued && !cancelCheck() && !prequeueCacheKey.isNullOrBlank()) {
+                precacheNextTrackPrefixIfAllowed(
+                    item = item,
+                    resolvedUrl = resolvedUrl,
+                    cacheKey = prequeueCacheKey,
+                    quality = snapshotQuality,
+                    accountKey = snapshotAccount,
+                    cancelCheck = cancelCheck
+                )
+            }
             if (firstQueued && !cancelCheck()) {
                 val secondCandidate = evaluateSecondPrefetchOnMain(
                     workingQueue, workingIndex, snapshotSongId, idx, item.id,
@@ -3186,6 +3212,32 @@ class MusicPlaybackService : MediaSessionService() {
                 }
             }
             return@launch
+        }
+    }
+
+    private suspend fun precacheNextTrackPrefixIfAllowed(
+        item: NativeQueueItem,
+        resolvedUrl: String,
+        cacheKey: String,
+        quality: String,
+        accountKey: String,
+        cancelCheck: () -> Boolean
+    ) {
+        if (!readPreloadEnvironment().allowsExtraPreload()) return
+        delay(1_000L)
+        if (cancelCheck() || !readPreloadEnvironment().allowsExtraPreload()) return
+        val bytes = withContext(Dispatchers.IO) {
+            AudioCacheManager.precacheSegment(
+                context = this@MusicPlaybackService,
+                httpFactory = OkHttpDataSource.Factory(httpClient),
+                url = resolvedUrl,
+                cacheKey = cacheKey,
+                isCancelled = { cancelCheck() || !readPreloadEnvironment().allowsExtraPreload() }
+            )
+        }
+        if (bytes >= AudioCacheManager.MIN_PRECACHE_READY_BYTES && !cancelCheck()) {
+            playedStreams.put(item.id, quality, resolvedUrl, item.source, accountKey)
+            Log.i(TAG, "Pre-cached next track prefix: [${item.name}] (${bytes / 1024}KB)")
         }
     }
 
@@ -4455,7 +4507,12 @@ class MusicPlaybackService : MediaSessionService() {
                 val rejectedKey = if (!cachePlan.temporaryDowngrade && !cachePlan.manualSourceNoCache && replacingStream && !isPodcastFlag &&
                     shouldTriggerShortAudioRecovery(exoPlayer.duration, currentExpectedDurationMs, 0, true)
                 ) exoPlayer.currentMediaItem?.localConfiguration?.customCacheKey else null
-                val discardPartial = !cachePlan.temporaryDowngrade && !cachePlan.manualSourceNoCache && cachePlan.discardPartialHighQualityCache
+                val precacheUrlMismatch = !cachePlan.temporaryDowngrade &&
+                    !cachePlan.manualSourceNoCache &&
+                    AudioCacheManager.precachedPrefixes.hasMismatchedPrefix(cachePlan.customCacheKey, url)
+                val discardPartial = !cachePlan.temporaryDowngrade &&
+                    !cachePlan.manualSourceNoCache &&
+                    (cachePlan.discardPartialHighQualityCache || precacheUrlMismatch)
                 val currentItem = NativeQueueItem(
                     id = currentSongId,
                     name = currentTitle,
