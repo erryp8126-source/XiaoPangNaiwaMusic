@@ -81,6 +81,12 @@ import {
   isValidQqSongMid
 } from '../src/renderer/utils/externalTrack.ts';
 import { parsePlaylistTextLines } from '../src/renderer/utils/playlistImport.ts';
+import {
+  collectCoordinatorDiagnosticsSnapshot,
+  fetchAndroidPlaybackDiagnostics,
+  formatSanitizedDiagnosticsReport,
+  sanitizeNativeDiagnosticsPayload
+} from '../src/renderer/utils/playbackSourceDiagnostics.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -7694,4 +7700,122 @@ test('歌单文本导入：跳过纯分享链接行，拆包独立外层书名�
       { title: '稻香', artist: '周杰伦' }
     ]
   );
+});
+
+test('播放与音源诊断：统计切歌时延与优化计数，严格过滤敏感字段并生成脱敏报告', async () => {
+  // 1) Coordinator snapshot aggregation (P50 / avg / max / cache hit rate / counters)
+  const snapshot = collectCoordinatorDiagnosticsSnapshot({
+    recentTimings: () => [
+      { outcome: 'playing', firstStartMs: 200, elapsedMs: 250, rotations: 0, retry: false, fromCache: true },
+      { outcome: 'playing', firstStartMs: 500, elapsedMs: 520, rotations: 1, retry: false, fromCache: false },
+      { outcome: 'playing', firstStartMs: 1100, elapsedMs: 1150, rotations: 2, retry: true, fromCache: true },
+      { outcome: 'no-source', firstStartMs: null, elapsedMs: 4200, rotations: 1, retry: true, fromCache: false }
+    ],
+    getPendingStartTakeoverCount: () => 2,
+    getEarlyOfficialPendingTakeoverCount: () => 3,
+    getEarlyOfficialPendingTakeoverWinCount: () => 2,
+    getEarlyPrefetchCheckCount: () => 4,
+    getEarlyPrefetchHitCount: () => 3,
+    getEarlyPrefetchWinCount: () => 2,
+    getExhaustedPrefetchCheckCount: () => 1,
+    getExhaustedPrefetchHitCount: () => 1,
+    getExhaustedPrefetchWinCount: () => 1
+  });
+  assert.equal(snapshot.sampleCount, 4);
+  assert.equal(snapshot.playingCount, 3);
+  assert.equal(snapshot.cacheHitCount, 2);
+  assert.equal(snapshot.cacheHitRatePct, 50);
+  assert.equal(snapshot.retryCount, 2);
+  assert.equal(snapshot.totalRotations, 4);
+  assert.equal(snapshot.p50StartMs, 500);
+  assert.equal(snapshot.avgStartMs, 600);
+  assert.equal(snapshot.maxStartMs, 1100);
+  assert.equal(snapshot.counters.pendingStartTakeovers, 2);
+  assert.equal(snapshot.counters.earlyPrefetchWins, 2);
+
+  // Real coordinator instance works with zero samples
+  const emptySnap = collectCoordinatorDiagnosticsSnapshot(new PlaybackSourceCoordinator());
+  assert.equal(emptySnap.sampleCount, 0);
+  assert.equal(emptySnap.p50StartMs, null);
+  assert.equal(emptySnap.cacheHitRatePct, null);
+
+  // 2) Sanitizer strips injected sensitive fields and rejects invalid status/keys
+  const dirtyAxiosResp = {
+    data: {
+      code: 200,
+      secretToken: 'x-alger-secret-token-123',
+      cookie: 'MUSIC_U=secretcookie',
+      lastUrl: 'https://cdn.example.invalid/secret.mp3',
+      sources: {
+        pyncmd: { coolingDown: true, url: 'https://leak.invalid/a.mp3' },
+        gdmusic: { coolingDown: true },
+        kuwo: { coolingDown: false },
+        migu: { coolingDown: false },
+        kugou: { coolingDown: false },
+        injected_source: { coolingDown: true }
+      },
+      sourceOutcomes: {
+        pyncmd_ok: 5,
+        kuwo_timeout: 2,
+        'https://evil.invalid/track': 99,
+        'cookie_MUSIC_U': 1,
+        '../etc/passwd': 3,
+        migu_zero: 0
+      },
+      counters: {
+        kuwoHardRejectExtension: 1,
+        kuwoCooledTailSearchExpand: 2,
+        kuwoCooledTailProbe: 3,
+        kuwoCooledTailWin: 1,
+        prefetchHandoffHit: 4,
+        exhaustedPyncmdPublish: 2,
+        exhaustedPyncmdHit: 1,
+        prefetchForegroundYield: 3,
+        kugouPrefetchYieldSkip: 1,
+        injectedCounter: 999
+      }
+    }
+  };
+  const cleanNative = sanitizeNativeDiagnosticsPayload(dirtyAxiosResp);
+  assert.ok(cleanNative);
+  assert.equal(cleanNative.sources.pyncmd.coolingDown, true);
+  assert.equal(cleanNative.sources.gdmusic.coolingDown, true);
+  assert.equal(cleanNative.sources.kuwo.coolingDown, false);
+  assert.equal('injected_source' in cleanNative.sources, false);
+  assert.deepEqual(cleanNative.sourceOutcomes, { kuwo_timeout: 2, pyncmd_ok: 5 });
+  assert.equal(cleanNative.counters.prefetchHandoffHit, 4);
+  assert.equal(cleanNative.counters.exhaustedPyncmdHit, 1);
+  assert.equal('injectedCounter' in cleanNative.counters, false);
+
+  assert.equal(sanitizeNativeDiagnosticsPayload({ data: { code: 401, msg: 'Unauthorized' } }), null);
+  assert.equal(sanitizeNativeDiagnosticsPayload(null), null);
+
+  // 3) Fetcher wrapper passes path + timeout and fails safely
+  const calls = [];
+  const fetched = await fetchAndroidPlaybackDiagnostics(async (path, opts) => {
+    calls.push({ path, opts });
+    return dirtyAxiosResp;
+  }, 1800);
+  assert.deepEqual(calls, [{ path: '/diagnostics/playback', opts: { timeout: 1800 } }]);
+  assert.equal(fetched?.sources.pyncmd.coolingDown, true);
+  const failed = await fetchAndroidPlaybackDiagnostics(async () => {
+    throw new Error('ECONNREFUSED');
+  });
+  assert.equal(failed, null);
+
+  // 4) Formatted report is strictly sanitized (zero URLs/cookies/tokens/paths)
+  const report = formatSanitizedDiagnosticsReport({
+    platform: 'android https://leak.invalid/x',
+    appVersion: '1.1.5',
+    coordinator: snapshot,
+    native: cleanNative,
+    capturedAt: '2026-12-25T05:00:00.000Z'
+  });
+  assert.match(report, /\[Playback Diagnostics \| Sanitized\]/);
+  assert.match(report, /p50=500ms avg=600ms max=1100ms/);
+  assert.match(report, /pyncmd:cooldown gdmusic:cooldown kuwo:ok migu:ok kugou:ok/);
+  assert.match(report, /prefetchHandoff=4/);
+  for (const forbidden of ['http://', 'https://', 'secret', 'MUSIC_U', 'cookie', 'passwd', 'leak.invalid']) {
+    assert.equal(report.toLowerCase().includes(forbidden.toLowerCase()), false, `leaked ${forbidden}`);
+  }
 });

@@ -45,6 +45,42 @@ class EmbeddedHttpServer(
         )
         private val CONTENT_AUDIO_MEDIA_REGEX = Regex("^content://media/external/audio/media/\\d+$")
         private val CONTENT_ALBUM_ART_REGEX = Regex("^content://media/external/audio/albumart(?:/\\d+)?$")
+        private val DIAGNOSTIC_SOURCES = listOf("pyncmd", "gdmusic", "kuwo", "migu", "kugou")
+
+        internal fun buildPlaybackDiagnosticsJson(
+            unblockEngine: MusicUnblockEngine,
+            gson: Gson = Gson()
+        ): String {
+            val sources = LinkedHashMap<String, Map<String, Any>>()
+            for (source in DIAGNOSTIC_SOURCES) {
+                sources[source] = mapOf(
+                    "coolingDown" to unblockEngine.healthTracker.isCoolingDown(source)
+                )
+            }
+            val sourceOutcomes = LinkedHashMap<String, Long>()
+            for ((k, v) in unblockEngine.getSourceOutcomeSummary().entries.sortedBy { it.key }) {
+                if (v > 0L) sourceOutcomes[k] = v
+            }
+            val counters = linkedMapOf(
+                "kuwoHardRejectExtension" to unblockEngine.getKuwoHardRejectExtensionCount(),
+                "kuwoCooledTailSearchExpand" to unblockEngine.getKuwoCooledTailSearchExpandCount(),
+                "kuwoCooledTailProbe" to unblockEngine.getKuwoCooledTailProbeCount(),
+                "kuwoCooledTailWin" to unblockEngine.getKuwoCooledTailWinCount(),
+                "prefetchHandoffHit" to unblockEngine.getPrefetchHandoffHitCount(),
+                "exhaustedPyncmdPublish" to unblockEngine.getExhaustedPyncmdHandoffPublishCount(),
+                "exhaustedPyncmdHit" to unblockEngine.getExhaustedPyncmdHandoffHitCount(),
+                "prefetchForegroundYield" to unblockEngine.getPrefetchForegroundYieldCount(),
+                "kugouPrefetchYieldSkip" to unblockEngine.getKugouPrefetchYieldSkipCount()
+            )
+            return gson.toJson(
+                linkedMapOf(
+                    "code" to 200,
+                    "sources" to sources,
+                    "sourceOutcomes" to sourceOutcomes,
+                    "counters" to counters
+                )
+            )
+        }
 
         internal fun resolveUnblockOriginalSource(params: Map<String, String>): String? {
             return params["source"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -223,6 +259,7 @@ class EmbeddedHttpServer(
         return try {
             val response = when {
                 uri == "/__alger_health" -> handleHealth()
+                uri == "/diagnostics/playback" -> handlePlaybackDiagnostics()
                 uri == "/local-file" -> return handleLocalFile(session) // 本地音频流不开放 CORS
                 uri == "/local-cover" -> handleLocalCover(session)
                 uri == "/music/probe" -> handleMusicProbe(session)
@@ -304,6 +341,11 @@ class EmbeddedHttpServer(
                 "version" to "${BuildConfig.VERSION_NAME}-android"
             )
         )
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
+    }
+
+    private fun handlePlaybackDiagnostics(): Response {
+        val json = buildPlaybackDiagnosticsJson(unblockEngine, gson)
         return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
     }
 

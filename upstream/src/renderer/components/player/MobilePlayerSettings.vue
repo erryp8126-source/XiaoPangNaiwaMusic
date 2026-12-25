@@ -274,6 +274,130 @@
                   清理缓存
                 </button>
               </div>
+
+              <!-- 播放与音源诊断（默认折叠，仅展示匿名统计与音源冷却状态） -->
+              <div
+                data-testid="mobile-diagnostics-card"
+                class="rounded-2xl bg-slate-800/90 border border-slate-700/80 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  data-testid="mobile-diagnostics-toggle"
+                  :aria-expanded="diagnosticsExpanded"
+                  class="w-full min-h-[44px] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors hover:bg-slate-700/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  @click="toggleDiagnosticsPanel"
+                >
+                  <div class="min-w-0">
+                    <div class="text-sm font-semibold text-white">播放与音源诊断</div>
+                    <div class="text-xs text-slate-400 mt-0.5 truncate">
+                      {{ diagnosticsCollapsedSubtitle }}
+                    </div>
+                  </div>
+                  <i
+                    class="ri-arrow-down-s-line text-lg text-slate-300 transition-transform flex-shrink-0"
+                    :class="diagnosticsExpanded ? 'rotate-180' : ''"
+                  ></i>
+                </button>
+
+                <div
+                  v-if="diagnosticsExpanded"
+                  data-testid="mobile-diagnostics-body"
+                  class="px-4 pb-3.5 pt-1 border-t border-slate-700/70 space-y-3"
+                >
+                  <div class="grid grid-cols-3 gap-2">
+                    <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
+                      <div class="text-[11px] text-slate-400">P50 起播</div>
+                      <div class="text-xs font-bold text-white mt-0.5">
+                        {{ coordinatorDiag.p50StartMs !== null ? `${coordinatorDiag.p50StartMs}ms` : '--' }}
+                      </div>
+                    </div>
+                    <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
+                      <div class="text-[11px] text-slate-400">峰值耗时</div>
+                      <div class="text-xs font-bold text-white mt-0.5">
+                        {{ coordinatorDiag.maxStartMs !== null ? `${coordinatorDiag.maxStartMs}ms` : '--' }}
+                      </div>
+                    </div>
+                    <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
+                      <div class="text-[11px] text-slate-400">缓存命中</div>
+                      <div class="text-xs font-bold text-white mt-0.5">
+                        {{
+                          coordinatorDiag.cacheHitRatePct !== null
+                            ? `${coordinatorDiag.cacheHitRatePct}%`
+                            : '--'
+                        }}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="text-[11px] text-slate-400">
+                    最近样本 {{ coordinatorDiag.sampleCount }} 次 · 成功 {{ coordinatorDiag.playingCount }} · 轮换 {{ coordinatorDiag.totalRotations }} · 重试 {{ coordinatorDiag.retryCount }}
+                  </div>
+
+                  <div v-if="isAndroidRuntime" class="space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <span class="text-xs font-semibold text-slate-200">本机音源冷却状态</span>
+                      <span v-if="diagnosticsLoading" class="text-[11px] text-amber-300">刷新中...</span>
+                    </div>
+                    <div v-if="nativeDiag" class="flex flex-wrap gap-1.5">
+                      <span
+                        v-for="pill in diagnosticsSourcePills"
+                        :key="pill.key"
+                        class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border"
+                        :class="
+                          pill.coolingDown
+                            ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                            : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                        "
+                      >
+                        <span
+                          class="w-1.5 h-1.5 rounded-full"
+                          :class="pill.coolingDown ? 'bg-amber-400' : 'bg-emerald-400'"
+                        ></span>
+                        <span>{{ pill.label }}</span>
+                        <span class="opacity-80">{{ pill.coolingDown ? '冷却' : '正常' }}</span>
+                      </span>
+                    </div>
+                    <div v-else-if="!diagnosticsLoading" class="text-[11px] text-slate-400">
+                      暂未读取到本机引擎状态，可点击下方刷新重试
+                    </div>
+                  </div>
+
+                  <div v-if="diagnosticsHighlightChips.length > 0" class="flex flex-wrap gap-1.5">
+                    <span
+                      v-for="chip in diagnosticsHighlightChips"
+                      :key="chip"
+                      class="px-2 py-0.5 rounded-md text-[11px] bg-slate-900/80 border border-slate-700/80 text-slate-300"
+                    >
+                      {{ chip }}
+                    </span>
+                  </div>
+
+                  <div class="flex items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      data-testid="mobile-diagnostics-refresh"
+                      :disabled="diagnosticsLoading"
+                      class="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-slate-600/80 bg-slate-900/70 hover:bg-slate-700/70 text-xs font-semibold text-slate-100 flex items-center justify-center gap-1.5 transition-all active:scale-[0.99] disabled:opacity-55"
+                      @click="refreshPlaybackDiagnostics"
+                    >
+                      <i
+                        class="ri-refresh-line text-sm"
+                        :class="diagnosticsLoading ? 'animate-spin text-amber-300' : ''"
+                      ></i>
+                      <span>刷新</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="mobile-diagnostics-copy"
+                      class="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 flex items-center justify-center gap-1.5 transition-all active:scale-[0.99]"
+                      @click="handleCopyDiagnosticsSummary"
+                    >
+                      <i class="ri-file-copy-line text-sm"></i>
+                      <span>复制脱敏摘要</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <!-- 封面动态弥散背景 & 省电模式开关 -->
@@ -512,6 +636,7 @@ import {
   type ManualSourceOptionItem
 } from '@/services/manualSourceSwitch';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
+import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { usePlayerStore } from '@/store/modules/player';
 import { useSettingsStore } from '@/store/modules/settings';
@@ -521,6 +646,8 @@ import {
   getFloatingLyricHideInLandscape,
   getNativeAudioCacheMaxMb,
   getNativeCapabilities,
+  isAndroid as isNativeAndroidBridge,
+  isIOSNativeEnv,
   offAndroidEvent,
   onAndroidEvent,
   registerAndroidBackHandler,
@@ -528,6 +655,16 @@ import {
   triggerHaptic
 } from '@/utils/androidBridge';
 import { formatPlaybackBadgeText, inferPlaybackMetaFromUrl } from '@/utils/playbackMeta';
+import {
+  collectCoordinatorDiagnosticsSnapshot,
+  DIAGNOSTIC_SOURCE_KEYS,
+  DIAGNOSTIC_SOURCE_LABELS,
+  fetchAndroidPlaybackDiagnostics,
+  formatSanitizedDiagnosticsReport,
+  type CoordinatorDiagnosticsSnapshot,
+  type NativePlaybackDiagnostics
+} from '@/utils/playbackSourceDiagnostics';
+import requestMusic from '@/utils/request_music';
 import { showBottomToast } from '@/utils/shortcutToast';
 
 const { t } = useI18n();
@@ -810,6 +947,118 @@ const handleClearCacheInDrawer = () => {
   showBottomToast(ok ? '已清理音频缓存' : '缓存清理失败');
 };
 
+const isAndroidRuntime = computed(() => isNativeAndroidBridge() && !isIOSNativeEnv());
+const diagnosticsExpanded = ref(false);
+const diagnosticsLoading = ref(false);
+const coordinatorDiag = ref<CoordinatorDiagnosticsSnapshot>(
+  collectCoordinatorDiagnosticsSnapshot(playbackSourceCoordinator)
+);
+const nativeDiag = ref<NativePlaybackDiagnostics | null>(null);
+let diagnosticsFetchToken = 0;
+
+const refreshPlaybackDiagnostics = async () => {
+  coordinatorDiag.value = collectCoordinatorDiagnosticsSnapshot(playbackSourceCoordinator);
+  if (!isAndroidRuntime.value) {
+    nativeDiag.value = null;
+    return;
+  }
+  const myToken = ++diagnosticsFetchToken;
+  diagnosticsLoading.value = true;
+  try {
+    const result = await fetchAndroidPlaybackDiagnostics(
+      (path, opts) => requestMusic.get(path, opts),
+      2000
+    );
+    if (myToken === diagnosticsFetchToken) {
+      nativeDiag.value = result;
+    }
+  } finally {
+    if (myToken === diagnosticsFetchToken) {
+      diagnosticsLoading.value = false;
+    }
+  }
+};
+
+const toggleDiagnosticsPanel = () => {
+  triggerHaptic('selection');
+  diagnosticsExpanded.value = !diagnosticsExpanded.value;
+  if (diagnosticsExpanded.value) {
+    void refreshPlaybackDiagnostics();
+  }
+};
+
+const diagnosticsCollapsedSubtitle = computed(() => {
+  const c = coordinatorDiag.value;
+  if (c.sampleCount > 0 && c.p50StartMs !== null) {
+    return `近 ${c.sampleCount} 次切歌 P50 ${c.p50StartMs}ms · 匿名计数`;
+  }
+  return '查看匿名切歌耗时与音源冷却状态（不含歌名与链接）';
+});
+
+const diagnosticsSourcePills = computed(() => {
+  const n = nativeDiag.value;
+  if (!n) return [];
+  return DIAGNOSTIC_SOURCE_KEYS.map((key) => ({
+    key,
+    label: DIAGNOSTIC_SOURCE_LABELS[key],
+    coolingDown: Boolean(n.sources[key]?.coolingDown)
+  }));
+});
+
+const diagnosticsHighlightChips = computed(() => {
+  const chips: string[] = [];
+  const cc = coordinatorDiag.value.counters;
+  if (cc.earlyPrefetchHits > 0) chips.push(`早查命中 ${cc.earlyPrefetchWins}/${cc.earlyPrefetchHits}`);
+  if (cc.exhaustedPrefetchHits > 0) {
+    chips.push(`耗尽预取 ${cc.exhaustedPrefetchWins}/${cc.exhaustedPrefetchHits}`);
+  }
+  if (cc.pendingStartTakeovers > 0) chips.push(`卡顿接管 ${cc.pendingStartTakeovers}`);
+  if (cc.earlyOfficialPendingTakeovers > 0) {
+    chips.push(`官源早接管 ${cc.earlyOfficialPendingTakeoverWins}/${cc.earlyOfficialPendingTakeovers}`);
+  }
+  const nc = nativeDiag.value?.counters;
+  if (nc) {
+    if (nc.prefetchHandoffHit > 0) chips.push(`预取接力 ${nc.prefetchHandoffHit}`);
+    if (nc.exhaustedPyncmdHit > 0) chips.push(`预取兜底 ${nc.exhaustedPyncmdHit}`);
+    if (nc.prefetchForegroundYield > 0) chips.push(`后台让路 ${nc.prefetchForegroundYield}`);
+    if (nc.kuwoCooledTailWin > 0) chips.push(`酷我尾延胜 ${nc.kuwoCooledTailWin}`);
+  }
+  return chips;
+});
+
+const handleCopyDiagnosticsSummary = async () => {
+  triggerHaptic('selection');
+  coordinatorDiag.value = collectCoordinatorDiagnosticsSnapshot(playbackSourceCoordinator);
+  const text = formatSanitizedDiagnosticsReport({
+    platform: isAndroidRuntime.value ? 'android' : isIOSNativeEnv() ? 'ios' : 'web',
+    coordinator: coordinatorDiag.value,
+    native: nativeDiag.value
+  });
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      showBottomToast('已复制脱敏诊断摘要');
+      return;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    showBottomToast(ok ? '已复制脱敏诊断摘要' : '复制失败，请稍后重试');
+  } catch {
+    showBottomToast('复制失败，请稍后重试');
+  }
+};
+
 const showEqModal = ref(false);
 const eqEnabled = ref<boolean>(nativeCapabilities.supportsEq ? audioService.isEQEnabled() : false);
 const openEqModal = () => {
@@ -884,6 +1133,9 @@ watch(
     } else {
       showEqModal.value = false;
       sourceSwitcherExpanded.value = false;
+      diagnosticsExpanded.value = false;
+      diagnosticsFetchToken += 1;
+      diagnosticsLoading.value = false;
     }
   }
 );

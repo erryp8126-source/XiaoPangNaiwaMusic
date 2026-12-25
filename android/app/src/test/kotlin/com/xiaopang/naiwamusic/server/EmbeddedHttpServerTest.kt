@@ -1,6 +1,8 @@
 package com.xiaopang.naiwamusic.server
 
+import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -234,5 +236,94 @@ class EmbeddedHttpServerTest {
         assertTrue(missJson, missJson.contains("\"code\":404"))
         assertTrue(missJson, missJson.contains("\"prefetch_cache_miss\""))
         assertEquals(callsAfterSeed, calls.get())
+    }
+
+    @Test
+    fun buildPlaybackDiagnosticsJsonReportsCooldownsCountersAndNeverLeaksSensitiveData() {
+        var now = 1_700_000_000_000L
+        val secretUrl = "https://secret-cdn.example.invalid/private-track-token-xyz.mp3?token=supersecret"
+        val secretSongId = "987654321"
+        val secretSongName = "机密未公开测试曲目"
+        val secretArtist = "内部测试歌手"
+
+        val engine = MusicUnblockEngine(
+            clockMs = { now },
+            customSourceRunner = { src ->
+                if (src == "pyncmd") {
+                    MusicUnblockEngine.UnblockResult(secretUrl, 320_000, 8_000_000L, "pyncmd")
+                } else {
+                    null
+                }
+            }
+        )
+
+        // Seed and consume an exhausted pyncmd prefetch handoff so counters and sourceOutcomes become non-zero
+        val seeded = engine.unblock(
+            songId = secretSongId,
+            songName = secretSongName,
+            artists = secretArtist,
+            enabledSources = listOf("pyncmd", "migu"),
+            expectedDurationMs = 210_000L,
+            skipProbe = false,
+            originalSource = "netease",
+            speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+        )
+        assertTrue(seeded != null && seeded.verified)
+        val hitJson = EmbeddedHttpServer.resolveExhaustedPrefetchCacheOnlyJson(
+            engine,
+            mapOf(
+                "id" to secretSongId,
+                "name" to secretSongName,
+                "artist" to secretArtist,
+                "dt" to "210000",
+                "sources" to "pyncmd",
+                "exhaustedPrefetchCacheOnly" to "1"
+            )
+        )
+        assertTrue(hitJson.contains("\"code\":200"))
+
+        // Trigger shared GD transport cooldown so both pyncmd and gdmusic report coolingDown=true
+        repeat(4) { engine.healthTracker.recordGdConnection(false) }
+
+        val diagJson = EmbeddedHttpServer.buildPlaybackDiagnosticsJson(engine)
+        val root = JsonParser.parseString(diagJson).asJsonObject
+        assertEquals(200, root.get("code").asInt)
+
+        val sources = root.getAsJsonObject("sources")
+        assertTrue(sources.getAsJsonObject("pyncmd").get("coolingDown").asBoolean)
+        assertTrue(sources.getAsJsonObject("gdmusic").get("coolingDown").asBoolean)
+        assertFalse(sources.getAsJsonObject("kuwo").get("coolingDown").asBoolean)
+        assertFalse(sources.getAsJsonObject("migu").get("coolingDown").asBoolean)
+        assertFalse(sources.getAsJsonObject("kugou").get("coolingDown").asBoolean)
+
+        val counters = root.getAsJsonObject("counters")
+        assertEquals(1L, counters.get("exhaustedPyncmdPublish").asLong)
+        assertEquals(1L, counters.get("exhaustedPyncmdHit").asLong)
+        assertEquals(0L, counters.get("kuwoHardRejectExtension").asLong)
+        assertEquals(0L, counters.get("kuwoCooledTailSearchExpand").asLong)
+        assertEquals(0L, counters.get("kuwoCooledTailProbe").asLong)
+        assertEquals(0L, counters.get("kuwoCooledTailWin").asLong)
+        assertEquals(0L, counters.get("prefetchHandoffHit").asLong)
+        assertEquals(0L, counters.get("prefetchForegroundYield").asLong)
+        assertEquals(0L, counters.get("kugouPrefetchYieldSkip").asLong)
+
+        val outcomes = root.getAsJsonObject("sourceOutcomes")
+        assertTrue(outcomes.size() >= 1)
+
+        // Strictly anonymous: must never leak URLs, tokens, cookies, song IDs, titles, artists, or paths
+        for (forbidden in listOf(
+            "http://",
+            "https://",
+            "secret-cdn",
+            "supersecret",
+            secretSongId,
+            secretSongName,
+            secretArtist,
+            "cookie",
+            "token",
+            "/storage/"
+        )) {
+            assertFalse("Diagnostics JSON leaked forbidden substring: $forbidden", diagJson.contains(forbidden, ignoreCase = true))
+        }
     }
 }
