@@ -46,6 +46,12 @@ class AndroidJsBridge(
     private val onRequestAudioPermission: ((Boolean) -> Unit) -> Unit,
     private val onPickTextFile: (String, (JsonObject?) -> Unit) -> Unit,
     private val onConfirmSyncHosts: (List<String>, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
+    private val onLaunchQqWebLogin: (((JsonObject) -> Unit)) -> Unit = { cb ->
+        cb(JsonObject().apply {
+            addProperty("status", "unsupported")
+            addProperty("message", "当前环境不支持原生 QQ 网页登录")
+        })
+    },
     private val callbackDispatcher: (String, Boolean, String) -> Unit
 ) {
     companion object {
@@ -159,6 +165,7 @@ class AndroidJsBridge(
                 "supportsBatteryOptimization" to true,
                 "supportsAudioCache" to true,
                 "supportsNativeQrScanner" to false,
+                "supportsNativeQqWebLogin" to true,
                 "supportsTemporaryQualityDowngrade" to true,
                 "supportsManualSourceNoCache" to true
             )
@@ -303,6 +310,13 @@ class AndroidJsBridge(
                     "clear-netease-cookies" -> {
                         clearNeteaseCookiesInternal {
                             callbackDispatcher(callbackId, true, "true")
+                        }
+                    }
+                    "qq-web-login" -> {
+                        mainHandler.post {
+                            onLaunchQqWebLogin { result ->
+                                callbackDispatcher(callbackId, true, gson.toJson(result))
+                            }
                         }
                     }
                     else -> {

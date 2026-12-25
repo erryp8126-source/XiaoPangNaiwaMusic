@@ -1192,3 +1192,113 @@ export function executePlatformBindOpenClientAction(deps: {
   deps.launchScheme(snap.platform === 'bilibili' ? 'bilibili://' : 'mqqapi://');
   return true;
 }
+
+export interface QqWebLoginOutcome {
+  ok: boolean;
+  cancelled: boolean;
+  reason: string;
+  message: string;
+  profile?: {
+    uid: string;
+    nickname: string;
+    avatar: string;
+  };
+  cookie?: string;
+}
+
+export function shouldUseAndroidQqWebLogin(input: {
+  platform: 'bilibili' | 'qq';
+  isAndroidNative: boolean;
+  supportsNativeQqWebLogin: boolean;
+}): boolean {
+  return input.platform === 'qq' && input.isAndroidNative && input.supportsNativeQqWebLogin;
+}
+
+export function evaluateQqWebLoginResult(raw: unknown): QqWebLoginOutcome {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: 'invalid_response',
+      message: 'QQ 官方登录页返回异常，请重试'
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const status = String(obj.status || '').trim().toLowerCase();
+
+  if (status === 'cancelled') {
+    return {
+      ok: false,
+      cancelled: true,
+      reason: 'cancelled',
+      message: '已取消 QQ 音乐官方网页登录'
+    };
+  }
+
+  if (status === 'unsupported') {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: 'unsupported',
+      message: '当前环境不支持原生 QQ 官方网页登录'
+    };
+  }
+
+  if (status !== 'verified') {
+    const rawMsg = typeof obj.message === 'string' ? obj.message.trim() : '';
+    const hasSensitive = /(?:qm_keyst|qqmusic_key|p_skey|pt4_token|qrsig|cookie=)/i.test(rawMsg);
+    return {
+      ok: false,
+      cancelled: false,
+      reason: 'error',
+      message: rawMsg && !hasSensitive && rawMsg.length <= 120 ? rawMsg : 'QQ 官方网页登录未完成，请重试'
+    };
+  }
+
+  const parsedCookie = parseQqMusicCookieInput(typeof obj.cookie === 'string' ? obj.cookie : '');
+  if (!parsedCookie.ok) {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: 'invalid_cookie',
+      message: '未能提取到完整的 QQ 音乐登录凭据，请重新登录后再试'
+    };
+  }
+
+  const rawProfile =
+    obj.profile && typeof obj.profile === 'object'
+      ? (obj.profile as Record<string, unknown>)
+      : null;
+  const profileUid = normalizeQqUin(
+    typeof rawProfile?.uid === 'string' || typeof rawProfile?.uid === 'number'
+      ? String(rawProfile.uid)
+      : ''
+  );
+  if (!profileUid || profileUid !== parsedCookie.uid) {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: 'identity_mismatch',
+      message: 'QQ 账号核验信息不一致，请重新登录后再试'
+    };
+  }
+
+  const nickname =
+    typeof rawProfile?.nickname === 'string' && rawProfile.nickname.trim()
+      ? rawProfile.nickname.trim()
+      : `QQ用户_${profileUid.slice(-4)}`;
+  const avatar = typeof rawProfile?.avatar === 'string' ? rawProfile.avatar.trim() : '';
+
+  return {
+    ok: true,
+    cancelled: false,
+    reason: 'verified',
+    message: 'QQ 音乐账号授权核验通过',
+    profile: {
+      uid: profileUid,
+      nickname,
+      avatar
+    },
+    cookie: parsedCookie.normalizedCookie
+  };
+}

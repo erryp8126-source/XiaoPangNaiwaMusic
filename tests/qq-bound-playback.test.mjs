@@ -1539,6 +1539,8 @@ const {
   QQ_POLL_TRANSIENT_MAX_RETRIES,
   QQ_POLL_TRANSIENT_RETRY_DELAY_MS,
   QQ_POLL_NORMAL_INTERVAL_MS,
+  shouldUseAndroidQqWebLogin,
+  evaluateQqWebLoginResult,
 } = qqUiStateMod;
 
 test("R136c-1: scheduleAndroidQqAutoRecovery waits asynchronously for local loopback readiness, fires once, cancels cleanly, and skips non-Android", async () => {
@@ -2573,4 +2575,91 @@ test("R140b-2: Android stage=poll HTTP 403 is non-retryable, stops cleanly witho
   assert.equal(risk.reason, "security_rejected");
   assert.equal(risk.retryable, false);
   assert.equal(risk.autoRetrySameQr, false);
+});
+
+// ==================== Android Isolated Official WebView QQ Login ====================
+test("Android isolated QQ WebView login gating, strict identity/cookie validation, redaction, and WebView isolation invariants", () => {
+  // (a) Gating: ONLY enabled for QQ on Android native when capability is present
+  assert.equal(
+    shouldUseAndroidQqWebLogin({ platform: "qq", isAndroidNative: true, supportsNativeQqWebLogin: true }),
+    true
+  );
+  assert.equal(
+    shouldUseAndroidQqWebLogin({ platform: "bilibili", isAndroidNative: true, supportsNativeQqWebLogin: true }),
+    false
+  );
+  assert.equal(
+    shouldUseAndroidQqWebLogin({ platform: "qq", isAndroidNative: false, supportsNativeQqWebLogin: true }),
+    false
+  );
+  assert.equal(
+    shouldUseAndroidQqWebLogin({ platform: "qq", isAndroidNative: true, supportsNativeQqWebLogin: false }),
+    false
+  );
+
+  // (b) Verified result with consistent UID and valid whitelisted cookie passes
+  const okRes = evaluateQqWebLoginResult({
+    status: "verified",
+    profile: { uid: "12345678", nickname: "测试用户", avatar: "https://q.qlogo.cn/g?b=qq&nk=12345678" },
+    cookie: "uin=o012345678; qm_keyst=Q_H_L_validToken999; MUSIC_U=must_be_dropped",
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.cancelled, false);
+  assert.equal(okRes.profile?.uid, "12345678");
+  assert.equal(okRes.profile?.nickname, "测试用户");
+  assert.ok(okRes.cookie?.includes("qm_keyst=Q_H_L_validToken999"));
+  assert.ok(!okRes.cookie?.includes("MUSIC_U"));
+
+  // (c) UID mismatch rejected cleanly
+  const mismatch = evaluateQqWebLoginResult({
+    status: "verified",
+    profile: { uid: "99999999", nickname: "Wrong" },
+    cookie: "uin=o012345678; qm_keyst=Q_H_L_validToken999",
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.reason, "identity_mismatch");
+
+  // (d) Missing auth cookie rejected cleanly
+  const noAuth = evaluateQqWebLoginResult({
+    status: "verified",
+    profile: { uid: "12345678", nickname: "NoAuth" },
+    cookie: "uin=o012345678",
+  });
+  assert.equal(noAuth.ok, false);
+  assert.equal(noAuth.reason, "invalid_cookie");
+
+  // (e) Cancelled returns non-error cancelled state
+  const cancelled = evaluateQqWebLoginResult({ status: "cancelled" });
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.cancelled, true);
+
+  // (f) Error message containing sensitive cookie/token substrings is redacted
+  const leakedErr = evaluateQqWebLoginResult({
+    status: "error",
+    message: "Failed with qm_keyst=SECRET_TOKEN_XYZ",
+  });
+  assert.equal(leakedErr.ok, false);
+  assert.ok(!leakedErr.message.includes("SECRET_TOKEN_XYZ"));
+  assert.ok(!leakedErr.message.includes("qm_keyst"));
+
+  // (g) Static isolation invariants on QqWebLoginActivity.kt and AndroidManifest.xml
+  const webLoginKt = fs.readFileSync(
+    path.join(repoRoot, "android/app/src/main/kotlin/com/xiaopang/naiwamusic/auth/QqWebLoginActivity.kt"),
+    "utf-8"
+  );
+  assert.doesNotMatch(webLoginKt, /addJavascriptInterface\s*\(/, "QqWebLoginActivity must NEVER inject any JS interface");
+  assert.doesNotMatch(webLoginKt, /removeAllCookies\s*\(/, "QqWebLoginActivity must NEVER wipe non-QQ cookies globally");
+  assert.match(webLoginKt, /allowFileAccess\s*=\s*false/);
+  assert.match(webLoginKt, /allowContentAccess\s*=\s*false/);
+  assert.match(webLoginKt, /MIXED_CONTENT_NEVER_ALLOW/);
+
+  const manifestXml = fs.readFileSync(
+    path.join(repoRoot, "android/app/src/main/AndroidManifest.xml"),
+    "utf-8"
+  );
+  assert.match(
+    manifestXml,
+    /android:name="\.auth\.QqWebLoginActivity"[\s\S]{0,120}android:exported="false"/,
+    "QqWebLoginActivity must be non-exported"
+  );
 });

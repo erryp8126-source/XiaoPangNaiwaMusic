@@ -4,7 +4,8 @@ import type {
   FloatingLyricStyleConfig,
   HapticStyle,
   NativeCapabilities,
-  NativeEventListener
+  NativeEventListener,
+  NativeQqWebLoginResult
 } from './types';
 
 export const isAndroid = (): boolean => {
@@ -670,6 +671,7 @@ export function getNativeCapabilities(): NativeCapabilities {
           supportsBatteryOptimization: Boolean(parsed.supportsBatteryOptimization),
           supportsAudioCache: Boolean(parsed.supportsAudioCache),
           supportsNativeQrScanner: Boolean(parsed.supportsNativeQrScanner),
+          supportsNativeQqWebLogin: Boolean(parsed.supportsNativeQqWebLogin),
           supportsTemporaryQualityDowngrade: Boolean(parsed.supportsTemporaryQualityDowngrade),
           supportsManualSourceNoCache: Boolean(parsed.supportsManualSourceNoCache)
         };
@@ -686,6 +688,7 @@ export function getNativeCapabilities(): NativeCapabilities {
         supportsBatteryOptimization: Boolean(caps.supportsBatteryOptimization),
         supportsAudioCache: Boolean(caps.supportsAudioCache),
         supportsNativeQrScanner: Boolean((caps as any).supportsNativeQrScanner),
+        supportsNativeQqWebLogin: Boolean((caps as any).supportsNativeQqWebLogin),
         supportsTemporaryQualityDowngrade: Boolean((caps as any).supportsTemporaryQualityDowngrade),
         supportsManualSourceNoCache: Boolean((caps as any).supportsManualSourceNoCache)
       };
@@ -698,6 +701,7 @@ export function getNativeCapabilities(): NativeCapabilities {
       supportsBatteryOptimization: !isIos,
       supportsAudioCache: !isIos,
       supportsNativeQrScanner: isIos,
+      supportsNativeQqWebLogin: false,
       supportsTemporaryQualityDowngrade: false,
       supportsManualSourceNoCache: false
     };
@@ -709,9 +713,34 @@ export function getNativeCapabilities(): NativeCapabilities {
     supportsBatteryOptimization: false,
     supportsAudioCache: false,
     supportsNativeQrScanner: false,
+    supportsNativeQqWebLogin: false,
     supportsTemporaryQualityDowngrade: false,
     supportsManualSourceNoCache: false
   };
+}
+
+/**
+ * 在 Android 端启动独立受控的 QQ 音乐官方网页登录页（不暴露 AlgerAndroid JS 桥）
+ */
+export async function launchAndroidQqWebLogin(): Promise<NativeQqWebLoginResult> {
+  if (typeof window === 'undefined' || !isAndroid() || isIOSNativeEnv()) {
+    return {
+      status: 'unsupported',
+      message: '当前环境不支持原生 QQ 官方网页登录'
+    };
+  }
+  try {
+    const resp = await invokeAndroidAsync<NativeQqWebLoginResult>('qq-web-login', {}, 10 * 60 * 1000);
+    if (!resp || typeof resp !== 'object') {
+      return { status: 'error', message: 'QQ 登录页返回异常，请重试' };
+    }
+    return resp;
+  } catch (err: any) {
+    return {
+      status: 'error',
+      message: err?.message || '打开 QQ 官方登录页失败，请重试'
+    };
+  }
 }
 
 // ==================== Layered Android Back-Button Stack ====================

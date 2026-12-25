@@ -30,12 +30,14 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import com.xiaopang.naiwamusic.auth.QqWebLoginActivity
 import com.xiaopang.naiwamusic.bridge.AndroidJsBridge
 import com.xiaopang.naiwamusic.download.NativeDownloadManager
 import com.xiaopang.naiwamusic.local.LocalMusicScanner
 import com.xiaopang.naiwamusic.lyric.FloatingLyricManager
 import com.xiaopang.naiwamusic.player.MusicPlaybackService
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import org.json.JSONObject
 import java.net.URI
 
@@ -60,6 +62,7 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingAudioPermissionCallback: ((Boolean) -> Unit)? = null
     private var pendingFilePickCallback: ((JsonObject?) -> Unit)? = null
+    private var pendingQqWebLoginCallback: ((JsonObject) -> Unit)? = null
     private var pendingCameraPermissionRequest: PermissionRequest? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -94,6 +97,21 @@ class MainActivity : AppCompatActivity() {
         val granted = results[audioPerm] == true || hasAudioPermission()
         pendingAudioPermissionCallback?.invoke(granted)
         pendingAudioPermissionCallback = null
+    }
+
+    private val qqWebLoginLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingQqWebLoginCallback
+        pendingQqWebLoginCallback = null
+        if (cb == null) return@registerForActivityResult
+        val raw = result.data?.getStringExtra(QqWebLoginActivity.EXTRA_RESULT_JSON)
+        val parsed = raw?.let { runCatching { JsonParser.parseString(it).asJsonObject }.getOrNull() }
+        if (result.resultCode == RESULT_OK && parsed != null) {
+            cb(parsed)
+        } else {
+            cb(parsed ?: JsonObject().apply { addProperty("status", "cancelled") })
+        }
     }
 
     private val openDocumentLauncher = registerForActivityResult(
@@ -274,6 +292,8 @@ class MainActivity : AppCompatActivity() {
         MusicPlaybackService.isWebViewReady = false
         runCatching { pendingCameraPermissionRequest?.deny() }
         pendingCameraPermissionRequest = null
+        pendingQqWebLoginCallback?.invoke(JsonObject().apply { addProperty("status", "cancelled") })
+        pendingQqWebLoginCallback = null
         webView.destroy()
         super.onDestroy()
     }
@@ -349,6 +369,19 @@ class MainActivity : AppCompatActivity() {
                 openDocumentLauncher.launch(arrayOf("text/*", "application/javascript", "application/json", "*/*"))
             },
             onConfirmSyncHosts = { hosts, cb -> showConfirmSyncHostsDialog(hosts, cb) },
+            onLaunchQqWebLogin = { cb ->
+                pendingQqWebLoginCallback?.invoke(JsonObject().apply { addProperty("status", "cancelled") })
+                pendingQqWebLoginCallback = cb
+                runCatching {
+                    qqWebLoginLauncher.launch(Intent(this, QqWebLoginActivity::class.java))
+                }.onFailure {
+                    pendingQqWebLoginCallback = null
+                    cb(JsonObject().apply {
+                        addProperty("status", "error")
+                        addProperty("message", "无法打开 QQ 官方登录页，请稍后重试")
+                    })
+                }
+            },
             callbackDispatcher = { callbackId, success, resultJson ->
                 dispatchAsyncCallbackToJs(callbackId, success, resultJson)
             }

@@ -27,7 +27,9 @@
                 {{
                   platform === 'bilibili'
                     ? '独立扩展授权，不影响网易云主账号与本地歌单'
-                    : '请使用手机 QQ 扫码授权，不影响网易云主账号与本地歌单'
+                    : useAndroidQqWebLogin
+                      ? '通过独立官方网页完成登录，不影响网易云主账号与本地歌单'
+                      : '请使用手机 QQ 扫码授权，不影响网易云主账号与本地歌单'
                 }}
               </p>
             </div>
@@ -42,8 +44,71 @@
           </button>
         </div>
 
+        <!-- Android Official Isolated WebView Login (replaces blocked ptqrlogin polling) -->
+        <div
+          v-if="useAndroidQqWebLogin"
+          data-testid="qq-web-login-panel"
+          class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-4 flex flex-col items-center text-center space-y-3"
+        >
+          <div
+            class="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400"
+          >
+            <i class="ri-shield-check-line text-3xl"></i>
+          </div>
+
+          <div class="space-y-1">
+            <h4 class="text-sm font-bold text-slate-900 dark:text-[#FAFAFA]">
+              打开 QQ 音乐官方网页登录
+            </h4>
+            <p class="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
+              将在隔离的官方登录页打开 y.qq.com，支持账号密码、手机 QQ 或微信完成官方验证。
+            </p>
+          </div>
+
+          <div
+            class="w-full rounded-xl bg-white dark:bg-[#131316] border border-slate-200/80 dark:border-white/[0.08] px-3 py-2.5 text-left space-y-1 text-[11px] text-slate-600 dark:text-zinc-300"
+          >
+            <p>1. 点击下方按钮进入 QQ 音乐官方登录页（顶部可切换桌面版 / 移动版）</p>
+            <p>2. 在页面内亲自完成登录后，点击右上角「完成绑定」即可自动核验并加密保存</p>
+          </div>
+
+          <button
+            type="button"
+            data-testid="qq-web-login-btn"
+            :disabled="launchingWebLogin"
+            class="w-full min-h-[44px] px-4 py-2.5 rounded-full text-xs font-bold bg-emerald-500 hover:bg-emerald-600 text-white shadow-sm disabled:opacity-60 active:scale-[0.99] transition-all flex items-center justify-center gap-2"
+            @click="handleLaunchAndroidQqWebLogin"
+          >
+            <i
+              :class="
+                launchingWebLogin
+                  ? 'ri-loader-4-line animate-spin text-base'
+                  : 'ri-global-line text-base'
+              "
+            ></i>
+            <span>{{ launchingWebLogin ? '正在等待官方登录页完成...' : '打开 QQ 音乐官方登录页' }}</span>
+          </button>
+
+          <p
+            v-if="webLoginStatusHint"
+            class="text-xs leading-relaxed"
+            :class="
+              webLoginTone === 'error'
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-slate-600 dark:text-zinc-300'
+            "
+          >
+            {{ webLoginStatusHint }}
+          </p>
+
+          <p class="text-[11px] text-slate-500 dark:text-zinc-400">
+            若仅需迁移公开歌单，也可在「我的 → 导入歌单」粘贴分享链接
+          </p>
+        </div>
+
         <!-- QR Container -->
         <div
+          v-else
           class="rounded-2xl bg-slate-50/90 dark:bg-[#1C1C22] border border-slate-200/70 dark:border-white/[0.06] p-4 flex flex-col items-center"
         >
           <div
@@ -284,19 +349,27 @@ import {
   verifyQqProfile
 } from '@/api/platformBind';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
-import { isAndroid, isIOSNativeEnv, registerAndroidBackHandler } from '@/utils/androidBridge';
+import {
+  getNativeCapabilities,
+  isAndroid,
+  isIOSNativeEnv,
+  launchAndroidQqWebLogin,
+  registerAndroidBackHandler
+} from '@/utils/androidBridge';
 import { type BoundPlatformProfile, parseQqMusicCookieInput } from '@/utils/platformAuth';
 import { launchExternalAppScheme, saveQrImageToGallery } from '@/utils/qrActions';
 import {
   evaluateQqManualVerifyResponse,
   evaluateQqQrGenerateResponse,
   evaluateQqQrPollResponse,
+  evaluateQqWebLoginResult,
   executePlatformBindOpenClientAction,
   executePlatformBindSaveQrAction,
   getPlatformBindModalActionState,
   QQ_POLL_NORMAL_INTERVAL_MS,
   type QqQrModalStatus,
-  resolveQqQrPollTransition
+  resolveQqQrPollTransition,
+  shouldUseAndroidQqWebLogin
 } from '@/utils/qqAuthUiState';
 
 defineOptions({
@@ -324,6 +397,9 @@ const isAndroidNative = (): boolean =>
 
 const loadingQr = ref(false);
 const savingQr = ref(false);
+const launchingWebLogin = ref(false);
+const webLoginStatusHint = ref('');
+const webLoginTone = ref<'info' | 'error'>('info');
 const verifyingManualCookie = ref(false);
 const showManualCookie = ref(false);
 const manualCookieInput = ref('');
@@ -336,6 +412,14 @@ const secondaryHint = ref('');
 const retryingSameQr = ref(false);
 const qrChannelReady = ref(false);
 const pollRejected403 = ref(false);
+
+const useAndroidQqWebLogin = computed(() =>
+  shouldUseAndroidQqWebLogin({
+    platform: props.platform,
+    isAndroidNative: isAndroidNative(),
+    supportsNativeQqWebLogin: Boolean(getNativeCapabilities().supportsNativeQqWebLogin)
+  })
+);
 
 const modalActionState = computed(() =>
   getPlatformBindModalActionState({
@@ -383,6 +467,9 @@ const cleanupBackHandler = () => {
 const handleClose = () => {
   sessionNonce++;
   pollTransientRetries = 0;
+  launchingWebLogin.value = false;
+  webLoginStatusHint.value = '';
+  webLoginTone.value = 'info';
   retryingSameQr.value = false;
   qrChannelReady.value = false;
   pollRejected403.value = false;
@@ -391,6 +478,45 @@ const handleClose = () => {
   cleanupBackHandler();
   manualCookieInput.value = '';
   emit('update:show', false);
+};
+
+const handleLaunchAndroidQqWebLogin = async () => {
+  if (launchingWebLogin.value || !props.show || !useAndroidQqWebLogin.value) return;
+  const currentNonce = sessionNonce;
+  const bindGenAtStart = platformAccountsStore.qqBindGeneration;
+
+  launchingWebLogin.value = true;
+  webLoginTone.value = 'info';
+  webLoginStatusHint.value = '请在官方页面完成登录，然后点击右上角「完成绑定」';
+
+  try {
+    const rawResult = await launchAndroidQqWebLogin();
+    if (
+      !props.show ||
+      props.platform !== 'qq' ||
+      currentNonce !== sessionNonce ||
+      platformAccountsStore.qqBindGeneration !== bindGenAtStart
+    ) {
+      return;
+    }
+    const outcome = evaluateQqWebLoginResult(rawResult);
+    if (outcome.ok && outcome.profile && outcome.cookie) {
+      applyQqBindResult(outcome.profile, outcome.cookie, currentNonce, bindGenAtStart, false);
+      return;
+    }
+    if (outcome.cancelled) {
+      webLoginTone.value = 'info';
+      webLoginStatusHint.value = outcome.message;
+      return;
+    }
+    webLoginTone.value = 'error';
+    webLoginStatusHint.value = outcome.message;
+    message.error(outcome.message);
+  } finally {
+    if (currentNonce === sessionNonce) {
+      launchingWebLogin.value = false;
+    }
+  }
 };
 
 const applyQqBindResult = (
@@ -755,6 +881,9 @@ watch(
     if (visible) {
       showManualCookie.value = false;
       manualCookieInput.value = '';
+      launchingWebLogin.value = false;
+      webLoginStatusHint.value = '';
+      webLoginTone.value = 'info';
       unregisterBackHandler = registerAndroidBackHandler(() => {
         handleClose();
         return true;
@@ -762,7 +891,11 @@ watch(
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', handleVisibilityResume);
       }
-      void loadQrCode();
+      if (!useAndroidQqWebLogin.value) {
+        void loadQrCode();
+      } else {
+        stopPolling();
+      }
     } else {
       sessionNonce++;
       stopPolling();

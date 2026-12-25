@@ -16,7 +16,8 @@ export type {
   HapticStyle,
   NativeCapabilities,
   NativeEventListener,
-  NativeIpcAdapter
+  NativeIpcAdapter,
+  NativeQqWebLoginResult
 } from './bridge/types';
 
 export {
@@ -50,6 +51,7 @@ export {
   isIOSNativeEnv,
   isLocalFavoriteSupportedSong,
   isNeteaseFavoriteSyncSupportedSong,
+  launchAndroidQqWebLogin,
   nativeSecureGetSecret,
   nativeSecureGetSecretAsync,
   nativeSecureRemoveSecret,

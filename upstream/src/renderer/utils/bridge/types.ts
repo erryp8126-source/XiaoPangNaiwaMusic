@@ -19,8 +19,20 @@ export interface NativeCapabilities {
   supportsBatteryOptimization: boolean;
   supportsAudioCache: boolean;
   supportsNativeQrScanner?: boolean;
+  supportsNativeQqWebLogin?: boolean;
   supportsTemporaryQualityDowngrade?: boolean;
   supportsManualSourceNoCache?: boolean;
+}
+
+export interface NativeQqWebLoginResult {
+  status: 'verified' | 'cancelled' | 'error' | 'unsupported';
+  profile?: {
+    uid?: string;
+    nickname?: string;
+    avatar?: string;
+  };
+  cookie?: string;
+  message?: string;
 }
 
 export interface AudioCacheLimitUpdateResult {
