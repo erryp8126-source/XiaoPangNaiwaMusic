@@ -362,11 +362,24 @@ object AudioCacheManager {
 
     fun buildDataSourceFactory(
         context: Context,
-        httpFactory: DataSource.Factory
+        httpFactory: DataSource.Factory,
+        loopbackFactory: DataSource.Factory? = null,
+        isLoopbackStreamUri: (Uri?) -> Boolean = { false }
     ): DataSource.Factory {
         val appCtx = context.applicationContext
         val directFactory = DefaultDataSource.Factory(appCtx, httpFactory)
-        val cache = getCache(appCtx) ?: return directFactory
+        val cache = getCache(appCtx)
+        if (cache == null) {
+            if (loopbackFactory == null) return directFactory
+            return DataSource.Factory {
+                SmartCacheDataSource(
+                    cachedSource = directFactory.createDataSource(),
+                    directSource = directFactory.createDataSource(),
+                    loopbackSource = loopbackFactory.createDataSource(),
+                    isLoopbackStreamUri = isLoopbackStreamUri
+                )
+            }
+        }
 
         val cacheSinkFactory = CacheDataSink.Factory()
             .setCache(cache)
@@ -380,7 +393,12 @@ object AudioCacheManager {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         return DataSource.Factory {
-            SmartCacheDataSource(cacheFactory.createDataSource(), directFactory.createDataSource())
+            SmartCacheDataSource(
+                cachedSource = cacheFactory.createDataSource(),
+                directSource = directFactory.createDataSource(),
+                loopbackSource = loopbackFactory?.createDataSource(),
+                isLoopbackStreamUri = isLoopbackStreamUri
+            )
         }
     }
 
@@ -564,7 +582,9 @@ object AudioCacheManager {
 
     private class SmartCacheDataSource(
         private val cachedSource: DataSource,
-        private val directSource: DataSource
+        private val directSource: DataSource,
+        private val loopbackSource: DataSource? = null,
+        private val isLoopbackStreamUri: (Uri?) -> Boolean = { false }
     ) : DataSource {
         private var activeSource: DataSource? = null
         private val listeners = mutableListOf<TransferListener>()
@@ -573,10 +593,13 @@ object AudioCacheManager {
             listeners.add(transferListener)
             cachedSource.addTransferListener(transferListener)
             directSource.addTransferListener(transferListener)
+            loopbackSource?.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val chosen = if (shouldBypassDiskCacheForSpec(dataSpec.uri, dataSpec.key)) {
+            val chosen = if (loopbackSource != null && isLoopbackStreamUri(dataSpec.uri)) {
+                loopbackSource
+            } else if (shouldBypassDiskCacheForSpec(dataSpec.uri, dataSpec.key)) {
                 directSource
             } else {
                 cachedSource

@@ -67,7 +67,16 @@ export interface SongResult {
   lyric?: ILyric;
   backgroundColor?: string;
   primaryColor?: string;
-  source?: 'netease' | 'bilibili' | 'external' | 'local';
+  source?: 'netease' | 'bilibili' | 'external' | 'local' | 'selfhosted';
+  selfHostedTrack?: {
+    serverId: string;
+    itemId: string;
+    serverType: 'subsonic' | 'webdav';
+    serverName: string;
+    coverId?: string;
+    suffix?: string;
+    bitRateKbps?: number;
+  };
   externalTrack?: {
     provider: 'joox' | 'migu' | 'qq' | 'generic';
     trackId: string;

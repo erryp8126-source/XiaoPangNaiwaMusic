@@ -232,6 +232,7 @@ class EmbeddedHttpServer(
     private val gson = Gson()
     private val platformAuthProxy = createPlatformAuthProxy(unblockEngine)
     private val externalPlaylistParser = ExternalPlaylistParser(ncmClient)
+    private val selfHostedLibrary = SelfHostedLibraryManager(context)
 
     override fun serve(session: IHTTPSession): Response {
         val origin = session.headers["origin"]
@@ -267,6 +268,13 @@ class EmbeddedHttpServer(
                 uri == "/search/external" -> handleExternalSearch(session)
                 uri == "/external/lyric" -> handleExternalLyric(session)
                 uri == "/playlist/import/external" -> handleExternalPlaylistImport(session)
+                uri == "/selfhosted/servers" -> handleSelfHostedServers()
+                uri == "/selfhosted/servers/save" -> handleSelfHostedSave(session)
+                uri == "/selfhosted/servers/delete" -> handleSelfHostedDelete(session)
+                uri == "/selfhosted/test" -> handleSelfHostedTest(session)
+                uri == "/selfhosted/browse" -> handleSelfHostedBrowse(session)
+                uri == "/selfhosted/stream" -> return handleSelfHostedStream(session) // 私有曲库音频流不开放 CORS
+                uri == "/selfhosted/cover" -> handleSelfHostedCover(session)
                 uri.startsWith("/bind/") -> handlePlatformBind(session, uri)
                 else -> handleNeteaseApi(session, uri)
             }
@@ -363,6 +371,90 @@ class EmbeddedHttpServer(
         val (statusCode, body) = externalPlaylistParser.handle(params)
         val status = resolveHttpStatus(statusCode)
         return newFixedLengthResponse(status, "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedServers(): Response {
+        val body = selfHostedLibrary.listServersJson()
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedSave(session: IHTTPSession): Response {
+        if (session.method != Method.POST) {
+            val err = gson.toJson(mapOf("code" to 405, "message" to "请使用 POST 提交服务器配置"))
+            return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, "application/json; charset=utf-8", err)
+        }
+        val params = collectParams(session)
+        params.remove("token")
+        val (statusCode, body) = selfHostedLibrary.saveServer(params)
+        return newFixedLengthResponse(resolveHttpStatus(statusCode), "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedDelete(session: IHTTPSession): Response {
+        if (session.method != Method.POST) {
+            val err = gson.toJson(mapOf("code" to 405, "message" to "请使用 POST 删除服务器"))
+            return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, "application/json; charset=utf-8", err)
+        }
+        val params = collectParams(session)
+        params.remove("token")
+        val (statusCode, body) = selfHostedLibrary.deleteServer(params)
+        return newFixedLengthResponse(resolveHttpStatus(statusCode), "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedTest(session: IHTTPSession): Response {
+        if (session.method != Method.POST) {
+            val err = gson.toJson(mapOf("code" to 405, "message" to "请使用 POST 测试服务器连接"))
+            return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, "application/json; charset=utf-8", err)
+        }
+        val params = collectParams(session)
+        params.remove("token")
+        val (statusCode, body) = selfHostedLibrary.testConnection(params)
+        return newFixedLengthResponse(resolveHttpStatus(statusCode), "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedBrowse(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        params.remove("token")
+        val (statusCode, body) = selfHostedLibrary.browse(params)
+        return newFixedLengthResponse(resolveHttpStatus(statusCode), "application/json; charset=utf-8", body)
+    }
+
+    private fun handleSelfHostedStream(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val serverId = params["serverId"]?.trim().orEmpty()
+        val item = params["item"]?.trim().orEmpty()
+        if (serverId.isEmpty() || item.isEmpty()) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "Missing stream params")
+        }
+        val proxied = selfHostedLibrary.openStream(serverId, item, session.headers["range"])
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Stream unavailable")
+        val status = if (proxied.statusCode == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
+        val resp = if (proxied.contentLength >= 0L) {
+            newFixedLengthResponse(status, proxied.contentType, proxied.stream, proxied.contentLength)
+        } else {
+            newChunkedResponse(status, proxied.contentType, proxied.stream)
+        }
+        resp.addHeader("Accept-Ranges", proxied.acceptRanges ?: "bytes")
+        proxied.contentRange?.takeIf { it.isNotBlank() }?.let { resp.addHeader("Content-Range", it) }
+        resp.addHeader("Cache-Control", "no-store")
+        return resp
+    }
+
+    private fun handleSelfHostedCover(session: IHTTPSession): Response {
+        val params = collectParams(session)
+        val serverId = params["serverId"]?.trim().orEmpty()
+        val coverId = params["coverId"]?.trim().orEmpty()
+        if (serverId.isEmpty() || coverId.isEmpty()) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "Missing cover params")
+        }
+        val result = selfHostedLibrary.fetchCover(serverId, coverId)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "No cover")
+        val (mime, bytes) = result
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            mime,
+            ByteArrayInputStream(bytes),
+            bytes.size.toLong()
+        )
     }
 
     private val externalCatalog = ExternalCatalogSearch()

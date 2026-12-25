@@ -565,19 +565,53 @@ export function syncAndroidPlaybackQueue(params: {
 }): void {
   if (!isAndroid()) return;
   try {
+    let localServerBase = '';
+    let localAuthToken = '';
+    try {
+      const rawCfg = window.AlgerAndroid?.getServerConfig?.();
+      if (rawCfg) {
+        const cfg = JSON.parse(rawCfg);
+        const port = Number(cfg?.localPort) || 30488;
+        if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+          localServerBase = `http://127.0.0.1:${port}`;
+        }
+        localAuthToken = typeof cfg?.localToken === 'string' ? cfg.localToken.trim() : '';
+      }
+    } catch {
+      // ignore config parse errors
+    }
     const items = (params.playList || []).slice(0, 1000).map((song: any) => {
       const artists = song?.ar
         ? song.ar.map((a: any) => a.name).join(' / ')
         : song?.song?.artists
           ? song.song.artists.map((a: any) => a.name).join(' / ')
           : '';
+      const shMeta = song?.selfHostedTrack;
+      let resolvedUrl = song?.playMusicUrl || '';
+      let resolvedCover = song?.picUrl || song?.al?.picUrl || '';
+      if (shMeta?.serverId && shMeta?.itemId && localServerBase.startsWith('http://127.0.0.1:')) {
+        const streamQs = new URLSearchParams({
+          serverId: String(shMeta.serverId),
+          item: String(shMeta.itemId)
+        });
+        if (localAuthToken) streamQs.set('token', localAuthToken);
+        resolvedUrl = `${localServerBase}/selfhosted/stream?${streamQs.toString()}`;
+        if (shMeta.coverId) {
+          const coverQs = new URLSearchParams({
+            serverId: String(shMeta.serverId),
+            coverId: String(shMeta.coverId)
+          });
+          if (localAuthToken) coverQs.set('token', localAuthToken);
+          resolvedCover = `${localServerBase}/selfhosted/cover?${coverQs.toString()}`;
+        }
+      }
       return {
         id: String(song?.id ?? ''),
         name: song?.name || '未知歌曲',
         artist: artists,
         album: song?.al?.name || song?.song?.album?.name || '',
-        cover: song?.picUrl || song?.al?.picUrl || '',
-        url: song?.playMusicUrl || '',
+        cover: resolvedCover,
+        url: resolvedUrl,
         source: getNativeTrackSource(song),
         isPodcast: song?.isPodcast === true,
         dt: Number(song?.dt || song?.duration || song?.song?.duration || 0)

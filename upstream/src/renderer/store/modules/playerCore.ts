@@ -63,6 +63,7 @@ import {
   type TrackSourceLearnerHandle
 } from '@/services/trackSourcePreference';
 import type { AudioOutputDevice } from '@/types/audio';
+import { isSelfHostedSong, refreshSelfHostedTrackUrls } from '@/utils/selfHostedLibrary';
 import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { preferDownloadedTrack } from '@/services/downloadClient';
@@ -1020,7 +1021,7 @@ export const usePlayerCoreStore = defineStore(
     ): Promise<boolean> => {
       const urlOnly = Boolean(options?.urlOnly);
       if (!stillNext() || !canPrepare() || !song.id || song.isPodcast || song.source === 'bilibili' ||
-          (song as any).bvid || /^BV/.test(String(song.id))) return false;
+          isSelfHostedSong(song) || (song as any).bvid || /^BV/.test(String(song.id))) return false;
       const controller = preparation;
       if (!controller || controller.signal.aborted) return false;
       const { signal } = controller;
@@ -1051,7 +1052,7 @@ export const usePlayerCoreStore = defineStore(
         return Boolean(candidate?.url && valid());
       }
       if (!url || (song.expiredAt && song.expiredAt <= Date.now() && !url.startsWith('local://'))) {
-        if (song.source === 'local' || /^(local_|dl_)/.test(String(song.id))) return false;
+        if (song.source === 'local' || isSelfHostedSong(song) || /^(local_|dl_)/.test(String(song.id))) return false;
         const quality = settings.setData.musicQuality || 'higher';
         if (!valid() || (isAndroid() && (isAndroidAudioCached(song.id, quality) ||
             window.AlgerAndroid?.hasPartialAudioCache?.(String(song.id), quality)))) return false;
@@ -1236,7 +1237,9 @@ export const usePlayerCoreStore = defineStore(
         return 'cancelled';
       }
 
-      const originalMusic = { ...music };
+      const originalMusic = isSelfHostedSong(music)
+        ? refreshSelfHostedTrackUrls({ ...music })
+        : { ...music };
       const waitWhileOffline = async () => {
         const signal = playbackRequestManager.getAbortSignal(requestId);
         if (!signal || !userPlayIntent.value) return false;
@@ -1359,6 +1362,8 @@ export const usePlayerCoreStore = defineStore(
           originalMusic.source === 'local' ||
           idStr.startsWith('local_') ||
           idStr.startsWith('dl_');
+        const isSelfHostedInput = isSelfHostedSong(originalMusic);
+        const isDirectPlaybackInput = isLocalInput || isSelfHostedInput;
         const isBiliInput =
           originalMusic.source === 'bilibili' ||
           Boolean((originalMusic as any)?.bvid) ||
@@ -1387,7 +1392,7 @@ export const usePlayerCoreStore = defineStore(
         const staleSavedEpoch =
           savedEpoch !== undefined && savedEpoch !== playbackSourceCoordinator.getCacheEpoch();
         const expiredUrl = Boolean(
-          !isLocalInput && (
+          !isDirectPlaybackInput && (
             (originalMusic.expiredAt && originalMusic.expiredAt <= Date.now()) ||
             (originalMusic.playMusicUrl && (savedFromQqBound || staleSavedEpoch))
           )
@@ -1407,7 +1412,7 @@ export const usePlayerCoreStore = defineStore(
         if (
           !isOfflineNow() &&
           window.AlgerAndroid?.hasPartialAudioCache &&
-          !isLocalInput &&
+          !isDirectPlaybackInput &&
           !originalMusic.manualSourceNoCache &&
           !originalMusic.temporaryDowngrade
         ) {
@@ -1418,13 +1423,13 @@ export const usePlayerCoreStore = defineStore(
         }
         const hitAndroidDiskCacheEarly =
           isAndroid() &&
-          !isLocalInput &&
+          !isDirectPlaybackInput &&
           !originalMusic.manualSourceNoCache &&
           !discardPartialAudioCache &&
           isAndroidAudioCached(originalMusic.id, currentQuality);
 
-        // Keep the selected item pending during a signal loss. Local music still starts immediately.
-        if (shouldPlay && !isLocalInput && !hitAndroidDiskCacheEarly && isOfflineNow() &&
+        // Keep the selected item pending during a signal loss. Local and self-hosted LAN music still start immediately.
+        if (shouldPlay && !isDirectPlaybackInput && !hitAndroidDiskCacheEarly && isOfflineNow() &&
             !useOfflineAvailabilityStore().isOfflinePlayable(originalMusic)) {
           if (!await waitWhileOffline()) return 'cancelled';
           if (!isBiliInput && !originalMusic.isPodcast) originalMusic.playMusicUrl = undefined;
@@ -1434,7 +1439,7 @@ export const usePlayerCoreStore = defineStore(
         const useCoordinatorPipeline =
           shouldPlay &&
           !originalMusic.isPodcast &&
-          !isLocalInput &&
+          !isDirectPlaybackInput &&
           !isBiliInput &&
           !originalMusic.playMusicUrl &&
           !hitAndroidDiskCacheEarly &&
@@ -2173,9 +2178,11 @@ export const usePlayerCoreStore = defineStore(
 
         // 统一补齐播放音源/音质元数据，并在原生缓存命中时标注「本地缓存」
         const isLocalUrl = Boolean(updatedPlayMusic.playMusicUrl?.startsWith('local://'));
+        const isSelfHostedResult = isSelfHostedSong(updatedPlayMusic);
         const hitAndroidDiskCache =
           isAndroid() &&
           !isLocalUrl &&
+          !isSelfHostedResult &&
           !updatedPlayMusic.manualSourceNoCache &&
           isAndroidAudioCached(updatedPlayMusic.id, currentQuality);
 

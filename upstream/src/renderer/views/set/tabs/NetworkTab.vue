@@ -104,7 +104,28 @@
         </div>
       </template>
     </setting-item>
+
+    <setting-item
+      v-if="selfHostedSupported"
+      title="个人自托管曲库（Navidrome / WebDAV）"
+      description="连接个人 NAS / Navidrome / Alist 私有音乐库，密码经系统 Keystore 加密存储，支持直连播放与导入歌单"
+    >
+      <template #action>
+        <div class="flex items-center gap-2">
+          <n-tag v-if="selfHostedServerCount > 0" type="info" size="small" round>
+            已配 {{ selfHostedServerCount }} 个
+          </n-tag>
+          <s-btn @click="showSelfHostedModal = true">管理与浏览</s-btn>
+        </div>
+      </template>
+    </setting-item>
   </setting-section>
+
+  <self-hosted-library-modal
+    v-if="selfHostedSupported"
+    v-model:show="showSelfHostedModal"
+    @servers-changed="handleSelfHostedServersChanged"
+  />
 
   <!-- Web / iPhone Safari PWA 端：内置云端免费音乐接口，也支持自定义远程 API -->
   <setting-section v-if="!isNative" title="Web / Safari PWA 接口设置">
@@ -217,8 +238,10 @@ import { computed, inject, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
+import SelfHostedLibraryModal from '@/components/library/SelfHostedLibraryModal.vue';
 import ProxySettings from '@/components/settings/ProxySettings.vue';
 import { isAndroid, isElectron, isIOS, isNative } from '@/utils';
+import { isSelfHostedLibrarySupported, listSelfHostedServers } from '@/utils/selfHostedLibrary';
 import {
   type AndroidServerConfig,
   getAndroidApiBaseUrl,
@@ -282,6 +305,21 @@ const localStatus = ref<{ running: boolean; port: number; hasAnonToken: boolean 
 const testingApi = ref(false);
 const ignoringBattery = ref(false);
 const nativeCapabilities = getNativeCapabilities();
+const selfHostedSupported = isSelfHostedLibrarySupported();
+const showSelfHostedModal = ref(false);
+const selfHostedServerCount = ref(0);
+const handleSelfHostedServersChanged = (count: number) => {
+  selfHostedServerCount.value = Math.max(0, Number(count) || 0);
+};
+const refreshSelfHostedCount = async () => {
+  if (!selfHostedSupported) return;
+  try {
+    const list = await listSelfHostedServers();
+    selfHostedServerCount.value = list.length;
+  } catch {
+    // ignore
+  }
+};
 
 const localStatusDesc = computed(() => {
   const activeUrl = getAndroidApiBaseUrl();
@@ -345,6 +383,7 @@ const requestBatteryWhitelist = () => {
 
 onMounted(() => {
   refreshAndroidStatus();
+  void refreshSelfHostedCount();
 });
 
 // ==================== Electron 原有逻辑 ====================

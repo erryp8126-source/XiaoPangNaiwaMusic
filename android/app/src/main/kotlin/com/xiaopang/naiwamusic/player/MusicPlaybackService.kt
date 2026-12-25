@@ -767,6 +767,28 @@ class MusicPlaybackService : MediaSessionService() {
             if (!paused && !deferScheduleForIncomingSelection) schedule(stale)
         }
 
+        internal fun isTrustedSelfHostedLoopbackStreamUrl(rawUrl: String?, expectedPort: Int): Boolean {
+            if (expectedPort !in 1..65535) return false
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return false
+            val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            return parsed.scheme.equals("http", ignoreCase = true) &&
+                parsed.host == "127.0.0.1" &&
+                parsed.port == expectedPort &&
+                parsed.path == "/selfhosted/stream"
+        }
+
+        internal fun isTrustedSelfHostedLoopbackCoverUrl(rawUrl: String?, expectedPort: Int): Boolean {
+            if (expectedPort !in 1..65535) return false
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return false
+            val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            return parsed.scheme.equals("http", ignoreCase = true) &&
+                parsed.host == "127.0.0.1" &&
+                parsed.port == expectedPort &&
+                parsed.path == "/selfhosted/cover"
+        }
+
         internal data class SpeculativePrefetchResolution(
             val url: String? = null,
             val suppressedByFailureHint: Boolean = false
@@ -1410,6 +1432,22 @@ class MusicPlaybackService : MediaSessionService() {
             .build()
     }
 
+    /** 仅用于播放本机内置回环代理的自托管私有曲库音频流（严格限定 127.0.0.1:<port>/selfhosted/stream，禁止重定向） */
+    private val localLoopbackStreamClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val req = chain.request().newBuilder()
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                chain.proceed(req)
+            }
+            .build()
+    }
+
     private var widgetTickCounter: Int = 0
 
     private val progressTicker = object : Runnable {
@@ -1736,7 +1774,15 @@ class MusicPlaybackService : MediaSessionService() {
 
     private fun initPlayerAndSession() {
         val okHttpDataSourceFactory = OkHttpDataSource.Factory(httpClient)
-        val dataSourceFactory = AudioCacheManager.buildDataSourceFactory(this, okHttpDataSourceFactory)
+        val localLoopbackFactory = OkHttpDataSource.Factory(localLoopbackStreamClient)
+        val dataSourceFactory = AudioCacheManager.buildDataSourceFactory(
+            context = this,
+            httpFactory = okHttpDataSourceFactory,
+            loopbackFactory = localLoopbackFactory,
+            isLoopbackStreamUri = { uri ->
+                isTrustedSelfHostedLoopbackStreamUrl(uri?.toString(), NaiwaApp.instance.localServerPort)
+            }
+        )
         // 强制启用 CBR/MP3/ADTS 拖拽索引估算，解决部分在线音源进度条无法拖动/拖后无声跳回的问题
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
@@ -3942,8 +3988,13 @@ class MusicPlaybackService : MediaSessionService() {
         rejectedUrl: String? = null,
         speculativePrefetch: Boolean = false
     ): SpeculativePrefetchResolution {
-        // 1. 本地音乐直接使用
+        // 1. 本地音乐及本机回环自托管曲库流直接使用
         if (item.url.startsWith("local:///")) {
+            return SpeculativePrefetchResolution(item.url)
+        }
+        if (item.source.equals("selfhosted", ignoreCase = true) &&
+            isTrustedSelfHostedLoopbackStreamUrl(item.url, NaiwaApp.instance.localServerPort)
+        ) {
             return SpeculativePrefetchResolution(item.url)
         }
 
@@ -5121,8 +5172,10 @@ class MusicPlaybackService : MediaSessionService() {
         }
         serviceScope.launch {
             val bmp = runCatching {
-                val localCoverPrefix = "http://127.0.0.1:${NaiwaApp.instance.localServerPort}/local-cover"
-                val isLocalCover = coverUrl.startsWith(localCoverPrefix)
+                val port = NaiwaApp.instance.localServerPort
+                val localCoverPrefix = "http://127.0.0.1:${port}/local-cover"
+                val isLocalCover = coverUrl.startsWith(localCoverPrefix) ||
+                    isTrustedSelfHostedLoopbackCoverUrl(coverUrl, port)
                 val reqUrl = appendCoverSizeParam(coverUrl, isLocalCover)
                 val req = Request.Builder().url(reqUrl).get().build()
                 val client = if (isLocalCover) localCoverClient else httpClient

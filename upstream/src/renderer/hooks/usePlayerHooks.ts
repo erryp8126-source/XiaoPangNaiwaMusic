@@ -557,8 +557,12 @@ export const useSongDetail = () => {
       playMusic.expiredAt > Date.now();
 
     if (playMusic.expiredAt && playMusic.expiredAt < Date.now()) {
-      // 本地音乐（local:// 协议）不会过期；临时弱网降档回滚沿用 expiredAt=1 也不得提前清掉本次流
-      if (!playMusic.playMusicUrl?.startsWith('local://') && !isTemporaryDowngradeWithUrl) {
+      // 本地音乐（local:// 协议）与自托管私有曲库不会过期；临时弱网降档回滚沿用 expiredAt=1 也不得提前清掉本次流
+      if (
+        !playMusic.playMusicUrl?.startsWith('local://') &&
+        playMusic.source !== 'selfhosted' &&
+        !isTemporaryDowngradeWithUrl
+      ) {
         console.info(`歌曲已过期，重新获取: ${playMusic.name}`);
         playMusic.playMusicUrl = undefined;
       }
@@ -569,6 +573,7 @@ export const useSongDetail = () => {
       const skipPartialCacheDiscard =
         Boolean(playMusic.manualSourceNoCache) ||
         Boolean(playMusic.temporaryDowngrade) ||
+        playMusic.source === 'selfhosted' ||
         Boolean(playMusic.playMusicUrl?.startsWith('local:'));
       if (!isOfflineNow() && window.AlgerAndroid?.hasPartialAudioCache && !skipPartialCacheDiscard) {
         const { useSettingsStore } = await import('@/store/modules/settings');

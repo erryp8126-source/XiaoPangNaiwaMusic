@@ -79,6 +79,22 @@
           </button>
 
           <button
+            v-if="showSelfHostedEntry"
+            type="button"
+            class="selfhosted-library-pill px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition-all bg-slate-100/90 text-slate-700 hover:bg-slate-200/80 dark:bg-[#1C1C22] dark:text-[#FAFAFA] dark:border dark:border-white/[0.08]"
+            @click="showSelfHostedLibraryModal = true"
+          >
+            <i class="ri-hard-drive-2-line text-sm text-sky-500 flex-shrink-0"></i>
+            <span>私有曲库</span>
+            <span
+              v-if="selfHostedServerCount > 0"
+              class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-sky-500 text-white leading-none"
+            >
+              {{ selfHostedServerCount }}
+            </span>
+          </button>
+
+          <button
             v-if="primaryActionLabel && activeTab !== 'playlists'"
             type="button"
             class="px-3 py-1.5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap active:scale-95 transition-all bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1C1C22] dark:text-zinc-200"
@@ -627,6 +643,13 @@
       v-model:show="showCrossPlatformImportModal"
       @imported="handlePlatformPlaylistImported"
     />
+
+    <self-hosted-library-modal
+      v-if="showSelfHostedEntry"
+      v-model:show="showSelfHostedLibraryModal"
+      @playlist-imported="handlePlatformPlaylistImported"
+      @servers-changed="handleSelfHostedServersChanged"
+    />
   </div>
 </template>
 
@@ -642,6 +665,8 @@ import MultiPlatformAccountsCard from '@/components/account/MultiPlatformAccount
 import PlaylistCover from '@/components/common/PlaylistCover.vue';
 import TrackOriginTag from '@/components/common/TrackOriginTag.vue';
 import CrossPlatformImportModal from '@/components/playlist/CrossPlatformImportModal.vue';
+import SelfHostedLibraryModal from '@/components/library/SelfHostedLibraryModal.vue';
+import { isSelfHostedLibrarySupported, listSelfHostedServers } from '@/utils/selfHostedLibrary';
 import { trackSourcePreferenceStore } from '@/services/trackSourcePreference';
 import { useFavoriteStore } from '@/store/modules/favorite';
 import { useLocalMusicStore } from '@/store/modules/localMusic';
@@ -714,6 +739,21 @@ const nativeCapabilities = getNativeCapabilities();
 const activeTab = ref<LibraryTab>(offlineStore.isOffline ? 'downloaded' : 'favorite');
 const showPlatformBindCardModal = ref(false);
 const showCrossPlatformImportModal = ref(false);
+const showSelfHostedEntry = isSelfHostedLibrarySupported();
+const showSelfHostedLibraryModal = ref(false);
+const selfHostedServerCount = ref(0);
+const handleSelfHostedServersChanged = (count: number) => {
+  selfHostedServerCount.value = Math.max(0, Number(count) || 0);
+};
+const refreshSelfHostedServerCount = async () => {
+  if (!showSelfHostedEntry) return;
+  try {
+    const list = await listSelfHostedServers();
+    selfHostedServerCount.value = list.length;
+  } catch {
+    // 静默降级，不打扰主页面加载
+  }
+};
 const boundExtensionCount = computed(
   () =>
     (platformAccountsStore.isBilibiliBound ? 1 : 0) +
@@ -1420,6 +1460,7 @@ const refreshLibraryData = async () => {
   offlineStore.ensureInitialized();
   refreshAudioCacheSize();
   loadCustomPlaylists();
+  void refreshSelfHostedServerCount();
   await Promise.all([loadDownloadedFiles(), localMusicStore.loadFromCache()]);
   void verifyFileExistence(localMusicStore.musicList.map((e) => e.filePath).filter(Boolean));
   if (activeTab.value === 'playlists') {

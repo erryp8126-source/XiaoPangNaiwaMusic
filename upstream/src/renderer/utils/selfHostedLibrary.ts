@@ -1,0 +1,571 @@
+/**
+ * 个人自托管曲库（OpenSubsonic / Navidrome + WebDAV）纯前端模块
+ * - 零 Vue / 零 Store / 零第三方运行时依赖，可直接被 Node 单测导入
+ * - 所有请求仅发往本机内置回环服务（http://127.0.0.1:<port>/selfhosted/*）并附带会话鉴权头 X-Alger-Token
+ * - 绝不把账号密码或回环会话 Token 持久化至 localStorage；歌单持久化前自动剥离临时会话 Token，播放时实时重建
+ */
+
+import type { SongResult } from '../types/music';
+
+export type SelfHostedServerType = 'subsonic' | 'webdav';
+
+export interface SelfHostedServerSummary {
+  id: string;
+  name: string;
+  type: SelfHostedServerType;
+  baseUrl: string;
+  username: string;
+  rootPath: string;
+  allowLanHttp: boolean;
+  hasSecret: boolean;
+}
+
+export interface SelfHostedServerFormInput {
+  id?: string;
+  name: string;
+  type: SelfHostedServerType;
+  baseUrl: string;
+  username: string;
+  password?: string;
+  rootPath?: string;
+  allowLanHttp: boolean;
+  hasSecret?: boolean;
+}
+
+export interface SelfHostedFolderItem {
+  name: string;
+  path: string;
+}
+
+export interface SelfHostedPlaylistItem {
+  id: string;
+  name: string;
+  songCount: number;
+  coverId?: string;
+}
+
+export interface SelfHostedTrackItem {
+  itemId: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  sizeBytes: number;
+  suffix: string;
+  bitRateKbps: number;
+  coverId: string;
+}
+
+export interface SelfHostedBrowseResponse {
+  code: number;
+  serverId: string;
+  serverType: SelfHostedServerType;
+  currentPath: string;
+  parentPath: string | null;
+  folders: SelfHostedFolderItem[];
+  playlists: SelfHostedPlaylistItem[];
+  tracks: SelfHostedTrackItem[];
+  message?: string;
+}
+
+export interface SelfHostedTestResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface SelfHostedEndpointOverride {
+  baseUrl?: string;
+  token?: string;
+  fetchImpl?: typeof fetch;
+}
+
+const BLOCKED_HOSTS = new Set(['localhost', 'localhost.localdomain']);
+const BLOCKED_SUFFIXES = ['.local', '.internal', '.localhost'];
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const AUTHORITY_USERINFO_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*@/;
+const LOOPBACK_BASE_RE = /^http:\/\/127\.0\.0\.1:(\d{2,5})$/;
+const MAX_URL_LENGTH = 512;
+
+export function isRfc1918Ipv4Host(host: string): boolean {
+  const m = IPV4_RE.exec(host.trim());
+  if (!m) return false;
+  const octets = m.slice(1).map((v) => Number(v));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [b0, b1] = octets;
+  return b0 === 10 || (b0 === 172 && b1 >= 16 && b1 <= 31) || (b0 === 192 && b1 === 168);
+}
+
+function isBlockedIpv4Literal(host: string): boolean {
+  const m = IPV4_RE.exec(host.trim());
+  if (!m) return false;
+  const octets = m.slice(1).map((v) => Number(v));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [b0, b1] = octets;
+  // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4+
+  if (b0 === 0 || b0 === 127 || b0 >= 224) return true;
+  if (b0 === 169 && b1 === 254) return true;
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true;
+  return false;
+}
+
+export function normalizeWebDavRootPath(rawPath: string | null | undefined): string {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const segments = trimmed
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.some((s) => s === '.' || s === '..' || s.includes('\\'))) {
+    return '/';
+  }
+  return '/' + segments.join('/');
+}
+
+export function validateSelfHostedServerForm(
+  input: SelfHostedServerFormInput,
+  editingExisting = false
+): { valid: boolean; error?: string; normalizedBaseUrl?: string; normalizedRootPath?: string } {
+  const type = input.type;
+  if (type !== 'subsonic' && type !== 'webdav') {
+    return { valid: false, error: '仅支持 Navidrome (OpenSubsonic) 或 WebDAV 曲库' };
+  }
+
+  const rawUrl = String(input.baseUrl || '').trim();
+  if (!rawUrl || rawUrl.length > MAX_URL_LENGTH) {
+    return { valid: false, error: '请填写有效的服务器地址' };
+  }
+  if (AUTHORITY_USERINFO_RE.test(rawUrl)) {
+    return { valid: false, error: '服务器地址中不可内嵌用户名或密码，请在下方表单单独填写' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { valid: false, error: '服务器地址格式不正确（示例：https://music.example.com）' };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    return { valid: false, error: '仅支持 HTTPS（或局域网 RFC1918 HTTP）协议' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) {
+    return { valid: false, error: '服务器地址缺少主机名' };
+  }
+  if (BLOCKED_HOSTS.has(host) || BLOCKED_SUFFIXES.some((s) => host.endsWith(s))) {
+    return { valid: false, error: '安全限制：禁止填写本机回环或内部域名地址' };
+  }
+  if (host.includes(':')) {
+    return { valid: false, error: '暂不支持 IPv6 字面量地址，请使用域名或 IPv4 地址' };
+  }
+  if (IPV4_RE.test(host)) {
+    if (isBlockedIpv4Literal(host)) {
+      return { valid: false, error: '安全限制：禁止访问回环、链路本地或保留网段地址' };
+    }
+    const isLan = isRfc1918Ipv4Host(host);
+    if (isLan && !input.allowLanHttp) {
+      return { valid: false, error: '连接局域网内网地址需先勾选「允许局域网 HTTP / 内网访问」' };
+    }
+    if (!isLan && protocol === 'http:') {
+      return { valid: false, error: '公网地址必须使用 HTTPS，禁止明文 HTTP' };
+    }
+  } else if (protocol === 'http:') {
+    if (!input.allowLanHttp) {
+      return {
+        valid: false,
+        error: '公网默认仅支持 HTTPS；如需连接局域网 HTTP NAS，请勾选「允许局域网 HTTP」'
+      };
+    }
+  }
+
+  const username = String(input.username || '').trim();
+  const password = String(input.password || '');
+  if (type === 'subsonic') {
+    if (!username) {
+      return { valid: false, error: 'Navidrome / OpenSubsonic 必须填写用户名' };
+    }
+    const alreadyHasSecret = Boolean(editingExisting && input.hasSecret);
+    if (!password && !alreadyHasSecret) {
+      return { valid: false, error: '请填写 Navidrome 密码或 API 口令' };
+    }
+  }
+
+  return {
+    valid: true,
+    normalizedBaseUrl: rawUrl.replace(/\/+$/, ''),
+    normalizedRootPath: type === 'webdav' ? normalizeWebDavRootPath(input.rootPath) : '/'
+  };
+}
+
+export function getLocalSelfHostedEndpoint(
+  override?: SelfHostedEndpointOverride
+): { baseUrl: string; token: string } | null {
+  if (override?.baseUrl) {
+    const clean = override.baseUrl.trim().replace(/\/+$/, '');
+    if (!LOOPBACK_BASE_RE.test(clean)) return null;
+    return { baseUrl: clean, token: String(override.token || '').trim() };
+  }
+  const win = (globalThis as any)?.window;
+  const bridge = win?.AlgerAndroid;
+  if (!bridge) return null;
+  try {
+    const platform = typeof bridge.getPlatform === 'function' ? String(bridge.getPlatform() || '') : '';
+    if (platform.toLowerCase() === 'ios') return null;
+    const rawCfg = typeof bridge.getServerConfig === 'function' ? bridge.getServerConfig() : '';
+    if (!rawCfg) return null;
+    const cfg = JSON.parse(rawCfg);
+    const port = Number(cfg?.localPort) || 30488;
+    const token = typeof cfg?.localToken === 'string' ? cfg.localToken.trim() : '';
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      token
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isSelfHostedLibrarySupported(override?: SelfHostedEndpointOverride): boolean {
+  return getLocalSelfHostedEndpoint(override) !== null;
+}
+
+export function buildSelfHostedStreamUrl(
+  baseUrl: string,
+  token: string,
+  serverId: string,
+  itemId: string
+): string {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!LOOPBACK_BASE_RE.test(cleanBase) || !serverId.trim() || !itemId.trim()) return '';
+  const params = new URLSearchParams({
+    serverId: serverId.trim(),
+    item: itemId.trim()
+  });
+  if (token.trim()) {
+    params.set('token', token.trim());
+  }
+  return `${cleanBase}/selfhosted/stream?${params.toString()}`;
+}
+
+export function buildSelfHostedCoverUrl(
+  baseUrl: string,
+  token: string,
+  serverId: string,
+  coverId: string
+): string {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const cleanCover = String(coverId || '').trim();
+  if (!LOOPBACK_BASE_RE.test(cleanBase) || !serverId.trim() || !cleanCover) return '';
+  const params = new URLSearchParams({
+    serverId: serverId.trim(),
+    coverId: cleanCover
+  });
+  if (token.trim()) {
+    params.set('token', token.trim());
+  }
+  return `${cleanBase}/selfhosted/cover?${params.toString()}`;
+}
+
+export function stableSelfHostedTrackHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+export function isSelfHostedSong(
+  song: Pick<SongResult, 'id' | 'source' | 'selfHostedTrack'> | null | undefined
+): boolean {
+  if (!song) return false;
+  if (song.source === 'selfhosted') return true;
+  if (song.selfHostedTrack?.serverId && song.selfHostedTrack?.itemId) return true;
+  return String(song.id ?? '').startsWith('sh_');
+}
+
+function formatSelfHostedQualityLabel(suffix: string, bitRateKbps: number): string {
+  const ext = String(suffix || '').trim().toLowerCase();
+  if (ext === 'flac') return 'FLAC';
+  if (ext === 'wav') return 'WAV';
+  if (bitRateKbps >= 300) return `${bitRateKbps}k`;
+  if (bitRateKbps > 0) return `${bitRateKbps}k`;
+  if (ext) return ext.toUpperCase();
+  return '直连';
+}
+
+export function toSelfHostedSongResult(
+  server: Pick<SelfHostedServerSummary, 'id' | 'name' | 'type'>,
+  track: SelfHostedTrackItem,
+  options?: { baseUrl?: string; token?: string; includeAuthInUrls?: boolean }
+): SongResult {
+  const includeAuth = options?.includeAuthInUrls !== false;
+  const endpoint = includeAuth
+    ? getLocalSelfHostedEndpoint({ baseUrl: options?.baseUrl, token: options?.token })
+    : null;
+
+  const streamUrl = endpoint
+    ? buildSelfHostedStreamUrl(endpoint.baseUrl, endpoint.token, server.id, track.itemId)
+    : '';
+  const coverUrl =
+    endpoint && track.coverId
+      ? buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, server.id, track.coverId)
+      : '';
+
+  const artistName = String(track.artist || '').trim() || (server.type === 'subsonic' ? 'Navidrome' : 'WebDAV');
+  const albumName = String(track.album || '').trim() || server.name;
+  const durationMs = Math.max(0, Number(track.durationMs) || 0);
+  const suffix = String(track.suffix || '').trim().toLowerCase();
+  const bitRateKbps = Math.max(0, Number(track.bitRateKbps) || 0);
+
+  return {
+    id: `sh_${server.id}_${stableSelfHostedTrackHash(track.itemId)}`,
+    name: String(track.title || '').trim() || '未命名音频',
+    picUrl: coverUrl,
+    ar: [{ id: 0, name: artistName }] as SongResult['ar'],
+    al: { id: 0, name: albumName, picUrl: coverUrl } as SongResult['al'],
+    count: 0,
+    dt: durationMs,
+    duration: durationMs,
+    source: 'selfhosted',
+    selfHostedTrack: {
+      serverId: server.id,
+      itemId: track.itemId,
+      serverType: server.type,
+      serverName: server.name,
+      coverId: track.coverId || '',
+      suffix,
+      bitRateKbps
+    },
+    playMusicUrl: streamUrl || undefined,
+    playbackMeta: {
+      sourceCategory: 'custom',
+      sourceLabel: server.type === 'subsonic' ? 'Navidrome' : 'WebDAV',
+      qualityLabel: formatSelfHostedQualityLabel(suffix, bitRateKbps),
+      bitrate: bitRateKbps > 0 ? bitRateKbps * 1000 : undefined,
+      format: suffix || undefined,
+      platform: server.type
+    }
+  };
+}
+
+/**
+ * 播放或同步原生队列前，使用当前进程的回环端口与最新鉴权 Token 实时重建自托管音频/封面 URL，
+ * 确保重启 App 后收藏/自定义歌单里的私有曲目依然可直接播放且本地存储不留存过期的会话 Token。
+ */
+export function refreshSelfHostedTrackUrls<T extends SongResult>(
+  song: T,
+  override?: SelfHostedEndpointOverride
+): T {
+  const meta = song?.selfHostedTrack;
+  if (!meta?.serverId || !meta?.itemId) return song;
+  const endpoint = getLocalSelfHostedEndpoint(override);
+  if (!endpoint) return song;
+
+  const freshStreamUrl = buildSelfHostedStreamUrl(
+    endpoint.baseUrl,
+    endpoint.token,
+    meta.serverId,
+    meta.itemId
+  );
+  const freshCoverUrl = meta.coverId
+    ? buildSelfHostedCoverUrl(endpoint.baseUrl, endpoint.token, meta.serverId, meta.coverId)
+    : song.picUrl || '';
+
+  return {
+    ...song,
+    source: 'selfhosted',
+    playMusicUrl: freshStreamUrl || song.playMusicUrl,
+    picUrl: freshCoverUrl,
+    al: song.al ? { ...song.al, picUrl: freshCoverUrl } : song.al
+  };
+}
+
+export function stripSelfHostedSessionTokensForStorage(tracks: SongResult[]): SongResult[] {
+  return tracks.map((track) => {
+    if (!isSelfHostedSong(track)) return track;
+    return {
+      ...track,
+      playMusicUrl: undefined,
+      picUrl: '',
+      al: track.al ? { ...track.al, picUrl: '' } : track.al
+    };
+  });
+}
+
+async function requestLocalSelfHostedJson<T>(
+  path: string,
+  init: { method?: 'GET' | 'POST'; body?: Record<string, unknown>; timeoutMs?: number } = {},
+  override?: SelfHostedEndpointOverride
+): Promise<{ status: number; data: T }> {
+  const endpoint = getLocalSelfHostedEndpoint(override);
+  if (!endpoint) {
+    throw new Error('当前环境不支持手机内置自托管曲库服务（仅 Android 客户端支持）');
+  }
+  const fetchFn = override?.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    throw new Error('缺少网络请求实现');
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), init.timeoutMs ?? 15000)
+    : null;
+
+  try {
+    const headers: Record<string, string> = {};
+    if (endpoint.token) {
+      headers['X-Alger-Token'] = endpoint.token;
+    }
+    const method = init.method || 'GET';
+    let bodyStr: string | undefined;
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      bodyStr = JSON.stringify(init.body || {});
+    }
+
+    const res = await fetchFn(`${endpoint.baseUrl}${path}`, {
+      method,
+      headers,
+      body: bodyStr,
+      signal: controller?.signal
+    });
+    const text = await res.text();
+    let parsed: any = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { code: res.status, message: text || `HTTP ${res.status}` };
+    }
+    return { status: res.status, data: parsed as T };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+export async function listSelfHostedServers(
+  override?: SelfHostedEndpointOverride
+): Promise<SelfHostedServerSummary[]> {
+  const { data } = await requestLocalSelfHostedJson<{
+    code?: number;
+    servers?: SelfHostedServerSummary[];
+  }>('/selfhosted/servers', { method: 'GET', timeoutMs: 8000 }, override);
+  return Array.isArray(data?.servers) ? data.servers : [];
+}
+
+export async function saveSelfHostedServer(
+  input: SelfHostedServerFormInput,
+  override?: SelfHostedEndpointOverride
+): Promise<{ ok: boolean; message: string; server?: SelfHostedServerSummary }> {
+  const { status, data } = await requestLocalSelfHostedJson<{
+    code?: number;
+    message?: string;
+    server?: SelfHostedServerSummary;
+  }>(
+    '/selfhosted/servers/save',
+    {
+      method: 'POST',
+      timeoutMs: 10000,
+      body: {
+        ...(input.id ? { id: input.id } : {}),
+        name: input.name.trim(),
+        type: input.type,
+        baseUrl: input.baseUrl.trim(),
+        username: input.username.trim(),
+        ...(input.password ? { password: input.password } : {}),
+        rootPath: input.type === 'webdav' ? normalizeWebDavRootPath(input.rootPath) : '/',
+        allowLanHttp: input.allowLanHttp ? 'true' : 'false'
+      }
+    },
+    override
+  );
+  const ok = status >= 200 && status < 300 && data?.code === 200;
+  return {
+    ok,
+    message: data?.message || (ok ? '保存成功' : '保存失败'),
+    server: data?.server
+  };
+}
+
+export async function deleteSelfHostedServer(
+  id: string,
+  override?: SelfHostedEndpointOverride
+): Promise<{ ok: boolean; message: string }> {
+  const { status, data } = await requestLocalSelfHostedJson<{ code?: number; message?: string }>(
+    '/selfhosted/servers/delete',
+    { method: 'POST', timeoutMs: 8000, body: { id } },
+    override
+  );
+  const ok = status >= 200 && status < 300 && data?.code === 200;
+  return { ok, message: data?.message || (ok ? '已删除' : '删除失败') };
+}
+
+export async function testSelfHostedServer(
+  input: Partial<SelfHostedServerFormInput> & { id?: string },
+  override?: SelfHostedEndpointOverride
+): Promise<SelfHostedTestResult> {
+  const { data } = await requestLocalSelfHostedJson<{
+    code?: number;
+    ok?: boolean;
+    message?: string;
+  }>(
+    '/selfhosted/test',
+    {
+      method: 'POST',
+      timeoutMs: 12000,
+      body: {
+        ...(input.id ? { id: input.id } : {}),
+        ...(input.type ? { type: input.type } : {}),
+        ...(input.baseUrl ? { baseUrl: input.baseUrl.trim() } : {}),
+        ...(input.username !== undefined ? { username: input.username.trim() } : {}),
+        ...(input.password ? { password: input.password } : {}),
+        ...(input.rootPath ? { rootPath: normalizeWebDavRootPath(input.rootPath) } : {}),
+        ...(input.allowLanHttp !== undefined
+          ? { allowLanHttp: input.allowLanHttp ? 'true' : 'false' }
+          : {})
+      }
+    },
+    override
+  );
+  return {
+    ok: Boolean(data?.ok),
+    message: data?.message || (data?.ok ? '连接成功' : '连接失败')
+  };
+}
+
+export async function browseSelfHostedLibrary(
+  params: {
+    serverId: string;
+    path?: string;
+    query?: string;
+    playlistId?: string;
+  },
+  override?: SelfHostedEndpointOverride
+): Promise<SelfHostedBrowseResponse> {
+  const qs = new URLSearchParams({ serverId: params.serverId });
+  if (params.path) qs.set('path', params.path);
+  if (params.query?.trim()) qs.set('query', params.query.trim());
+  if (params.playlistId?.trim()) qs.set('playlistId', params.playlistId.trim());
+
+  const { status, data } = await requestLocalSelfHostedJson<SelfHostedBrowseResponse>(
+    `/selfhosted/browse?${qs.toString()}`,
+    { method: 'GET', timeoutMs: 15000 },
+    override
+  );
+  if (status < 200 || status >= 300 || data?.code !== 200) {
+    throw new Error(data?.message || `读取曲库失败（HTTP ${status}）`);
+  }
+  return {
+    code: 200,
+    serverId: data.serverId || params.serverId,
+    serverType: data.serverType,
+    currentPath: data.currentPath || '/',
+    parentPath: data.parentPath ?? null,
+    folders: Array.isArray(data.folders) ? data.folders : [],
+    playlists: Array.isArray(data.playlists) ? data.playlists : [],
+    tracks: Array.isArray(data.tracks) ? data.tracks : []
+  };
+}

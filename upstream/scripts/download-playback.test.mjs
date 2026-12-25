@@ -87,6 +87,17 @@ import {
   formatSanitizedDiagnosticsReport,
   sanitizeNativeDiagnosticsPayload
 } from '../src/renderer/utils/playbackSourceDiagnostics.ts';
+import {
+  buildSelfHostedCoverUrl,
+  buildSelfHostedStreamUrl,
+  isRfc1918Ipv4Host,
+  isSelfHostedSong,
+  listSelfHostedServers,
+  refreshSelfHostedTrackUrls,
+  stripSelfHostedSessionTokensForStorage,
+  toSelfHostedSongResult,
+  validateSelfHostedServerForm
+} from '../src/renderer/utils/selfHostedLibrary.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -7818,4 +7829,138 @@ test('播放与音源诊断：统计切歌时延与优化计数，严格过滤�
   for (const forbidden of ['http://', 'https://', 'secret', 'MUSIC_U', 'cookie', 'passwd', 'leak.invalid']) {
     assert.equal(report.toLowerCase().includes(forbidden.toLowerCase()), false, `leaked ${forbidden}`);
   }
+});
+
+test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话刷新守卫', async () => {
+  // 1) RFC1918 & SSRF URL 表单校验
+  assert.equal(isRfc1918Ipv4Host('192.168.1.20'), true);
+  assert.equal(isRfc1918Ipv4Host('10.0.0.5'), true);
+  assert.equal(isRfc1918Ipv4Host('172.16.4.8'), true);
+  assert.equal(isRfc1918Ipv4Host('172.32.0.1'), false);
+  assert.equal(isRfc1918Ipv4Host('127.0.0.1'), false);
+
+  assert.equal(
+    validateSelfHostedServerForm({
+      name: 'NAS',
+      type: 'subsonic',
+      baseUrl: 'https://music.example.com:4533/',
+      username: 'alice',
+      password: 'pw',
+      allowLanHttp: false
+    }).valid,
+    true
+  );
+
+  // 公网 HTTP / 回环 / 云元数据 / 内嵌 userinfo / 未勾选 allowLanHttp 的局域网均拒绝
+  for (const bad of [
+    { baseUrl: 'http://8.8.8.8:4533', allowLanHttp: true },
+    { baseUrl: 'http://192.168.1.10:4533', allowLanHttp: false },
+    { baseUrl: 'http://127.0.0.1:4533', allowLanHttp: true },
+    { baseUrl: 'https://localhost:4533', allowLanHttp: true },
+    { baseUrl: 'https://nas.local:4533', allowLanHttp: true },
+    { baseUrl: 'http://169.254.169.254/latest', allowLanHttp: true },
+    { baseUrl: 'https://user:pass@music.example.com', allowLanHttp: true },
+    { baseUrl: 'file:///etc/passwd', allowLanHttp: true }
+  ]) {
+    const res = validateSelfHostedServerForm({
+      name: 'Bad',
+      type: 'subsonic',
+      baseUrl: bad.baseUrl,
+      username: 'alice',
+      password: 'pw',
+      allowLanHttp: bad.allowLanHttp
+    });
+    assert.equal(res.valid, false, `must reject ${bad.baseUrl}`);
+  }
+
+  // 允许局域网 HTTP + 编辑已有密码可留空
+  const lanRes = validateSelfHostedServerForm(
+    {
+      id: 'sh_12345678',
+      name: 'Home',
+      type: 'subsonic',
+      baseUrl: 'http://192.168.1.20:4533/',
+      username: 'alice',
+      password: '',
+      allowLanHttp: true,
+      hasSecret: true
+    },
+    true
+  );
+  assert.equal(lanRes.valid, true);
+  assert.equal(lanRes.normalizedBaseUrl, 'http://192.168.1.20:4533');
+
+  // 2) 回环 URL 仅允许 http://127.0.0.1:<port>
+  assert.equal(buildSelfHostedStreamUrl('https://evil.com', 'tok', 'sh_1', 'tr1'), '');
+  const streamUrl = buildSelfHostedStreamUrl('http://127.0.0.1:30488', 'tokA', 'sh_1', 'tr1');
+  assert.match(streamUrl, /^http:\/\/127\.0\.0\.1:30488\/selfhosted\/stream\?/);
+  assert.ok(streamUrl.includes('serverId=sh_1'));
+  assert.ok(streamUrl.includes('item=tr1'));
+  assert.ok(streamUrl.includes('token=tokA'));
+
+  const coverUrl = buildSelfHostedCoverUrl('http://127.0.0.1:30488', 'tokA', 'sh_1', 'cov1');
+  assert.match(coverUrl, /^http:\/\/127\.0\.0\.1:30488\/selfhosted\/cover\?/);
+
+  // 3) SongResult 转换、持久化剥离 Token、重启后动态刷新新 Token
+  const song = toSelfHostedSongResult(
+    { id: 'sh_1', name: 'Home Nav', type: 'subsonic' },
+    {
+      itemId: 'tr-99',
+      title: '晴天',
+      artist: '周杰伦',
+      album: '叶惠美',
+      durationMs: 269000,
+      sizeBytes: 9000000,
+      suffix: 'flac',
+      bitRateKbps: 960,
+      coverId: 'cov-99'
+    },
+    { baseUrl: 'http://127.0.0.1:30488', token: 'oldTok' }
+  );
+  assert.equal(isSelfHostedSong(song), true);
+  assert.equal(song.source, 'selfhosted');
+  assert.equal(song.playbackMeta?.qualityLabel, 'FLAC');
+  assert.ok(song.playMusicUrl?.includes('token=oldTok'));
+
+  const [stripped] = stripSelfHostedSessionTokensForStorage([song]);
+  assert.equal(stripped.playMusicUrl, undefined);
+  assert.equal(stripped.picUrl, '');
+  assert.equal(stripped.selfHostedTrack?.itemId, 'tr-99');
+
+  const refreshed = refreshSelfHostedTrackUrls(stripped, {
+    baseUrl: 'http://127.0.0.1:31999',
+    token: 'newSessionTok'
+  });
+  assert.ok(refreshed.playMusicUrl?.startsWith('http://127.0.0.1:31999/selfhosted/stream?'));
+  assert.ok(refreshed.playMusicUrl?.includes('token=newSessionTok'));
+  assert.ok(refreshed.picUrl.includes('token=newSessionTok'));
+
+  // 4) 请求封装仅发往 127.0.0.1 回环并携带 X-Alger-Token
+  const seenFetch = [];
+  const servers = await listSelfHostedServers({
+    baseUrl: 'http://127.0.0.1:30488',
+    token: 'hdrTok',
+    fetchImpl: async (url, init) => {
+      seenFetch.push({ url, headers: init?.headers });
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          servers: [{ id: 'sh_1', name: 'NAS', type: 'subsonic', baseUrl: 'https://n.example.com', username: 'u', rootPath: '/', allowLanHttp: false, hasSecret: true }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+  assert.equal(servers.length, 1);
+  assert.equal(seenFetch[0].url, 'http://127.0.0.1:30488/selfhosted/servers');
+  assert.equal(seenFetch[0].headers['X-Alger-Token'], 'hdrTok');
+
+  // 5) 静态安全红线检查：无 v-html、无 :global(.dark)、模态框 z-index=12000、Keystore 存储密码
+  const modalSrc = await readFile(
+    new URL('../src/renderer/components/library/SelfHostedLibraryModal.vue', import.meta.url),
+    'utf8'
+  );
+  assert.equal(modalSrc.includes('v-html'), false, 'SelfHostedLibraryModal must not use v-html');
+  assert.equal(modalSrc.includes(':global(.dark)'), false, 'SelfHostedLibraryModal must not use :global(.dark)');
+  assert.ok(modalSrc.includes(':z-index="12000"'), 'SelfHostedLibraryModal must set z-index=12000');
 });

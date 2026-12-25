@@ -1,0 +1,960 @@
+package com.xiaopang.naiwamusic.server
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Base64
+import com.google.gson.Gson
+import com.google.gson.JsonParser
+import com.xiaopang.naiwamusic.config.SecureCredentialStore
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.w3c.dom.Element
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+
+/**
+ * 个人自托管曲库管理器（OpenSubsonic / Navidrome + WebDAV）
+ * 安全边界：
+ * 1. 服务器密码 / API 口令仅存入 Android Keystore 加密存储（SecureCredentialStore），绝不回显给前端、不进日志、不进流 URL
+ * 2. 默认强制公网 HTTPS + 公网 IP 校验；仅当用户显式开启 allowLanHttp 时，放行 RFC1918 局域网（10/8、172.16/12、192.168/16）HTTP
+ * 3. 永远拒绝回环（127/8、::1）、0.0.0.0/8、链路本地与云元数据（169.254/16、fe80::/10）、组播及 URL 内嵌 userinfo
+ * 4. 禁止自动重定向，拒绝跨主机重定向，XML 解析严格禁用 DOCTYPE / 外部实体（防 XXE）
+ */
+class SelfHostedLibraryManager internal constructor(
+    private val configStore: ConfigStore,
+    private val secretStore: SecretStore,
+    private val httpExecutor: ((Request, Boolean) -> Response)? = null,
+    private val dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    private val saltGenerator: () -> String = { defaultRandomSalt() }
+) {
+    constructor(context: Context) : this(
+        configStore = PrefsConfigStore(context.applicationContext),
+        secretStore = KeystoreSecretStore(SecureCredentialStore(context.applicationContext))
+    )
+
+    internal interface ConfigStore {
+        fun loadServers(): List<SelfHostedServerConfig>
+        fun saveServers(servers: List<SelfHostedServerConfig>)
+    }
+
+    internal interface SecretStore {
+        fun setSecret(key: String, value: String): Boolean
+        fun getSecret(key: String): String
+        fun removeSecret(key: String): Boolean
+    }
+
+    private class PrefsConfigStore(context: Context) : ConfigStore {
+        private val prefs: SharedPreferences =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        private val gson = Gson()
+
+        override fun loadServers(): List<SelfHostedServerConfig> {
+            val raw = prefs.getString(KEY_SERVERS, null) ?: return emptyList()
+            val arr = runCatching { JsonParser.parseString(raw).asJsonArray }.getOrNull() ?: return emptyList()
+            val list = ArrayList<SelfHostedServerConfig>(arr.size())
+            for (el in arr) {
+                val obj = runCatching { el.asJsonObject }.getOrNull() ?: continue
+                val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val name = obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val type = obj.get("type")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val baseUrl = obj.get("baseUrl")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val username = obj.get("username")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val rootPath = obj.get("rootPath")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty().ifEmpty { "/" }
+                val allowLanHttp = obj.get("allowLanHttp")?.takeIf { !it.isJsonNull }?.asBoolean == true
+                if (SERVER_ID_REGEX.matches(id) && (type == TYPE_SUBSONIC || type == TYPE_WEBDAV) && baseUrl.isNotEmpty()) {
+                    list.add(
+                        SelfHostedServerConfig(
+                            id = id,
+                            name = name.ifEmpty { if (type == TYPE_SUBSONIC) "Navidrome" else "WebDAV" },
+                            type = type,
+                            baseUrl = baseUrl.trimEnd('/'),
+                            username = username,
+                            rootPath = normalizeWebDavPath(rootPath),
+                            allowLanHttp = allowLanHttp
+                        )
+                    )
+                }
+            }
+            return list.take(MAX_SERVERS)
+        }
+
+        override fun saveServers(servers: List<SelfHostedServerConfig>) {
+            prefs.edit().putString(KEY_SERVERS, gson.toJson(servers.take(MAX_SERVERS))).apply()
+        }
+    }
+
+    private class KeystoreSecretStore(private val store: SecureCredentialStore) : SecretStore {
+        override fun setSecret(key: String, value: String): Boolean = store.setSecret(key, value)
+        override fun getSecret(key: String): String = store.getSecret(key)
+        override fun removeSecret(key: String): Boolean = store.removeSecret(key)
+    }
+
+    data class SelfHostedServerConfig(
+        val id: String,
+        val name: String,
+        val type: String,
+        val baseUrl: String,
+        val username: String,
+        val rootPath: String = "/",
+        val allowLanHttp: Boolean = false
+    )
+
+    data class SelfHostedFolder(
+        val name: String,
+        val path: String
+    )
+
+    data class SelfHostedPlaylist(
+        val id: String,
+        val name: String,
+        val songCount: Int,
+        val coverId: String = ""
+    )
+
+    data class SelfHostedTrack(
+        val itemId: String,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val durationMs: Long,
+        val sizeBytes: Long,
+        val suffix: String,
+        val bitRateKbps: Int,
+        val coverId: String
+    )
+
+    data class WebDavBrowseResult(
+        val currentPath: String,
+        val parentPath: String?,
+        val folders: List<SelfHostedFolder>,
+        val tracks: List<SelfHostedTrack>
+    )
+
+    data class ProxiedStream(
+        val statusCode: Int,
+        val contentType: String,
+        val contentLength: Long,
+        val contentRange: String?,
+        val acceptRanges: String?,
+        val stream: InputStream,
+        val onClose: () -> Unit
+    )
+
+    companion object {
+        private const val PREFS_NAME = "alger_selfhosted_library_v1"
+        private const val KEY_SERVERS = "servers_json"
+        private const val SECRET_KEY_PREFIX = "sh_lib_secret_"
+        const val TYPE_SUBSONIC = "subsonic"
+        const val TYPE_WEBDAV = "webdav"
+        const val MAX_SERVERS = 4
+        private const val MAX_COVER_BYTES = 2 * 1024 * 1024
+        private const val SUBSONIC_API_VERSION = "1.16.1"
+        private const val SUBSONIC_CLIENT_NAME = "XiaoPangNaiwaMusic"
+        private const val PROPFIND_BODY =
+            """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getcontenttype/></d:prop></d:propfind>"""
+
+        private val SERVER_ID_REGEX = Regex("^[a-z0-9_-]{4,24}$")
+        private val AUTHORITY_USERINFO_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@""")
+        private val BLOCKED_HOSTNAMES = setOf("localhost", "localhost.localdomain")
+        private val BLOCKED_HOST_SUFFIXES = setOf(".local", ".internal", ".localhost")
+        private val AUDIO_EXTS = setOf("mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav")
+        private val LEADING_TRACK_NUM_REGEX = Regex("""^\s*(?:\d{1,3}\s*[-._、)\]]\s*)+""")
+
+        internal fun secretKeyFor(serverId: String): String = "$SECRET_KEY_PREFIX$serverId"
+
+        internal fun defaultRandomSalt(): String {
+            val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+            val rnd = SecureRandom()
+            return buildString(12) {
+                repeat(12) { append(chars[rnd.nextInt(chars.length)]) }
+            }
+        }
+
+        internal fun md5Hex(input: String): String {
+            val digest = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun isPrivateRfc1918Ipv4(addr: InetAddress): Boolean {
+            if (addr !is Inet4Address) return false
+            val b = addr.address
+            if (b.size != 4) return false
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+            return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+        }
+
+        internal fun isAllowedTargetAddress(addr: InetAddress, allowLanHttp: Boolean): Boolean {
+            // 永远阻止回环、未指定地址、链路本地（含 169.254.169.254）、组播及 IPv6 ULA/link-local
+            if (addr.isLoopbackAddress ||
+                addr.isAnyLocalAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return false
+            }
+            if (SafeHttpGuard.isPublicAddress(addr)) return true
+            if (allowLanHttp && isPrivateRfc1918Ipv4(addr)) return true
+            return false
+        }
+
+        internal fun validateServerUrlSyntax(rawUrl: String, allowLanHttp: Boolean): URI? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.length > 512) return null
+            if (AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return null
+            val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            if (parsed.rawUserInfo != null) return null
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme != "https" && !(allowLanHttp && scheme == "http")) return null
+            val host = parsed.host?.lowercase(Locale.ROOT)?.trim()?.trimEnd('.') ?: return null
+            if (host.isEmpty()) return null
+            if (host in BLOCKED_HOSTNAMES || BLOCKED_HOST_SUFFIXES.any { host.endsWith(it) }) return null
+            // IP 字面量立即可判，避免非 RFC1918 私网或云元数据地址入库
+            val cleanLiteral = host.removePrefix("[").removeSuffix("]")
+            val isIpLiteral = cleanLiteral.contains(':') || Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""").matches(cleanLiteral)
+            if (isIpLiteral) {
+                val addrs = runCatching { InetAddress.getAllByName(cleanLiteral) }.getOrNull() ?: return null
+                if (addrs.isEmpty()) return null
+                if (scheme == "http") {
+                    if (!allowLanHttp || addrs.any { !isPrivateRfc1918Ipv4(it) }) return null
+                } else {
+                    if (addrs.any { !isAllowedTargetAddress(it, allowLanHttp) }) return null
+                }
+            }
+            return parsed
+        }
+
+        internal fun normalizeWebDavPath(rawPath: String?): String {
+            val trimmed = rawPath?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed == "/") return "/"
+            val decoded = runCatching { URLDecoder.decode(trimmed, "UTF-8") }.getOrDefault(trimmed)
+            val segments = decoded.split('/').map { it.trim() }.filter { it.isNotEmpty() }
+            if (segments.any { it == "." || it == ".." || it.contains('\\') || it.any { ch -> ch.code < 0x20 } }) {
+                return "/"
+            }
+            return "/" + segments.joinToString("/")
+        }
+
+        internal fun parentWebDavPath(currentPath: String, rootPath: String): String? {
+            val normCur = normalizeWebDavPath(currentPath)
+            val normRoot = normalizeWebDavPath(rootPath)
+            if (normCur == normRoot || normCur == "/") return null
+            if (normRoot != "/" && !normCur.startsWith("$normRoot/")) return null
+            val lastSlash = normCur.lastIndexOf('/')
+            val parent = if (lastSlash <= 0) "/" else normCur.substring(0, lastSlash)
+            return if (normRoot != "/" && parent.length < normRoot.length) normRoot else parent
+        }
+
+        internal fun isWithinWebDavRoot(path: String, rootPath: String): Boolean {
+            val normRoot = normalizeWebDavPath(rootPath)
+            if (normRoot == "/") return true
+            val normPath = normalizeWebDavPath(path)
+            return normPath == normRoot || normPath.startsWith("$normRoot/")
+        }
+
+        internal fun buildSubsonicAuthQuery(
+            username: String,
+            password: String,
+            salt: String
+        ): String {
+            val token = md5Hex(password + salt)
+            return "u=${enc(username)}&t=${enc(token)}&s=${enc(salt)}&v=$SUBSONIC_API_VERSION&c=$SUBSONIC_CLIENT_NAME&f=json"
+        }
+
+        internal fun buildBasicAuthHeader(username: String, password: String): String {
+            val raw = "$username:$password".toByteArray(Charsets.UTF_8)
+            val encoded = runCatching {
+                Base64.encodeToString(raw, Base64.NO_WRAP)
+            }.getOrElse {
+                java.util.Base64.getEncoder().encodeToString(raw)
+            }
+            return "Basic $encoded"
+        }
+
+        internal fun parseAudioFilenameMeta(filename: String): Pair<String, String> {
+            val dotIdx = filename.lastIndexOf('.')
+            val base = if (dotIdx > 0) filename.substring(0, dotIdx) else filename
+            val stripped = LEADING_TRACK_NUM_REGEX.replace(base, "").trim().ifEmpty { base.trim() }
+            val dashIdx = stripped.indexOf(" - ")
+            if (dashIdx > 0 && dashIdx + 3 < stripped.length) {
+                val left = stripped.substring(0, dashIdx).trim()
+                val right = stripped.substring(dashIdx + 3).trim()
+                if (left.isNotEmpty() && right.isNotEmpty()) {
+                    return right to left
+                }
+            }
+            return stripped to ""
+        }
+
+        internal fun parseSubsonicTrackList(rawJson: String): List<SelfHostedTrack> {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
+            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
+            if (sub.get("status")?.asString != "ok") return emptyList()
+
+            val songArray = sub.getAsJsonObject("randomSongs")?.getAsJsonArray("song")
+                ?: sub.getAsJsonObject("searchResult3")?.getAsJsonArray("song")
+                ?: sub.getAsJsonObject("playlist")?.getAsJsonArray("entry")
+                ?: sub.getAsJsonObject("album")?.getAsJsonArray("song")
+                ?: return emptyList()
+
+            val out = ArrayList<SelfHostedTrack>(songArray.size())
+            for (el in songArray) {
+                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
+                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val title = o.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (id.isEmpty() || title.isEmpty()) continue
+                val artist = o.get("artist")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val album = o.get("album")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val durationSec = o.get("duration")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toLongOrNull() ?: 0L
+                val size = o.get("size")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toLongOrNull() ?: 0L
+                val suffix = o.get("suffix")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val bitRate = o.get("bitRate")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toIntOrNull() ?: 0
+                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                out.add(
+                    SelfHostedTrack(
+                        itemId = id,
+                        title = title,
+                        artist = artist.ifEmpty { "未知歌手" },
+                        album = album,
+                        durationMs = (durationSec * 1000L).coerceAtLeast(0L),
+                        sizeBytes = size.coerceAtLeast(0L),
+                        suffix = suffix,
+                        bitRateKbps = bitRate.coerceAtLeast(0),
+                        coverId = coverId
+                    )
+                )
+            }
+            return out
+        }
+
+        internal fun parseSubsonicPlaylists(rawJson: String): List<SelfHostedPlaylist> {
+            val root = runCatching { JsonParser.parseString(rawJson).asJsonObject }.getOrNull() ?: return emptyList()
+            val sub = root.getAsJsonObject("subsonic-response") ?: return emptyList()
+            if (sub.get("status")?.asString != "ok") return emptyList()
+            val arr = sub.getAsJsonObject("playlists")?.getAsJsonArray("playlist") ?: return emptyList()
+            val out = ArrayList<SelfHostedPlaylist>(arr.size())
+            for (el in arr) {
+                val o = runCatching { el.asJsonObject }.getOrNull() ?: continue
+                val id = o.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val name = o.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                if (id.isEmpty() || name.isEmpty()) continue
+                val count = o.get("songCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asString?.toIntOrNull() ?: 0
+                val coverId = o.get("coverArt")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                out.add(SelfHostedPlaylist(id = id, name = name, songCount = count.coerceAtLeast(0), coverId = coverId))
+            }
+            return out
+        }
+
+        internal fun parseWebDavPropfindXml(
+            xml: String,
+            baseUrl: String,
+            currentPath: String,
+            rootPath: String = "/"
+        ): WebDavBrowseResult {
+            val normCurrent = normalizeWebDavPath(currentPath)
+            val normRoot = normalizeWebDavPath(rootPath)
+            val basePath = runCatching { URI(baseUrl).rawPath?.trimEnd('/').orEmpty() }.getOrDefault("")
+            val fullCurrentComparable = (basePath + if (normCurrent == "/") "" else normCurrent).trimEnd('/').ifEmpty { "/" }
+
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+                isXIncludeAware = false
+                isExpandEntityReferences = false
+            }
+
+            val doc = runCatching {
+                dbf.newDocumentBuilder().parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+            }.getOrNull() ?: return WebDavBrowseResult(
+                currentPath = normCurrent,
+                parentPath = parentWebDavPath(normCurrent, normRoot),
+                folders = emptyList(),
+                tracks = emptyList()
+            )
+
+            val responses = doc.getElementsByTagNameNS("*", "response")
+            val folders = ArrayList<SelfHostedFolder>()
+            val tracks = ArrayList<SelfHostedTrack>()
+
+            for (i in 0 until responses.length) {
+                val respEl = responses.item(i) as? Element ?: continue
+                val rawHref = firstChildText(respEl, "href").trim()
+                if (rawHref.isEmpty()) continue
+
+                val hrefPathRaw = if (rawHref.startsWith("http://", true) || rawHref.startsWith("https://", true)) {
+                    runCatching { URI(rawHref).rawPath.orEmpty() }.getOrDefault("")
+                } else {
+                    rawHref.substringBefore('?')
+                }
+                val decodedFullPath = runCatching { URLDecoder.decode(hrefPathRaw, "UTF-8") }
+                    .getOrDefault(hrefPathRaw)
+                    .trimEnd('/')
+                    .ifEmpty { "/" }
+
+                if (decodedFullPath.equals(fullCurrentComparable, ignoreCase = false)) {
+                    continue
+                }
+
+                val relPathRaw = if (basePath.isNotEmpty() && decodedFullPath.startsWith(basePath)) {
+                    decodedFullPath.removePrefix(basePath).ifEmpty { "/" }
+                } else {
+                    decodedFullPath
+                }
+                val normItemPath = normalizeWebDavPath(relPathRaw)
+                if (normItemPath == normCurrent || normItemPath == "/") continue
+                if (normRoot != "/" && !normItemPath.startsWith("$normRoot/") && normItemPath != normRoot) continue
+
+                val isCollection = respEl.getElementsByTagNameNS("*", "collection").length > 0 || rawHref.endsWith("/")
+                val displayName = firstChildText(respEl, "displayname").trim()
+                val leafName = displayName.ifEmpty { normItemPath.substringAfterLast('/') }.trim()
+                if (leafName.isEmpty() || leafName.startsWith(".")) continue
+
+                if (isCollection) {
+                    folders.add(SelfHostedFolder(name = leafName, path = normItemPath))
+                } else {
+                    val ext = leafName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    if (ext !in AUDIO_EXTS) continue
+                    val sizeBytes = firstChildText(respEl, "getcontentlength").trim().toLongOrNull() ?: 0L
+                    val (title, artist) = parseAudioFilenameMeta(leafName)
+                    val album = normCurrent.substringAfterLast('/').takeIf { it.isNotBlank() }.orEmpty()
+                    tracks.add(
+                        SelfHostedTrack(
+                            itemId = normItemPath,
+                            title = title.ifEmpty { leafName },
+                            artist = artist.ifEmpty { "WebDAV 曲库" },
+                            album = album,
+                            durationMs = 0L,
+                            sizeBytes = sizeBytes.coerceAtLeast(0L),
+                            suffix = ext,
+                            bitRateKbps = 0,
+                            coverId = ""
+                        )
+                    )
+                }
+            }
+
+            return WebDavBrowseResult(
+                currentPath = normCurrent,
+                parentPath = parentWebDavPath(normCurrent, normRoot),
+                folders = folders.sortedBy { it.name.lowercase(Locale.ROOT) },
+                tracks = tracks.sortedBy { it.title.lowercase(Locale.ROOT) }
+            )
+        }
+
+        private fun firstChildText(parent: Element, localName: String): String {
+            val nodes = parent.getElementsByTagNameNS("*", localName)
+            if (nodes.length == 0) return ""
+            return nodes.item(0)?.textContent?.trim().orEmpty()
+        }
+
+        internal fun encodeWebDavRelativeUrl(baseUrl: String, relPath: String): String {
+            val cleanBase = baseUrl.trimEnd('/')
+            val normPath = normalizeWebDavPath(relPath)
+            if (normPath == "/") return "$cleanBase/"
+            val encodedSegments = normPath.trimStart('/')
+                .split('/')
+                .filter { it.isNotEmpty() }
+                .joinToString("/") { seg ->
+                    URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+                }
+            return "$cleanBase/$encodedSegments"
+        }
+
+        internal fun guessAudioMimeForSuffix(suffix: String): String = when (suffix.lowercase(Locale.ROOT)) {
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg", "oga" -> "audio/ogg"
+            "m4a", "aac" -> "audio/mp4"
+            "opus" -> "audio/opus"
+            else -> "audio/mpeg"
+        }
+
+        private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+    }
+
+    private val gson = Gson()
+    private val lock = Any()
+
+    private fun buildClient(serverUri: URI, allowLanHttp: Boolean, readTimeoutSec: Long = 20L): OkHttpClient {
+        val expectedHost = serverUri.host.lowercase(Locale.ROOT).trimEnd('.')
+        val scheme = serverUri.scheme.lowercase(Locale.ROOT)
+        val safeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val clean = hostname.lowercase(Locale.ROOT).trim().trimEnd('.')
+                if (clean != expectedHost) {
+                    throw UnknownHostException("Blocked unexpected self-hosted target host: $hostname")
+                }
+                val resolved = dnsResolver(clean)
+                if (resolved.isEmpty()) {
+                    throw UnknownHostException("Empty DNS result for self-hosted host: $hostname")
+                }
+                val valid = if (scheme == "http") {
+                    allowLanHttp && resolved.all { isPrivateRfc1918Ipv4(it) }
+                } else {
+                    resolved.all { isAllowedTargetAddress(it, allowLanHttp) }
+                }
+                if (!valid) {
+                    throw UnknownHostException("Blocked disallowed IP address for self-hosted host: $hostname")
+                }
+                return resolved
+            }
+        }
+        return OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .dns(safeDns)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private fun executeRequest(req: Request, serverUri: URI, allowLanHttp: Boolean, readTimeoutSec: Long = 20L): Response {
+        val custom = httpExecutor
+        if (custom != null) return custom(req, allowLanHttp)
+        return buildClient(serverUri, allowLanHttp, readTimeoutSec).newCall(req).execute()
+    }
+
+    fun listServersJson(): String {
+        val servers = synchronized(lock) { configStore.loadServers() }
+        val items = servers.map { s ->
+            mapOf(
+                "id" to s.id,
+                "name" to s.name,
+                "type" to s.type,
+                "baseUrl" to s.baseUrl,
+                "username" to s.username,
+                "rootPath" to s.rootPath,
+                "allowLanHttp" to s.allowLanHttp,
+                "hasSecret" to secretStore.getSecret(secretKeyFor(s.id)).isNotEmpty()
+            )
+        }
+        return gson.toJson(mapOf("code" to 200, "servers" to items))
+    }
+
+    fun saveServer(params: Map<String, String>): Pair<Int, String> {
+        val type = params["type"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (type != TYPE_SUBSONIC && type != TYPE_WEBDAV) {
+            return 400 to gson.toJson(mapOf("code" to 400, "message" to "不支持的曲库类型，仅支持 Navidrome (subsonic) 与 WebDAV"))
+        }
+        val allowLanHttp = params["allowLanHttp"].let { it == "1" || it.equals("true", ignoreCase = true) }
+        val rawUrl = params["baseUrl"]?.trim().orEmpty()
+        val parsedUri = validateServerUrlSyntax(rawUrl, allowLanHttp)
+            ?: return 400 to gson.toJson(
+                mapOf(
+                    "code" to 400,
+                    "message" to if (allowLanHttp) {
+                        "服务器地址无效：公网地址仅支持 HTTPS，HTTP 仅允许 10.x / 172.16-31.x / 192.168.x 局域网地址"
+                    } else {
+                        "服务器地址无效：请填写 HTTPS 地址（如需连接局域网 HTTP NAS，请勾选「允许局域网 HTTP」）"
+                    }
+                )
+            )
+        val cleanUrl = rawUrl.trimEnd('/')
+        val username = params["username"]?.trim()?.take(120).orEmpty()
+        val password = params["password"].orEmpty()
+        val name = params["name"]?.trim()?.take(40).orEmpty()
+            .ifEmpty { parsedUri.host ?: if (type == TYPE_SUBSONIC) "Navidrome" else "WebDAV" }
+        val rootPath = if (type == TYPE_WEBDAV) normalizeWebDavPath(params["rootPath"]) else "/"
+
+        if (type == TYPE_SUBSONIC && username.isEmpty()) {
+            return 400 to gson.toJson(mapOf("code" to 400, "message" to "Navidrome / OpenSubsonic 必须填写用户名"))
+        }
+
+        return synchronized(lock) {
+            val current = configStore.loadServers().toMutableList()
+            val requestedId = params["id"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val existingIdx = if (requestedId.isNotEmpty()) current.indexOfFirst { it.id == requestedId } else -1
+            if (existingIdx < 0 && current.size >= MAX_SERVERS) {
+                return@synchronized 400 to gson.toJson(mapOf("code" to 400, "message" to "最多保存 $MAX_SERVERS 个自托管曲库服务器"))
+            }
+            val serverId = if (existingIdx >= 0) {
+                current[existingIdx].id
+            } else {
+                "sh_${defaultRandomSalt().take(8)}"
+            }
+            val existingSecret = secretStore.getSecret(secretKeyFor(serverId))
+            if (type == TYPE_SUBSONIC && password.isEmpty() && existingSecret.isEmpty()) {
+                return@synchronized 400 to gson.toJson(mapOf("code" to 400, "message" to "请填写 Navidrome 登录密码或口令"))
+            }
+            if (password.isNotEmpty()) {
+                val saved = secretStore.setSecret(secretKeyFor(serverId), password)
+                if (!saved) {
+                    return@synchronized 500 to gson.toJson(mapOf("code" to 500, "message" to "系统安全存储写入密码失败"))
+                }
+            }
+            val cfg = SelfHostedServerConfig(
+                id = serverId,
+                name = name,
+                type = type,
+                baseUrl = cleanUrl,
+                username = username,
+                rootPath = rootPath,
+                allowLanHttp = allowLanHttp
+            )
+            if (existingIdx >= 0) current[existingIdx] = cfg else current.add(cfg)
+            configStore.saveServers(current)
+            200 to gson.toJson(
+                mapOf(
+                    "code" to 200,
+                    "message" to "保存成功",
+                    "server" to mapOf(
+                        "id" to cfg.id,
+                        "name" to cfg.name,
+                        "type" to cfg.type,
+                        "baseUrl" to cfg.baseUrl,
+                        "username" to cfg.username,
+                        "rootPath" to cfg.rootPath,
+                        "allowLanHttp" to cfg.allowLanHttp,
+                        "hasSecret" to secretStore.getSecret(secretKeyFor(cfg.id)).isNotEmpty()
+                    )
+                )
+            )
+        }
+    }
+
+    fun deleteServer(params: Map<String, String>): Pair<Int, String> {
+        val id = params["id"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (!SERVER_ID_REGEX.matches(id)) {
+            return 400 to gson.toJson(mapOf("code" to 400, "message" to "无效的服务器 ID"))
+        }
+        synchronized(lock) {
+            val current = configStore.loadServers().filterNot { it.id == id }
+            configStore.saveServers(current)
+            secretStore.removeSecret(secretKeyFor(id))
+        }
+        return 200 to gson.toJson(mapOf("code" to 200, "message" to "已删除自托管服务器"))
+    }
+
+    fun testConnection(params: Map<String, String>): Pair<Int, String> {
+        val savedId = params["id"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val savedServer = if (savedId.isNotEmpty()) {
+            synchronized(lock) { configStore.loadServers().firstOrNull { it.id == savedId } }
+        } else {
+            null
+        }
+        val type = params["type"]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            ?: savedServer?.type
+            ?: return 400 to gson.toJson(mapOf("code" to 400, "ok" to false, "message" to "缺少曲库类型"))
+        val allowLanHttp = if (params.containsKey("allowLanHttp")) {
+            params["allowLanHttp"].let { it == "1" || it.equals("true", ignoreCase = true) }
+        } else {
+            savedServer?.allowLanHttp ?: false
+        }
+        val baseUrl = (params["baseUrl"]?.trim()?.takeIf { it.isNotEmpty() } ?: savedServer?.baseUrl.orEmpty()).trimEnd('/')
+        val serverUri = validateServerUrlSyntax(baseUrl, allowLanHttp)
+            ?: return 400 to gson.toJson(mapOf("code" to 400, "ok" to false, "message" to "服务器地址不符合安全要求"))
+        val username = params["username"]?.trim()?.takeIf { it.isNotEmpty() } ?: savedServer?.username.orEmpty()
+        val password = params["password"]?.takeIf { it.isNotEmpty() }
+            ?: savedServer?.let { secretStore.getSecret(secretKeyFor(it.id)) }.orEmpty()
+        val rootPath = if (type == TYPE_WEBDAV) {
+            normalizeWebDavPath(params["rootPath"]?.takeIf { it.isNotBlank() } ?: savedServer?.rootPath)
+        } else "/"
+
+        return try {
+            if (type == TYPE_SUBSONIC) {
+                val salt = saltGenerator()
+                val pingUrl = "$baseUrl/rest/ping.view?${buildSubsonicAuthQuery(username, password, salt)}"
+                val req = Request.Builder().url(pingUrl).get().build()
+                executeRequest(req, serverUri, allowLanHttp, 10L).use { resp ->
+                    if (!resp.isSuccessful) {
+                        return 200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "连接失败（HTTP ${resp.code}）"))
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val sub = runCatching { JsonParser.parseString(body).asJsonObject.getAsJsonObject("subsonic-response") }.getOrNull()
+                    if (sub?.get("status")?.asString == "ok") {
+                        val ver = sub.get("serverVersion")?.takeIf { !it.isJsonNull }?.asString
+                            ?: sub.get("version")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                        val serverType = sub.get("type")?.takeIf { !it.isJsonNull }?.asString ?: "OpenSubsonic"
+                        200 to gson.toJson(
+                            mapOf(
+                                "code" to 200,
+                                "ok" to true,
+                                "message" to "连接成功（$serverType ${ver.ifBlank { "" }}）".trim()
+                            )
+                        )
+                    } else {
+                        val errMsg = sub?.getAsJsonObject("error")?.get("message")?.asString ?: "账号或口令校验未通过"
+                        200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "认证失败：$errMsg"))
+                    }
+                }
+            } else {
+                val targetUrl = encodeWebDavRelativeUrl(baseUrl, rootPath)
+                val reqBuilder = Request.Builder()
+                    .url(targetUrl)
+                    .method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()))
+                    .header("Depth", "1")
+                if (username.isNotEmpty() || password.isNotEmpty()) {
+                    reqBuilder.header("Authorization", buildBasicAuthHeader(username, password))
+                }
+                executeRequest(reqBuilder.build(), serverUri, allowLanHttp, 10L).use { resp ->
+                    if (resp.code == 207 || resp.isSuccessful) {
+                        val xml = resp.body?.string().orEmpty()
+                        val parsed = parseWebDavPropfindXml(xml, baseUrl, rootPath, rootPath)
+                        200 to gson.toJson(
+                            mapOf(
+                                "code" to 200,
+                                "ok" to true,
+                                "message" to "连接成功（发现 ${parsed.folders.size} 个目录、${parsed.tracks.size} 首音频）"
+                            )
+                        )
+                    } else if (resp.code == 401 || resp.code == 403) {
+                        200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "WebDAV 鉴权失败（HTTP ${resp.code}），请检查用户名与密码"))
+                    } else {
+                        200 to gson.toJson(mapOf("code" to 200, "ok" to false, "message" to "WebDAV 连接失败（HTTP ${resp.code}）"))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            200 to gson.toJson(
+                mapOf(
+                    "code" to 200,
+                    "ok" to false,
+                    "message" to "无法连接到服务器，请检查地址、端口及网络环境"
+                )
+            )
+        }
+    }
+
+    fun browse(params: Map<String, String>): Pair<Int, String> {
+        val serverId = params["serverId"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val server = synchronized(lock) { configStore.loadServers().firstOrNull { it.id == serverId } }
+            ?: return 404 to gson.toJson(mapOf("code" to 404, "message" to "未找到对应的自托管服务器"))
+        val serverUri = validateServerUrlSyntax(server.baseUrl, server.allowLanHttp)
+            ?: return 400 to gson.toJson(mapOf("code" to 400, "message" to "服务器配置地址无效"))
+        val secret = secretStore.getSecret(secretKeyFor(server.id))
+
+        return try {
+            if (server.type == TYPE_SUBSONIC) {
+                browseSubsonic(server, serverUri, secret, params)
+            } else {
+                browseWebDav(server, serverUri, secret, params)
+            }
+        } catch (_: Exception) {
+            502 to gson.toJson(mapOf("code" to 502, "message" to "读取自托管曲库失败，请检查服务器连接"))
+        }
+    }
+
+    private fun browseSubsonic(
+        server: SelfHostedServerConfig,
+        serverUri: URI,
+        secret: String,
+        params: Map<String, String>
+    ): Pair<Int, String> {
+        val query = params["query"]?.trim()?.take(80).orEmpty()
+        val playlistId = params["playlistId"]?.trim()?.take(80).orEmpty()
+        val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
+
+        val playlists = if (query.isEmpty() && playlistId.isEmpty()) {
+            val plUrl = "${server.baseUrl}/rest/getPlaylists.view?$authQuery"
+            runCatching {
+                executeRequest(Request.Builder().url(plUrl).get().build(), serverUri, server.allowLanHttp).use { r ->
+                    if (r.isSuccessful) parseSubsonicPlaylists(r.body?.string().orEmpty()) else emptyList()
+                }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val tracksUrl = when {
+            playlistId.isNotEmpty() -> "${server.baseUrl}/rest/getPlaylist.view?$authQuery&id=${enc(playlistId)}"
+            query.isNotEmpty() -> "${server.baseUrl}/rest/search3.view?$authQuery&query=${enc(query)}&songCount=60&albumCount=0&artistCount=0"
+            else -> "${server.baseUrl}/rest/getRandomSongs.view?$authQuery&size=60"
+        }
+        val tracks = executeRequest(Request.Builder().url(tracksUrl).get().build(), serverUri, server.allowLanHttp).use { r ->
+            if (!r.isSuccessful) {
+                return 502 to gson.toJson(mapOf("code" to 502, "message" to "Navidrome 返回异常（HTTP ${r.code}）"))
+            }
+            parseSubsonicTrackList(r.body?.string().orEmpty())
+        }
+
+        return 200 to gson.toJson(
+            mapOf(
+                "code" to 200,
+                "serverId" to server.id,
+                "serverType" to server.type,
+                "currentPath" to "/",
+                "parentPath" to null,
+                "folders" to emptyList<Any>(),
+                "playlists" to playlists,
+                "tracks" to tracks
+            )
+        )
+    }
+
+    private fun browseWebDav(
+        server: SelfHostedServerConfig,
+        serverUri: URI,
+        secret: String,
+        params: Map<String, String>
+    ): Pair<Int, String> {
+        val requestedPath = params["path"]?.takeIf { it.isNotBlank() } ?: server.rootPath
+        val normPath = normalizeWebDavPath(requestedPath)
+        val effectivePath = if (!isWithinWebDavRoot(normPath, server.rootPath)) {
+            server.rootPath
+        } else {
+            normPath
+        }
+        val targetUrl = encodeWebDavRelativeUrl(server.baseUrl, effectivePath)
+        val reqBuilder = Request.Builder()
+            .url(targetUrl)
+            .method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml; charset=utf-8".toMediaType()))
+            .header("Depth", "1")
+        if (server.username.isNotEmpty() || secret.isNotEmpty()) {
+            reqBuilder.header("Authorization", buildBasicAuthHeader(server.username, secret))
+        }
+        val result = executeRequest(reqBuilder.build(), serverUri, server.allowLanHttp).use { r ->
+            if (r.code == 401 || r.code == 403) {
+                return 401 to gson.toJson(mapOf("code" to 401, "message" to "WebDAV 认证失败，请更新密码"))
+            }
+            if (r.code != 207 && !r.isSuccessful) {
+                return 502 to gson.toJson(mapOf("code" to 502, "message" to "WebDAV 目录读取失败（HTTP ${r.code}）"))
+            }
+            parseWebDavPropfindXml(r.body?.string().orEmpty(), server.baseUrl, effectivePath, server.rootPath)
+        }
+        val query = params["query"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val filteredTracks = if (query.isEmpty()) {
+            result.tracks
+        } else {
+            result.tracks.filter {
+                it.title.lowercase(Locale.ROOT).contains(query) ||
+                    it.artist.lowercase(Locale.ROOT).contains(query)
+            }
+        }
+        return 200 to gson.toJson(
+            mapOf(
+                "code" to 200,
+                "serverId" to server.id,
+                "serverType" to server.type,
+                "currentPath" to result.currentPath,
+                "parentPath" to result.parentPath,
+                "folders" to result.folders,
+                "playlists" to emptyList<Any>(),
+                "tracks" to filteredTracks
+            )
+        )
+    }
+
+    fun openStream(serverId: String, item: String, rangeHeader: String?): ProxiedStream? {
+        val cleanId = serverId.trim().lowercase(Locale.ROOT)
+        val cleanItem = item.trim()
+        if (!SERVER_ID_REGEX.matches(cleanId) || cleanItem.isEmpty()) return null
+        val server = synchronized(lock) { configStore.loadServers().firstOrNull { it.id == cleanId } } ?: return null
+        val serverUri = validateServerUrlSyntax(server.baseUrl, server.allowLanHttp) ?: return null
+        val secret = secretStore.getSecret(secretKeyFor(server.id))
+
+        val reqBuilder = Request.Builder().get().header("Accept-Encoding", "identity")
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
+            reqBuilder.header("Range", rangeHeader)
+        }
+        val targetUrl = if (server.type == TYPE_SUBSONIC) {
+            val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
+            "${server.baseUrl}/rest/stream.view?$authQuery&id=${enc(cleanItem)}"
+        } else {
+            val normPath = normalizeWebDavPath(cleanItem)
+            if (!isWithinWebDavRoot(normPath, server.rootPath)) return null
+            if (server.username.isNotEmpty() || secret.isNotEmpty()) {
+                reqBuilder.header("Authorization", buildBasicAuthHeader(server.username, secret))
+            }
+            encodeWebDavRelativeUrl(server.baseUrl, normPath)
+        }
+
+        val resp = runCatching {
+            executeRequest(reqBuilder.url(targetUrl).build(), serverUri, server.allowLanHttp, 30L)
+        }.getOrNull() ?: return null
+
+        val body = resp.body
+        if ((resp.code != 200 && resp.code != 206) || body == null) {
+            runCatching { resp.close() }
+            return null
+        }
+
+        val suffix = cleanItem.substringAfterLast('.', "")
+        val rawMime = resp.header("Content-Type")
+            ?: body.contentType()?.let { "${it.type}/${it.subtype}" }
+        val contentType = rawMime
+            ?.substringBefore(';')
+            ?.trim()
+            ?.takeIf { it.startsWith("audio/") || it == "application/octet-stream" }
+            ?: guessAudioMimeForSuffix(suffix)
+
+        val closed = AtomicBoolean(false)
+        val closeResponseOnce = {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { resp.close() }
+            }
+        }
+        val wrappedStream = object : FilterInputStream(body.byteStream()) {
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    closeResponseOnce()
+                }
+            }
+        }
+
+        return ProxiedStream(
+            statusCode = resp.code,
+            contentType = contentType,
+            contentLength = body.contentLength(),
+            contentRange = resp.header("Content-Range"),
+            acceptRanges = resp.header("Accept-Ranges") ?: "bytes",
+            stream = wrappedStream,
+            onClose = closeResponseOnce
+        )
+    }
+
+    fun fetchCover(serverId: String, coverId: String): Pair<String, ByteArray>? {
+        val cleanId = serverId.trim().lowercase(Locale.ROOT)
+        val cleanCover = coverId.trim()
+        if (!SERVER_ID_REGEX.matches(cleanId) || cleanCover.isEmpty()) return null
+        val server = synchronized(lock) { configStore.loadServers().firstOrNull { it.id == cleanId } } ?: return null
+        if (server.type != TYPE_SUBSONIC) return null
+        val serverUri = validateServerUrlSyntax(server.baseUrl, server.allowLanHttp) ?: return null
+        val secret = secretStore.getSecret(secretKeyFor(server.id))
+        val authQuery = buildSubsonicAuthQuery(server.username, secret, saltGenerator())
+        val coverUrl = "${server.baseUrl}/rest/getCoverArt.view?$authQuery&id=${enc(cleanCover)}&size=300"
+
+        return runCatching {
+            executeRequest(Request.Builder().url(coverUrl).get().build(), serverUri, server.allowLanHttp, 10L).use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val rawMime = resp.header("Content-Type")
+                    ?: body.contentType()?.let { "${it.type}/${it.subtype}" }
+                val mime = rawMime?.substringBefore(';')?.trim().orEmpty()
+                if (!mime.startsWith("image/")) return@use null
+                val bytes = body.bytes()
+                if (bytes.isEmpty() || bytes.size > MAX_COVER_BYTES) return@use null
+                mime to bytes
+            }
+        }.getOrNull()
+    }
+}
