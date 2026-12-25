@@ -568,6 +568,14 @@ class PlatformAuthProxy internal constructor(
             return filtered
         }
 
+        private val QQ_PLACEHOLDER_NICK_REGEX = Regex("^[?？\\uFFFD\\s]+$")
+
+        internal fun sanitizeQqNickname(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() || QQ_PLACEHOLDER_NICK_REGEX.matches(trimmed)) return ""
+            return trimmed
+        }
+
         internal fun computeQqGtk(cookieMap: Map<String, String>): Long {
             val secret = cookieMap["p_skey"]?.takeIf { it.isNotBlank() }
                 ?: cookieMap["skey"]?.takeIf { it.isNotBlank() }
@@ -1577,12 +1585,22 @@ class PlatformAuthProxy internal constructor(
             }
         }
 
+        val dissHostname = sanitizeQqNickname(
+            dataObj.get("hostname")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+        )
+
         if (!hasPositiveSessionIdentity) {
             val hasEncryptUin = !dataObj.get("encrypt_uin")
                 ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                 ?.asString?.trim().isNullOrEmpty()
             if (allowSelfProfileFallbackOnDiss || hasEncryptUin) {
-                return verifyQqSelfProfileHomepage(uid, normalizedCookie, gtk, callTimeoutMs)
+                return verifyQqSelfProfileHomepage(
+                    uid = uid,
+                    normalizedCookie = normalizedCookie,
+                    gtk = gtk,
+                    callTimeoutMs = callTimeoutMs,
+                    fallbackHostname = dissHostname
+                )
             }
             return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
@@ -1609,10 +1627,11 @@ class PlatformAuthProxy internal constructor(
         uid: String,
         normalizedCookie: String,
         gtk: Long,
-        callTimeoutMs: Long? = null
+        callTimeoutMs: Long? = null,
+        fallbackHostname: String = ""
     ): QqAuthVerifyResult {
         val url =
-            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&reqfrom=1&g_tk=$gtk&format=json&inCharset=utf8&outCharset=utf-8"
+            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&reqfrom=1&utf8=1&g_tk=$gtk&format=json&inCharset=utf8&outCharset=utf-8"
         val req = Request.Builder().url(url).get()
             .header("User-Agent", BROWSER_UA)
             .header("Referer", QQ_REFERER)
@@ -1720,9 +1739,10 @@ class PlatformAuthProxy internal constructor(
         val encryptUin = creatorObj.get("encrypt_uin")
             ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
             ?.asString?.trim().orEmpty()
-        val nick = creatorObj.get("nick")
+        val rawNick = creatorObj.get("nick")
             ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
             ?.asString?.trim().orEmpty()
+        val cleanNick = sanitizeQqNickname(rawNick)
         val headpic = upgradeHttps(
             creatorObj.get("headpic")
                 ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
@@ -1755,7 +1775,7 @@ class PlatformAuthProxy internal constructor(
             }
         }
 
-        if (!matchedCreatorUin && encryptUin.isEmpty() && nick.isEmpty()) {
+        if (!matchedCreatorUin && encryptUin.isEmpty() && rawNick.isEmpty()) {
             return QqAuthVerifyResult(
                 outcome = QqAuthVerifyOutcome.RETRYABLE_UNVERIFIED,
                 reason = "unverified_identity",
@@ -1764,12 +1784,14 @@ class PlatformAuthProxy internal constructor(
             )
         }
 
+        val resolvedNick = cleanNick.ifEmpty { fallbackHostname }
+
         return QqAuthVerifyResult(
             outcome = QqAuthVerifyOutcome.VERIFIED,
             reason = "verified",
             httpStatus = 200,
             message = "QQ 音乐登录态核验通过",
-            verifiedNickname = nick,
+            verifiedNickname = resolvedNick,
             verifiedAvatar = headpic
         )
     }
@@ -1779,11 +1801,11 @@ class PlatformAuthProxy internal constructor(
         cookie: String,
         fallbackNick: String = ""
     ): Map<String, Any> {
-        var nickname = fallbackNick.trim().ifEmpty { "QQ 音乐用户 $uid" }
+        var nickname = sanitizeQqNickname(fallbackNick).ifEmpty { "QQ 音乐用户 $uid" }
         var avatar = "https://q1.qlogo.cn/g?b=qq&nk=$uid&s=140"
         runCatching {
             val req = Request.Builder()
-                .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=${enc(uid)}&reqfrom=1&format=json&inCharset=utf8&outCharset=utf-8")
+                .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=${enc(uid)}&reqfrom=1&utf8=1&format=json&inCharset=utf8&outCharset=utf-8")
                 .get()
                 .header("User-Agent", BROWSER_UA)
                 .header("Referer", QQ_REFERER)
@@ -1794,9 +1816,9 @@ class PlatformAuthProxy internal constructor(
                 val raw = resp.bodyBytes.toString(Charsets.UTF_8)
                 val root = JsonParser.parseString(raw).asJsonObject
                 val creator = root.getAsJsonObject("data")?.getAsJsonObject("creator")
-                val nick = creator?.get("nick")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                val nick = sanitizeQqNickname(creator?.get("nick")?.takeIf { !it.isJsonNull }?.asString)
                 val head = upgradeHttps(creator?.get("headpic")?.takeIf { !it.isJsonNull }?.asString)
-                if (!nick.isNullOrBlank()) nickname = nick
+                if (nick.isNotEmpty()) nickname = nick
                 if (head.isNotBlank()) avatar = head
             }
         }

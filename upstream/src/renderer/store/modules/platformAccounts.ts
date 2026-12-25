@@ -725,6 +725,26 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
   const retryQqRecovery = (): Promise<QqRecoveryResult> =>
     recoverQqAccountIfNeeded({ manual: true });
 
+  const patchQqProfileDisplay = (uid: string, nickname: string, avatar?: string): boolean => {
+    const cleanUid = normalizeQqUin(uid);
+    const current = qqProfile.value;
+    if (!cleanUid || !current || normalizeQqUin(current.uid) !== cleanUid) return false;
+    const cleanNick = String(nickname || '').trim();
+    if (!cleanNick || /^[?？\uFFFD\s]+$/.test(cleanNick)) return false;
+    const nextAvatar =
+      typeof avatar === 'string' && avatar.trim() ? avatar.trim() : current.avatar;
+    qqProfile.value = {
+      ...current,
+      nickname: cleanNick,
+      avatar: nextAvatar
+    };
+    const persisted = persistProfiles();
+    if (persisted) {
+      qqProfilePersisted.value = true;
+    }
+    return persisted;
+  };
+
   return {
     bilibiliProfile,
     qqProfile,
@@ -742,6 +762,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     unbindBilibili,
     bindQq,
     unbindQq,
+    patchQqProfileDisplay,
     recoverQqAccountIfNeeded,
     retryQqRecovery
   };

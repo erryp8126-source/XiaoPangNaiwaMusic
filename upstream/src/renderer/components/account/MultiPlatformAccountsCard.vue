@@ -143,17 +143,19 @@
 
       <!-- QQ 音乐 -->
       <div
-        class="rounded-xl bg-white/95 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.06] p-3 flex items-center justify-between gap-3"
+        class="rounded-xl bg-white/95 dark:bg-[#131316] border border-slate-200/70 dark:border-white/[0.06] p-3 flex flex-wrap items-center justify-between gap-2.5"
       >
-        <div class="flex items-center gap-3 min-w-0">
+        <div class="flex items-center gap-3 min-w-0 flex-1 basis-[210px]">
           <img
             v-if="
               platformAccountsStore.qqProfile?.avatar &&
+              !qqAvatarFailed &&
               (platformAccountsStore.isQqBound || platformAccountsStore.qqNeedsReauth)
             "
             :src="getImgUrl(platformAccountsStore.qqProfile.avatar)"
             alt="QQ 音乐头像"
             class="w-9 h-9 rounded-full object-cover flex-shrink-0 border border-emerald-200/80 dark:border-emerald-400/25"
+            @error="qqAvatarFailed = true"
           />
           <div
             v-else
@@ -181,7 +183,7 @@
           </div>
         </div>
 
-        <div class="flex items-center gap-1.5 flex-shrink-0">
+        <div class="flex items-center gap-1.5 flex-shrink-0 ml-auto">
           <template v-if="platformAccountsStore.isQqBound">
             <button
               v-if="qqCardView.showRetryButton"
@@ -359,10 +361,11 @@
           >
             <div class="flex items-center gap-2.5 min-w-0">
               <img
-                v-if="pl.cover"
+                v-if="pl.cover && !failedQqCovers[pl.tid]"
                 :src="getImgUrl(pl.cover)"
                 alt=""
                 class="w-11 h-11 rounded-lg object-cover flex-shrink-0"
+                @error="failedQqCovers[pl.tid] = true"
               />
               <div
                 v-else
@@ -407,7 +410,7 @@
 
 <script setup lang="ts">
 import { useDialog, useMessage } from 'naive-ui';
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
@@ -419,7 +422,8 @@ import {
   fetchQqPlaylistDetail,
   fetchQqPlaylists,
   type QqBoundPlaylistSummary,
-  type QqBoundPlaylistTrack
+  type QqBoundPlaylistTrack,
+  verifyQqProfile
 } from '@/api/platformBind';
 import PlatformBindModal from '@/components/account/PlatformBindModal.vue';
 import { usePlatformAccountsStore } from '@/store/modules/platformAccounts';
@@ -428,6 +432,7 @@ import { encodeExternalTrackId } from '@/utils/externalTrack';
 import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
+import { isAndroid as isNativeAndroidBridge, isIOSNativeEnv } from '@/utils/androidBridge';
 import { getLoginTypeLabel } from '@/utils/auth';
 import { getQqAccountCardViewState } from '@/utils/qqAuthUiState';
 import { syncTombstoneStore } from '@/utils/syncTombstones';
@@ -526,6 +531,48 @@ const showQqPlaylistModal = ref(false);
 const qqPlaylistsLoading = ref(false);
 const qqPlaylists = ref<QqBoundPlaylistSummary[]>([]);
 const importingQqTid = ref('');
+const failedQqCovers = ref<Record<string, boolean>>({});
+const qqAvatarFailed = ref(false);
+let refreshedNicknameForUid = '';
+
+watch(
+  () => platformAccountsStore.qqProfile?.avatar,
+  () => {
+    qqAvatarFailed.value = false;
+  }
+);
+
+const maybeRefreshGarbledQqNickname = async () => {
+  if (!platformAccountsStore.isQqBound) return;
+  const profile = platformAccountsStore.qqProfile;
+  const uid = String(profile?.uid || '').trim();
+  const nick = String(profile?.nickname || '').trim();
+  if (!uid || refreshedNicknameForUid === uid) return;
+  if (nick && !/^[?？\uFFFD\s]+$/.test(nick)) return;
+  const cookie = platformAccountsStore.getQqCookie();
+  if (!cookie) return;
+  refreshedNicknameForUid = uid;
+  const androidLocalOnly =
+    typeof window !== 'undefined' &&
+    isNativeAndroidBridge() &&
+    !isIOSNativeEnv() &&
+    !(window as unknown as { electron?: unknown }).electron;
+  try {
+    const res: any = await verifyQqProfile(cookie, { androidLocalLoopbackOnly: androidLocalOnly });
+    const body = res?.data;
+    const nextNick = String(body?.profile?.nickname || '').trim();
+    const nextAvatar = String(body?.profile?.avatar || '').trim();
+    if (body?.verified && nextNick && !/^[?？\uFFFD\s]+$/.test(nextNick)) {
+      platformAccountsStore.patchQqProfileDisplay(uid, nextNick, nextAvatar);
+    }
+  } catch {
+    // 静默忽略，下次进入再试
+  }
+};
+
+onMounted(() => {
+  void maybeRefreshGarbledQqNickname();
+});
 
 const formatDuration = (sec: number): string => {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -704,6 +751,7 @@ const openQqPlaylists = async () => {
   showQqPlaylistModal.value = true;
   qqPlaylistsLoading.value = true;
   qqPlaylists.value = [];
+  failedQqCovers.value = {};
   try {
     const res: any = await fetchQqPlaylists(uid, cookie);
     qqPlaylists.value = Array.isArray(res?.data?.playlists) ? res.data.playlists : [];

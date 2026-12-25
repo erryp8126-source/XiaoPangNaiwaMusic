@@ -1377,5 +1377,32 @@ class PlatformAuthProxyTest {
         assertEquals(502, mmStatus)
         assertEquals("identity_mismatch", mmJson.get("reason").asString)
         assertFalse(mmJson.get("verified").asBoolean)
+
+        // 4. Placeholder '?' nickname from homepage CGI falls back to clean UTF-8 hostname from diss endpoint
+        assertEquals("", PlatformAuthProxy.sanitizeQqNickname("?"))
+        assertEquals("", PlatformAuthProxy.sanitizeQqNickname("???"))
+        assertEquals("聆风吟", PlatformAuthProxy.sanitizeQqNickname(" 聆风吟 "))
+
+        val garbledNickProxy = PlatformAuthProxy(qqHttpExecutor = { req ->
+            val u = req.url.toString()
+            if (u.contains("fcg_user_created_diss")) {
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"encrypt_uin":"oKnzoe6*","hostname":"聆风吟","disslist":[]}}""".toByteArray(Charsets.UTF_8)
+                )
+            } else {
+                assertTrue("must request utf8=1 on homepage CGI", u.contains("utf8=1"))
+                PlatformAuthProxy.QqHttpResponse(
+                    200,
+                    "application/json",
+                    """{"code":0,"subcode":0,"data":{"creator":{"encrypt_uin":"oKnzoe6*","nick":"?","headpic":"https://q1.qlogo.cn/g?b=qq&nk=987654321&s=140"},"mydiss":{"num":1}}}""".toByteArray(Charsets.UTF_8)
+                )
+            }
+        })
+        val (gnStatus, gnJson) = parseBody(garbledNickProxy.handle("/bind/qq/profile", mapOf("cookie" to synthCookie)))
+        assertEquals(200, gnStatus)
+        assertTrue(gnJson.get("verified").asBoolean)
+        assertEquals("聆风吟", gnJson.getAsJsonObject("profile").get("nickname").asString)
     }
 }
