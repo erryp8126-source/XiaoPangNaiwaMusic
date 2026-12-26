@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * 离线曲库覆盖量化与「点击到出声」前后对比基准脚本（仅本地/离线诊断使用，不进用户端、不部署）
+ * 离线曲库覆盖量化与「首块数据模拟」前后对比基准脚本（仅本地/离线诊断使用，不进用户端、不部署）
+ *
+ * 说明：本脚本通过读取音频首个非空数据块模拟起播耗时，不代表真机解码出声。
  *
  * 用法：
  *   node scripts/offline-coverage-benchmark.mjs [--out <report.md>] [--json <report.json>] [--limit 60]
@@ -10,6 +12,49 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+
+import {
+  BENCHMARK_METHODOLOGY_NOTES,
+  CACHE_REPEAT_WINDOW_LIMIT,
+  bufferInitialAudioChunk as bufferInitialAudioChunkCore,
+  buildComparisonMarkdownLines,
+  classifyFirstChunkError,
+  createAbortError,
+  createSongRaceTracer,
+  createTimeoutError,
+  isAbortLikeError,
+  isTimeoutLikeError,
+  normalizeTraceSource,
+  pct,
+  percentile,
+  runBoundedProviderResolve,
+  sleepWithSignal,
+  summarizeBenchmarkComparison,
+  summarizeCacheRepeats,
+  summarizeLatencySeries,
+  summarizePairedComparison
+} from './lib/coverage-benchmark-helpers.mjs';
+
+export {
+  BENCHMARK_METHODOLOGY_NOTES,
+  CACHE_REPEAT_WINDOW_LIMIT,
+  buildComparisonMarkdownLines,
+  classifyFirstChunkError,
+  createAbortError,
+  createSongRaceTracer,
+  createTimeoutError,
+  isAbortLikeError,
+  isTimeoutLikeError,
+  normalizeTraceSource,
+  pct,
+  percentile,
+  runBoundedProviderResolve,
+  sleepWithSignal,
+  summarizeBenchmarkComparison,
+  summarizeCacheRepeats,
+  summarizeLatencySeries,
+  summarizePairedComparison
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,18 +110,11 @@ function parseArgs(argv) {
   return opts;
 }
 
-function percentile(sortedAsc, p) {
-  if (!sortedAsc.length) return 0;
-  const idx = (sortedAsc.length - 1) * p;
-  const lo = Math.floor(idx);
-  const hi = Math.ceil(idx);
-  if (lo === hi) return Math.round(sortedAsc[lo]);
-  return Math.round(sortedAsc[lo] + (sortedAsc[hi] - sortedAsc[lo]) * (idx - lo));
-}
-
-function pct(num, den) {
-  if (!den) return '0.0%';
-  return `${((num / den) * 100).toFixed(1)}%`;
+function boundTimeout(defaultMs, overrideMs) {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return Math.max(1, Math.min(defaultMs, Math.round(overrideMs)));
+  }
+  return defaultMs;
 }
 
 function parseJsonLenient(text) {
@@ -128,37 +166,99 @@ function convertSingleQuotedJson(raw) {
   return out;
 }
 
-async function fetchTextWithTimeout(url, headers = {}, timeoutMs = 4000, signal) {
-  const tSig = AbortSignal.timeout(timeoutMs);
-  const combined = signal ? AbortSignal.any([tSig, signal]) : tSig;
-  const resp = await fetch(url, {
-    headers: { 'User-Agent': DEFAULT_UA, ...headers },
-    signal: combined,
-    redirect: 'follow'
-  });
-  if (!resp.ok) {
-    await resp.body?.cancel?.().catch(() => {});
-    const err = new Error(`HTTP_${resp.status}`);
-    err.status = resp.status;
-    throw err;
+async function fetchTextWithTimeout(url, headers = {}, timeoutMs = 4000, signal, fetchImpl = globalThis.fetch) {
+  if (signal?.aborted) {
+    throw createAbortError('Request aborted before start');
   }
-  return await resp.text();
+  const effectiveTimeoutMs = Math.max(1, Number(timeoutMs) || 4000);
+  const localCtrl = new AbortController();
+  let localTimedOut = false;
+  let timer = null;
+  let rejectOnControl = null;
+
+  const controlPromise = new Promise((_, reject) => {
+    rejectOnControl = reject;
+  });
+  controlPromise.catch(() => {});
+
+  const onParentAbort = () => {
+    if (!localCtrl.signal.aborted) {
+      localCtrl.abort(createAbortError('Request aborted'));
+    }
+    rejectOnControl?.(createAbortError('Request aborted'));
+  };
+
+  if (signal) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  timer = setTimeout(() => {
+    localTimedOut = true;
+    if (!localCtrl.signal.aborted) {
+      localCtrl.abort(createTimeoutError('Request timeout'));
+    }
+    rejectOnControl?.(createTimeoutError('Request timeout'));
+  }, effectiveTimeoutMs);
+
+  let resp = null;
+  try {
+    const fetchPromise = Promise.resolve().then(() =>
+      fetchImpl(url, {
+        headers: { 'User-Agent': DEFAULT_UA, ...headers },
+        signal: localCtrl.signal,
+        redirect: 'follow'
+      })
+    );
+    fetchPromise
+      .then((lateResp) => {
+        if (localCtrl.signal.aborted && lateResp !== resp) {
+          lateResp?.body?.cancel?.().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    resp = await Promise.race([fetchPromise, controlPromise]);
+    if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => {});
+      const err = new Error(`HTTP_${resp.status}`);
+      err.status = resp.status;
+      throw err;
+    }
+    const textPromise = Promise.resolve().then(() => resp.text());
+    textPromise.catch(() => {});
+    return await Promise.race([textPromise, controlPromise]);
+  } catch (err) {
+    if (signal?.aborted) throw createAbortError('Request aborted');
+    if (localTimedOut) throw createTimeoutError('Request timeout');
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    signal?.removeEventListener?.('abort', onParentAbort);
+  }
 }
 
-async function fetchGdJsonWithRetry(url, timeoutMs = 4200, signal) {
+export async function fetchGdJsonWithRetry(
+  url,
+  timeoutMs = 4200,
+  signal,
+  { fetchImpl = globalThis.fetch, sleepFn = sleepWithSignal } = {}
+) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (signal?.aborted) throw new Error('ABORTED');
+    if (signal?.aborted) throw createAbortError('ABORTED');
     try {
-      const text = await fetchTextWithTimeout(url, GDSTUDIO_HEADERS, timeoutMs, signal);
+      const text = await fetchTextWithTimeout(url, GDSTUDIO_HEADERS, timeoutMs, signal, fetchImpl);
       const parsed = parseJsonLenient(text);
       if (parsed !== null) return parsed;
       throw new Error('INVALID_JSON');
     } catch (e) {
       lastErr = e;
-      if (signal?.aborted) throw e;
-      if (attempt < 2 && (e?.status === 503 || e?.status === 429 || /timeout|abort/i.test(String(e)))) {
-        await new Promise((r) => setTimeout(r, attempt === 0 ? 550 : 950));
+      if (signal?.aborted || isAbortLikeError(e)) throw e;
+      if (attempt < 2 && (e?.status === 503 || e?.status === 429 || isTimeoutLikeError(e))) {
+        await sleepFn(attempt === 0 ? 550 : 950, signal);
         continue;
       }
       throw e;
@@ -275,7 +375,7 @@ async function evalNeteaseOfficial(song, { skipProbe = false, signal } = {}) {
       cookie,
       realIP: DEFAULT_CN_IP
     });
-    if (signal?.aborted) throw new Error('ABORTED');
+    if (signal?.aborted) throw createAbortError('ABORTED');
     const detail = res?.body?.data?.[0];
     const rawUrl = String(detail?.url || '').replace(/^http:\/\/([^/]*\.126\.net\/)/i, 'https://$1').trim();
     const isTrial = isRestrictedAudioPreview(detail, song.durationMs);
@@ -302,24 +402,28 @@ async function evalNeteaseOfficial(song, { skipProbe = false, signal } = {}) {
     });
     return { searched: true, gotUrl: true, verified: ok, url: ok ? rawUrl : '', br, error: ok ? null : 'probe-failed', ms: performance.now() - t0 };
   } catch (e) {
-    return { searched: true, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), ms: performance.now() - t0 };
+    return { searched: true, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), rawError: e, ms: performance.now() - t0 };
   }
 }
 
-async function evalPyncmd(song, { skipProbe = false, signal } = {}) {
+async function evalPyncmd(song, { skipProbe = false, signal, timeoutMs } = {}) {
   const t0 = performance.now();
   if (!song.neteaseId) {
     return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'no-netease-id', ms: performance.now() - t0 };
   }
+  const reqTimeout = boundTimeout(3800, timeoutMs);
   try {
     let gotAnyUrl = false;
     for (const br of ['999', '320']) {
-      if (signal?.aborted) throw new Error('ABORTED');
+      if (signal?.aborted) throw createAbortError('ABORTED');
       const json = await fetchGdJsonWithRetry(
         `https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=${encodeURIComponent(song.neteaseId)}&br=${br}`,
-        3800,
+        reqTimeout,
         signal
-      ).catch(() => null);
+      ).catch((err) => {
+        if (signal?.aborted || isAbortLikeError(err)) throw err;
+        return null;
+      });
       const rawUrl = String(json?.url || '').replace(/\\/g, '').replace(/^http:\/\/([^/]*\.126\.net\/)/i, 'https://$1').trim();
       if (!rawUrl || !rawUrl.startsWith('http')) continue;
       gotAnyUrl = true;
@@ -339,24 +443,26 @@ async function evalPyncmd(song, { skipProbe = false, signal } = {}) {
     }
     return { searched: true, gotUrl: gotAnyUrl, verified: false, url: '', br: 0, error: gotAnyUrl ? 'probe-failed' : 'empty-url', ms: performance.now() - t0 };
   } catch (e) {
-    return { searched: true, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), ms: performance.now() - t0 };
+    return { searched: true, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), rawError: e, ms: performance.now() - t0 };
   }
 }
 
-async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal } = {}) {
+async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal, timeoutMs } = {}) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
   const subSources = sourceName === 'gdmusic' ? ['joox', 'netease'] : [sourceName];
+  const reqTimeout = boundTimeout(4200, timeoutMs);
   let searched = false;
   let gotAnyUrl = false;
   let lastError = null;
+  let lastRawError = null;
 
   for (const src of subSources) {
     if (signal?.aborted) break;
     try {
       const list = await fetchGdJsonWithRetry(
         `https://music-api.gdstudio.xyz/api.php?types=search&source=${encodeURIComponent(src)}&name=${encodeURIComponent(keyword)}&count=8&pages=1`,
-        4200,
+        reqTimeout,
         signal
       );
       if (!Array.isArray(list) || list.length === 0) continue;
@@ -381,7 +487,7 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal 
         const brParam = src === 'joox' ? '320' : '999';
         const urlJson = await fetchGdJsonWithRetry(
           `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(src)}&id=${encodeURIComponent(String(trackId))}&br=${brParam}`,
-          4200,
+          reqTimeout,
           signal
         );
         const rawUrl = String(urlJson?.url || '').replace(/\\/g, '').trim();
@@ -403,6 +509,7 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal 
       }
     } catch (e) {
       lastError = String(e?.message || e);
+      lastRawError = e;
     }
   }
   return {
@@ -412,18 +519,21 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal 
     url: '',
     br: 0,
     error: lastError || (gotAnyUrl ? 'probe-failed' : searched ? 'empty-url' : 'not-found'),
+    rawError: lastRawError,
     ms: performance.now() - t0
   };
 }
 
-async function evalMigu(song, { skipProbe = false, signal } = {}) {
+async function evalMigu(song, { skipProbe = false, signal, timeoutMs } = {}) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
+  const searchTimeout = boundTimeout(3800, timeoutMs);
+  const infoTimeout = boundTimeout(3500, timeoutMs);
   try {
     const searchText = await fetchTextWithTimeout(
       `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keyword)}&pageNo=1&pageSize=8&searchSwitch=%7B%22song%22%3A1%7D`,
       { Referer: 'https://m.music.migu.cn/', channel: '0140210' },
-      3800,
+      searchTimeout,
       signal
     );
     const root = parseJsonLenient(searchText);
@@ -451,9 +561,12 @@ async function evalMigu(song, { skipProbe = false, signal } = {}) {
       const infoText = await fetchTextWithTimeout(
         `https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${encodeURIComponent(copyrightId)}&resourceType=2`,
         {},
-        3500,
+        infoTimeout,
         signal
-      ).catch(() => null);
+      ).catch((err) => {
+        if (signal?.aborted || isAbortLikeError(err)) throw err;
+        return null;
+      });
       const infoRoot = infoText ? parseJsonLenient(infoText) : null;
       const resObj = Array.isArray(infoRoot?.resource) ? infoRoot.resource[0] : null;
       const formats = resObj?.newRateFormats || resObj?.rateFormats || [];
@@ -493,18 +606,20 @@ async function evalMigu(song, { skipProbe = false, signal } = {}) {
     }
     return { searched: true, gotUrl: gotAnyUrl, verified: false, url: '', br: 0, error: gotAnyUrl ? 'probe-failed' : 'empty-url', ms: performance.now() - t0 };
   } catch (e) {
-    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), ms: performance.now() - t0 };
+    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), rawError: e, ms: performance.now() - t0 };
   }
 }
 
-async function evalKugou(song, { skipProbe = false, signal } = {}) {
+async function evalKugou(song, { skipProbe = false, signal, timeoutMs } = {}) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
+  const searchTimeout = boundTimeout(3800, timeoutMs);
+  const playTimeout = boundTimeout(3500, timeoutMs);
   try {
     const searchText = await fetchTextWithTimeout(
       `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(keyword)}&page=1&pagesize=8&showtype=1`,
       {},
-      3800,
+      searchTimeout,
       signal
     );
     const root = parseJsonLenient(searchText);
@@ -530,9 +645,12 @@ async function evalKugou(song, { skipProbe = false, signal } = {}) {
       const playText = await fetchTextWithTimeout(
         `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash)}&album_id=${encodeURIComponent(albumId)}&mid=1`,
         { Cookie: 'kg_mid=2333; kg_dfid=2333' },
-        3500,
+        playTimeout,
         signal
-      ).catch(() => null);
+      ).catch((err) => {
+        if (signal?.aborted || isAbortLikeError(err)) throw err;
+        return null;
+      });
       const pData = playText ? parseJsonLenient(playText)?.data : null;
       const chosen = String(pData?.play_url || pData?.play_backup_url || '').trim();
       if (!chosen || !chosen.startsWith('http')) continue;
@@ -553,18 +671,20 @@ async function evalKugou(song, { skipProbe = false, signal } = {}) {
     }
     return { searched: true, gotUrl: gotAnyUrl, verified: false, url: '', br: 0, error: gotAnyUrl ? 'probe-failed' : 'empty-url', ms: performance.now() - t0 };
   } catch (e) {
-    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), ms: performance.now() - t0 };
+    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), rawError: e, ms: performance.now() - t0 };
   }
 }
 
-async function evalKuwo(song, { skipProbe = false, signal } = {}) {
+async function evalKuwo(song, { skipProbe = false, signal, timeoutMs } = {}) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
+  const searchTimeout = boundTimeout(3800, timeoutMs);
+  const urlTimeout = boundTimeout(3500, timeoutMs);
   try {
     const searchText = await fetchTextWithTimeout(
       `http://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=8`,
       {},
-      3800,
+      searchTimeout,
       signal
     );
     const root = parseJsonLenient(searchText) || parseJsonLenient(convertSingleQuotedJson(searchText));
@@ -598,7 +718,10 @@ async function evalKuwo(song, { skipProbe = false, signal } = {}) {
           pick: (j) => j?.data?.url
         }
       ]) {
-        const txt = await fetchTextWithTimeout(candidateReq.url, candidateReq.headers, 3500, signal).catch(() => null);
+        const txt = await fetchTextWithTimeout(candidateReq.url, candidateReq.headers, urlTimeout, signal).catch((err) => {
+          if (signal?.aborted || isAbortLikeError(err)) throw err;
+          return null;
+        });
         const parsed = txt ? parseJsonLenient(txt) : null;
         const playUrl = String(candidateReq.pick(parsed) || '').trim();
         if (!playUrl || !playUrl.startsWith('http')) continue;
@@ -620,43 +743,17 @@ async function evalKuwo(song, { skipProbe = false, signal } = {}) {
     }
     return { searched: true, gotUrl: gotAnyUrl, verified: false, url: '', br: 0, error: gotAnyUrl ? 'probe-failed' : 'empty-url', ms: performance.now() - t0 };
   } catch (e) {
-    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), ms: performance.now() - t0 };
+    return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: String(e?.message || e), rawError: e, ms: performance.now() - t0 };
   }
 }
 
-// ==================== Click-to-Sound Simulation ====================
+// ==================== First-Chunk Simulation ====================
 
-async function bufferInitialAudioChunk(url, signal, timeoutMs = 4500) {
-  const tSig = AbortSignal.timeout(timeoutMs);
-  const combined = signal ? AbortSignal.any([tSig, signal]) : tSig;
-  const resp = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'User-Agent': DEFAULT_UA,
-      Range: 'bytes=0-32767'
-    },
-    signal: combined,
-    redirect: 'follow'
+export async function bufferInitialAudioChunk(url, signal, timeoutMs = 4500, options = {}) {
+  return bufferInitialAudioChunkCore(url, signal, timeoutMs, {
+    defaultUa: DEFAULT_UA,
+    ...options
   });
-  try {
-    if (resp.status !== 200 && resp.status !== 206) {
-      throw new Error(`Audio HTTP ${resp.status}`);
-    }
-    const ct = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (ct.startsWith('text/') || ct === 'application/json') {
-      throw new Error(`Non-audio content-type: ${ct}`);
-    }
-    const reader = resp.body?.getReader?.();
-    if (reader) {
-      const first = await reader.read();
-      await reader.cancel().catch(() => {});
-      if (!first?.value || first.value.byteLength === 0) {
-        throw new Error('Empty audio stream');
-      }
-    }
-  } finally {
-    await resp.body?.cancel?.().catch(() => {});
-  }
 }
 
 /** Pre-change v1.1.3 probe: HEAD (5s) -> fallback Range GET (5s) */
@@ -815,63 +912,138 @@ async function measureBeforeClickToSound(song) {
   }
 }
 
-/** Post-change click-to-sound pipeline (official skip-probe + max-2 concurrent race + play-then-verify + 8s budget) */
-async function measureAfterClickToSound(song, coordinatorInstance) {
-  const t0 = performance.now();
+/** Post-change simulated first-chunk pipeline (official skip-probe + max-2 concurrent race + play-then-verify + 8s budget) */
+export async function measureAfterClickToSound(song, coordinatorInstance, overrides = {}) {
+  const clockMs = overrides.clockMs || (() => performance.now());
+  const budgetMs = overrides.budgetMs ?? TOTAL_PLAYBACK_BUDGET_MS;
+  const t0 = clockMs();
   const cacheKey = `${song.neteaseId || `${song.title}_${song.artist}`}|higher|default`;
 
-  const makeProvider = (key, evalFn) => ({
+  const officialEval = overrides.evalOfficial ?? (song.neteaseId ? evalNeteaseOfficial : null);
+  const fallbackSpecs = overrides.fallbackSpecs ?? [
+    ...(song.neteaseId ? [{ key: 'pyncmd', evalFn: evalPyncmd }] : []),
+    { key: 'gdmusic', evalFn: (s, o) => evalGdStudioSource(s, 'gdmusic', o) },
+    { key: 'migu', evalFn: evalMigu },
+    { key: 'kugou', evalFn: evalKugou },
+    { key: 'kuwo', evalFn: evalKuwo }
+  ];
+  const probeUrlFn =
+    overrides.probeUrl ??
+    ((url, opts) =>
+      checkAudioUrlReachable(url, {
+        expectedDurationMs: opts?.expectedDurationMs ?? song.durationMs,
+        bitrateBps: opts?.bitrateBps,
+        timeoutMs: PROBE_HTTP_TIMEOUT_MS,
+        signal: opts?.signal
+      }));
+  const bufferChunkFn = overrides.bufferChunk ?? bufferInitialAudioChunk;
+
+  const configuredSources = [
+    ...(officialEval ? ['official'] : []),
+    ...fallbackSpecs.map((spec) => spec.key)
+  ];
+  const tracer = createSongRaceTracer({ configuredSources, t0, clockMs });
+  const candidateAttemptMap = new WeakMap();
+  const attemptByCandidateKey = new Map();
+
+  const wrapEvalProvider = (key, evalFn, { isOfficial = false } = {}) => ({
     key,
-    resolve: async ({ signal, skipProbe }) => {
-      const res = await evalFn(song, { skipProbe, signal });
-      if (!res.gotUrl || !res.url) return null;
-      return {
-        url: res.url,
+    ...(isOfficial ? { isOfficial: true } : {}),
+    resolve: async ({ signal, skipProbe, timeoutMs }) => {
+      let attemptIndex = -1;
+      const cand = await runBoundedProviderResolve({
         source: key,
-        br: res.br || 320_000,
-        verified: Boolean(!skipProbe && res.verified)
-      };
+        timeoutMs,
+        parentSignal: signal,
+        t0,
+        clockMs,
+        onComplete: (rec) => {
+          attemptIndex = tracer.recordResolveAttempt(rec);
+        },
+        run: async (resolveSignal, effectiveTimeoutMs) => {
+          const res = await evalFn(song, {
+            skipProbe: isOfficial ? true : skipProbe,
+            signal: resolveSignal,
+            timeoutMs: effectiveTimeoutMs
+          });
+          if (resolveSignal.aborted) {
+            throw signal?.aborted ? createAbortError('ABORTED') : createTimeoutError('TIMEOUT');
+          }
+          if (!res || !res.gotUrl || !res.url) {
+            if (res?.rawError) {
+              if (isAbortLikeError(res.rawError) || isTimeoutLikeError(res.rawError)) {
+                throw res.rawError;
+              }
+              if (/HTTP_|ECONN|ENOTFOUND|network|fetch/i.test(String(res.error || ''))) {
+                throw res.rawError;
+              }
+            }
+            return null;
+          }
+          return isOfficial
+            ? { url: res.url, source: 'official', br: res.br, fromOfficial: true }
+            : {
+                url: res.url,
+                source: key,
+                br: res.br || 320_000,
+                verified: Boolean(!skipProbe && res.verified)
+              };
+        }
+      });
+      if (cand && attemptIndex >= 0) {
+        candidateAttemptMap.set(cand, attemptIndex);
+        attemptByCandidateKey.set(`${normalizeTraceSource(cand.source)}::${cand.url}`, attemptIndex);
+      }
+      return cand;
     }
   });
 
   const res = await coordinatorInstance.playWithVerificationAndFallback({
     cacheKey,
     expectedDurationMs: song.durationMs,
-    budgetMs: TOTAL_PLAYBACK_BUDGET_MS,
-    officialProvider: song.neteaseId
-      ? {
-          key: 'official',
-          isOfficial: true,
-          resolve: async ({ signal }) => {
-            const r = await evalNeteaseOfficial(song, { skipProbe: true, signal });
-            return r.gotUrl && r.url ? { url: r.url, source: 'official', br: r.br, fromOfficial: true } : null;
-          }
-        }
-      : null,
-    fallbackProviders: [
-      ...(song.neteaseId ? [makeProvider('pyncmd', evalPyncmd)] : []),
-      makeProvider('gdmusic', (s, o) => evalGdStudioSource(s, 'gdmusic', o)),
-      makeProvider('migu', evalMigu),
-      makeProvider('kugou', evalKugou),
-      makeProvider('kuwo', evalKuwo)
-    ],
-    probeUrl: (url, opts) =>
-      checkAudioUrlReachable(url, {
-        expectedDurationMs: opts?.expectedDurationMs ?? song.durationMs,
-        bitrateBps: opts?.bitrateBps,
-        timeoutMs: PROBE_HTTP_TIMEOUT_MS,
-        signal: opts?.signal
-      }),
+    budgetMs,
+    externalSignal: overrides.externalSignal,
+    officialProvider: officialEval ? wrapEvalProvider('official', officialEval, { isOfficial: true }) : null,
+    fallbackProviders: fallbackSpecs.map((spec) => wrapEvalProvider(spec.key, spec.evalFn)),
+    probeUrl: probeUrlFn,
     startPlayer: async (cand, _seekSec, signal) => {
-      await bufferInitialAudioChunk(cand.url, signal);
+      const lookupKey = `${normalizeTraceSource(cand?.source)}::${cand?.url || ''}`;
+      const attemptIndex = candidateAttemptMap.get(cand) ?? attemptByCandidateKey.get(lookupKey);
+      const fromCache = attemptIndex === undefined;
+      const chunkStart = clockMs();
+      try {
+        await bufferChunkFn(cand.url, signal);
+        tracer.recordFirstChunk({
+          attemptIndex,
+          source: cand.source,
+          fromCache,
+          firstChunk: 'ok',
+          firstChunkMs: clockMs() - chunkStart
+        });
+      } catch (err) {
+        tracer.recordFirstChunk({
+          attemptIndex,
+          source: cand.source,
+          fromCache,
+          firstChunk: classifyFirstChunkError(err, Boolean(signal?.aborted)),
+          firstChunkMs: clockMs() - chunkStart
+        });
+        throw err;
+      }
     }
+  });
+
+  const trace = tracer.finalize({
+    outcome: res.outcome,
+    fromCache: res.fromCache
   });
 
   return {
     playable: res.outcome === 'playing',
-    ms: performance.now() - t0,
+    ms: clockMs() - t0,
     source: res.winner?.source || res.outcome,
-    fromCache: res.fromCache
+    fromCache: Boolean(res.fromCache),
+    trace
   };
 }
 
@@ -888,84 +1060,7 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
-// ==================== Main Execution ====================
-
-const opts = parseArgs(process.argv);
-const rawPlaylist = JSON.parse(fs.readFileSync(opts.playlistPath, 'utf-8')).slice(0, opts.limit);
-
-console.error(`[1/4] Hydrating ${rawPlaylist.length} test songs via NetEase catalog...`);
-const songs = await mapWithConcurrency(rawPlaylist, 2, async (entry) => {
-  await new Promise((r) => setTimeout(r, 220));
-  return hydrateSongFromNetease(entry);
-});
-
-const EXISTING_SOURCES = [
-  { key: 'netease', label: '网易云官方 (netease)', fn: evalNeteaseOfficial },
-  { key: 'pyncmd', label: '精准无损解灰 (pyncmd)', fn: evalPyncmd },
-  { key: 'gdmusic', label: 'GD音乐台 (joox/netease)', fn: (s) => evalGdStudioSource(s, 'gdmusic') },
-  { key: 'migu', label: '咪咕音乐 (migu)', fn: evalMigu },
-  { key: 'kugou', label: '酷狗音乐 (kugou)', fn: evalKugou },
-  { key: 'kuwo', label: '酷我音乐 (kuwo)', fn: evalKuwo }
-];
-
-const EXTRA_GD_SOURCES = [
-  { key: 'qobuz', label: 'GDStudio Qobuz (未启用)', fn: (s) => evalGdStudioSource(s, 'qobuz') },
-  { key: 'apple', label: 'GDStudio Apple (未启用)', fn: (s) => evalGdStudioSource(s, 'apple') },
-  { key: 'tencent', label: 'GDStudio Tencent (未启用)', fn: (s) => evalGdStudioSource(s, 'tencent') }
-];
-
-console.error(`[2/4] Evaluating existing sources (${EXISTING_SOURCES.map((s) => s.key).join(', ')})...`);
-const coverageMatrix = await mapWithConcurrency(songs, 3, async (song, idx) => {
-  const existing = {};
-  for (const src of EXISTING_SOURCES) {
-    existing[src.key] = await src.fn(song);
-  }
-  const extra = {};
-  for (const src of EXTRA_GD_SOURCES) {
-    extra[src.key] = await src.fn(song);
-  }
-  if ((idx + 1) % 10 === 0 || idx + 1 === songs.length) {
-    console.error(`  -> Coverage progress: ${idx + 1}/${songs.length}`);
-  }
-  return { song, existing, extra };
-});
-
-console.error(`[3/4] Measuring Before vs After Click-to-Sound latency on ${songs.length} songs...`);
-const freshCoordinator = new PlaybackSourceCoordinator();
-const beforeLatencies = [];
-const afterLatencies = [];
-
-for (let i = 0; i < songs.length; i++) {
-  const song = songs[i];
-  let beforeRes;
-  let afterRes;
-  if (i % 2 === 0) {
-    beforeRes = await measureBeforeClickToSound(song);
-    await new Promise((r) => setTimeout(r, 350));
-    afterRes = await measureAfterClickToSound(song, freshCoordinator);
-  } else {
-    afterRes = await measureAfterClickToSound(song, freshCoordinator);
-    await new Promise((r) => setTimeout(r, 350));
-    beforeRes = await measureBeforeClickToSound(song);
-  }
-  await new Promise((r) => setTimeout(r, 150));
-  beforeLatencies.push({ song: `${song.title} - ${song.artist}`, ...beforeRes });
-  afterLatencies.push({ song: `${song.title} - ${song.artist}`, ...afterRes });
-  if ((i + 1) % 10 === 0 || i + 1 === songs.length) {
-    console.error(`  -> Click-to-sound progress: ${i + 1}/${songs.length}`);
-  }
-}
-
-console.error(`[4/4] Measuring Verified Short-TTL Cache repeat-click latency...`);
-const repeatCacheLatencies = [];
-for (const song of songs.slice(-15)) {
-  const r = await measureAfterClickToSound(song, freshCoordinator);
-  if (r.playable && r.fromCache) {
-    repeatCacheLatencies.push(r.ms);
-  }
-}
-
-// ==================== Aggregations & Markdown Tables ====================
+// ==================== Main Execution (CLI-Only) ====================
 
 function summarizeSourceRows(rows, key, isExtra = false) {
   const total = rows.length;
@@ -1013,147 +1108,192 @@ function summarizeUnion(rows) {
   return { total, searched, gotUrl, verified };
 }
 
-const groupsOrder = ['周杰伦', '林俊杰', '邓紫棋', '陈奕迅', 'Taylor Swift', '其他热门', '冷门独立'];
+export async function main(argv = process.argv) {
+  const opts = parseArgs(argv);
+  const rawPlaylist = JSON.parse(fs.readFileSync(opts.playlistPath, 'utf-8')).slice(0, opts.limit);
 
-const beforePlayable = beforeLatencies.filter((x) => x.playable);
-const afterPlayable = afterLatencies.filter((x) => x.playable);
+  console.error(`[1/4] Hydrating ${rawPlaylist.length} test songs via NetEase catalog...`);
+  const songs = await mapWithConcurrency(rawPlaylist, 2, async (entry) => {
+    await new Promise((r) => setTimeout(r, 220));
+    return hydrateSongFromNetease(entry);
+  });
 
-const beforeAllSorted = beforeLatencies.map((x) => x.ms).sort((a, b) => a - b);
-const afterAllSorted = afterLatencies.map((x) => x.ms).sort((a, b) => a - b);
-const beforePlayableSorted = beforePlayable.map((x) => x.ms).sort((a, b) => a - b);
-const afterPlayableSorted = afterPlayable.map((x) => x.ms).sort((a, b) => a - b);
-repeatCacheLatencies.sort((a, b) => a - b);
+  const EXISTING_SOURCES = [
+    { key: 'netease', label: '网易云官方 (netease)', fn: evalNeteaseOfficial },
+    { key: 'pyncmd', label: '精准无损解灰 (pyncmd)', fn: evalPyncmd },
+    { key: 'gdmusic', label: 'GD音乐台 (joox/netease)', fn: (s) => evalGdStudioSource(s, 'gdmusic') },
+    { key: 'migu', label: '咪咕音乐 (migu)', fn: evalMigu },
+    { key: 'kugou', label: '酷狗音乐 (kugou)', fn: evalKugou },
+    { key: 'kuwo', label: '酷我音乐 (kuwo)', fn: evalKuwo }
+  ];
 
-const beforeUnplayableCount = songs.length - beforePlayable.length;
-const afterUnplayableCount = songs.length - afterPlayable.length;
+  const EXTRA_GD_SOURCES = [
+    { key: 'qobuz', label: 'GDStudio Qobuz (未启用)', fn: (s) => evalGdStudioSource(s, 'qobuz') },
+    { key: 'apple', label: 'GDStudio Apple (未启用)', fn: (s) => evalGdStudioSource(s, 'apple') },
+    { key: 'tencent', label: 'GDStudio Tencent (未启用)', fn: (s) => evalGdStudioSource(s, 'tencent') }
+  ];
 
-const lines = [];
-lines.push(`# 全网曲库覆盖量化与「点击到出声」性能验收报告（${songs.length} 首样本）`);
-lines.push('');
-lines.push(`- 生成时间：\`${new Date().toISOString()}\``);
-lines.push(`- 验证方式：\`GET Range: bytes=0-1\`（超时 \`${PROBE_HTTP_TIMEOUT_MS}ms\`，校验状态码 \`200/206\`、音频 \`Content-Type\`、\`Content-Range\`/字节大小与防短试听阈值）`);
-lines.push('');
+  console.error(`[2/4] Evaluating existing sources (${EXISTING_SOURCES.map((s) => s.key).join(', ')})...`);
+  const coverageMatrix = await mapWithConcurrency(songs, 3, async (song, idx) => {
+    const existing = {};
+    for (const src of EXISTING_SOURCES) {
+      existing[src.key] = await src.fn(song);
+    }
+    const extra = {};
+    for (const src of EXTRA_GD_SOURCES) {
+      extra[src.key] = await src.fn(song);
+    }
+    if ((idx + 1) % 10 === 0 || idx + 1 === songs.length) {
+      console.error(`  -> Coverage progress: ${idx + 1}/${songs.length}`);
+    }
+    return { song, existing, extra };
+  });
 
-lines.push('## 一、现有启用来源覆盖统计（按来源）');
-lines.push('');
-lines.push('| 来源 | 搜得到 | 取得到地址 | 验证通过 | 接口报错/超时 | 成功样本 P50 | 成功样本 P90 |');
-lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: |');
-for (const src of EXISTING_SOURCES) {
-  const st = summarizeSourceRows(coverageMatrix, src.key, false);
+  console.error(`[3/4] Measuring Before vs After First-Chunk Simulation latency on ${songs.length} songs...`);
+  const freshCoordinator = new PlaybackSourceCoordinator();
+  const beforeLatencies = [];
+  const afterLatencies = [];
+
+  for (let i = 0; i < songs.length; i++) {
+    const song = songs[i];
+    let beforeRes;
+    let afterRes;
+    if (i % 2 === 0) {
+      beforeRes = await measureBeforeClickToSound(song);
+      await new Promise((r) => setTimeout(r, 350));
+      afterRes = await measureAfterClickToSound(song, freshCoordinator);
+    } else {
+      afterRes = await measureAfterClickToSound(song, freshCoordinator);
+      await new Promise((r) => setTimeout(r, 350));
+      beforeRes = await measureBeforeClickToSound(song);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    beforeLatencies.push({ song: `${song.title} - ${song.artist}`, ...beforeRes });
+    afterLatencies.push({ song: `${song.title} - ${song.artist}`, ...afterRes });
+    if ((i + 1) % 10 === 0 || i + 1 === songs.length) {
+      console.error(`  -> First-chunk simulation progress: ${i + 1}/${songs.length}`);
+    }
+  }
+
+  console.error(`[4/4] Measuring Verified Short-TTL Cache repeat-click latency (last up to ${CACHE_REPEAT_WINDOW_LIMIT} songs)...`);
+  const repeatCacheResults = [];
+  for (const song of songs.slice(-CACHE_REPEAT_WINDOW_LIMIT)) {
+    const r = await measureAfterClickToSound(song, freshCoordinator);
+    repeatCacheResults.push({ playable: r.playable, fromCache: r.fromCache, ms: r.ms });
+  }
+
+  const comparison = summarizeBenchmarkComparison({
+    beforeLatencies,
+    afterLatencies,
+    repeatCacheResults
+  });
+
+  const groupsOrder = ['周杰伦', '林俊杰', '邓紫棋', '陈奕迅', 'Taylor Swift', '其他热门', '冷门独立'];
+  const lines = [];
+  lines.push(`# 全网曲库覆盖量化与「首块数据模拟」性能验收报告（${songs.length} 首样本）`);
+  lines.push('');
+  lines.push(`- 生成时间：\`${new Date().toISOString()}\``);
+  lines.push(`- 探针方式：\`GET Range: bytes=0-1\`（2 字节范围请求，超时 \`${PROBE_HTTP_TIMEOUT_MS}ms\`，校验状态码 \`200/206\`、音频 \`Content-Type\`、\`Content-Range\`/字节大小与防短试听阈值）`);
+  lines.push(`- 首块模拟：\`bufferInitialAudioChunk\`（\`GET Range: bytes=0-32767\` 读取首个非空块，不等同于真机解码出声）`);
+  lines.push('');
+
+  lines.push('## 一、现有启用来源覆盖统计（按来源）');
+  lines.push('');
+  lines.push('| 来源 | 搜得到 | 取得到地址 | 验证通过 | 接口报错/超时 | 成功样本 P50 | 成功样本 P90 |');
+  lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: |');
+  for (const src of EXISTING_SOURCES) {
+    const st = summarizeSourceRows(coverageMatrix, src.key, false);
+    lines.push(
+      `| ${src.label} | ${st.searched}/${st.total} (${pct(st.searched, st.total)}) | ${st.gotUrl}/${st.total} (${pct(st.gotUrl, st.total)}) | **${st.verified}/${st.total} (${pct(st.verified, st.total)})** | ${st.networkErrors}/${st.total} (${pct(st.networkErrors, st.total)}) | ${st.p50Ms} ms | ${st.p90Ms} ms |`
+    );
+  }
+  const totalUnion = summarizeUnion(coverageMatrix);
   lines.push(
-    `| ${src.label} | ${st.searched}/${st.total} (${pct(st.searched, st.total)}) | ${st.gotUrl}/${st.total} (${pct(st.gotUrl, st.total)}) | **${st.verified}/${st.total} (${pct(st.verified, st.total)})** | ${st.networkErrors}/${st.total} (${pct(st.networkErrors, st.total)}) | ${st.p50Ms} ms | ${st.p90Ms} ms |`
+    `| **现有来源合并总覆盖** | **${totalUnion.searched}/${totalUnion.total} (${pct(totalUnion.searched, totalUnion.total)})** | **${totalUnion.gotUrl}/${totalUnion.total} (${pct(totalUnion.gotUrl, totalUnion.total)})** | **${totalUnion.verified}/${totalUnion.total} (${pct(totalUnion.verified, totalUnion.total)})** | — | — | — |`
   );
-}
-const totalUnion = summarizeUnion(coverageMatrix);
-lines.push(
-  `| **现有来源合并总覆盖** | **${totalUnion.searched}/${totalUnion.total} (${pct(totalUnion.searched, totalUnion.total)})** | **${totalUnion.gotUrl}/${totalUnion.total} (${pct(totalUnion.gotUrl, totalUnion.total)})** | **${totalUnion.verified}/${totalUnion.total} (${pct(totalUnion.verified, totalUnion.total)})** | — | — | — |`
-);
-lines.push('');
+  lines.push('');
 
-lines.push('## 二、现有启用来源覆盖统计（按歌手分组）');
-lines.push('');
-lines.push(
-  '| 歌手/分组 | 首数 | 搜得到(合并) | 取得到地址(合并) | 验证通过(合并) | 网易云官方 | pyncmd | gdmusic | migu | kugou | kuwo |'
-);
-lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |');
-for (const grp of groupsOrder) {
-  const grpRows = coverageMatrix.filter((r) => r.song.group === grp);
-  if (!grpRows.length) continue;
-  const u = summarizeUnion(grpRows);
-  const perSrc = EXISTING_SOURCES.map((s) => {
-    const st = summarizeSourceRows(grpRows, s.key, false);
-    return `${st.verified}/${st.total} (${pct(st.verified, st.total)})`;
+  lines.push('## 二、现有启用来源覆盖统计（按歌手分组）');
+  lines.push('');
+  lines.push(
+    '| 歌手/分组 | 首数 | 搜得到(合并) | 取得到地址(合并) | 验证通过(合并) | 网易云官方 | pyncmd | gdmusic | migu | kugou | kuwo |'
+  );
+  lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |');
+  for (const grp of groupsOrder) {
+    const grpRows = coverageMatrix.filter((r) => r.song.group === grp);
+    if (!grpRows.length) continue;
+    const u = summarizeUnion(grpRows);
+    const perSrc = EXISTING_SOURCES.map((s) => {
+      const st = summarizeSourceRows(grpRows, s.key, false);
+      return `${st.verified}/${st.total} (${pct(st.verified, st.total)})`;
+    });
+    lines.push(
+      `| ${grp} | ${grpRows.length} | ${u.searched}/${u.total} (${pct(u.searched, u.total)}) | ${u.gotUrl}/${u.total} (${pct(u.gotUrl, u.total)}) | **${u.verified}/${u.total} (${pct(u.verified, u.total)})** | ${perSrc.join(' | ')} |`
+    );
+  }
+  const allPerSrc = EXISTING_SOURCES.map((s) => {
+    const st = summarizeSourceRows(coverageMatrix, s.key, false);
+    return `**${st.verified}/${st.total} (${pct(st.verified, st.total)})**`;
   });
   lines.push(
-    `| ${grp} | ${grpRows.length} | ${u.searched}/${u.total} (${pct(u.searched, u.total)}) | ${u.gotUrl}/${u.total} (${pct(u.gotUrl, u.total)}) | **${u.verified}/${u.total} (${pct(u.verified, u.total)})** | ${perSrc.join(' | ')} |`
+    `| **合计** | **${songs.length}** | **${totalUnion.searched}/${songs.length} (${pct(totalUnion.searched, songs.length)})** | **${totalUnion.gotUrl}/${songs.length} (${pct(totalUnion.gotUrl, songs.length)})** | **${totalUnion.verified}/${songs.length} (${pct(totalUnion.verified, songs.length)})** | ${allPerSrc.join(' | ')} |`
   );
-}
-const allPerSrc = EXISTING_SOURCES.map((s) => {
-  const st = summarizeSourceRows(coverageMatrix, s.key, false);
-  return `**${st.verified}/${st.total} (${pct(st.verified, st.total)})**`;
-});
-lines.push(
-  `| **合计** | **${songs.length}** | **${totalUnion.searched}/${songs.length} (${pct(totalUnion.searched, songs.length)})** | **${totalUnion.gotUrl}/${songs.length} (${pct(totalUnion.gotUrl, songs.length)})** | **${totalUnion.verified}/${songs.length} (${pct(totalUnion.verified, songs.length)})** | ${allPerSrc.join(' | ')} |`
-);
-lines.push('');
+  lines.push('');
 
-lines.push('## 三、GDStudio 支持但未默认启用的来源评估（只报告，不默认开启）');
-lines.push('');
-lines.push('| 候选来源 | 搜得到 | 取得到地址 | 验证通过 | 接口报错/限流/超时 | 成功样本 P50 | 成功样本 P90 |');
-lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: |');
-for (const src of EXTRA_GD_SOURCES) {
-  const st = summarizeSourceRows(coverageMatrix, src.key, true);
-  lines.push(
-    `| ${src.label} | ${st.searched}/${st.total} (${pct(st.searched, st.total)}) | ${st.gotUrl}/${st.total} (${pct(st.gotUrl, st.total)}) | **${st.verified}/${st.total} (${pct(st.verified, st.total)})** | ${st.networkErrors}/${st.total} (${pct(st.networkErrors, st.total)}) | ${st.p50Ms} ms | ${st.p90Ms} ms |`
-  );
-}
-lines.push('');
+  lines.push('## 三、GDStudio 支持但未默认启用的来源评估（只报告，不默认开启）');
+  lines.push('');
+  lines.push('| 候选来源 | 搜得到 | 取得到地址 | 验证通过 | 接口报错/限流/超时 | 成功样本 P50 | 成功样本 P90 |');
+  lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: |');
+  for (const src of EXTRA_GD_SOURCES) {
+    const st = summarizeSourceRows(coverageMatrix, src.key, true);
+    lines.push(
+      `| ${src.label} | ${st.searched}/${st.total} (${pct(st.searched, st.total)}) | ${st.gotUrl}/${st.total} (${pct(st.gotUrl, st.total)}) | **${st.verified}/${st.total} (${pct(st.verified, st.total)})** | ${st.networkErrors}/${st.total} (${pct(st.networkErrors, st.total)}) | ${st.p50Ms} ms | ${st.p90Ms} ms |`
+    );
+  }
+  lines.push('');
 
-lines.push('## 四、验收标准第 9 条：同一批 60 首歌「点击到出声」前后对比');
-lines.push('');
-lines.push('| 指标 | 改动前 (v1.1.3 基线) | 改动后 (2路竞速 + 先放再验 + 1字节Range验证) | 变化 |');
-lines.push('| :--- | :---: | :---: | :---: |');
-lines.push(
-  `| 可出声样本中位数 (P50) | ${percentile(beforePlayableSorted, 0.5)} ms | **${percentile(afterPlayableSorted, 0.5)} ms** | ${percentile(afterPlayableSorted, 0.5) - percentile(beforePlayableSorted, 0.5)} ms |`
-);
-lines.push(
-  `| 可出声样本 P90 耗时 | ${percentile(beforePlayableSorted, 0.9)} ms | **${percentile(afterPlayableSorted, 0.9)} ms** | ${percentile(afterPlayableSorted, 0.9) - percentile(beforePlayableSorted, 0.9)} ms |`
-);
-lines.push(
-  `| 全量 60 首含失败中位数 (P50) | ${percentile(beforeAllSorted, 0.5)} ms | **${percentile(afterAllSorted, 0.5)} ms** | ${percentile(afterAllSorted, 0.5) - percentile(beforeAllSorted, 0.5)} ms |`
-);
-lines.push(
-  `| 全量 60 首含失败 P90 耗时 | ${percentile(beforeAllSorted, 0.9)} ms | **${percentile(afterAllSorted, 0.9)} ms** | ${percentile(afterAllSorted, 0.9) - percentile(beforeAllSorted, 0.9)} ms |`
-);
-lines.push(
-  `| **放不出来的比例 (失败率)** | **${beforeUnplayableCount}/${songs.length} (${pct(beforeUnplayableCount, songs.length)})** | **${afterUnplayableCount}/${songs.length} (${pct(afterUnplayableCount, songs.length)})** | **${((afterUnplayableCount - beforeUnplayableCount) / songs.length * 100).toFixed(1)} 个百分点** |`
-);
-if (repeatCacheLatencies.length > 0) {
-  lines.push(
-    `| 4 分钟短 TTL 缓存命中再点出声 (P50 / P90) | — | **${percentile(repeatCacheLatencies, 0.5)} ms / ${percentile(repeatCacheLatencies, 0.9)} ms** | 同曲再点秒开 |`
-  );
-}
-lines.push('');
+  lines.push(...buildComparisonMarkdownLines(comparison));
 
-const reportMd = lines.join('\n');
-if (opts.outMd) {
-  fs.mkdirSync(path.dirname(path.resolve(opts.outMd)), { recursive: true });
-  fs.writeFileSync(opts.outMd, reportMd, 'utf-8');
-}
-if (opts.outJson) {
-  fs.mkdirSync(path.dirname(path.resolve(opts.outJson)), { recursive: true });
-  fs.writeFileSync(
-    opts.outJson,
-    JSON.stringify(
-      {
-        generatedAt: new Date().toISOString(),
-        songCount: songs.length,
-        beforeSummary: {
-          playableP50Ms: percentile(beforePlayableSorted, 0.5),
-          playableP90Ms: percentile(beforePlayableSorted, 0.9),
-          allP50Ms: percentile(beforeAllSorted, 0.5),
-          allP90Ms: percentile(beforeAllSorted, 0.9),
-          unplayableCount: beforeUnplayableCount,
-          unplayableRate: beforeUnplayableCount / songs.length
+  const reportMd = lines.join('\n');
+  if (opts.outMd) {
+    fs.mkdirSync(path.dirname(path.resolve(opts.outMd)), { recursive: true });
+    fs.writeFileSync(opts.outMd, reportMd, 'utf-8');
+  }
+  if (opts.outJson) {
+    fs.mkdirSync(path.dirname(path.resolve(opts.outJson)), { recursive: true });
+    fs.writeFileSync(
+      opts.outJson,
+      JSON.stringify(
+        {
+          generatedAt: new Date().toISOString(),
+          songCount: comparison.songCount,
+          methodology: comparison.methodology,
+          beforeSummary: comparison.beforeSummary,
+          afterSummary: comparison.afterSummary,
+          pairedSummary: comparison.pairedSummary,
+          cacheSummary: comparison.cacheSummary,
+          beforeLatencies,
+          afterLatencies
         },
-        afterSummary: {
-          playableP50Ms: percentile(afterPlayableSorted, 0.5),
-          playableP90Ms: percentile(afterPlayableSorted, 0.9),
-          allP50Ms: percentile(afterAllSorted, 0.5),
-          allP90Ms: percentile(afterAllSorted, 0.9),
-          unplayableCount: afterUnplayableCount,
-          unplayableRate: afterUnplayableCount / songs.length,
-          cacheHitP50Ms: percentile(repeatCacheLatencies, 0.5),
-          cacheHitP90Ms: percentile(repeatCacheLatencies, 0.9)
-        },
-        beforeLatencies,
-        afterLatencies
-      },
-      null,
-      2
-    ),
-    'utf-8'
-  );
+        null,
+        2
+      ),
+      'utf-8'
+    );
+  }
+
+  console.log(reportMd);
 }
 
-console.log(reportMd);
+function isDirectCliEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectCliEntry()) {
+  await main(process.argv);
+}
