@@ -246,11 +246,10 @@ class QqWebLoginActivity : AppCompatActivity() {
             val dataBody = intentSpecificPart.substring(0, markerIdx)
             if (!isValidHierarchicalAppDataBody(dataBody)) return null
 
-            val directiveBlock = intentSpecificPart.substring(
-                markerIdx + "#Intent;".length,
-                intentSpecificPart.length - ";end".length
-            )
-            if (directiveBlock.isEmpty()) return null
+            val directiveStart = markerIdx + "#Intent;".length
+            val directiveEnd = intentSpecificPart.length - ";end".length
+            if (directiveEnd <= directiveStart) return null
+            val directiveBlock = intentSpecificPart.substring(directiveStart, directiveEnd)
 
             var targetPackage: String? = null
             var dataScheme: String? = null

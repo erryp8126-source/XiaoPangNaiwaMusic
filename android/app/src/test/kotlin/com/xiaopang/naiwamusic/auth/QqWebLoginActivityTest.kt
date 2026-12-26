@@ -188,7 +188,13 @@ class QqWebLoginActivityTest {
             // Selector spoofing or duplicate package
             "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;SEL;package=com.evil.app;end",
             "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;package=com.tencent.mm;end",
-            // Missing ;end or scheme smuggling without //
+            // Missing ;end or empty/overlapping #Intent;end or short truncated payloads
+            "intent://login#Intent;end",
+            "intent://login#Intent;;end",
+            "intent://login#Intent;",
+            "intent://login#Intent;e",
+            "intent://login#Intent;en",
+            "intent://a#Intent;end",
             "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq",
             "intent:javascript:alert(1)#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;end",
             // Direct empty / invalid / dangerous protocols
