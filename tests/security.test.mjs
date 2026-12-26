@@ -20775,3 +20775,364 @@ test("R120 Android Kugou std-hash downgrade opt-in excludes manual/single-source
   assert.match(playerCoreSrc, /kugouAutoStdFallbackEligible[\s\S]{0,400}isAndroid:\s*isAndroidDeviceForBuild/);
   assert.match(musicParserSrc, /options\.kugouAutoStdFallback\s*&&\s*!options\.forceRefresh\s*&&\s*sourceKey === 'kugou'/);
 });
+
+test("R142 post-optimistic-failure rotation unblocks trailing fast source across 8s/10s/12s budgets while preserving long slot and all negative guards", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+
+  // Honest mock helper: obeys both AbortSignal and passed timeoutMs
+  const waitHonest = (delayMs, timeoutMs, signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+        return;
+      }
+      const limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : Infinity;
+      let done = false;
+      let tDelay = null;
+      let tTimeout = null;
+      const cleanup = () => {
+        if (tDelay) clearTimeout(tDelay);
+        if (tTimeout) clearTimeout(tTimeout);
+        signal?.removeEventListener?.("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (Number.isFinite(limit) && limit <= delayMs) {
+        tTimeout = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(Object.assign(new Error("Resolve timeout"), { name: "TimeoutError", code: "ETIMEDOUT" }));
+        }, limit);
+      } else {
+        tDelay = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve();
+        }, delayMs);
+      }
+    });
+
+  const runWithFakeClock = async (budgetMs, setupFn) => {
+    const baseNow = 2_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: baseNow });
+    const nowRel = () => Date.now() - baseNow;
+    try {
+      const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+      const events = [];
+      const makeProvider = (key, delayMs, { isOfficial = false, empty = false, onResolve } = {}) => ({
+        key,
+        ...(isOfficial ? { isOfficial: true } : {}),
+        resolve: async ctx => {
+          const rec = {
+            key,
+            startAt: nowRel(),
+            endAt: null,
+            timeoutMs: ctx.timeoutMs,
+            skipProbe: ctx.skipProbe,
+            forceRefresh: Boolean(ctx.forceRefresh),
+            outcome: null
+          };
+          events.push(rec);
+          try {
+            if (onResolve) {
+              const out = await onResolve(ctx, rec, nowRel);
+              rec.endAt = nowRel();
+              rec.outcome = out ? "hit" : "empty";
+              return out;
+            }
+            await waitHonest(delayMs, ctx.timeoutMs, ctx.signal);
+            rec.endAt = nowRel();
+            if (empty) {
+              rec.outcome = "empty";
+              return null;
+            }
+            rec.outcome = "hit";
+            return { url: `https://cdn.example/${key}.mp3`, source: key, br: 320_000 };
+          } catch (err) {
+            rec.endAt = nowRel();
+            rec.outcome =
+              err?.name === "AbortError" ? "aborted" : err?.name === "TimeoutError" ? "timeout" : "error";
+            throw err;
+          }
+        }
+      });
+      const { job, onTick } = setupFn({ coordinator, makeProvider, events, nowRel, waitHonest });
+      let settled = false;
+      job.then(() => { settled = true; }, () => { settled = true; });
+      await flush();
+      for (let elapsed = 0; elapsed < budgetMs + 1000 && !settled; elapsed += 50) {
+        t.mock.timers.tick(50);
+        await flush();
+        if (onTick) await onTick(nowRel());
+      }
+      const res = await job;
+      return { res, events, coordinator };
+    } finally {
+      t.mock.timers.reset();
+    }
+  };
+
+  // 1. Positive: 8s, 10s, 12s budgets -> official 50ms fails startPlayer, pyncmd keeps long slot,
+  //    migu rotates via short slot without false failure/cooldown, kugou (1.9s) wins with probe enforced & maxConcurrency <= 2
+  for (const [budgetMs, expectedRotateAt, expectedWinAt, expectedLongTimeout] of [
+    [8000, 3250, 5150, 6500],
+    [10000, 3250, 5150, 8000],
+    [12000, 4050, 5950, 8000]
+  ]) {
+    const probedUrls = [];
+    const failedKeys = [];
+    const { res, events } = await runWithFakeClock(budgetMs, ({ coordinator, makeProvider }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: `r142-pos-${budgetMs}`,
+        expectedDurationMs: 210_000,
+        budgetMs,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 9000),
+          makeProvider("migu", 9000),
+          makeProvider("kugou", 1900)
+        ],
+        probeUrl: async url => {
+          probedUrls.push(url);
+          return true;
+        },
+        onProviderFailure: key => failedKeys.push(key),
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_START_FAIL");
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing", `budget=${budgetMs}`);
+    assert.equal(res.winner?.source, "kugou", `budget=${budgetMs}`);
+    assert.equal(res.elapsedMs, expectedWinAt, `budget=${budgetMs}`);
+    assert.equal(res.maxObservedConcurrency, 2, `budget=${budgetMs}`);
+    const byKey = new Map(events.map(e => [e.key, e]));
+    assert.equal(byKey.get("pyncmd")?.timeoutMs, expectedLongTimeout, `pyncmd keeps long slot at ${budgetMs}`);
+    assert.equal(byKey.get("migu")?.startAt, 50, `budget=${budgetMs}`);
+    assert.equal(byKey.get("migu")?.endAt, expectedRotateAt, `migu rotates at ${expectedRotateAt} for ${budgetMs}`);
+    assert.equal(byKey.get("migu")?.skipProbe, false, "optimisticClaimed stays true so probe is never bypassed");
+    assert.equal(byKey.get("kugou")?.startAt, expectedRotateAt, `kugou starts right after rotation for ${budgetMs}`);
+    assert.equal(byKey.get("kugou")?.skipProbe, false);
+    assert.deepEqual(probedUrls, ["https://cdn.example/kugou.mp3"]);
+    assert.equal(failedKeys.includes("migu"), false, "pure post-failure rotation must not report provider failure");
+  }
+
+  // 2. Preserved long slot wins if trailing candidate comes up empty (never shorten both slots)
+  {
+    const { res } = await runWithFakeClock(8000, ({ coordinator, makeProvider }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r142-long-slot-wins",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 4500),
+          makeProvider("migu", 9000),
+          makeProvider("kugou", 300, { empty: true })
+        ],
+        probeUrl: async () => true,
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_START_FAIL");
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "pyncmd");
+    assert.equal(res.elapsedMs, 4500);
+    assert.equal(res.maxObservedConcurrency, 2);
+  }
+
+  // 3. Slow long slot exits early -> migu becomes sole remaining hope -> must NOT be truncated at 3250ms, wins at 4000ms
+  {
+    const { res, events } = await runWithFakeClock(8000, ({ coordinator, makeProvider }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r142-sole-hope-survives",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 800, { empty: true }),
+          makeProvider("migu", 3950),
+          makeProvider("kugou", 400, { empty: true })
+        ],
+        probeUrl: async () => true,
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_START_FAIL");
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "migu");
+    assert.equal(res.elapsedMs, 4000);
+    assert.equal(events.find(e => e.key === "migu")?.outcome, "hit");
+  }
+
+  // 4. Negative: no queued independent fallback (only remaining OR only same-service gdmusic queued) -> migu not shortened
+  for (const [label, extraProviders] of [
+    ["no-trailing", []],
+    ["same-service-only", ["gdmusic"]]
+  ]) {
+    const { res } = await runWithFakeClock(8000, ({ coordinator, makeProvider }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: `r142-neg-${label}`,
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 9000),
+          makeProvider("migu", 3950),
+          ...extraProviders.map(k => makeProvider(k, 1000))
+        ],
+        probeUrl: async () => true,
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_START_FAIL");
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, "migu", label);
+    assert.equal(res.elapsedMs, 4000, label);
+  }
+
+  // 5. Negative: external cancellation stops both slots and NEVER launches trailing kugou
+  {
+    const extCtrl = new AbortController();
+    const { res, events } = await runWithFakeClock(8000, ({ coordinator, makeProvider }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r142-cancel",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        externalSignal: extCtrl.signal,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 9000),
+          makeProvider("migu", 9000),
+          makeProvider("kugou", 500)
+        ],
+        probeUrl: async () => true,
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_START_FAIL");
+        }
+      }),
+      onTick: now => {
+        if (now === 2000 && !extCtrl.signal.aborted) extCtrl.abort();
+      }
+    }));
+    assert.equal(res.outcome, "cancelled");
+    assert.equal(events.some(e => e.key === "kugou"), false, "cancelled play must not launch trailing provider");
+  }
+
+  // 6. Negative: manual (preserveSourceOrder), forceRefresh, qq-bound, and low remaining budget must NOT short-rotate
+  for (const [label, extraOpts, miguKey, startFailDelay, miguDelay, kugouDelay, expectKugouNeverStarted] of [
+    ["manual", { preserveSourceOrder: true }, "migu", 0, 3800, 500, true],
+    ["forceRefresh", { forceRefresh: true }, "migu", 0, 3800, 500, true],
+    ["qq-bound", {}, "qq-bound", 0, 3800, 500, true],
+    ["low-remaining-budget", {}, "migu", 4500, 2800, 1200, false]
+  ]) {
+    const { res, events } = await runWithFakeClock(8000, ({ coordinator, makeProvider, waitHonest }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: `r142-guard-${label}`,
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        ...extraOpts,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 9000),
+          makeProvider(miguKey, miguDelay),
+          makeProvider("kugou", kugouDelay)
+        ],
+        probeUrl: async () => true,
+        startPlayer: async (cand, _seek, signal) => {
+          if (cand.source === "official") {
+            if (startFailDelay > 0) {
+              await waitHonest(startFailDelay, Infinity, signal);
+            }
+            throw new Error("OFFICIAL_START_FAIL");
+          }
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, miguKey, label);
+    if (expectKugouNeverStarted) {
+      assert.equal(events.some(e => e.key === "kugou"), false, `${label} must not short-rotate to kugou`);
+    } else {
+      assert.equal(events.find(e => e.key === miguKey)?.outcome, "hit", `${label} must not short-rotate migu at 2500ms`);
+    }
+    assert.equal(res.maxObservedConcurrency, 2, label);
+  }
+
+  // 7. Negative: retry round 2 must NOT short-rotate replacement slot after optimistic failure
+  {
+    let round = 0;
+    const { res, events } = await runWithFakeClock(10000, ({ coordinator, makeProvider, waitHonest }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r142-retry-guard",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        canRetryTimeout: () => true,
+        officialProvider: makeProvider("official", 50, {
+          isOfficial: true,
+          onResolve: async ctx => {
+            if (!ctx.forceRefresh) {
+              throw Object.assign(new Error("official timeout r1"), { name: "TimeoutError", code: "ETIMEDOUT" });
+            }
+            round = 2;
+            await waitHonest(50, ctx.timeoutMs, ctx.signal);
+            return { url: "https://cdn.example/official-r2.mp3", source: "official", br: 320_000 };
+          }
+        }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 9000, {
+            onResolve: async ctx => {
+              if (!ctx.forceRefresh) return null;
+              await waitHonest(9000, ctx.timeoutMs, ctx.signal);
+              return { url: "https://cdn.example/pyncmd-r2.mp3", source: "pyncmd", br: 320_000 };
+            }
+          }),
+          makeProvider("migu", 9000, {
+            onResolve: async ctx => {
+              if (!ctx.forceRefresh) return null;
+              await waitHonest(3800, ctx.timeoutMs, ctx.signal);
+              return { url: "https://cdn.example/migu-r2.mp3", source: "migu", br: 320_000 };
+            }
+          }),
+          makeProvider("kugou", 9000, {
+            onResolve: async ctx => {
+              if (!ctx.forceRefresh) return null;
+              await waitHonest(500, ctx.timeoutMs, ctx.signal);
+              return { url: "https://cdn.example/kugou-r2.mp3", source: "kugou", br: 320_000 };
+            }
+          })
+        ],
+        probeUrl: async () => true,
+        startPlayer: async cand => {
+          if (cand.source === "official") throw new Error("OFFICIAL_R2_START_FAIL");
+        }
+      })
+    }));
+    assert.equal(round, 2);
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "migu", "retry round 2 must keep full timeout for migu and not short-rotate to kugou");
+    assert.equal(
+      events.some(e => e.key === "kugou" && e.forceRefresh),
+      false,
+      "retry round 2 must not rotate migu to kugou"
+    );
+  }
+});
