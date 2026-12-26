@@ -75,6 +75,35 @@ function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function joinNamedEntries(list: unknown): string {
+  if (!Array.isArray(list)) return "";
+  const names: string[] = [];
+  for (const entry of list) {
+    const raw = typeof entry === "string" ? entry : isPlainObject(entry) ? entry.name : "";
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (trimmed) names.push(trimmed);
+  }
+  return names.join(" / ");
+}
+
+/**
+ * Extracts Migu candidate artist text aligned with Android `parseMiguTrackCandidate`:
+ * prefers non-empty `singers[].name`, then `artists[].name`, then `singer`, then `singerName`,
+ * preserving bracketed or bilingual aliases (e.g. `G.E.M.邓紫棋`, `黄丽玲(A-Lin)`).
+ */
+export function extractMiguCandidateArtists(obj: unknown): string {
+  if (!isPlainObject(obj)) return "";
+  const fromSingers = joinNamedEntries(obj.singers);
+  if (fromSingers) return fromSingers;
+  const fromArtists = joinNamedEntries(obj.artists);
+  if (fromArtists) return fromArtists;
+  const fromSinger = typeof obj.singer === "string" ? obj.singer.trim() : "";
+  if (fromSinger) return fromSinger;
+  const fromSingerName = typeof obj.singerName === "string" ? obj.singerName.trim() : "";
+  if (fromSingerName) return fromSingerName;
+  return "";
+}
+
 export function normalizeMiguId(raw: unknown): string | null {
   if (typeof raw === "number") {
     if (!Number.isSafeInteger(raw) || raw <= 0) return null;
@@ -384,6 +413,7 @@ export function buildMiguGuestPlaybackPlan(params: {
 
   let pqSize = 0;
   let hqSize = 0;
+  let validFormatEntryCount = 0;
   const formatCandidates: MiguGuestCandidateUrl[] = [];
   const seenUrls = new Set<string>();
 
@@ -394,6 +424,7 @@ export function buildMiguGuestPlaybackPlan(params: {
         return { ok: false, reason: "invalid_format_item", candidates: [] };
       }
       const fmtType = String(f.formatType || "").trim().toUpperCase();
+      const fileType = String(f.fileType || f.androidFileType || f.format || "").trim();
       let parsedSize = 0;
       for (const sizeKey of ["androidSize", "size", "iosSize"] as const) {
         const rawSize = f[sizeKey];
@@ -411,9 +442,12 @@ export function buildMiguGuestPlaybackPlan(params: {
       if (fmtType === "HQ" && parsedSize > 0 && hqSize === 0) hqSize = parsedSize;
 
       const rawPath = String(f.androidUrl || f.url || "").trim();
-      if (!rawPath) continue;
-      const finalUrl = rawPath.replace(/^ftp:\/\/[^/]+/i, "https://freetyst.nf.migu.cn");
-      if (!/^https?:\/\//i.test(finalUrl) || seenUrls.has(finalUrl)) continue;
+      const finalUrl = rawPath ? rawPath.replace(/^ftp:\/\/[^/]+/i, "https://freetyst.nf.migu.cn") : "";
+      const hasUsableInlineUrl = /^https?:\/\//i.test(finalUrl);
+      if (hasUsableInlineUrl || fmtType.length > 0 || fileType.length > 0 || parsedSize > 0) {
+        validFormatEntryCount++;
+      }
+      if (!hasUsableInlineUrl || seenUrls.has(finalUrl)) continue;
       seenUrls.add(finalUrl);
       formatCandidates.push({
         url: finalUrl,
@@ -424,6 +458,10 @@ export function buildMiguGuestPlaybackPlan(params: {
         expectedSize: parsedSize,
       });
     }
+  }
+
+  if (validFormatEntryCount === 0) {
+    return { ok: false, reason: "empty_formats", candidates: [] };
   }
 
   const guestUrl = buildMiguGuestListenUrl(copyrightId, contentId);

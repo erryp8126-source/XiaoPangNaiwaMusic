@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +27,136 @@ const { handleMusicProbe, handleMusicUnblock, resetVerifiedUnblockCacheForTests 
 const { evalMigu } = benchmarkMod;
 
 const PUBLIC_DNS = async () => [{ address: "203.0.113.25", family: 4 }];
+
+test("a pinned probe can inspect an ambiguous 200 response and closes it without waiting for the full song", { timeout: 3000 }, async () => {
+  const { probeTransport } = await import("../netlify/lib/pinned-probe.mts");
+  for (const [prefix, ok] of [["ID3\x04", true], ['{"code":403}', false]]) {
+    let socket;
+    const transport = probeTransport(PUBLIC_DNS, (_url, opts, receive) => ({
+      once() {},
+      end() {
+        assert.equal(opts.headers.range, "bytes=0-1");
+        socket = new Readable({ read() {} });
+        socket.statusCode = 200;
+        socket.headers = { "content-type": "application/octet-stream" };
+        socket.push(Buffer.from(prefix));
+        socket.push(Buffer.alloc(1024));
+        receive(socket);
+      },
+    }), () => true);
+    assert.equal(await musicApiMod.checkAudioUrlReachable("https://media.migu.cn/track.mp3", {
+      ...transport, strictProbeEndpoint: true,
+    }), ok);
+    assert.equal(socket.destroyed, true);
+  }
+});
+
+test("auto substitution preserves the requested recording, including a requested live performance", () => {
+  const same = (targetTitle, candidateTitle) => musicApiMod.isAutoUnblockSameVersionCandidate({
+    targetTitle, candidateTitle, targetArtists: "陈奕迅", candidateArtists: "陈奕迅",
+    expectedDurationMs: 256_000, candidateDurationMs: 256_000,
+  });
+  for (const suffix of ["(2023 FEAR 世界巡回演唱会上海站)", "（精彩音乐汇）", "【电台】", " - Live", "(治愈版)", "(3D环绕版)", "(伴奏)", "(DJ Remix)"]) {
+    assert.equal(same("孤勇者", "孤勇者" + suffix), false, suffix);
+    assert.equal(same("孤勇者" + suffix, "孤勇者"), false, suffix);
+  }
+  assert.equal(same("孤勇者 (Live)", "孤勇者（演唱会现场版）"), true);
+  assert.equal(same("孤勇者", "孤勇者（动画主题曲）"), true);
+  for (const title of ["电台情歌", "Live Forever", "Alive"]) {
+    assert.equal(same(title, title), true);
+    assert.equal(musicApiMod.extractVersionQualifierTags(title).size, 0);
+  }
+});
+
+test("Kuwo auto substitution checks known durations and the combination of preview flags", () => {
+  const check = (duration, dt = 90_000, payInfo) =>
+    musicApiMod.precheckKuwoSearchCandidate({ MUSICRID: "MUSIC_1", DURATION: duration, payInfo }, dt).ok;
+  assert.equal(check(100), true);
+  assert.equal(check("01:41"), false);
+  assert.equal(check(79), false);
+  assert.equal(check(79, 89_999), true);
+  assert.equal(check(undefined), true);
+  assert.equal(check("0:99"), false);
+  assert.equal(check(90, 90_000, { play: "1111", listen_fragment: "1" }), false);
+  assert.equal(check(90, 90_000, { play: "1111", listen_fragment: "0" }), true);
+});
+
+test("Kuwo filters unusable results before budgeting three distinct requests", async () => {
+  const run = async (rows, winner) => {
+    resetVerifiedUnblockCacheForTests();
+    const attempted = [];
+    const fetchImpl = async (raw) => {
+      const u = new URL(raw);
+      if (u.pathname === "/r.s") {
+        return jsonResp({ abslist: rows.map(([id, extra]) => ({
+          MUSICRID: "MUSIC_" + id, SONGNAME: "孤勇者", ARTIST: "陈奕迅", DURATION: "256", ...extra,
+        })) });
+      }
+      if (u.searchParams.get("type") === "convert_url3") {
+        const id = u.searchParams.get("rid");
+        attempted.push(id);
+        return jsonResp(id === winner ? { url: "https://sycdn.kuwo.cn/valid.mp3" } : {});
+      }
+      if (u.pathname === "/valid.mp3") return rangeAudioResp(4_001_298);
+      return jsonResp({});
+    };
+    const response = await handleMusicUnblock(
+      { id: "fixture", name: "孤勇者", artist: "陈奕迅", dt: 256_000, sources: "kuwo", skipProbe: "1" },
+      {}, { fetchImpl, dnsLookup: PUBLIC_DNS }
+    );
+    return { attempted, url: (await response.json()).data?.url };
+  };
+  const found = await run([
+    ["1", { payInfo: { play: "1111", listen_fragment: "1" } }], ["2"], ["2"], ["3"],
+    ["4", { SONGNAME: "孤勇者（演唱会上海站）" }],
+  ], "3");
+  assert.deepEqual(found, { attempted: ["2", "3"], url: "https://sycdn.kuwo.cn/valid.mp3" });
+  const missing = await run([["1"], ["1"], ["2"], ["3"], ["4"]], "4");
+  assert.deepEqual(missing.attempted, ["1", "2", "3"]);
+  assert.ok(!missing.url);
+});
+
+test("Migu handles alternate artist fields and rejects empty format objects and headerless JSON", async () => {
+  const song = { name: "江南", singers: [], artists: [{ name: "林俊杰" }] };
+  assert.equal(miguGuestMod.extractMiguCandidateArtists(song), "林俊杰");
+  assert.equal(miguGuestMod.extractMiguCandidateArtists({ singers: [], singerName: "G.E.M.邓紫棋" }), "G.E.M.邓紫棋");
+  const base = { ...song, copyrightId: "60054701999", contentId: "60090200000999" };
+  const empty = buildMiguGuestPlaybackPlan({
+    searchItem: base, infoRoot: makeFreeMiguResource({ newRateFormats: [{}], rateFormats: [] }),
+    expectedDurationMs: 268_000,
+  });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.candidates.length, 0);
+  resetVerifiedUnblockCacheForTests();
+  const requested = [];
+  const fetchImpl = async (raw) => {
+    const u = new URL(raw);
+    if (u.pathname.endsWith("search_all.do")) return jsonResp({ code: 0, songResultData: { result: [
+      { ...base, copyrightId: "VIP", vipFlag: "1" },
+      { ...base, copyrightId: "B", contentId: "" },
+      { ...base, copyrightId: "C", name: "江南(电台)" }, base,
+    ] } });
+    if (u.pathname.endsWith("resourceinfo.do")) {
+      requested.push(u.searchParams.get("copyrightId"));
+      return jsonResp(makeFreeMiguResource({ newRateFormats: [
+        { formatType: "PQ", url: "https://media.example.com/normal.mp3" },
+        { formatType: "HQ", url: "https://media.example.com/unavailable.mp3" },
+      ] }));
+    }
+    requested.push(u.pathname);
+    if (u.pathname === "/unavailable.mp3") {
+      return new Response(new TextEncoder().encode(JSON.stringify({ code: 403, message: "x".repeat(600) })));
+    }
+    if (u.pathname === "/normal.mp3") return rangeAudioResp(4_301_430);
+    return jsonResp({});
+  };
+  const response = await handleMusicUnblock(
+    { id: "fixture", name: "江南", artist: "林俊杰", dt: 268_000, sources: "migu", skipProbe: "1" },
+    {}, { fetchImpl, dnsLookup: PUBLIC_DNS }
+  );
+  assert.deepEqual(requested, [base.copyrightId, "/unavailable.mp3", "/normal.mp3"]);
+  assert.equal((await response.json()).data?.br, 128_000);
+});
 
 function jsonResp(body, status = 200) {
   return new Response(JSON.stringify(body), {

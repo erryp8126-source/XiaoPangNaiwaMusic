@@ -2,6 +2,7 @@ import { foldTraditionalChinese } from "../../upstream/src/renderer/utils/catalo
 import { createCatalogSearch, jooxCover, parseCatalogPages, type CatalogPage, type CatalogSong as ExternalCatalogSongDto } from '../lib/external-catalog.mts';
 import {
   buildMiguGuestPlaybackPlan,
+  extractMiguCandidateArtists,
   precheckMiguSearchCandidate,
   resolveMeasuredMiguBitrateBps,
 } from "../lib/migu-guest.mts";
@@ -1218,6 +1219,74 @@ function upgradeNeteaseUrlsToHttps(body: any): any {
   return body;
 }
 
+function isMiguAudioHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.replace(/\.+$/, "").toLowerCase();
+    return host === "migu.cn" || host.endsWith(".migu.cn");
+  } catch {
+    return false;
+  }
+}
+
+function isDiscernibleAudioMime(contentType: string | null): boolean {
+  const normalized = (contentType || "").split(";")[0]?.trim().toLowerCase() || "";
+  return (
+    normalized.startsWith("audio/") ||
+    normalized === "application/ogg" ||
+    normalized === "video/mp4"
+  );
+}
+
+export function hasRecognizableAudioMagicBytes(prefix: Uint8Array): boolean {
+  if (prefix.length < 4) return false;
+  const b0 = prefix[0];
+  const b1 = prefix[1];
+  const b2 = prefix[2];
+  const b3 = prefix[3];
+  if (b0 === 0x49 && b1 === 0x44 && b2 === 0x33 && b3 >= 2 && b3 <= 4) return true;
+  if (b0 === 0xff && (b1 & 0xe0) === 0xe0 && b1 !== 0xff) return true;
+  if (b0 === 0x66 && b1 === 0x4c && b2 === 0x61 && b3 === 0x43) return true;
+  if (b0 === 0x4f && b1 === 0x67 && b2 === 0x67 && b3 === 0x53) return true;
+  if (b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46) {
+    return (
+      prefix.length < 12 ||
+      (prefix[8] === 0x57 && prefix[9] === 0x41 && prefix[10] === 0x56 && prefix[11] === 0x45)
+    );
+  }
+  if (b0 === 0x41 && b1 === 0x44 && b2 === 0x49 && b3 === 0x46) return true;
+  if (
+    prefix.length >= 8 &&
+    prefix[4] === 0x66 &&
+    prefix[5] === 0x74 &&
+    prefix[6] === 0x79 &&
+    prefix[7] === 0x70
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function readBoundedResponsePrefix(resp: Response, minBytes: number): Promise<Uint8Array | null> {
+  const reader = resp.body?.getReader?.();
+  if (!reader) return null;
+  const prefix = new Uint8Array(minBytes);
+  let total = 0;
+  try {
+    while (total < minBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const slice = value.subarray(0, minBytes - total);
+        prefix.set(slice, total);
+        total += slice.byteLength;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return prefix.subarray(0, total);
+}
+
 export async function checkAudioUrlReachable(
   rawUrl: string,
   options: {
@@ -1227,6 +1296,7 @@ export async function checkAudioUrlReachable(
     signal?: AbortSignal;
     strictProbeEndpoint?: boolean;
     desktopProbe?: boolean;
+    requireTrusted200?: boolean;
     onProbeTimeout?: () => void;
     onProbeResult?: (info: {
       totalBytes: number | null;
@@ -1242,6 +1312,7 @@ export async function checkAudioUrlReachable(
   }
   if (isSuspiciousKuwoPlaceholderUrl(rawUrl)) return false;
   if (options.signal?.aborted) return false;
+  const requireTrusted200 = options.requireTrusted200 ?? isMiguAudioHost(rawUrl);
   const timeoutMs = options.desktopProbe
     ? 4000
     : Math.max(500, Math.min(2000, Number(options.timeoutMs) || PROBE_HTTP_TIMEOUT_MS));
@@ -1261,7 +1332,10 @@ export async function checkAudioUrlReachable(
           fetchImpl: options.fetchImpl,
           dnsLookup: options.dnsLookup,
         };
-  if (!options.fetchImpl) Object.assign(fetchOptions, probeTransport(options.dnsLookup));
+  if (!options.fetchImpl) {
+    Object.assign(fetchOptions, probeTransport(options.dnsLookup, undefined,
+      headers => requireTrusted200 && !isDiscernibleAudioMime(headers.get("content-type"))));
+  }
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const combinedSignal = options.signal
     ? AbortSignal.any([timeoutSignal, options.signal])
@@ -1280,31 +1354,45 @@ export async function checkAudioUrlReachable(
       },
       fetchOptions
     );
-    await rangeResp.body?.cancel?.().catch(() => {});
-
-    if (rangeResp.status !== 200 && rangeResp.status !== 206) {
-      return false;
+    try {
+      if (rangeResp.status !== 200 && rangeResp.status !== 206) {
+        return false;
+      }
+      const contentType = rangeResp.headers.get("content-type");
+      if (!isValidAudioContentType(contentType, rawUrl)) {
+        return false;
+      }
+      const rangeInfo = parseContentRangeInfo(rangeResp.status, rangeResp.headers);
+      if (!rangeInfo.valid) {
+        return false;
+      }
+      if (
+        requireTrusted200 &&
+        rangeResp.status === 200 &&
+        !isDiscernibleAudioMime(contentType)
+      ) {
+        const minPrefix = rangeInfo.totalBytes === null ? 512 : 12;
+        const prefix = await readBoundedResponsePrefix(rangeResp, minPrefix);
+        if (!prefix || prefix.length < minPrefix || !hasRecognizableAudioMagicBytes(prefix)) {
+          return false;
+        }
+      }
+      const ok = isReasonableAudioByteSize(
+        rangeInfo.totalBytes,
+        options.expectedDurationMs ?? 0,
+        options.bitrateBps ?? 0
+      );
+      if (ok) {
+        options.onProbeResult?.({
+          totalBytes: rangeInfo.totalBytes,
+          statusCode: rangeResp.status,
+          contentType,
+        });
+      }
+      return ok;
+    } finally {
+      await rangeResp.body?.cancel?.().catch(() => {});
     }
-    if (!isValidAudioContentType(rangeResp.headers.get("content-type"), rawUrl)) {
-      return false;
-    }
-    const rangeInfo = parseContentRangeInfo(rangeResp.status, rangeResp.headers);
-    if (!rangeInfo.valid) {
-      return false;
-    }
-    const ok = isReasonableAudioByteSize(
-      rangeInfo.totalBytes,
-      options.expectedDurationMs ?? 0,
-      options.bitrateBps ?? 0
-    );
-    if (ok) {
-      options.onProbeResult?.({
-        totalBytes: rangeInfo.totalBytes,
-        statusCode: rangeResp.status,
-        contentType: rangeResp.headers.get("content-type"),
-      });
-    }
-    return ok;
   } catch {
     if (timeoutSignal.aborted && !options.signal?.aborted) options.onProbeTimeout?.();
     return false;
@@ -1694,6 +1782,201 @@ export function rankCandidates<T>(
       return a.idx - b.idx;
     })
     .map(({ item, score }) => ({ item, score }));
+}
+
+export const KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS = 90_000;
+export const KUWO_PRIMARY_MAX_DURATION_DIFF_MS = 10_000;
+const SAFE_KUWO_RID_REGEX = /^(?!0+$)(?!null$)(?!undefined$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/i;
+const OST_QUALIFIER_REGEX =
+  /电视剧|电影|影视|网剧|动画|动漫|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|原声|(?<![a-z])ost(?![a-z])/i;
+
+export function isKuwoPrimaryDurationMismatch(
+  expectedDurationMs: number,
+  candidateDurationMs: number
+): boolean {
+  return (
+    expectedDurationMs >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
+    candidateDurationMs > 0 &&
+    Math.abs(candidateDurationMs - expectedDurationMs) > KUWO_PRIMARY_MAX_DURATION_DIFF_MS
+  );
+}
+
+export function extractVersionQualifierTags(rawTitle: string): Set<string> {
+  const norm = normalizeTrackText(rawTitle);
+  const tags = new Set<string>();
+  if (!norm) return tags;
+
+  const qualifiers: string[] = [];
+  let rest = norm;
+  const bracketRe = /\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}/g;
+  while (bracketRe.test(rest)) {
+    rest = rest.replace(bracketRe, (_, p, s, c) => {
+      const seg = String(p ?? s ?? c ?? "").trim();
+      if (seg) qualifiers.push(seg);
+      return " ";
+    });
+    bracketRe.lastIndex = 0;
+  }
+  let core = rest.replace(/\s+/g, " ").trim();
+  const dash = /\s+[-–—]\s+(.+)$/.exec(core);
+  if (dash) {
+    if (dash[1].trim()) qualifiers.push(dash[1].trim());
+    core = core.slice(0, dash.index).trim();
+  }
+
+  for (const seg of qualifiers) {
+    const isOst = OST_QUALIFIER_REGEX.test(seg);
+    const hasEnLive =
+      /(?<![a-z])(?:live|concert|unplugged)(?![a-z])/i.test(seg) && !/live\s+action/i.test(seg);
+    const hasCnLive = isOst
+      ? /现场版|演唱会|音乐汇|巡演/.test(seg)
+      : /现场|演唱会|音乐会|音乐汇|巡演|巡回|音乐节/.test(seg);
+    if (hasEnLive || hasCnLive) tags.add("live");
+
+    if (/伴奏|消音|纯音乐|(?<![a-z])(?:instrumental|karaoke|ktv)(?![a-z])/i.test(seg)) {
+      tags.add("accompaniment");
+    }
+    if (/(?<![a-z])(?:dj|remix|slowed|sped\s+up|speed\s+up)(?![a-z])|串烧/i.test(seg)) {
+      tags.add("remix_dj");
+    }
+    if (/(?<![a-z])cover(?![a-z])|翻唱|改编/i.test(seg)) {
+      tags.add("cover");
+    }
+    if (/片段|铃声|试听|高潮版/i.test(seg)) {
+      tags.add("clip");
+    }
+    if (
+      !isOst &&
+      (/^(?:dj\s*)?电台(?:版|节目)?$/i.test(seg) ||
+        /电台版|(?<![a-z])radio(?:\s+(?:edit|mix|ver\.?|version))?(?![a-z])/i.test(seg))
+    ) {
+      tags.add("radio");
+    }
+    if ((!isOst && /^治愈(?:系|版)?$/.test(seg)) || /(?:治愈|热血\s*epic)\s*版/i.test(seg)) {
+      tags.add("healing");
+    }
+    if (
+      (!isOst &&
+        (/环绕/.test(seg) ||
+          /(?<![a-z0-9])3d(?!\s*(?:动画|电影|游戏))(?![a-z0-9])/i.test(seg))) ||
+      /(?:3d|环绕)\s*版/i.test(seg)
+    ) {
+      tags.add("spatial");
+    }
+  }
+
+  if (/(?:现场|演唱会|音乐汇)版$/.test(core)) tags.add("live");
+  if (/伴奏版$/.test(core)) tags.add("accompaniment");
+  if (/电台版$/.test(core)) tags.add("radio");
+  if (/治愈版$/.test(core)) tags.add("healing");
+  if (/(?:3d)?环绕版$/i.test(core)) tags.add("spatial");
+
+  return tags;
+}
+
+export function isAutoUnblockSameVersionCandidate(params: {
+  targetTitle: string;
+  targetArtists: string;
+  expectedDurationMs?: number;
+  targetAlbum?: string;
+  candidateTitle: string;
+  candidateArtists: string;
+  candidateDurationMs?: number;
+  candidateAlbum?: string;
+}): boolean {
+  const sig = evaluateCandidateRankingSignals({
+    targetTitle: params.targetTitle,
+    targetArtists: params.targetArtists,
+    expectedDurationMs: params.expectedDurationMs ?? 0,
+    targetAlbum: params.targetAlbum ?? "",
+    candidateTitle: params.candidateTitle,
+    candidateArtists: params.candidateArtists,
+    candidateDurationMs: params.candidateDurationMs ?? 0,
+    candidateAlbum: params.candidateAlbum ?? "",
+  });
+  const targetQuals = extractVersionQualifierTags(params.targetTitle);
+  const candQuals = extractVersionQualifierTags(params.candidateTitle);
+  if (targetQuals.size !== candQuals.size) return false;
+  for (const tag of targetQuals) {
+    if (!candQuals.has(tag)) return false;
+  }
+  if (sig.hasVersionPenalty) {
+    const targetRawNorm = normalizeTrackText(params.targetTitle);
+    const candRawNorm = normalizeTrackText(params.candidateTitle);
+    const severeMismatch = SEVERE_VERSION_PATTERNS.some(
+      (pat) => pat.test(candRawNorm) !== pat.test(targetRawNorm)
+    );
+    if (severeMismatch || !(targetQuals.has("live") && candQuals.has("live"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function rankAutoUnblockCandidates<T>(
+  items: T[],
+  extractor: (item: T) => { title: string; artists: string; durationMs?: number; album?: string },
+  target: { targetTitle: string; targetArtists: string; expectedDurationMs?: number; targetAlbum?: string }
+): Array<{ item: T; score: number }> {
+  const expectedDurationMs = target.expectedDurationMs ?? 0;
+  const targetAlbum = target.targetAlbum ?? "";
+  return rankCandidates(items, extractor, target).filter(({ item }) => {
+    const info = extractor(item);
+    return isAutoUnblockSameVersionCandidate({
+      targetTitle: target.targetTitle,
+      targetArtists: target.targetArtists,
+      expectedDurationMs,
+      targetAlbum,
+      candidateTitle: info.title,
+      candidateArtists: info.artists,
+      candidateDurationMs: info.durationMs ?? 0,
+      candidateAlbum: info.album ?? "",
+    });
+  });
+}
+
+export function precheckKuwoSearchCandidate(
+  obj: unknown,
+  expectedDurationMs: number = 0
+): { ok: true; rid: string; durationMs: number } | { ok: false; reason: string } {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { ok: false, reason: "invalid_item" };
+  }
+  const rec = obj as Record<string, any>;
+  if (typeof rec.MUSICRID !== "string" && !Number.isSafeInteger(rec.MUSICRID)) {
+    return { ok: false, reason: "invalid_id" };
+  }
+  const rawRid = String(rec.MUSICRID).trim().replace(/^MUSIC_/i, "").trim();
+  if (!rawRid || !SAFE_KUWO_RID_REGEX.test(rawRid)) {
+    return { ok: false, reason: "invalid_id" };
+  }
+  const payInfo =
+    rec.payInfo && typeof rec.payInfo === "object" && !Array.isArray(rec.payInfo)
+      ? (rec.payInfo as Record<string, any>)
+      : null;
+  if (
+    payInfo &&
+    String(payInfo.play ?? "").trim() === "1111" &&
+    String(payInfo.listen_fragment ?? "").trim() === "1"
+  ) {
+    return { ok: false, reason: "listen_fragment_prompt" };
+  }
+  const rawDur = rec.DURATION ?? rec.duration;
+  if (rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== "") {
+    if (typeof rawDur === "boolean" || typeof rawDur === "object") {
+      return { ok: false, reason: "invalid_duration" };
+    }
+    const strDur = String(rawDur).trim();
+    const clock = /^\d+:[0-5]?\d(?::[0-5]?\d)?$/.test(strDur);
+    if (!clock && (!/^\d+(?:\.\d+)?$/.test(strDur) || !Number.isFinite(Number(strDur)))) {
+      return { ok: false, reason: "invalid_duration" };
+    }
+  }
+  const durationMs = parseDurationToMs(rawDur);
+  if (isKuwoPrimaryDurationMismatch(expectedDurationMs, durationMs)) {
+    return { ok: false, reason: "duration_mismatch" };
+  }
+  return { ok: true, rid: rawRid, durationMs };
 }
 
 export function decodeExternalTrackIdServer(
@@ -2191,6 +2474,7 @@ export async function handleMusicUnblock(
       timeoutMs: PROBE_HTTP_TIMEOUT_MS,
       signal,
       strictProbeEndpoint: useStrictSyntax,
+      requireTrusted200: opts.sourceKey === "migu" || isMiguAudioHost(upgraded),
       fetchImpl: runtimeOpts.fetchImpl,
       dnsLookup: runtimeOpts.dnsLookup,
       onProbeResult: (info) => {
@@ -2344,25 +2628,26 @@ export async function handleMusicUnblock(
       }
       const list = Array.isArray(root?.songResultData?.result) ? root.songResultData.result : [];
       if (list.length === 0) return null;
-      const ranked = rankCandidates(
+      const ranked = rankAutoUnblockCandidates(
         list,
         (obj: any) => ({
           title: String(obj?.name || obj?.songName || ""),
-          artists: Array.isArray(obj?.singers)
-            ? obj.singers.map((s: any) => s?.name || "").filter(Boolean).join(" ")
-            : String(obj?.singer || ""),
-          durationMs: parseDurationToMs(obj?.duration ?? obj?.length ?? obj?.songTime),
+          artists: extractMiguCandidateArtists(obj),
+          durationMs: parseDurationToMs(
+            obj?.duration ?? obj?.length ?? obj?.songTime ?? obj?.timeLength ?? obj?.playTime
+          ),
         }),
         { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
       );
       const probedMiguIds = new Set<string>();
       const probedUrls = new Set<string>();
-      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+      for (const { item: obj } of ranked) {
         if (signal.aborted) return null;
         const pre = precheckMiguSearchCandidate(obj, expectedDurationMs);
         if (!pre.ok) continue;
         const idPairKey = `${pre.copyrightId}|${pre.contentId}`;
         if (probedMiguIds.has(idPairKey)) continue;
+        if (probedMiguIds.size >= MAX_PROBING_CANDIDATES) break;
         probedMiguIds.add(idPairKey);
 
         const infoText = await fetchAllowlistedTextServer(
@@ -2494,7 +2779,7 @@ export async function handleMusicUnblock(
         parseJsonObjectLenient(searchText) ||
         parseJsonObjectLenient(convertSingleQuotedJsonServer(searchText));
       const list = Array.isArray(root?.abslist) ? root.abslist : [];
-      const ranked = rankCandidates(
+      const ranked = rankAutoUnblockCandidates(
         list,
         (obj: any) => ({
           title: String(obj?.SONGNAME || obj?.NAME || ""),
@@ -2505,12 +2790,14 @@ export async function handleMusicUnblock(
       );
       const probedRids = new Set<string>();
       const probedUrls = new Set<string>();
-      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+      for (const { item: obj } of ranked) {
         if (signal.aborted) return null;
-        const rawRid = String(obj?.MUSICRID || "").trim();
-        const rid = rawRid.replace(/^MUSIC_/i, "");
-        if (!rid || probedRids.has(rid)) continue;
-        probedRids.add(rid);
+        const pre = precheckKuwoSearchCandidate(obj, expectedDurationMs);
+        if (!pre.ok) continue;
+        if (probedRids.has(pre.rid)) continue;
+        if (probedRids.size >= MAX_PROBING_CANDIDATES) break;
+        probedRids.add(pre.rid);
+        const rid = pre.rid;
 
         const urlText = await fetchAllowlistedTextServer(
           `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`,
@@ -2538,6 +2825,7 @@ export async function handleMusicUnblock(
             verified: checkedPrimary.verified,
           };
         }
+        if (signal.aborted) return null;
         const altText = await fetchAllowlistedTextServer(
           `http://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
           { ...defaultHeaders, Referer: "http://www.kuwo.cn/" },

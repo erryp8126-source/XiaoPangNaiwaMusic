@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { Readable } from 'node:stream';
 
 type Addresses = Array<{ address: string; family: number }>;
 type Resolve = (host: string) => Promise<Addresses>;
@@ -10,7 +11,8 @@ type Resolve = (host: string) => Promise<Addresses>;
 // by dnsLookup before invoking fetchImpl, including each redirect's destination.
 export function probeTransport(resolve: Resolve = host => dns.lookup(host, { all: true, verbatim: true }),
   request = (url: URL, options: https.RequestOptions, receive: (res: http.IncomingMessage) => void) =>
-    (url.protocol === 'https:' ? https : http).request(url, options, receive)) {
+    (url.protocol === 'https:' ? https : http).request(url, options, receive),
+  inspectFullResponse?: (headers: Headers) => boolean) {
   let snapshot: { host: string; records: Addresses } | undefined;
   return {
     async dnsLookup(host: string) {
@@ -46,9 +48,18 @@ export function probeTransport(resolve: Resolve = host => dns.lookup(host, { all
             for (const [name, value] of Object.entries(res.headers)) {
               if (value !== undefined) headers.set(name, String(value));
             }
-            resolveResponse(new Response(null, { status: res.statusCode ?? 502, headers }));
-          } catch (error) { reject(error); }
-          finally { res.destroy(); }
+            const status = res.statusCode ?? 502;
+            // Some CDNs ignore Range. Only keep their stream for the caller's
+            // bounded prefix check. All redirects and ordinary probes end here.
+            const body = status === 200 && inspectFullResponse?.(headers)
+              ? Readable.toWeb(res, { strategy: { highWaterMark: 0 } }) as ReadableStream<Uint8Array>
+              : null;
+            resolveResponse(new Response(body, { status, headers }));
+            if (!body) res.destroy();
+          } catch (error) {
+            res.destroy();
+            reject(error);
+          }
         });
         req.once('error', reject);
         req.end();
