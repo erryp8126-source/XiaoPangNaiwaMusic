@@ -1404,6 +1404,7 @@ export const REJECT_CANDIDATE_SCORE = -1_000_000;
 export const TRUSTED_DURATION_DIFF_MS = 5_000;
 export const TOLERATED_DURATION_DIFF_MS = 10_000;
 const MAX_SEARCH_CANDIDATES = 8;
+const KUWO_EXTENDED_CATALOG_SIZE = 20;
 const MAX_PROBING_CANDIDATES = 3;
 const UNKNOWN_ARTIST_PLACEHOLDERS = new Set([
   "未知歌手",
@@ -1830,20 +1831,31 @@ export function extractVersionQualifierTags(rawTitle: string): Set<string> {
       /(?<![a-z])(?:live|concert|unplugged)(?![a-z])/i.test(seg) && !/live\s+action/i.test(seg);
     const hasCnLive = isOst
       ? /现场版|演唱会|音乐汇|巡演/.test(seg)
-      : /现场|演唱会|音乐会|音乐汇|巡演|巡回|音乐节/.test(seg);
+      : /现场|演唱会|音乐会|音乐汇|巡演|巡回|音乐节|巅峰之夜|颁奖典礼|国庆特辑/.test(seg);
     if (hasEnLive || hasCnLive) tags.add("live");
 
     if (/伴奏|消音|纯音乐|(?<![a-z])(?:instrumental|karaoke|ktv)(?![a-z])/i.test(seg)) {
       tags.add("accompaniment");
     }
-    if (/(?<![a-z])(?:dj|remix|slowed|sped\s+up|speed\s+up)(?![a-z])|串烧/i.test(seg)) {
+    if (/(?<![a-z])(?:dj|remix|mix|slowed|sped\s+up|speed\s+up)(?![a-z])|串烧|混音|加速版|降调版|升调版/i.test(seg)) {
       tags.add("remix_dj");
     }
-    if (/(?<![a-z])cover(?![a-z])|翻唱|改编/i.test(seg)) {
+    if (/(?<![a-z])cover(?![a-z])|翻唱|翻自|改编|originally performed by|tribute version/i.test(seg)) {
       tags.add("cover");
     }
-    if (/片段|铃声|试听|高潮版/i.test(seg)) {
+    if (/片段|铃声|试听|高潮版|^mp3\.\d+$/i.test(seg)) {
       tags.add("clip");
+    }
+    // Only version qualifiers participate. A song titled "钢琴曲" or "Mix Tape" is not an edit.
+    if (!isOst) {
+      if (/清唱|(?<![a-z])a\s*cap+pella(?![a-z])/.test(seg)) tags.add("acapella");
+      if (/钢琴(?:演奏)?版|钢琴曲|乐器版|吉他版|(?<![a-z])piano(?![a-z])/.test(seg)) tags.add("instrumental");
+      if (/重录|重新录制|['’]s version|re[- ]?recorded/.test(seg)) tags.add("rerecording");
+      if (/自白版|旁白|解说|voice memo|commentary/.test(seg)) tags.add("spoken");
+      if (/不插电|(?<![a-z])(?:acoustic|stripped)(?![a-z])/.test(seg)) tags.add("acoustic");
+      if (/专属$|定制版/.test(seg)) tags.add("personalized");
+      if (/^(?:国语|普通话|华语)(?:版)?$/.test(seg)) tags.add("mandarin");
+      if (/^粤语(?:版)?$/.test(seg)) tags.add("cantonese");
     }
     if (
       !isOst &&
@@ -1896,6 +1908,14 @@ export function isAutoUnblockSameVersionCandidate(params: {
   });
   const targetQuals = extractVersionQualifierTags(params.targetTitle);
   const candQuals = extractVersionQualifierTags(params.candidateTitle);
+  // A fuzzy title or a different set of performers is useful in search, but cannot silently
+  // replace the requested recording. Do not reject a known short original by its length alone.
+  if (!sig.coreAndArtistReliable) return false;
+  if (sig.artistMatchTier === 1 || sig.artistMatchTier === 2) return false;
+  if (!(params.expectedDurationMs ?? 0) && (params.candidateDurationMs ?? 0) > 0 &&
+      (params.candidateDurationMs ?? 0) <= SHORT_TRACK_DURATION_THRESHOLD_MS && !targetQuals.has("clip")) {
+    return false;
+  }
   if (targetQuals.size !== candQuals.size) return false;
   for (const tag of targetQuals) {
     if (!candQuals.has(tag)) return false;
@@ -1935,6 +1955,12 @@ export function rankAutoUnblockCandidates<T>(
   });
 }
 
+function kuwoSearchRid(rec: Record<string, unknown>): string | null {
+  if (typeof rec.MUSICRID !== "string" && !Number.isSafeInteger(rec.MUSICRID)) return null;
+  const rid = String(rec.MUSICRID).trim().replace(/^MUSIC_/i, "").trim();
+  return SAFE_KUWO_RID_REGEX.test(rid) ? rid : null;
+}
+
 export function precheckKuwoSearchCandidate(
   obj: unknown,
   expectedDurationMs: number = 0
@@ -1943,13 +1969,8 @@ export function precheckKuwoSearchCandidate(
     return { ok: false, reason: "invalid_item" };
   }
   const rec = obj as Record<string, any>;
-  if (typeof rec.MUSICRID !== "string" && !Number.isSafeInteger(rec.MUSICRID)) {
-    return { ok: false, reason: "invalid_id" };
-  }
-  const rawRid = String(rec.MUSICRID).trim().replace(/^MUSIC_/i, "").trim();
-  if (!rawRid || !SAFE_KUWO_RID_REGEX.test(rawRid)) {
-    return { ok: false, reason: "invalid_id" };
-  }
+  const rawRid = kuwoSearchRid(rec);
+  if (!rawRid) return { ok: false, reason: "invalid_id" };
   const payInfo =
     rec.payInfo && typeof rec.payInfo === "object" && !Array.isArray(rec.payInfo)
       ? (rec.payInfo as Record<string, any>)
@@ -1977,6 +1998,53 @@ export function precheckKuwoSearchCandidate(
     return { ok: false, reason: "duration_mismatch" };
   }
   return { ok: true, rid: rawRid, durationMs };
+}
+
+type KuwoPlaybackTarget = { targetTitle: string; targetArtists: string; expectedDurationMs: number };
+
+function kuwoCatalogSize(target: KuwoPlaybackTarget): number {
+  const artist = compactTrackText(normalizeTrackText(target.targetArtists));
+  return target.expectedDurationMs >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
+    compactTrackText(normalizeTrackText(target.targetTitle)) && artist && !UNKNOWN_ARTIST_PLACEHOLDERS.has(artist)
+    ? KUWO_EXTENDED_CATALOG_SIZE : MAX_SEARCH_CANDIDATES;
+}
+
+/** Use the rest of the same search page only if the head contains no eligible recording. */
+export function selectKuwoPlaybackCandidates(items: unknown[], target: KuwoPlaybackTarget) {
+  const blocked = new Set<string>();
+  const checked = items.slice(0, kuwoCatalogSize(target)).map((item, index) => {
+    const pre = precheckKuwoSearchCandidate(item, target.expectedDurationMs);
+    const row = item as Record<string, unknown>;
+    if (!pre.ok) {
+      if (pre.reason === "listen_fragment_prompt") blocked.add(kuwoSearchRid(row)!);
+      return null;
+    }
+    const title = typeof row.SONGNAME === "string" && row.SONGNAME.trim() ? row.SONGNAME : row.NAME;
+    if (typeof title !== "string" || typeof row.ARTIST !== "string") return null;
+    return { index, rid: pre.rid, title, artists: row.ARTIST, durationMs: pre.durationMs };
+  });
+  const valid = checked.filter((x) => x !== null).filter((x) => !blocked.has(x.rid));
+  const head = valid.filter((x) => x.index < MAX_SEARCH_CANDIDATES);
+  const selected = rankAutoUnblockCandidates(head, (x) => x, target);
+  if (selected.length === 0) {
+    // No extra network request, and no extra media probes. Late results require known, close
+    // duration as well as the same title, performers and version. Never reuse a rejected head ID.
+    const seen = new Set(head.map((x) => x.rid));
+    const tail = valid.filter((x) =>
+      x.index >= MAX_SEARCH_CANDIDATES && !seen.has(x.rid) && x.durationMs > 0 &&
+      Math.abs(x.durationMs - target.expectedDurationMs) <= TRUSTED_DURATION_DIFF_MS &&
+      isAutoUnblockSameVersionCandidate({
+        ...target, candidateTitle: x.title, candidateArtists: x.artists, candidateDurationMs: x.durationMs,
+      })
+    );
+    selected.push(...rankCandidates(tail, (x) => x, target));
+  }
+  const distinct = new Set<string>();
+  for (const { item } of selected) {
+    distinct.add(item.rid);
+    if (distinct.size === MAX_PROBING_CANDIDATES) break;
+  }
+  return [...distinct];
 }
 
 export function decodeExternalTrackIdServer(
@@ -2765,7 +2833,8 @@ export async function handleMusicUnblock(
 
     if (sourceKey === "kuwo") {
       if (!keyword) return null;
-      const searchUrl = `http://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=${MAX_SEARCH_CANDIDATES}`;
+      const target = { targetTitle: songName, targetArtists: artistName, expectedDurationMs };
+      const searchUrl = `https://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=${kuwoCatalogSize(target)}`;
       const searchText = await fetchAllowlistedTextServer(
         searchUrl,
         defaultHeaders,
@@ -2779,25 +2848,10 @@ export async function handleMusicUnblock(
         parseJsonObjectLenient(searchText) ||
         parseJsonObjectLenient(convertSingleQuotedJsonServer(searchText));
       const list = Array.isArray(root?.abslist) ? root.abslist : [];
-      const ranked = rankAutoUnblockCandidates(
-        list,
-        (obj: any) => ({
-          title: String(obj?.SONGNAME || obj?.NAME || ""),
-          artists: String(obj?.ARTIST || ""),
-          durationMs: parseDurationToMs(obj?.DURATION ?? obj?.duration),
-        }),
-        { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
-      );
-      const probedRids = new Set<string>();
+      const rids = selectKuwoPlaybackCandidates(list, target);
       const probedUrls = new Set<string>();
-      for (const { item: obj } of ranked) {
+      for (const rid of rids) {
         if (signal.aborted) return null;
-        const pre = precheckKuwoSearchCandidate(obj, expectedDurationMs);
-        if (!pre.ok) continue;
-        if (probedRids.has(pre.rid)) continue;
-        if (probedRids.size >= MAX_PROBING_CANDIDATES) break;
-        probedRids.add(pre.rid);
-        const rid = pre.rid;
 
         const urlText = await fetchAllowlistedTextServer(
           `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`,

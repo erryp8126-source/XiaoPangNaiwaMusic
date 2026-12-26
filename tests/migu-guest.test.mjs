@@ -68,6 +68,47 @@ test("auto substitution preserves the requested recording, including a requested
   }
 });
 
+test("automatic playback keeps clips, duets and different recordings out of a solo studio request", () => {
+  const match = (title, artists = "王菲", duration = 256_000, expected = 256_000, request = "红豆") =>
+    musicApiMod.isAutoUnblockSameVersionCandidate({
+      targetTitle: request, candidateTitle: title, targetArtists: "王菲", candidateArtists: artists,
+      expectedDurationMs: expected, candidateDurationMs: duration,
+    });
+  for (const s of ["国语", "粤语版", "清唱版", "钢琴演奏版", "1989 Mix", "自白版", "重录", "国庆特辑", "嘉宾专属",
+    "Taylor’s Version", "Voice Memo", "Acoustic", "mp3.2", "Instrumental version originally performed by X"]) {
+    assert.equal(match("红豆 (" + s + ")"), false, s);
+  }
+  assert.equal(match("红豆", "王菲&其他歌手"), false);
+  assert.equal(match("红豆", "其他歌手 / 王菲"), false);
+  assert.equal(match("红豆糕"), false);
+  assert.equal(match("红豆", "王菲", 22_000, 0), false);
+  assert.equal(match("红豆", "王菲", 22_000, 22_000), true);
+  assert.equal(match("红豆（清唱版）", "王菲", 256_000, 256_000, "红豆 (清唱版)"), true);
+  assert.equal(match("红豆 (国语)", "王菲", 256_000, 256_000, "红豆（普通话版）"), true);
+  assert.equal(match("红豆 (电视剧片尾曲)"), true);
+  assert.equal(match("红豆 (Single Version)"), true);
+  assert.equal(musicApiMod.isAutoUnblockSameVersionCandidate({
+    targetTitle: "喜欢你", targetArtists: "邓紫棋", candidateTitle: "喜欢你", candidateArtists: "G.E.M.邓紫棋",
+  }), true);
+});
+
+test("Kuwo matches late results only with a precise target, distinct safe IDs and close duration", () => {
+  const row = (rid, extra = {}) => ({
+    MUSICRID: "MUSIC_" + rid, SONGNAME: "富士山下", ARTIST: "陈奕迅", DURATION: 259, ...extra,
+  });
+  const target = { targetTitle: "富士山下", targetArtists: "陈奕迅", expectedDurationMs: 259_000 };
+  const select = (xs, options = {}) => musicApiMod.selectKuwoPlaybackCandidates(xs, { ...target, ...options });
+  const blocked = Array.from({ length: 8 }, (_, i) => row(i+1, { payInfo: {play: 1111, listen_fragment: 1} }));
+  const late = [...blocked, row(1), row(9, {DURATION: 265}), row(10, {DURATION: null}),
+    row(11, {ARTIST: "嘉宾&陈奕迅"}), row(12, {SONGNAME:"富士山下 (Live)"}), row(13, {DURATION: 264})];
+  assert.deepEqual(select(late), ["13"]);
+  assert.deepEqual(select(late, {expectedDurationMs: 0}), []);
+  assert.deepEqual(select(late, {targetArtists: ""}), []);
+  assert.deepEqual(select([...late.slice(0, 7), row(42), row(13)]), ["42"]);
+  assert.deepEqual(select([...blocked, ...Array(12).fill(null), row(13)]), []);
+  assert.equal(select([...blocked, row(21), row(21), row(22), row(23), row(24)]).length, 3);
+});
+
 test("Kuwo auto substitution checks known durations and the combination of preview flags", () => {
   const check = (duration, dt = 90_000, payInfo) =>
     musicApiMod.precheckKuwoSearchCandidate({ MUSICRID: "MUSIC_1", DURATION: duration, payInfo }, dt).ok;
@@ -114,6 +155,11 @@ test("Kuwo filters unusable results before budgeting three distinct requests", a
   const missing = await run([["1"], ["1"], ["2"], ["3"], ["4"]], "4");
   assert.deepEqual(missing.attempted, ["1", "2", "3"]);
   assert.ok(!missing.url);
+  const late = await run([
+    ...Array.from({ length: 8 }, (_, i) => [String(i + 1), { payInfo: {play: 1111, listen_fragment: "1"} }]),
+    ["9", { SONGNAME: "孤勇者 (钢琴版)" }], ["10"],
+  ], "10");
+  assert.deepEqual(late, { attempted: ["10"], url: "https://sycdn.kuwo.cn/valid.mp3" });
 });
 
 test("Migu handles alternate artist fields and rejects empty format objects and headerless JSON", async () => {
