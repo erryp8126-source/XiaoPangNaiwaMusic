@@ -141,7 +141,7 @@ class CrossPlatformTrackIdMappingTest {
 
         val engine1 = newEngine(now::get, store1, events1) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     kuwoSearchJson("12345678")
                 }
@@ -203,7 +203,7 @@ class CrossPlatformTrackIdMappingTest {
         val store2 = CrossPlatformTrackIdStore(mappingFile, clockMs = now::get)
         val engine2 = newEngine(now::get, store2, events2) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls2.incrementAndGet()
                     kuwoSearchJson("99999999")
                 }
@@ -386,7 +386,7 @@ class CrossPlatformTrackIdMappingTest {
         // Seed stale Kuwo mapping (11111).
         val seeder = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> kuwoSearchJson("11111")
+                url.startsWith("https://search.kuwo.cn/") -> kuwoSearchJson("11111")
                 url.contains("rid=11111") -> """{"url":"$seedUrl"}"""
                 else -> null
             }
@@ -399,7 +399,7 @@ class CrossPlatformTrackIdMappingTest {
             when {
                 url.contains("convert_url3") && url.contains("rid=11111") -> """{"url":"$baseUrl/trial-450kb.mp3"}"""
                 url.contains("playUrl") && url.contains("mid=11111") -> """{"data":{"url":"$baseUrl/missing-404.mp3"}}"""
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     kuwoSearchJson("22222")
                 }
@@ -428,7 +428,7 @@ class CrossPlatformTrackIdMappingTest {
 
         val engine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     if (searchCalls.get() == 1) kuwoSearchJson("111") else kuwoSearchJson("222")
                 }
@@ -493,7 +493,7 @@ class CrossPlatformTrackIdMappingTest {
 
         val engine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     val call = kuwoSearchCalls.incrementAndGet()
                     if (call == 1) kuwoSearchJson("55555") else """{"abslist":[]}"""
                 }
@@ -544,7 +544,7 @@ class CrossPlatformTrackIdMappingTest {
         val searchCalls = AtomicInteger(0)
         val engine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     kuwoSearchJson("777")
                 }
@@ -618,7 +618,7 @@ class CrossPlatformTrackIdMappingTest {
         val url1 = "$baseUrl/kuwo-v1.mp3"
         val seedEngine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> kuwoSearchJson("888")
+                url.startsWith("https://search.kuwo.cn/") -> kuwoSearchJson("888")
                 url.contains("rid=888") -> """{"url":"$url1"}"""
                 else -> null
             }
@@ -682,7 +682,7 @@ class CrossPlatformTrackIdMappingTest {
         val url2 = "$baseUrl/kuwo-v2.mp3"
         val pendingEngine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> kuwoSearchJson("889", title = "七里香", durationSec = 299)
+                url.startsWith("https://search.kuwo.cn/") -> kuwoSearchJson("889", title = "七里香", durationSec = 299)
                 url.contains("rid=889") -> """{"url":"$url2"}"""
                 else -> null
             }
@@ -740,7 +740,7 @@ class CrossPlatformTrackIdMappingTest {
         val searchCalls = AtomicInteger(0)
         val engine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     kuwoSearchJson("90909")
                 }
@@ -806,7 +806,7 @@ class CrossPlatformTrackIdMappingTest {
         // Live cache behavior checks.
         val engine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     val call = searchCalls.incrementAndGet()
                     when (call) {
                         1 -> kuwoSearchJson("701", durationSec = 226)
@@ -915,7 +915,7 @@ class CrossPlatformTrackIdMappingTest {
 
         val engine1 = newEngine(now::get, store1) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls1.incrementAndGet()
                     kuwoSearchJson("80101", title = "千里之外", artist = "周杰伦 费玉清", durationSec = 226)
                 }
@@ -954,7 +954,7 @@ class CrossPlatformTrackIdMappingTest {
         val store2 = CrossPlatformTrackIdStore(mappingFile, clockMs = now::get)
         val engine2 = newEngine(now::get, store2, events2) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls2.incrementAndGet()
                     kuwoSearchJson("80102", title = "千里之外", artist = "周杰伦 费玉清", durationSec = 226)
                 }
@@ -998,7 +998,7 @@ class CrossPlatformTrackIdMappingTest {
             when {
                 url.contains("rid=80101") && url.contains("convert_url3") -> """{"url":"$baseUrl/trial-450kb.mp3"}"""
                 url.contains("mid=80101") && url.contains("playUrl") -> """{"data":{"url":"$baseUrl/missing-404.mp3"}}"""
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls3.incrementAndGet()
                     kuwoSearchJson("80103", title = "千里之外", artist = "周杰伦 费玉清", durationSec = 226)
                 }
@@ -1040,7 +1040,7 @@ class CrossPlatformTrackIdMappingTest {
         val searchUrlResult = "$baseUrl/kuwo-fallback.mp3"
         val seedEngine = newEngine(now::get, store) { url, _ ->
             when {
-                url.startsWith("http://search.kuwo.cn/") -> kuwoSearchJson("91001")
+                url.startsWith("https://search.kuwo.cn/") -> kuwoSearchJson("91001")
                 url.contains("rid=91001") -> """{"url":"$seedUrl"}"""
                 else -> null
             }
@@ -1061,7 +1061,7 @@ class CrossPlatformTrackIdMappingTest {
                     altEndpointCalls.incrementAndGet()
                     """{"data":{"url":"$baseUrl/kuwo-alt.mp3"}}"""
                 }
-                url.startsWith("http://search.kuwo.cn/") -> {
+                url.startsWith("https://search.kuwo.cn/") -> {
                     searchCalls.incrementAndGet()
                     // First candidate is 450KB trial (must still be rejected); second is valid 13MB MP3.
                     """{"abslist":[{"MUSICRID":"MUSIC_91002","SONGNAME":"夜曲","ARTIST":"周杰伦","DURATION":"226"},{"MUSICRID":"MUSIC_91003","SONGNAME":"夜曲","ARTIST":"周杰伦","DURATION":"226"}]}"""

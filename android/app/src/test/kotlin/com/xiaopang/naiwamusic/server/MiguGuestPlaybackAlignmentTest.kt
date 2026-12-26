@@ -95,6 +95,28 @@ class MiguGuestPlaybackAlignmentTest {
         }
 
     @Test
+    fun wrongShowOrDuetCannotConsumeTheDetailLookupBeforeTheSameRecording() {
+        val lookedUp = CopyOnWriteArrayList<String>()
+        fun entry(id: String, name: String, artist: String = "林俊杰") =
+            """{"copyrightId":"$id","contentId":"60090200000999","name":"$name","singer":"$artist"}"""
+        val rows = listOf(entry("991", "江南（国庆特辑）"), entry("992", "江南 (电台)"),
+            entry("993", "江南", "林俊杰 / 特邀歌手"), entry("60054701999", "江南 (电视剧主题曲)")).joinToString(",")
+        val engine = makeEngine(textHttpExecutor = { req ->
+            when {
+                req.url.encodedPath.endsWith("search_all.do") ->
+                    jsonResp(req, 200, """{"code":"000000","songResultData":{"result":[$rows]}}""")
+                req.url.encodedPath.endsWith("resourceinfo.do") -> {
+                    lookedUp.add(req.url.queryParameter("copyrightId").orEmpty())
+                    jsonResp(req, 200, guestResourceJson())
+                }
+                else -> jsonResp(req, 404, "{}")
+            }
+        }, probeExecutor = { req -> audioRangeResp(req, 4_301_430L) })
+        assertNotNull(engine.unblock("108493", "江南", "林俊杰", listOf("migu"), 267_946L))
+        assertEquals(listOf("60054701999"), lookedUp.toList())
+    }
+
+    @Test
     fun guestPlaybackHitsWithoutUserIdMapsPqAndHqBitratesAndBridgesSkipProbeWithoutExtraRequests() {
         val now = AtomicLong(1_700_000_000_000L)
         val httpUrls = CopyOnWriteArrayList<String>()
@@ -251,6 +273,7 @@ class MiguGuestPlaybackAlignmentTest {
             BadResourceCase("empty_resource_array", body = """{"code":"000000","resource":[]}"""),
             BadResourceCase("empty_resource_obj", body = """{"code":"000000","resource":[{}]}"""),
             BadResourceCase("empty_both_formats", body = guestResourceJson(newRateFormatsJson = "[]", rateFormatsJson = "[]")),
+            BadResourceCase("invalid_url_only", body = guestResourceJson(newRateFormatsJson = """[{"url":"invalid:"}]""", rateFormatsJson = "[]")),
             BadResourceCase("vipFlag", body = guestResourceJson(extraFields = """"vipFlag":"1"""")),
             BadResourceCase("loginListenFlag", body = guestResourceJson(extraFields = """"loginListenFlag":"1"""")),
             BadResourceCase("auditionsOnly", body = guestResourceJson(extraFields = """"auditionsFlag":"11","auditionsLength":60""")),

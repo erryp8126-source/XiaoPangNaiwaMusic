@@ -428,17 +428,11 @@ internal object MiguGuestPlanner {
                         ?: f.get("url")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
                     ).orEmpty()
 
-                if (rawPath.isNotEmpty() || fmtType.isNotEmpty() || fileType.isNotEmpty() || parsedSize > 0L) {
-                    validFormatEntryCount++
-                }
-
-                if (rawPath.isEmpty()) continue
                 val finalUrl = rawPath.replace(Regex("^ftp://[^/]+", RegexOption.IGNORE_CASE), "https://freetyst.nf.migu.cn")
-                if (!finalUrl.startsWith("http://", ignoreCase = true) &&
-                    !finalUrl.startsWith("https://", ignoreCase = true)
-                ) {
-                    continue
-                }
+                val usablePath = finalUrl.startsWith("http://", ignoreCase = true) ||
+                    finalUrl.startsWith("https://", ignoreCase = true)
+                if (usablePath || fmtType.isNotEmpty() || fileType.isNotEmpty() || parsedSize > 0L) validFormatEntryCount++
+                if (!usablePath) continue
                 if (seenUrls.add(finalUrl)) {
                     formatCandidates.add(
                         CandidateUrl(

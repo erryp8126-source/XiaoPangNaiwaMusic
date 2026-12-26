@@ -163,6 +163,27 @@ internal object TrackSearchStrategy {
         return result.replace(WHITESPACE_REGEX, " ").trim()
     }
 
+    /** Compare a full work title to a catalog entry that omits the composer or trailing opus.
+     *  Do not drop two different composer prefixes or accept a missing/different movement. */
+    internal fun sameMovementTitle(target: String, candidate: String): Boolean {
+        val a = MusicUnblockEngine.normalizeTrackText(target)
+        val b = MusicUnblockEngine.normalizeTrackText(candidate)
+        val movement = extractMovementNumber(a) ?: return false
+        if (extractMovementNumber(b) != movement || hasOpusMismatch(b, a)) return false
+        fun key(text: String): String = MusicUnblockEngine.compactTrackText(
+            canonicalizeClassicalTitleForCompare(cleanTitleForQuery(text))
+        )
+        val left = key(a)
+        val right = key(b)
+        if (left.isEmpty() || right.isEmpty()) return false
+        if (left == right) return true
+        if (a.contains(':') == b.contains(':')) return false
+        return if (a.contains(':')) key(a.substringAfter(':')) == right else key(b.substringAfter(':')) == left
+    }
+
+    internal fun hasExplicitCollaboration(artists: String): Boolean =
+        COLLAB_ARTIST_SPLIT_REGEX.containsMatchIn(MusicUnblockEngine.normalizeTrackText(artists))
+
     private fun cleanTitleForQuery(songName: String): String {
         val norm = MusicUnblockEngine.normalizeTrackText(songName)
         if (norm.isBlank()) return ""

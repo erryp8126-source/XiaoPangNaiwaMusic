@@ -529,6 +529,8 @@ class MusicUnblockEngine internal constructor(
         private val SAFE_KUGOU_HASH_REGEX = Regex("^[a-z0-9_-]{1,128}$")
         private val SAFE_KUGOU_ALBUM_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
         internal const val MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES = 20
+        private val KUWO_CLOCK = Regex("""\d+:[0-5]?\d(?::[0-5]?\d)?""")
+        private val KUWO_NUMBER = Regex("""\d+(?:\.\d+)?""")
         internal const val MIN_KUWO_COOLED_TAIL_SEARCH_BUDGET_MS = 2_200L
         private val HARD_AUDIO_REJECT_CATEGORIES = setOf(
             SourceOutcomeCategory.AUDIO_REJECTED_DURATION,
@@ -1309,7 +1311,7 @@ class MusicUnblockEngine internal constructor(
             return false
         }
 
-        private fun extractBracketGroupsContent(text: String): List<String> {
+        internal fun extractBracketGroupsContent(text: String): List<String> {
             if (text.isBlank()) return emptyList()
             val groups = ArrayList<String>()
             val current = StringBuilder()
@@ -1430,7 +1432,7 @@ class MusicUnblockEngine internal constructor(
             return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
 
-        private fun stripBracketGroups(text: String): String {
+        internal fun stripBracketGroups(text: String): String {
             if (text.isBlank()) return ""
             val sb = StringBuilder(text.length)
             var parenDepth = 0
@@ -1977,6 +1979,33 @@ class MusicUnblockEngine internal constructor(
             candidateDurationMs = candidateDurationMs
         ).score
 
+        // Ordinary search may return related songs. Only silent substitutions must pass this gate.
+        private fun recordingRejection(
+            targetTitle: String,
+            targetTags: Set<String>,
+            expectedMs: Long,
+            candidate: TrackCandidate,
+            eval: CandidateEvaluation
+        ): CandidateRejectionReason? {
+            if (expectedMs == 0L && candidate.durationMs in 1..SHORT_TRACK_DURATION_THRESHOLD_MS && "clip" !in targetTags) {
+                return CandidateRejectionReason.DURATION_MISMATCH
+            }
+            if (!eval.titleCoreReliable && !(eval.durationWithinTolerance && eval.artistMatchTier == 3 &&
+                    TrackSearchStrategy.sameMovementTitle(targetTitle, candidate.title))) {
+                return CandidateRejectionReason.TITLE_MISMATCH
+            }
+            if (!eval.artistReliable || eval.artistMatchTier in 1..2) return CandidateRejectionReason.ARTIST_MISMATCH
+            if (AutomaticRecordingVersion.tags(candidate.title) != targetTags) return CandidateRejectionReason.VERSION_MISMATCH
+            if (eval.hasVersionPenalty) {
+                val cand = normalizeTrackText(candidate.title)
+                val target = normalizeTrackText(targetTitle)
+                if ("live" !in targetTags || hasSevereVersionMismatch(cand, target) || hasMissingRequestedSevereVersion(cand, target)) {
+                    return CandidateRejectionReason.VERSION_MISMATCH
+                }
+            }
+            return null
+        }
+
         internal fun <T> rankCandidatesWithDiagnostics(
             items: List<T>,
             targetTitle: String,
@@ -1985,6 +2014,7 @@ class MusicUnblockEngine internal constructor(
             allowVersionFallback: Boolean = true,
             strictSecondaryMatch: Boolean = false,
             targetAlbum: String = "",
+            playbackSource: TargetPlatform? = null,
             extractor: (T) -> TrackCandidate
         ): RankedCandidatesResult<T> {
             data class RankedEntry<E>(
@@ -1997,6 +2027,7 @@ class MusicUnblockEngine internal constructor(
                 val albumMatched: Boolean
             )
             val rejectionCounts = LinkedHashMap<CandidateRejectionReason, Int>()
+            val targetTags = if (playbackSource != null) AutomaticRecordingVersion.tags(targetTitle) else null
             val ranked = items.mapIndexedNotNull { idx, item ->
                 val info = extractor(item)
                 val eval = evaluateCandidateMatch(
@@ -2010,6 +2041,17 @@ class MusicUnblockEngine internal constructor(
                     strictSecondaryMatch = strictSecondaryMatch
                 )
                 if (eval.score >= MIN_CANDIDATE_PASS_SCORE) {
+                    if (targetTags != null) {
+                        val reason = if (playbackSource == TargetPlatform.KUWO &&
+                            isKuwoPrimaryDurationMismatch(expectedDurationMs, info.durationMs)
+                        ) {
+                            CandidateRejectionReason.DURATION_MISMATCH
+                        } else recordingRejection(targetTitle, targetTags, expectedDurationMs, info, eval)
+                        if (reason != null) {
+                            rejectionCounts[reason] = (rejectionCounts[reason] ?: 0) + 1
+                            return@mapIndexedNotNull null
+                        }
+                    }
                     val durationDiffMs = if (expectedDurationMs > SHORT_TRACK_DURATION_THRESHOLD_MS && info.durationMs > 0L) {
                         abs(info.durationMs - expectedDurationMs)
                     } else {
@@ -3790,7 +3832,7 @@ class MusicUnblockEngine internal constructor(
         fun fetchKuwoItems(queryText: String, pageSize: Int): Pair<SourceOutcomeCategory?, List<JsonObject>> {
             val q = enc(queryText)
             val searchUrl =
-                "http://search.kuwo.cn/r.s?all=$q&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=$pageSize"
+                "https://search.kuwo.cn/r.s?all=$q&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=$pageSize"
             val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA))
                 ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
             val root = parseKuwoSearchJson(body) ?: return SourceOutcomeCategory.PARSE_ERROR to emptyList()
@@ -3803,13 +3845,34 @@ class MusicUnblockEngine internal constructor(
         }
 
         fun kuwoItemKey(obj: JsonObject): String =
-            KuwoTrackId.parse(obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString)?.rid.orEmpty()
+            KuwoTrackId.parse(obj.get("MUSICRID")?.takeIf { it.isJsonPrimitive && !it.asJsonPrimitive.isBoolean }?.asString)?.rid.orEmpty()
+
+        val blockedRids = HashSet<String>()
+        fun registerPreviewOnlyRows(rows: List<JsonObject>) {
+            for (row in rows) {
+                val payInfo = row.get("payInfo")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                fun flag(key: String) = payInfo.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+                if (flag("play") == "1111" && flag("listen_fragment") == "1") {
+                    kuwoItemKey(row).takeIf { it.isNotEmpty() }?.let { blockedRids.add(it) }
+                }
+            }
+        }
+
+        fun validKuwoRow(row: JsonObject): Boolean {
+            val rid = kuwoItemKey(row)
+            if (rid.isEmpty() || rid in blockedRids) return false
+            val duration = row.get("DURATION")?.takeUnless { it.isJsonNull } ?: row.get("duration")
+            if (duration == null || duration.isJsonNull) return true
+            if (!duration.isJsonPrimitive || duration.asJsonPrimitive.isBoolean) return false
+            val raw = duration.asString.trim()
+            return raw.isEmpty() || KUWO_CLOCK.matches(raw) ||
+                (KUWO_NUMBER.matches(raw) && raw.toDoubleOrNull()?.isFinite() == true)
+        }
 
         fun extractKuwoCandidate(obj: JsonObject): TrackCandidate {
-            val title = obj.get("SONGNAME")?.takeIf { !it.isJsonNull }?.asString
-                ?: obj.get("NAME")?.takeIf { !it.isJsonNull }?.asString
-                ?: ""
-            val artistStr = obj.get("ARTIST")?.takeIf { !it.isJsonNull }?.asString ?: ""
+            fun text(key: String) = obj.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim().orEmpty()
+            val title = text("SONGNAME").ifBlank { text("NAME") }
+            val artistStr = text("ARTIST")
             val durMs = parseDurationFromJson(obj, "DURATION", "duration")
             return TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
         }
@@ -3820,20 +3883,24 @@ class MusicUnblockEngine internal constructor(
         } else {
             Long.MAX_VALUE
         }
-        val expandRound1ForCooledSharedGd =
+        val canExpandCatalog =
             workerCtxBeforeSearch?.allowKuwoCooledTailSearch == true &&
                 allowHardRejectExtension &&
                 !forceRefresh &&
                 !isCurrentWorkerCancelled() &&
                 workerCtxBeforeSearch.isExternallyCancelled?.invoke() != true &&
-                healthTracker.isCoolingDown("pyncmd") &&
-                healthTracker.isCoolingDown("gdmusic") &&
                 hasExplicitTargetForKuwoCooledTail(songName, artists, expectedDurationMs) &&
                 remainingBeforeSearchMs >= MIN_KUWO_COOLED_TAIL_SEARCH_BUDGET_MS
+        val expandRound1ForCooledSharedGd = canExpandCatalog &&
+            healthTracker.isCoolingDown("pyncmd") && healthTracker.isCoolingDown("gdmusic")
+        // The production single-source foreground handoff can inspect more metadata in
+        // the same request, even with healthy peers. It does not get extra probe slots.
+        val inspectExtraRows = expandRound1ForCooledSharedGd ||
+            (canExpandCatalog && workerCtxBeforeSearch?.skipProbe == true)
         if (expandRound1ForCooledSharedGd) {
             kuwoCooledTailSearchExpandTotal.incrementAndGet()
         }
-        val round1PageSize = if (expandRound1ForCooledSharedGd) {
+        val round1PageSize = if (inspectExtraRows) {
             MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES
         } else {
             MAX_SEARCH_CANDIDATES
@@ -3845,8 +3912,9 @@ class MusicUnblockEngine internal constructor(
         }
 
         // Keep head 1..8 ranking and secondary-search seenKeys unchanged; 9..20 stay strictly as backup tail.
+        registerPreviewOnlyRows(round1RawItems)
         val round1Items = round1RawItems.take(MAX_SEARCH_CANDIDATES)
-        val cooledTailItems = if (expandRound1ForCooledSharedGd && round1RawItems.size > MAX_SEARCH_CANDIDATES) {
+        val cooledTailItems = if (inspectExtraRows && round1RawItems.size > MAX_SEARCH_CANDIDATES) {
             round1RawItems.drop(MAX_SEARCH_CANDIDATES)
         } else {
             emptyList()
@@ -3854,25 +3922,28 @@ class MusicUnblockEngine internal constructor(
 
         val seenKeys = LinkedHashSet<String>()
         round1Items.mapNotNullTo(seenKeys) { kuwoItemKey(it).takeIf { k -> k.isNotEmpty() } }
+        var artistConflict = false
         val round1Ranked = if (round1Items.isNotEmpty()) {
-            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::extractKuwoCandidate)
-            val round1Rejections = LinkedHashMap(res.rejectionCounts)
-            val filteredRanked = ArrayList<ScoredCandidate<JsonObject>>(res.ranked.size)
-            for (cand in res.ranked) {
-                if (isKuwoPrimaryDurationMismatch(expectedDurationMs, extractKuwoCandidate(cand.item).durationMs)) {
-                    round1Rejections[CandidateRejectionReason.DURATION_MISMATCH] =
-                        (round1Rejections[CandidateRejectionReason.DURATION_MISMATCH] ?: 0) + 1
-                } else {
-                    filteredRanked.add(cand)
-                }
-            }
-            mergeWorkerRejections(round1Rejections, round1Items.size)
-            filteredRanked
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs,
+                playbackSource = TargetPlatform.KUWO, extractor = ::extractKuwoCandidate)
+            artistConflict = CandidateRejectionReason.ARTIST_MISMATCH in res.rejectionCounts
+            mergeWorkerRejections(res.rejectionCounts, round1Items.size)
+            res.ranked.filter { validKuwoRow(it.item) }
         } else {
             emptyList()
         }
 
-        val round1HasUsableId = round1Ranked.any { kuwoItemKey(it.item).isNotEmpty() }
+        val round1HasUsableId = round1Ranked.isNotEmpty()
+        // If metadata preflight removed the entire head, do not discard the same page's
+        // matching rows. Require a real head preview and a known, close duration for this path.
+        val lateMatches = if (!round1HasUsableId && cooledTailItems.isNotEmpty() && seenKeys.any { it in blockedRids }) {
+            val eligible = cooledTailItems.filter { obj ->
+                validKuwoRow(obj) && kuwoItemKey(obj) !in seenKeys &&
+                    extractKuwoCandidate(obj).durationMs.let { it > 0L && abs(it - expectedDurationMs) <= TRUSTED_DURATION_DIFF_MS }
+            }
+            rankCandidatesWithDiagnostics(eligible, songName, artists, expectedDurationMs,
+                playbackSource = TargetPlatform.KUWO, extractor = ::extractKuwoCandidate).ranked
+        } else emptyList()
         var usedDemotion = false
         val candidatesToProbe = if (round1HasUsableId) {
             val activeDemoted = if (forceRefresh) getActiveKuwoDemotedRids(identity) else emptySet()
@@ -3910,13 +3981,19 @@ class MusicUnblockEngine internal constructor(
             } else {
                 round1Ranked
             }
+        } else if (lateMatches.isNotEmpty()) {
+            lateMatches
         } else {
             val round1Outcome = when {
                 round1Items.isEmpty() -> SourceOutcomeCategory.SEARCH_EMPTY
                 round1Ranked.isEmpty() -> SourceOutcomeCategory.CANDIDATES_FILTERED
                 else -> SourceOutcomeCategory.URL_EMPTY_OR_INVALID
             }
-            val secondaryQuery = if (canRunSecondarySearch()) {
+            // A relaxed artist query would drop one of the requested collaborators and
+            // repeat the conflict, or issue a second search for an unknown placeholder.
+            val keepsArtistIdentity = compactTrackText(normalizeTrackText(artists)) !in UNKNOWN_ARTIST_PLACEHOLDERS &&
+                !(artistConflict && TrackSearchStrategy.hasExplicitCollaboration(artists))
+            val secondaryQuery = if (keepsArtistIdentity && canRunSecondarySearch()) {
                 TrackSearchStrategy.buildSecondarySearchQuery(keyword, songName, artists)
             } else null
             if (secondaryQuery != null && activeWorkerContext.get()?.secondarySearchAttempted?.compareAndSet(false, true) == true) {
@@ -3925,12 +4002,14 @@ class MusicUnblockEngine internal constructor(
                     setWorkerOutcome(round1Outcome)
                     return null
                 }
+                registerPreviewOnlyRows(secItems)
                 val deduped = secItems.filter { obj ->
                     val k = kuwoItemKey(obj)
-                    k.isEmpty() || seenKeys.add(k)
+                    validKuwoRow(obj) && seenKeys.add(k)
                 }
                 if (deduped.isNotEmpty()) {
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::extractKuwoCandidate)
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs,
+                        allowVersionFallback = false, strictSecondaryMatch = true, playbackSource = TargetPlatform.KUWO, extractor = ::extractKuwoCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {
@@ -3963,7 +4042,10 @@ class MusicUnblockEngine internal constructor(
             if (!probedRids.add(trackId.rid)) continue
             probed++
             val candOutcomes = ArrayList<SourceOutcomeCategory>()
-            val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes)
+            if (lateMatches.isNotEmpty() && workerCtxBeforeSearch != null &&
+                workerCtxBeforeSearch.deadlineMs - clockMs() < MIN_KUWO_EXTENSION_BUDGET_MS) break
+            val res = resolveKuwoById(trackId, expectedDurationMs, rejectedUrl, observedOutcomes = candOutcomes,
+                forceAudioProbe = lateMatches.isNotEmpty())
             observed.addAll(candOutcomes)
             if (res == null) {
                 if (isEligibleForKuwoHardRejectDemotion(candOutcomes)) {
@@ -3991,7 +4073,9 @@ class MusicUnblockEngine internal constructor(
             )
             val seenTailRids = LinkedHashSet<String>()
             val survivors = ArrayList<TailEntry>()
+            val targetTags = AutomaticRecordingVersion.tags(songName)
             for ((idx, obj) in cooledTailItems.withIndex()) {
+                if (!validKuwoRow(obj)) continue
                 val trackId = KuwoTrackId.parse(
                     obj.get("MUSICRID")?.takeIf { !it.isJsonNull }?.asString
                 ) ?: continue
@@ -4013,8 +4097,7 @@ class MusicUnblockEngine internal constructor(
                 if (
                     eval.score >= MIN_CANDIDATE_PASS_SCORE &&
                     !eval.hasVersionPenalty &&
-                    eval.titleCoreReliable &&
-                    eval.artistReliable &&
+                    recordingRejection(songName, targetTags, expectedDurationMs, info, eval) == null &&
                     eval.durationWithinTolerance
                 ) {
                     survivors.add(
@@ -5015,7 +5098,8 @@ class MusicUnblockEngine internal constructor(
         val seenKeys = LinkedHashSet<String>()
         round1Items.mapNotNullTo(seenKeys) { miguItemKey(it).takeIf { k -> k.isNotEmpty() } }
         val round1Ranked = if (round1Items.isNotEmpty()) {
-            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::parseMiguTrackCandidate)
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs,
+                playbackSource = TargetPlatform.MIGU, extractor = ::parseMiguTrackCandidate)
             mergeWorkerRejections(res.rejectionCounts, round1Items.size)
             res.ranked
         } else {
@@ -5047,7 +5131,8 @@ class MusicUnblockEngine internal constructor(
                 }
                 if (deduped.isNotEmpty()) {
                     fromSecondarySearch = true
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::parseMiguTrackCandidate)
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs,
+                        allowVersionFallback = false, strictSecondaryMatch = true, playbackSource = TargetPlatform.MIGU, extractor = ::parseMiguTrackCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {

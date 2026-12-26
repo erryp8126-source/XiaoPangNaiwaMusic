@@ -79,6 +79,108 @@ class KuwoPrimaryDurationConsistencyTest {
     }
 
     @Test
+    fun automaticRecordingChecksVersionsPerformersAndUnknownDurationWithoutChangingNormalSearch() {
+        fun matches(candidate: String, artist: String = "王菲", target: String = "红豆", ms: Long = 256_000L,
+                    dt: Long = 256_000L): Boolean {
+            val item = MusicUnblockEngine.TrackCandidate(candidate, artist, ms)
+            return MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                listOf(item), target, "王菲", dt, playbackSource = TargetPlatform.KUWO, extractor = { it }
+            ).ranked.isNotEmpty()
+        }
+        for (tag in listOf("2023世界巡回演唱会", "精彩音乐汇", "治愈版", "3D环绕版", "电台", "Piano",
+            "清唱版", "钢琴演奏版", "1989 Mix", "自白版", "重录", "国庆特辑", "嘉宾专属", "国语", "粤语版",
+            "Taylor’s Version", "Voice Memo", "Acoustic", "mp3.2", "翻自歌手", "演唱会现场版")) {
+            assertFalse(tag, matches("红豆（$tag）"))
+            assertFalse(tag, matches("红豆", target = "红豆（$tag）"))
+        }
+        assertFalse(matches("红豆 - Live"))
+        assertFalse(matches("红豆糕"))
+        assertFalse(matches("红豆", artist = "王菲&其他歌手"))
+        assertFalse(matches("红豆", artist = "其他歌手 / 王菲"))
+        assertFalse(matches("红豆", dt = 0L, ms = 22_000L))
+        assertTrue(matches("红豆", dt = 22_000L, ms = 22_000L))
+        assertTrue(matches("红豆（演唱会现场版）", target = "红豆 (Live)"))
+        assertTrue(matches("红豆（清唱版）", target = "红豆 (清唱版)"))
+        assertTrue(matches("红豆 (国语)", target = "红豆（普通话版）"))
+        assertTrue(matches("红豆 (电视剧片尾曲)"))
+        assertTrue(matches("红豆 (Single Version)"))
+        for (title in listOf("电台情歌", "Live Forever", "Alive", "Mix Tape")) assertTrue(matches(title, target = title))
+        val cover = MusicUnblockEngine.TrackCandidate("红豆（清唱版）", "王菲", 256_000L)
+        assertEquals(1, MusicUnblockEngine.rankCandidates(listOf(cover), "红豆", "王菲", 256_000L) { it }.size)
+    }
+
+    @Test
+    fun abbreviatedClassicalTitlesRetainComposerMovementOpusAndArtistGuards() {
+        val target = "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2"
+        fun allowed(name: String, singer: String = "演奏者", ms: Long = 316_000L): Boolean =
+            MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                listOf(MusicUnblockEngine.TrackCandidate(name, singer, ms)),
+                target, "演奏者", 316_160L, playbackSource = TargetPlatform.MIGU, extractor = { it }
+            ).ranked.isNotEmpty()
+        assertTrue(allowed("月光奏鸣曲 第一乐章"))
+        assertFalse(allowed("月光奏鸣曲 第二乐章"))
+        assertFalse(allowed("月光奏鸣曲 第一乐章, 作品27-1"))
+        assertFalse(allowed("月光奏鸣曲 第一乐章", "其他演奏者", 0))
+        assertFalse(allowed("月光奏鸣曲 第一乐章", ms = 300_000L))
+        assertFalse(TrackSearchStrategy.sameMovementTitle(target, "其他作曲家: 月光奏鸣曲 第一乐章"))
+    }
+
+    @Test
+    fun previewFlagsAndWrongVersionsNeverConsumeProbesAndValidHeadWins() {
+        fun item(id: Int, title: String = "夜曲", dur: String = "226") = kuwoItem("$id", title, "周杰伦", dur)
+        val restricted = (1..3).map {
+            item(it).dropLast(1) + ""","payInfo":{"play":1111,"listen_fragment":"1"}}"""
+        }
+        val rows = restricted + listOf(item(1), item(4, "夜曲 (钢琴演奏版)"), item(5, dur = "0:99"),
+            """{"MUSICRID":{},"DURATION":[],"SONGNAME":"夜曲","ARTIST":"周杰伦"}""",
+            item(6).dropLast(1) + ""","payInfo":{"play":"1111","listen_fragment":0}}""")
+        val attempted = CopyOnWriteArrayList<String>()
+        val engine = makeEngine(textHttpExecutor = { req ->
+            when (req.url.host) {
+                "search.kuwo.cn" -> jsonResp(req, 200, kuwoSearchJson(rows))
+                "antiserver.kuwo.cn" -> {
+                    attempted.add(queryParam(req, "rid"))
+                    jsonResp(req, 200, """{"url":"https://cdn.example.org/verified.mp3"}""")
+                }
+                else -> jsonResp(req, 404, "{}")
+            }
+        })
+        assertNotNull(engine.unblock("123", "夜曲", "周杰伦", listOf("kuwo"), 226_000L))
+        assertEquals(listOf("6"), attempted.toList())
+    }
+
+    @Test
+    fun foregroundHandoffFindsVerifiedSameRecordingBeyondPreviewOnlyHeadInOneCatalogRequest() {
+        val pages = CopyOnWriteArrayList<String>()
+        val attempted = CopyOnWriteArrayList<String>()
+        val probes = AtomicInteger()
+        fun item(id: Int, title: String = "富士山下", dur: String? = "259") = kuwoItem("$id", title, "陈奕迅", dur)
+        val rows = (1..8).map {
+            item(it).dropLast(1) + ""","payInfo":{"play":"1111","listen_fragment":1}}"""
+        } + listOf(item(1), item(9, dur = "265"), item(10, dur = null), item(11, "富士山下（清唱版）"),
+            item(12, "富士山下 (Live)"), item(13, dur = "264"))
+        val engine = makeEngine(textHttpExecutor = { req ->
+            when (req.url.host) {
+                "search.kuwo.cn" -> {
+                    pages.add(req.url.scheme + "/" + queryParam(req, "rn"))
+                    jsonResp(req, 200, kuwoSearchJson(rows))
+                }
+                "antiserver.kuwo.cn" -> {
+                    attempted.add(queryParam(req, "rid"))
+                    jsonResp(req, 200, """{"url":"https://cdn.example.org/verified.mp3"}""")
+                }
+                else -> jsonResp(req, 404, "{}")
+            }
+        }, probeExecutor = { req -> probes.incrementAndGet(); validAudioResp(req) })
+        val result = engine.unblock("456", "富士山下", "陈奕迅", listOf("kuwo"), 259_000L,
+            skipProbe = true, originalSource = "netease", allowHardRejectExtension = true, allowPrefetchHandoff = true)
+        assertNotNull(result)
+        assertEquals(listOf("https/20"), pages.toList())
+        assertEquals(listOf("13"), attempted.toList())
+        assertEquals(1, probes.get())
+    }
+
+    @Test
     fun track63ShapeSkipsPlayable209sLiveMedleyDoesNotPenalizeKuwoAndLetsPyncmdWin() {
         val probedRids = CopyOnWriteArrayList<String>()
         val store = CrossPlatformTrackIdStore(storageFile = null)
