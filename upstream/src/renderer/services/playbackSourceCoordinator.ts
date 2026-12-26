@@ -1479,7 +1479,33 @@ export class PlaybackSourceCoordinator {
         const standbyVerifiedQueue: ResolvedCandidateAudio[] = [];
         const standbyReadyAt = new Map<ResolvedCandidateAudio, number>();
         const abandonedPendingStartUrls = new Set<string>();
+        let pendingStartStandbyBackfillUsed = false;
+        let pendingStartStandbyBackfillHook: (() => void) | undefined;
         let onStandbyReady: (() => void) | undefined;
+        const findPendingStandbyBackfillIndex = (currentService: string): number => {
+          for (let i = nextIdx; i < fallbackList.length; i++) {
+            const queued = fallbackList[i]!;
+            const queuedKey = queued.key.replace(/#verified$/, '');
+            if (
+              queued.isOfficial ||
+              queued.key.endsWith('#verified') ||
+              Boolean((queued as any).__forceServerProbe) ||
+              ['custom', 'lxMusic', 'qq-bound'].includes(queuedKey) ||
+              this.cooling(queued.key)
+            ) {
+              continue;
+            }
+            const queuedService = this.service(queued.key);
+            if (
+              queuedService !== currentService &&
+              !attemptedFallbackServices.has(queuedService) &&
+              !isServiceRunning(queuedService)
+            ) {
+              return i;
+            }
+          }
+          return -1;
+        };
         const enqueueStandbyVerified = (cand: ResolvedCandidateAudio) => {
           standbyReadyAt.set(cand, this.nowFn());
           standbyVerifiedQueue.push(cand);
@@ -1536,20 +1562,89 @@ export class PlaybackSourceCoordinator {
             const readyDelay = readyAt - startedLoadAt;
             return readyDelay >= 0 && readyDelay <= EARLY_OFFICIAL_PENDING_READY_WINDOW_MS;
           };
+          const currentKey = currentSource?.key || '';
+          const currentService = currentKey ? this.service(currentKey) : '';
+          const canSchedulePendingStandbyBackfill = Boolean(
+            !pendingStartStandbyBackfillUsed &&
+            !retry &&
+            !forceRefresh &&
+            !opts.preserveSourceOrder &&
+            initialPositionSec <= 0 &&
+            preservedPosSec <= 0 &&
+            currentSource &&
+            !currentSource.earlyPrefetch &&
+            !currentSource.skipHealthObserve &&
+            !['custom', 'lxMusic', 'qq-bound'].includes(currentKey) &&
+            !currentKey.endsWith('#verified')
+          );
           let generalTimer: ReturnType<typeof setTimeout> | undefined;
           let earlyTimer: ReturnType<typeof setTimeout> | undefined;
+          let backfillTimer: ReturnType<typeof setTimeout> | undefined;
+          let backfillDeadlineReached = false;
           let tookOverViaEarlyOfficial = false;
           const cancelTimers = () => {
             clearTimeout(generalTimer);
             clearTimeout(earlyTimer);
+            clearTimeout(backfillTimer);
             generalTimer = undefined;
             earlyTimer = undefined;
+            backfillTimer = undefined;
+          };
+          const clearBackfillHook = () => {
+            if (pendingStartStandbyBackfillHook === tryTriggerPendingStandbyBackfill) {
+              pendingStartStandbyBackfillHook = undefined;
+            }
+          };
+          const tryTriggerPendingStandbyBackfill = () => {
+            if (
+              !backfillDeadlineReached ||
+              pendingStartStandbyBackfillUsed ||
+              settled ||
+              masterAbort.signal.aborted ||
+              controller.signal.aborted ||
+              !optimisticVerifiedAndFinishing ||
+              optimisticFailed ||
+              switchingInProgress ||
+              earlyPrefetchActive ||
+              prefetchLookupInFlight ||
+              standbyVerifiedQueue.length > 0 ||
+              inFlight >= PLAYBACK_MAX_CONCURRENT_SOURCES ||
+              resolvingWorkers.size > 0 ||
+              captureCurrentPosition() > 0 ||
+              !opts.canReplacePendingStart?.(cand.url)
+            ) {
+              return;
+            }
+            const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+            if (liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS) {
+              return;
+            }
+            const backfillIdx = findPendingStandbyBackfillIndex(currentService);
+            if (backfillIdx < nextIdx) {
+              return;
+            }
+            if (backfillIdx > nextIdx) {
+              fallbackList.splice(nextIdx, 0, ...fallbackList.splice(backfillIdx, 1));
+            }
+            pendingStartStandbyBackfillUsed = true;
+            clearBackfillHook();
+            pumpWorkers(true);
           };
           const onControllerAbort = () => {
             cancelTimers();
+            clearBackfillHook();
             onStandbyReady = undefined;
           };
           controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+          if (canSchedulePendingStandbyBackfill) {
+            pendingStartStandbyBackfillHook = tryTriggerPendingStandbyBackfill;
+            backfillTimer = setTimeout(() => {
+              backfillTimer = undefined;
+              backfillDeadlineReached = true;
+              tryTriggerPendingStandbyBackfill();
+            }, Math.max(0, deadline - this.nowFn()));
+            (backfillTimer as any).unref?.();
+          }
           const standby = new Promise<false>((resolve) => {
             onStandbyReady = () => {
               if (controller.signal.aborted) return;
@@ -1559,6 +1654,9 @@ export class PlaybackSourceCoordinator {
                   (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
                 )
               ) {
+                clearTimeout(backfillTimer);
+                backfillTimer = undefined;
+                clearBackfillHook();
                 generalTimer = setTimeout(() => {
                   if (
                     settled ||
@@ -1626,6 +1724,7 @@ export class PlaybackSourceCoordinator {
             return ready;
           } finally {
             cancelTimers();
+            clearBackfillHook();
             controller.signal.removeEventListener('abort', onControllerAbort);
             onStandbyReady = undefined;
           }
@@ -2316,20 +2415,28 @@ export class PlaybackSourceCoordinator {
           })();
         };
 
-        const pumpWorkers = () => {
+        const pumpWorkers = (allowSinglePendingStandbyBackfill = false) => {
           if (settled || masterAbort.signal.aborted) return;
+          let backfillDispatched = false;
 
           while (
             !settled &&
-            !optimisticVerifiedAndFinishing &&
+            (!optimisticVerifiedAndFinishing || (allowSinglePendingStandbyBackfill && !backfillDispatched)) &&
             !masterAbort.signal.aborted &&
             inFlight < PLAYBACK_MAX_CONCURRENT_SOURCES &&
             (nextIdx < fallbackList.length || inFlight > 0)
           ) {
+            const isPendingStandbyBackfill = Boolean(
+              allowSinglePendingStandbyBackfill && optimisticVerifiedAndFinishing
+            );
             const hasQueuedFallback = nextIdx < fallbackList.length;
-            const isEarlyOfficialRetry = canScheduleEarlyOfficialRetry();
+            const isEarlyOfficialRetry = !isPendingStandbyBackfill && canScheduleEarlyOfficialRetry();
             let provider: SourceProviderDescriptor;
-            if (isEarlyOfficialRetry) {
+            if (isPendingStandbyBackfill) {
+              if (!hasQueuedFallback) break;
+              backfillDispatched = true;
+              provider = fallbackList[nextIdx++]!;
+            } else if (isEarlyOfficialRetry) {
               attemptState.earlyOfficialRetryStarted = true;
               provider = opts.officialProvider!;
             } else if (!hasQueuedFallback) {
@@ -2392,7 +2499,7 @@ export class PlaybackSourceCoordinator {
               const key = provider.key.replace(/#verified$/, '');
               // Keep one full-length fallback request while the other slot rotates.
               // Never shorten a manual choice, a retry, or the only remaining source.
-              const patient = !provider.isOfficial && !patientAssigned;
+              const patient = !isPendingStandbyBackfill && !provider.isOfficial && !patientAssigned;
               if (patient) {
                 patientAssigned = true;
                 patientActive = true;
@@ -2402,6 +2509,7 @@ export class PlaybackSourceCoordinator {
               const baseRotateMs = budgetMs >= 12000 ? 4000 : 2500;
               const remainingBudgetMs = Math.max(0, startedAt + budgetMs - at);
               const baseRotateEligible =
+                !isPendingStandbyBackfill &&
                 !patient &&
                 !retry &&
                 !isEarlyOfficialRetry &&
@@ -2473,7 +2581,7 @@ export class PlaybackSourceCoordinator {
                   : baseRotateMs;
               const timeoutMs = rotate
                 ? Math.min(fullTimeout, rotateTimeoutMs)
-                : isEarlyOfficialRetry
+                : isEarlyOfficialRetry || isPendingStandbyBackfill
                   ? Math.max(1, Math.min(fullTimeout, remainingBudgetMs))
                   : fullTimeout;
               const canUseSoleRotatingTailExtension =
@@ -2506,7 +2614,12 @@ export class PlaybackSourceCoordinator {
               let neutralSkipped = false;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
               const enqueueServerVerifiedRetry = () => {
-                if (!useSkipProbe || provider.isOfficial || retriedServerProbeKeys.has(provider.key)) {
+                if (
+                  isPendingStandbyBackfill ||
+                  !useSkipProbe ||
+                  provider.isOfficial ||
+                  retriedServerProbeKeys.has(provider.key)
+                ) {
                   return;
                 }
                 retriedServerProbeKeys.add(provider.key);
@@ -2596,6 +2709,7 @@ export class PlaybackSourceCoordinator {
                 }, timeoutMs) : undefined;
                 const allowHardRejectExtension = Boolean(
                   opts.allowHardRejectExtension &&
+                  !isPendingStandbyBackfill &&
                   !retry &&
                   !isEarlyOfficialRetry &&
                   !forceRefresh &&
@@ -2603,6 +2717,7 @@ export class PlaybackSourceCoordinator {
                   !(provider as any).__forceServerProbe
                 );
                 const allowAutoPrefetchReuse = Boolean(
+                  !isPendingStandbyBackfill &&
                   !retry &&
                   !isEarlyOfficialRetry &&
                   !forceRefresh &&
@@ -2610,6 +2725,7 @@ export class PlaybackSourceCoordinator {
                   !(provider as any).__forceServerProbe
                 );
                 const allowKugouAutoStdFallback = Boolean(
+                  !isPendingStandbyBackfill &&
                   !retry &&
                   !isEarlyOfficialRetry &&
                   !forceRefresh &&
@@ -2825,7 +2941,7 @@ export class PlaybackSourceCoordinator {
 
                 // Non-first candidate: verify with 1-byte Range probe before switching (skip probe if official stable or server already verified)
                 const probePassed =
-                  canSkipOfficialProbe || (!useSkipProbe && cand.verified)
+                  !isPendingStandbyBackfill && (canSkipOfficialProbe || (!useSkipProbe && cand.verified))
                     ? true
                     : await opts
                         .probeUrl(cand.url, {
@@ -2915,6 +3031,9 @@ export class PlaybackSourceCoordinator {
                   ) {
                     pumpWorkers();
                     maybeScheduleEarlyPrefetch();
+                    if (optimisticVerifiedAndFinishing && !settled && !masterAbort.signal.aborted) {
+                      pendingStartStandbyBackfillHook?.();
+                    }
                   } else if (inFlight === 0 && standbyVerifiedQueue.length === 0 && !switchingInProgress) {
                     if (!earlyPrefetchActive) {
                       tryExhaustedPrefetchFallbackOrFinish();
