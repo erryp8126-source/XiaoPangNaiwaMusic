@@ -21136,3 +21136,376 @@ test("R142 post-optimistic-failure rotation unblocks trailing fast source across
     );
   }
 });
+
+test("R143 pending-start zero-progress standby backfill recovers idle slot once after 2500ms while preserving all negative guards", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  const waitHonest = (delayMs, timeoutMs, signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+        return;
+      }
+      const limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : Infinity;
+      let done = false;
+      let tDelay = null;
+      let tTimeout = null;
+      const cleanup = () => {
+        if (tDelay) clearTimeout(tDelay);
+        if (tTimeout) clearTimeout(tTimeout);
+        signal?.removeEventListener?.("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (Number.isFinite(limit) && limit <= delayMs) {
+        tTimeout = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(Object.assign(new Error("Resolve timeout"), { name: "TimeoutError", code: "ETIMEDOUT" }));
+        }, limit);
+      } else {
+        tDelay = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve();
+        }, delayMs);
+      }
+    });
+
+  const runScenario = async (setupFn, maxTicksMs = 8600) => {
+    const baseNow = 3_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: baseNow });
+    const nowRel = () => Date.now() - baseNow;
+    try {
+      const coordinator = new PlaybackSourceCoordinator({ nowFn: () => Date.now() });
+      const events = [];
+      const probes = [];
+      const starts = [];
+      const makeProvider = (key, delayMs, { isOfficial = false, empty = false, url, verified } = {}) => ({
+        key,
+        ...(isOfficial ? { isOfficial: true } : {}),
+        resolve: async ({ signal, timeoutMs, skipProbe }) => {
+          const rec = { key, startAt: nowRel(), endAt: null, timeoutMs, skipProbe, outcome: null };
+          events.push(rec);
+          try {
+            await waitHonest(delayMs, timeoutMs, signal);
+            rec.endAt = nowRel();
+            if (empty) {
+              rec.outcome = "empty";
+              return null;
+            }
+            rec.outcome = "hit";
+            return {
+              url: url || `https://cdn.example/${key}.mp3`,
+              source: key,
+              br: 320_000,
+              ...(verified ? { verified: true } : {})
+            };
+          } catch (err) {
+            rec.endAt = nowRel();
+            rec.outcome =
+              err?.name === "AbortError" ? "aborted" : err?.name === "TimeoutError" ? "timeout" : "error";
+            throw err;
+          }
+        }
+      });
+      const defaultProbe = async (url, opts) => {
+        probes.push({ url, at: nowRel() });
+        await waitHonest(100, opts?.timeoutMs, opts?.signal);
+        return true;
+      };
+      const defaultStart = stuckUrl => async (cand, _seek, signal) => {
+        const sRec = { source: cand.source, url: cand.url, startAt: nowRel(), endAt: null };
+        starts.push(sRec);
+        if (cand.url === stuckUrl) {
+          await new Promise((_, reject) => {
+            signal?.addEventListener("abort", () => {
+              sRec.endAt = nowRel();
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+            }, { once: true });
+          });
+        }
+        await waitHonest(50, Infinity, signal);
+        sRec.endAt = nowRel();
+      };
+
+      const { job, onTick } = setupFn({
+        coordinator,
+        makeProvider,
+        defaultProbe,
+        defaultStart,
+        events,
+        probes,
+        starts,
+        nowRel,
+        waitHonest
+      });
+      let settled = false;
+      job.then(() => { settled = true; }, () => { settled = true; });
+      await flush();
+      for (let elapsed = 0; elapsed < maxTicksMs && !settled; elapsed += 50) {
+        t.mock.timers.tick(50);
+        await flush();
+        if (onTick) await onTick(nowRel());
+      }
+      const res = await job;
+      return { res, events, probes, starts, coordinator };
+    } finally {
+      t.mock.timers.reset();
+    }
+  };
+
+  // 1. Positive A/B/C: official fast-hit + fast null, normal verified + post-verify null, and slow 2nd worker exiting after 2500ms
+  for (const [label, cfg] of [
+    [
+      "official-fast-null",
+      {
+        stuckUrl: "https://cdn.example/official.mp3",
+        official: { delay: 50 },
+        fallbacks: [
+          { key: "pyncmd", delay: 200, empty: true },
+          // gdmusic shares gdstudio with pyncmd -> must be skipped in favor of migu
+          { key: "gdmusic", delay: 100 },
+          { key: "migu", delay: 500, verified: true }
+        ],
+        expectedWinner: "migu",
+        expectedBackfillStart: 2550,
+        expectedMaxEnd: 3300
+      }
+    ],
+    [
+      "normal-verified-null",
+      {
+        stuckUrl: "https://cdn.example/pyncmd.mp3",
+        official: null,
+        fallbacks: [
+          { key: "pyncmd", delay: 100 },
+          { key: "migu", delay: 300, empty: true },
+          { key: "kugou", delay: 500 }
+        ],
+        expectedWinner: "kugou",
+        expectedBackfillStart: 2600,
+        expectedMaxEnd: 3350
+      }
+    ],
+    [
+      "slow-second-null-after-deadline",
+      {
+        stuckUrl: "https://cdn.example/official.mp3",
+        official: { delay: 50 },
+        fallbacks: [
+          { key: "pyncmd", delay: 2800, empty: true },
+          { key: "migu", delay: 500 }
+        ],
+        expectedWinner: "migu",
+        expectedBackfillStart: 2800,
+        expectedMaxEnd: 3550
+      }
+    ]
+  ]) {
+    const { res, events, probes, coordinator } = await runScenario(({ coordinator, makeProvider, defaultProbe, defaultStart }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: `r143-pos-${label}`,
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        canReplacePendingStart: url => url === cfg.stuckUrl,
+        getPlayerPositionSec: () => 0,
+        officialProvider: cfg.official ? makeProvider("official", cfg.official.delay, { isOfficial: true }) : null,
+        fallbackProviders: cfg.fallbacks.map(f => makeProvider(f.key, f.delay, { empty: f.empty, verified: f.verified })),
+        probeUrl: defaultProbe,
+        startPlayer: defaultStart(cfg.stuckUrl)
+      })
+    }));
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.winner?.source, cfg.expectedWinner, label);
+    assert.equal(res.maxObservedConcurrency, 2, label);
+    assert.equal(coordinator.pendingStartTakeovers, 1, label);
+    const backfillEvent = events.find(e => e.key === cfg.expectedWinner);
+    assert.equal(backfillEvent?.startAt, cfg.expectedBackfillStart, label);
+    assert.equal(backfillEvent?.skipProbe, false, label);
+    assert.ok(res.elapsedMs <= cfg.expectedMaxEnd, `${label}: elapsed=${res.elapsedMs}`);
+    assert.equal(events.some(e => e.key === "gdmusic"), false, `${label}: must skip same-service gdmusic`);
+    assert.ok(
+      probes.some(p => p.url === `https://cdn.example/${cfg.expectedWinner}.mp3`),
+      `${label}: backfilled candidate must never skip probeUrl even if cand.verified=true`
+    );
+  }
+
+  // 2. Normal fast start (<2500ms) clears timer and makes ZERO extra backfill requests
+  {
+    const { res, events } = await runScenario(({ coordinator, makeProvider, defaultProbe, waitHonest }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r143-fast-start-no-extra",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        canReplacePendingStart: () => true,
+        getPlayerPositionSec: () => 0,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 200, { empty: true }),
+          makeProvider("migu", 500)
+        ],
+        probeUrl: defaultProbe,
+        startPlayer: async (_cand, _seek, signal) => {
+          await waitHonest(300, Infinity, signal);
+        }
+      })
+    }));
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "official");
+    assert.equal(events.some(e => e.key === "migu"), false);
+  }
+
+  // 3. Negative guards: already playing (pos > 0), no native signal, manual, forceRefresh, cancelled, existing standby
+  for (const [label, cfg] of [
+    ["has-progress", { posSec: 1.5, canReplace: () => true }],
+    ["no-native-signal", { posSec: 0, canReplace: undefined }],
+    ["native-signal-false", { posSec: 0, canReplace: () => false }],
+    ["manual", { posSec: 0, canReplace: () => true, preserveSourceOrder: true }],
+    ["forceRefresh", { posSec: 0, canReplace: () => true, forceRefresh: true }]
+  ]) {
+    const { res, events } = await runScenario(({ coordinator, makeProvider, defaultProbe, defaultStart }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: `r143-neg-${label}`,
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        preserveSourceOrder: Boolean(cfg.preserveSourceOrder),
+        forceRefresh: Boolean(cfg.forceRefresh),
+        ...(cfg.canReplace ? { canReplacePendingStart: cfg.canReplace } : {}),
+        getPlayerPositionSec: () => cfg.posSec,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 200, { empty: true }),
+          makeProvider("migu", 500)
+        ],
+        probeUrl: defaultProbe,
+        startPlayer: defaultStart("https://cdn.example/official.mp3")
+      })
+    }));
+    assert.equal(res.outcome, "timeout", label);
+    assert.equal(events.some(e => e.key === "migu"), false, `${label} must not trigger backfill`);
+  }
+
+  // 4. Negative: cancelled before 2500ms clears timer and never starts migu
+  {
+    const extCtrl = new AbortController();
+    const { res, events } = await runScenario(({ coordinator, makeProvider, defaultProbe, defaultStart }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r143-cancel",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        externalSignal: extCtrl.signal,
+        canReplacePendingStart: () => true,
+        getPlayerPositionSec: () => 0,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 200, { empty: true }),
+          makeProvider("migu", 500)
+        ],
+        probeUrl: defaultProbe,
+        startPlayer: defaultStart("https://cdn.example/official.mp3")
+      }),
+      onTick: now => {
+        if (now === 1500 && !extCtrl.signal.aborted) extCtrl.abort();
+      }
+    }));
+    assert.equal(res.outcome, "cancelled");
+    assert.equal(events.some(e => e.key === "migu"), false);
+  }
+
+  // 5. Negative: already has verified standby -> existing standby takes over, ZERO backfill of migu
+  {
+    const { res, events, coordinator } = await runScenario(({ coordinator, makeProvider, defaultProbe, defaultStart }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r143-existing-standby",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        canReplacePendingStart: url => url === "https://cdn.example/official.mp3",
+        getPlayerPositionSec: () => 0,
+        officialProvider: makeProvider("official", 50, { isOfficial: true }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 200),
+          makeProvider("migu", 500)
+        ],
+        probeUrl: defaultProbe,
+        startPlayer: defaultStart("https://cdn.example/official.mp3")
+      })
+    }));
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.winner?.source, "pyncmd");
+    assert.equal(coordinator.pendingStartTakeovers, 1);
+    assert.equal(events.some(e => e.key === "migu"), false);
+  }
+
+  // 6. Negative: backfilled source returns SAME URL as stuck pending start -> must NOT take over
+  {
+    const { res, events, coordinator } = await runScenario(({ coordinator, makeProvider, defaultProbe, defaultStart }) => ({
+      job: coordinator.playWithVerificationAndFallback({
+        cacheKey: "r143-same-url",
+        expectedDurationMs: 210_000,
+        budgetMs: 8000,
+        canReplacePendingStart: () => true,
+        getPlayerPositionSec: () => 0,
+        officialProvider: makeProvider("official", 50, { isOfficial: true, url: "https://cdn.example/same.mp3" }),
+        fallbackProviders: [
+          makeProvider("pyncmd", 200, { empty: true }),
+          makeProvider("migu", 300, { url: "https://cdn.example/same.mp3" }),
+          makeProvider("kugou", 300)
+        ],
+        probeUrl: defaultProbe,
+        startPlayer: defaultStart("https://cdn.example/same.mp3")
+      })
+    }));
+    assert.equal(res.outcome, "timeout");
+    assert.equal(coordinator.pendingStartTakeovers, 0);
+    assert.equal(events.some(e => e.key === "migu"), true);
+    assert.equal(events.some(e => e.key === "kugou"), false, "same-url backfill must not trigger a second backfill");
+  }
+
+  // 7. Negative: backfill failure (null or probe fail) tries STRICTLY ONCE and never launches 4th source; cooling gdstudio skipped
+  {
+    const { res, events, coordinator } = await runScenario(({ coordinator, makeProvider, defaultStart }) => {
+      // Put gdstudio (pyncmd) in cooldown (3 failures -> 60s cooldown) so backfill skips it and tries kugou once (probe fails)
+      coordinator.recordService("pyncmd", false);
+      coordinator.recordService("pyncmd", false);
+      coordinator.recordService("pyncmd", false);
+      return {
+        job: coordinator.playWithVerificationAndFallback({
+          cacheKey: "r143-single-attempt-and-cooldown",
+          expectedDurationMs: 210_000,
+          budgetMs: 8000,
+          canReplacePendingStart: () => true,
+          getPlayerPositionSec: () => 0,
+          officialProvider: makeProvider("official", 50, { isOfficial: true }),
+          fallbackProviders: [
+            makeProvider("migu", 200, { empty: true }),
+            makeProvider("pyncmd", 200),
+            makeProvider("kugou", 200),
+            makeProvider("kuwo", 200)
+          ],
+          probeUrl: async () => false,
+          startPlayer: defaultStart("https://cdn.example/official.mp3")
+        })
+      };
+    });
+    assert.equal(res.outcome, "timeout");
+    assert.equal(coordinator.pendingStartTakeovers, 0);
+    assert.equal(events.some(e => e.key === "pyncmd"), false, "cooling gdstudio source must be respected");
+    assert.equal(events.filter(e => e.key === "kugou").length, 1, "exactly one backfill attempt");
+    assert.equal(events.some(e => e.key === "kuwo"), false, "failed backfill must never launch another source");
+    assert.equal(events.some(e => e.key.endsWith("#verified")), false, "backfill must not enqueue #verified retry");
+  }
+});
