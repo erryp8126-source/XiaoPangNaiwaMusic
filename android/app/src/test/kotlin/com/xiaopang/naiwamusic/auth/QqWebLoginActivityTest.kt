@@ -52,6 +52,169 @@ class QqWebLoginActivityTest {
     }
 
     @Test
+    fun navigationDecisionAllowsOfficialHttpsInMainAndSubFrameAndBindsDirectAppSchemesToExactPackages() {
+        // Official HTTPS stays in WebView for both main frame and login/captcha iframes
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.AllowInWebView,
+            QqWebLoginActivity.resolveNavigationDecision("https://y.qq.com/n/ryqq/profile", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.AllowInWebView,
+            QqWebLoginActivity.resolveNavigationDecision("https://xui.ptlogin2.qq.com/cgi-bin/xlogin", isForMainFrame = false)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.AllowInWebView,
+            QqWebLoginActivity.resolveNavigationDecision("https://t.captcha.qq.com/cap_union_new_show", isForMainFrame = false)
+        )
+
+        // Direct schemes bind strictly to their single package on main frame only
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mobileqq",
+                dataUri = "wtloginmqq://ptlogin/qlogin?p=test"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("WTLoginMQQ://ptlogin/qlogin?p=test", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mobileqq",
+                dataUri = "mqq://im/chat?chat_type=wpa"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("mqq://im/chat?chat_type=wpa", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mobileqq",
+                dataUri = "mqqapi://forward/url?version=1"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("mqqapi://forward/url?version=1", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mobileqq",
+                dataUri = "mqqopensdkapi://bizAgent/qm/qr?from=web"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("mqqopensdkapi://bizAgent/qm/qr?from=web", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.tim",
+                dataUri = "tim://ptlogin/qlogin?p=test"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("tim://ptlogin/qlogin?p=test", isForMainFrame = true)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mm",
+                dataUri = "weixin://dl/business/?t=sample"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision("weixin://dl/business/?t=sample", isForMainFrame = true)
+        )
+
+        // Subframe external app launches MUST be blocked
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.Block,
+            QqWebLoginActivity.resolveNavigationDecision("wtloginmqq://ptlogin/qlogin?p=test", isForMainFrame = false)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.Block,
+            QqWebLoginActivity.resolveNavigationDecision("weixin://dl/business/?t=sample", isForMainFrame = false)
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.Block,
+            QqWebLoginActivity.resolveNavigationDecision(
+                "intent://ptlogin/qlogin?p=test#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;end",
+                isForMainFrame = false
+            )
+        )
+    }
+
+    @Test
+    fun intentUriRequiresMatchingPackageAndSchemeStripsExtrasAndBlocksSpoofingOrInvalidPayloads() {
+        // Valid intent: URIs strip extras/fallback/flags/component and return only clean package + dataUri
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mobileqq",
+                dataUri = "wtloginmqq://ptlogin/qlogin?p=1"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision(
+                "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;action=android.intent.action.VIEW;launchFlags=0x10000000;component=com.tencent.mobileqq/.Evil;S.browser_fallback_url=https%3A%2F%2Fevil.example.com;S.injected=1;end",
+                isForMainFrame = true
+            )
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.tim",
+                dataUri = "tim://ptlogin/qlogin?p=1"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision(
+                "intent://ptlogin/qlogin?p=1#Intent;scheme=tim;package=com.tencent.tim;end",
+                isForMainFrame = true
+            )
+        )
+        assertEquals(
+            QqWebLoginActivity.NavigationDecision.LaunchExternalApp(
+                targetPackage = "com.tencent.mm",
+                dataUri = "weixin://dl/business/?t=abc"
+            ),
+            QqWebLoginActivity.resolveNavigationDecision(
+                "intent://dl/business/?t=abc#Intent;scheme=weixin;package=com.tencent.mm;end",
+                isForMainFrame = true
+            )
+        )
+
+        // Mismatched scheme <-> package, missing package, missing data, disallowed package/scheme, MIME type, SEL, bad action, malformed
+        val blockedCases = listOf(
+            // Wrong package for scheme
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mm;end",
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.tim;end",
+            "intent://dl/business/?t=abc#Intent;scheme=weixin;package=com.tencent.mobileqq;end",
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=tim;package=com.tencent.mobileqq;end",
+            // Unlisted package or missing package
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.qqmusic;end",
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;end",
+            // Missing data or bare slashes
+            "intent:#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;end",
+            "intent://#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;end",
+            // Missing scheme or disallowed scheme (https / javascript / file / qqmusic / market)
+            "intent://y.qq.com/login#Intent;package=com.tencent.mobileqq;end",
+            "intent://y.qq.com/login#Intent;scheme=https;package=com.tencent.mobileqq;end",
+            "intent://alert(1)#Intent;scheme=javascript;package=com.tencent.mobileqq;end",
+            "intent://details?id=x#Intent;scheme=market;package=com.tencent.mobileqq;end",
+            // Unrelated MIME type
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;type=application/vnd.android.package-archive;end",
+            // Non-VIEW action
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;action=android.intent.action.SEND;end",
+            // Selector spoofing or duplicate package
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;SEL;package=com.evil.app;end",
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;package=com.tencent.mm;end",
+            // Missing ;end or scheme smuggling without //
+            "intent://ptlogin/qlogin?p=1#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq",
+            "intent:javascript:alert(1)#Intent;scheme=wtloginmqq;package=com.tencent.mobileqq;end",
+            // Direct empty / invalid / dangerous protocols
+            "wtloginmqq://",
+            "mqqapi:",
+            "mqqapi:javascript:alert(1)",
+            "qqmusic://qq.com/ui/openUrl",
+            "market://details?id=com.tencent.mobileqq",
+            "tel:10086",
+            "file:///etc/passwd",
+            "content://com.xiaopang.naiwamusic/secret",
+            "javascript:alert(1)",
+            "http://y.qq.com/n/ryqq/profile",
+            "https://evil.example.com/login",
+            "wtloginmqq://ptlogin/qlogin?p=1\r\nInjected"
+        )
+        for (raw in blockedCases) {
+            assertEquals(
+                "Expected Block for: $raw",
+                QqWebLoginActivity.NavigationDecision.Block,
+                QqWebLoginActivity.resolveNavigationDecision(raw, isForMainFrame = true)
+            )
+        }
+    }
+
+    @Test
     fun extractWhitelistedQqCookieMergesDomainsDropsForeignCookiesAndRequiresCompleteAuth() {
         val merged = QqWebLoginActivity.extractWhitelistedQqCookie(
             listOf(
