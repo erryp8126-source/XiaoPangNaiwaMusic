@@ -56,6 +56,15 @@ import java.util.Locale
  */
 class QqWebLoginActivity : AppCompatActivity() {
 
+    internal sealed class NavigationDecision {
+        data object AllowInWebView : NavigationDecision()
+        data class LaunchExternalApp(
+            val targetPackage: String,
+            val dataUri: String
+        ) : NavigationDecision()
+        data object Block : NavigationDecision()
+    }
+
     companion object {
         const val EXTRA_RESULT_JSON = "qq_web_login_result_json"
 
@@ -74,20 +83,28 @@ class QqWebLoginActivity : AppCompatActivity() {
             "tenpay.com"
         )
 
-        internal val ALLOWED_APP_LAUNCH_SCHEMES: Set<String> = setOf(
-            "wtloginmqq",
-            "mqq",
-            "mqqapi",
-            "mqqopensdkapi",
-            "tim",
-            "weixin"
+        internal const val PKG_MOBILE_QQ = "com.tencent.mobileqq"
+        internal const val PKG_TIM = "com.tencent.tim"
+        internal const val PKG_WECHAT = "com.tencent.mm"
+
+        internal val DIRECT_APP_SCHEME_TO_PACKAGE: Map<String, String> = mapOf(
+            "wtloginmqq" to PKG_MOBILE_QQ,
+            "mqq" to PKG_MOBILE_QQ,
+            "mqqapi" to PKG_MOBILE_QQ,
+            "mqqopensdkapi" to PKG_MOBILE_QQ,
+            "tim" to PKG_TIM,
+            "weixin" to PKG_WECHAT
         )
 
-        internal val ALLOWED_INTENT_PACKAGES: Set<String> = setOf(
-            "com.tencent.mobileqq",
-            "com.tencent.tim",
-            "com.tencent.mm"
+        internal val ALLOWED_SCHEMES_BY_PACKAGE: Map<String, Set<String>> = mapOf(
+            PKG_MOBILE_QQ to setOf("wtloginmqq", "mqq", "mqqapi", "mqqopensdkapi"),
+            PKG_TIM to setOf("tim"),
+            PKG_WECHAT to setOf("weixin")
         )
+
+        internal val ALLOWED_APP_LAUNCH_SCHEMES: Set<String> = DIRECT_APP_SCHEME_TO_PACKAGE.keys
+
+        internal val ALLOWED_INTENT_PACKAGES: Set<String> = ALLOWED_SCHEMES_BY_PACKAGE.keys
 
         internal val QQ_AUTH_KEYS: Set<String> = setOf(
             "qm_keyst",
@@ -149,6 +166,132 @@ class QqWebLoginActivity : AppCompatActivity() {
         internal fun isAllowedIntentPackage(pkg: String?): Boolean {
             val clean = pkg?.trim().orEmpty()
             return clean.isNotEmpty() && clean in ALLOWED_INTENT_PACKAGES
+        }
+
+        internal fun isSchemeAllowedForPackage(scheme: String?, pkg: String?): Boolean {
+            val cleanScheme = scheme?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val cleanPkg = pkg?.trim().orEmpty()
+            if (cleanScheme.isEmpty() || cleanPkg.isEmpty()) return false
+            return cleanScheme in (ALLOWED_SCHEMES_BY_PACKAGE[cleanPkg] ?: emptySet())
+        }
+
+        private fun hasUnsafeControlOrWhitespace(value: String): Boolean {
+            return value.any { it.code <= 0x20 || it.code == 0x7F }
+        }
+
+        private fun extractLeadingScheme(rawUrl: String): Pair<String, Int>? {
+            val colonIdx = rawUrl.indexOf(':')
+            if (colonIdx <= 0) return null
+            val rawScheme = rawUrl.substring(0, colonIdx)
+            val first = rawScheme[0]
+            if (!(first in 'a'..'z' || first in 'A'..'Z')) return null
+            for (i in 1 until rawScheme.length) {
+                val ch = rawScheme[i]
+                val ok = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '+' || ch == '-' || ch == '.'
+                if (!ok) return null
+            }
+            return rawScheme.lowercase(Locale.ROOT) to colonIdx
+        }
+
+        private fun isValidHierarchicalAppDataBody(body: String): Boolean {
+            if (!body.startsWith("//") || body.length <= 2) return false
+            if (hasUnsafeControlOrWhitespace(body)) return false
+            if (body.contains("#Intent;", ignoreCase = true)) return false
+            return body.substring(2).trimStart('/').isNotEmpty()
+        }
+
+        /**
+         * 统一收敛 QQ 官方网页登录的导航与外部应用跳转策略：
+         * - 白名单官方 HTTPS 域原样留在 WebView（主框架/子框架均按既有逻辑放行）
+         * - 外部应用跳转仅允许主框架，禁止子框架触发，禁止隐式打开
+         * - 直接 scheme 固定绑定到唯一对应包名；intent: 必须显式包在白名单、data.scheme 与包名匹配、无 MIME type、无 SEL、无非法 action
+         * - 仅返回干净的 (targetPackage, dataUri)，绝不透传源 action/extras/flags/component/selector/browser_fallback_url
+         */
+        internal fun resolveNavigationDecision(
+            rawUrl: String?,
+            isForMainFrame: Boolean
+        ): NavigationDecision {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.length > 4096 || hasUnsafeControlOrWhitespace(trimmed)) {
+                return NavigationDecision.Block
+            }
+            if (isAllowedLoginNavigationUrl(trimmed)) {
+                return NavigationDecision.AllowInWebView
+            }
+            if (!isForMainFrame) {
+                return NavigationDecision.Block
+            }
+            val (scheme, colonIdx) = extractLeadingScheme(trimmed) ?: return NavigationDecision.Block
+            val directPackage = DIRECT_APP_SCHEME_TO_PACKAGE[scheme]
+            if (directPackage != null) {
+                val body = trimmed.substring(colonIdx + 1)
+                if (!isValidHierarchicalAppDataBody(body)) {
+                    return NavigationDecision.Block
+                }
+                return NavigationDecision.LaunchExternalApp(
+                    targetPackage = directPackage,
+                    dataUri = "$scheme:$body"
+                )
+            }
+            if (scheme == "intent") {
+                return parseAllowedIntentLaunch(trimmed.substring(colonIdx + 1)) ?: NavigationDecision.Block
+            }
+            return NavigationDecision.Block
+        }
+
+        private fun parseAllowedIntentLaunch(intentSpecificPart: String): NavigationDecision.LaunchExternalApp? {
+            val markerIdx = intentSpecificPart.indexOf("#Intent;")
+            if (markerIdx <= 0) return null
+            if (!intentSpecificPart.endsWith(";end")) return null
+            val dataBody = intentSpecificPart.substring(0, markerIdx)
+            if (!isValidHierarchicalAppDataBody(dataBody)) return null
+
+            val directiveBlock = intentSpecificPart.substring(
+                markerIdx + "#Intent;".length,
+                intentSpecificPart.length - ";end".length
+            )
+            if (directiveBlock.isEmpty()) return null
+
+            var targetPackage: String? = null
+            var dataScheme: String? = null
+            for (rawPart in directiveBlock.split(';')) {
+                if (rawPart.isEmpty()) continue
+                if (rawPart == "SEL") return null
+                val eqIdx = rawPart.indexOf('=')
+                if (eqIdx <= 0) return null
+                val key = rawPart.substring(0, eqIdx)
+                val value = rawPart.substring(eqIdx + 1)
+                when (key) {
+                    "package" -> {
+                        if (targetPackage != null || !isAllowedIntentPackage(value)) return null
+                        targetPackage = value
+                    }
+                    "scheme" -> {
+                        val normScheme = value.lowercase(Locale.ROOT)
+                        if (dataScheme != null || !isAllowedAppLaunchScheme(normScheme)) return null
+                        dataScheme = normScheme
+                    }
+                    "type" -> {
+                        // 拦截携带 MIME 类型的 intent:，避免无关文件/安装器类型跳转
+                        return null
+                    }
+                    "action" -> {
+                        if (value != Intent.ACTION_VIEW) return null
+                    }
+                    else -> {
+                        // 其余 category/component/launchFlags/extras/S.browser_fallback_url 一律不透传
+                    }
+                }
+            }
+            val pkg = targetPackage ?: return null
+            val resolvedScheme = dataScheme ?: return null
+            if (!isSchemeAllowedForPackage(resolvedScheme, pkg)) return null
+            val cleanDataUri = "$resolvedScheme:$dataBody"
+            if (cleanDataUri.length > 4096) return null
+            return NavigationDecision.LaunchExternalApp(
+                targetPackage = pkg,
+                dataUri = cleanDataUri
+            )
         }
 
         /**
@@ -532,22 +675,15 @@ class QqWebLoginActivity : AppCompatActivity() {
                 webView: WebView,
                 request: WebResourceRequest
             ): Boolean {
-                val uri = request.url ?: return true
-                val rawUrl = uri.toString()
-                if (isAllowedLoginNavigationUrl(rawUrl)) {
-                    return false
+                val rawUrl = request.url?.toString()
+                return when (val decision = resolveNavigationDecision(rawUrl, request.isForMainFrame)) {
+                    NavigationDecision.AllowInWebView -> false
+                    is NavigationDecision.LaunchExternalApp -> {
+                        launchAllowedExternalApp(decision.targetPackage, decision.dataUri)
+                        true
+                    }
+                    NavigationDecision.Block -> true
                 }
-                val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-                if (isAllowedAppLaunchScheme(scheme)) {
-                    launchAllowedExternalApp(Intent(Intent.ACTION_VIEW, uri))
-                    return true
-                }
-                if (scheme == "intent") {
-                    tryLaunchAllowedIntentUri(rawUrl)
-                    return true
-                }
-                // 拦截非白名单域名、App 下载跳转（qqmusic:// / market://）及危险协议
-                return true
             }
 
             override fun onPageFinished(webView: WebView?, url: String?) {
@@ -612,24 +748,17 @@ class QqWebLoginActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchAllowedExternalApp(intent: Intent) {
+    private fun launchAllowedExternalApp(targetPackage: String, dataUri: String) {
+        // 仅重建干净显式包 ACTION_VIEW，绝不透传源 action/extras/flags/component/selector/回退网址，且绝不降级到隐式打开
+        val cleanIntent = Intent(Intent.ACTION_VIEW, Uri.parse(dataUri)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            `package` = targetPackage
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         runCatching {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
+            startActivity(cleanIntent)
         }.onFailure {
             Toast.makeText(this, "未检测到对应客户端，可直接在当前页面登录", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun tryLaunchAllowedIntentUri(rawUrl: String) {
-        runCatching {
-            val parsed = Intent.parseUri(rawUrl, Intent.URI_INTENT_SCHEME)
-            val pkg = parsed.`package`
-            if (!isAllowedIntentPackage(pkg)) return
-            parsed.component = null
-            parsed.selector = null
-            parsed.addCategory(Intent.CATEGORY_BROWSABLE)
-            launchAllowedExternalApp(parsed)
         }
     }
 
