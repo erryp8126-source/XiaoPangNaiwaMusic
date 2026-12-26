@@ -65,6 +65,9 @@ const ncmApi = require('netease-cloud-music-api-alger');
 const musicApiMod = await import(
   pathToFileURL(path.join(repoRoot, 'netlify/functions/music-api.mts')).href
 );
+const miguGuestMod = await import(
+  pathToFileURL(path.join(repoRoot, 'netlify/lib/migu-guest.mts')).href
+);
 const coordinatorMod = await import(
   pathToFileURL(path.join(repoRoot, 'upstream/src/renderer/services/playbackSourceCoordinator.ts')).href
 );
@@ -79,6 +82,11 @@ const {
   isSuspiciousKuwoPlaceholderUrl,
   PROBE_HTTP_TIMEOUT_MS
 } = musicApiMod;
+const {
+  buildMiguGuestPlaybackPlan,
+  precheckMiguSearchCandidate,
+  resolveMeasuredMiguBitrateBps
+} = miguGuestMod;
 const { PlaybackSourceCoordinator, TOTAL_PLAYBACK_BUDGET_MS } = coordinatorMod;
 const { isRestrictedAudioPreview } = previewMod;
 
@@ -524,7 +532,10 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal,
   };
 }
 
-async function evalMigu(song, { skipProbe = false, signal, timeoutMs } = {}) {
+export async function evalMigu(
+  song,
+  { skipProbe = false, signal, timeoutMs, fetchImpl = globalThis.fetch, dnsLookup } = {}
+) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
   const searchTimeout = boundTimeout(3800, timeoutMs);
@@ -534,9 +545,20 @@ async function evalMigu(song, { skipProbe = false, signal, timeoutMs } = {}) {
       `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${encodeURIComponent(keyword)}&pageNo=1&pageSize=8&searchSwitch=%7B%22song%22%3A1%7D`,
       { Referer: 'https://m.music.migu.cn/', channel: '0140210' },
       searchTimeout,
-      signal
+      signal,
+      fetchImpl
     );
     const root = parseJsonLenient(searchText);
+    if (
+      !root ||
+      root.success === false ||
+      (root.code !== undefined &&
+        root.code !== null &&
+        String(root.code).trim() !== '' &&
+        !/^(?:0+|200)$/.test(String(root.code).trim()))
+    ) {
+      return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'error-response', ms: performance.now() - t0 };
+    }
     const list = Array.isArray(root?.songResultData?.result) ? root.songResultData.result : [];
     const ranked = rankCandidates(
       list,
@@ -553,55 +575,73 @@ async function evalMigu(song, { skipProbe = false, signal, timeoutMs } = {}) {
       return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'not-found', ms: performance.now() - t0 };
     }
     let gotAnyUrl = false;
+    const probedMiguIds = new Set();
+    const probedUrls = new Set();
     for (const { item: obj } of ranked.slice(0, 3)) {
       if (signal?.aborted) break;
-      const contentId = String(obj?.contentId || '').trim();
-      const copyrightId = String(obj?.copyrightId || '').trim();
-      if (!contentId || !copyrightId) continue;
+      const pre = precheckMiguSearchCandidate(obj, song.durationMs || 0);
+      if (!pre.ok) continue;
+      const idPairKey = `${pre.copyrightId}|${pre.contentId}`;
+      if (probedMiguIds.has(idPairKey)) continue;
+      probedMiguIds.add(idPairKey);
+
       const infoText = await fetchTextWithTimeout(
-        `https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${encodeURIComponent(copyrightId)}&resourceType=2`,
+        `https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${encodeURIComponent(pre.copyrightId)}&resourceType=2`,
         {},
         infoTimeout,
-        signal
+        signal,
+        fetchImpl
       ).catch((err) => {
         if (signal?.aborted || isAbortLikeError(err)) throw err;
         return null;
       });
+      if (signal?.aborted) break;
       const infoRoot = infoText ? parseJsonLenient(infoText) : null;
-      const resObj = Array.isArray(infoRoot?.resource) ? infoRoot.resource[0] : null;
-      const formats = resObj?.newRateFormats || resObj?.rateFormats || [];
-      for (let i = formats.length - 1; i >= 0; i--) {
-        const rawPath = String(formats[i]?.androidUrl || formats[i]?.url || '').trim();
-        if (!rawPath) continue;
-        const finalUrl = rawPath.replace(/^ftp:\/\/[^/]+/i, 'https://freetyst.nf.migu.cn');
-        if (!finalUrl.startsWith('http')) continue;
-        gotAnyUrl = true;
-        if (skipProbe) {
-          return { searched: true, gotUrl: true, verified: false, url: finalUrl, br: 320_000, error: null, ms: performance.now() - t0 };
-        }
-        const ok = await checkAudioUrlReachable(finalUrl, {
-          expectedDurationMs: song.durationMs,
-          bitrateBps: 320_000,
-          timeoutMs: PROBE_HTTP_TIMEOUT_MS,
-          signal
-        });
-        if (ok) {
-          return { searched: true, gotUrl: true, verified: true, url: finalUrl, br: 320_000, error: null, ms: performance.now() - t0 };
-        }
-      }
-      const direct = `https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId=${encodeURIComponent(copyrightId)}&contentId=${encodeURIComponent(contentId)}&toneFlag=HQ&resourceType=2&userId=15548614588710179085069&netType=00`;
-      gotAnyUrl = true;
-      if (skipProbe) {
-        return { searched: true, gotUrl: true, verified: false, url: direct, br: 320_000, error: null, ms: performance.now() - t0 };
-      }
-      const okDirect = await checkAudioUrlReachable(direct, {
-        expectedDurationMs: song.durationMs,
-        bitrateBps: 320_000,
-        timeoutMs: PROBE_HTTP_TIMEOUT_MS,
-        signal
+      const plan = buildMiguGuestPlaybackPlan({
+        searchItem: obj,
+        infoRoot,
+        expectedDurationMs: song.durationMs || 0
       });
-      if (okDirect) {
-        return { searched: true, gotUrl: true, verified: true, url: direct, br: 320_000, error: null, ms: performance.now() - t0 };
+      if (!plan.ok) continue;
+
+      for (const candSpec of plan.candidates) {
+        if (signal?.aborted) break;
+        if (probedUrls.has(candSpec.url)) continue;
+        probedUrls.add(candSpec.url);
+        gotAnyUrl = true;
+        // High-risk service: always run Range verification even when skipProbe=true
+        let observedTotalBytes = null;
+        const ok = await checkAudioUrlReachable(candSpec.url, {
+          expectedDurationMs: song.durationMs,
+          bitrateBps: candSpec.probeBitrateBps,
+          timeoutMs: PROBE_HTTP_TIMEOUT_MS,
+          signal,
+          fetchImpl,
+          dnsLookup,
+          onProbeResult: (info) => {
+            observedTotalBytes = info.totalBytes;
+          }
+        });
+        if (ok && !signal?.aborted) {
+          const actualBr = resolveMeasuredMiguBitrateBps({
+            totalBytes: observedTotalBytes,
+            durationMs: plan.resolvedDurationMs || song.durationMs || 0,
+            pqSize: plan.pqSize,
+            hqSize: plan.hqSize,
+            fallbackBitrateBps: candSpec.reportedBitrateBps
+          });
+          return {
+            searched: true,
+            gotUrl: true,
+            verified: true,
+            url: candSpec.url,
+            br: actualBr,
+            size: observedTotalBytes && observedTotalBytes > 0 ? observedTotalBytes : candSpec.expectedSize,
+            skippedProbeRequested: Boolean(skipProbe),
+            error: null,
+            ms: performance.now() - t0
+          };
+        }
       }
     }
     return { searched: true, gotUrl: gotAnyUrl, verified: false, url: '', br: 0, error: gotAnyUrl ? 'probe-failed' : 'empty-url', ms: performance.now() - t0 };
@@ -986,7 +1026,7 @@ export async function measureAfterClickToSound(song, coordinatorInstance, overri
                 url: res.url,
                 source: key,
                 br: res.br || 320_000,
-                verified: Boolean(!skipProbe && res.verified)
+                verified: Boolean(res.verified)
               };
         }
       });

@@ -1,0 +1,541 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+
+const miguGuestMod = await import(
+  pathToFileURL(path.join(repoRoot, "netlify/lib/migu-guest.mts")).href
+);
+const musicApiMod = await import(
+  pathToFileURL(path.join(repoRoot, "netlify/functions/music-api.mts")).href
+);
+const benchmarkMod = await import(
+  pathToFileURL(path.join(repoRoot, "scripts/offline-coverage-benchmark.mjs")).href
+);
+
+const {
+  buildMiguGuestListenUrl,
+  buildMiguGuestPlaybackPlan,
+  precheckMiguSearchCandidate,
+  resolveMeasuredMiguBitrateBps,
+} = miguGuestMod;
+const { handleMusicProbe, handleMusicUnblock, resetVerifiedUnblockCacheForTests } = musicApiMod;
+const { evalMigu } = benchmarkMod;
+
+const PUBLIC_DNS = async () => [{ address: "203.0.113.25", family: 4 }];
+
+function jsonResp(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function rangeAudioResp(totalBytes, contentType = "audio/mpeg", status = 206) {
+  const headers =
+    status === 206
+      ? {
+          "content-type": contentType,
+          "content-range": `bytes 0-1/${totalBytes}`,
+          "content-length": "2",
+        }
+      : {
+          "content-type": contentType,
+          "content-length": String(totalBytes),
+        };
+  return new Response(new Uint8Array([0xff, 0xfb]), { status, headers });
+}
+
+function makeFreeMiguResource({
+  copyrightId = "60054701999",
+  contentId = "60090200000999",
+  songName = "江南",
+  singer = "林俊杰",
+  length = "00:04:27",
+  pqSize = 4_301_430,
+  hqSize = 10_753_257,
+  newRateFormats,
+  rateFormats,
+  extra = {},
+} = {}) {
+  return {
+    code: "000000",
+    info: "成功",
+    resource: [
+      {
+        copyrightId,
+        contentId,
+        songName,
+        singer,
+        length,
+        vipType: "",
+        vipFlag: null,
+        loginListenFlag: null,
+        auditionsFlag: null,
+        auditionsType: "00",
+        auditionsLength: null,
+        listenFlag: null,
+        chargeAuditions: "0",
+        isInDAlbum: "0",
+        preSale: "0",
+        isInSalesPeriod: "0",
+        validStatus: true,
+        materialValidStatus: true,
+        toneControl: "111111",
+        newRateFormats:
+          newRateFormats !== undefined
+            ? newRateFormats
+            : [
+                { formatType: "PQ", fileType: "mp3", size: String(pqSize) },
+                { formatType: "HQ", fileType: "mp3", size: String(hqSize) },
+              ],
+        rateFormats:
+          rateFormats !== undefined
+            ? rateFormats
+            : [
+                { formatType: "LQ", fileType: "mp3", size: "2150901" },
+                { formatType: "PQ", fileType: "mp3", size: String(pqSize) },
+                { formatType: "HQ", fileType: "mp3", size: String(hqSize) },
+              ],
+        ...extra,
+      },
+    ],
+  };
+}
+
+test("migu-guest helper: builds userId-free guest plan, falls back to rateFormats when newRateFormats is empty, and rejects restricted/invalid/conflicting metadata", () => {
+  const baseSearch = {
+    copyrightId: "60054701999",
+    contentId: "60090200000999",
+    name: "江南",
+    singers: [{ name: "林俊杰" }],
+    vipType: "",
+  };
+
+  // 1. Valid guest plan + empty newRateFormats still preserves rateFormats inline URL + guest fallback
+  const plan = buildMiguGuestPlaybackPlan({
+    searchItem: baseSearch,
+    infoRoot: makeFreeMiguResource({
+      newRateFormats: [],
+      rateFormats: [
+        {
+          formatType: "PQ",
+          size: "4301430",
+          androidUrl: "ftp://218.200.160.29:21/public/jiangnan_pq.mp3",
+        },
+      ],
+    }),
+    expectedDurationMs: 268_000,
+  });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.pqSize, 4_301_430);
+  assert.equal(plan.candidates.length, 2);
+  assert.equal(plan.candidates[0].kind, "format");
+  assert.equal(plan.candidates[0].url, "https://freetyst.nf.migu.cn/public/jiangnan_pq.mp3");
+  assert.equal(plan.candidates[1].kind, "guest_listen");
+  assert.doesNotMatch(plan.candidates[1].url, /userId/i);
+  assert.doesNotMatch(buildMiguGuestListenUrl("60054701999", "60090200000999"), /userId/i);
+
+  // Measured bitrate matches 128k when Content-Range totalBytes matches pqSize (never blindly 320k)
+  assert.equal(
+    resolveMeasuredMiguBitrateBps({
+      totalBytes: 4_301_430,
+      durationMs: 267_000,
+      pqSize: 4_301_430,
+      hqSize: 10_753_257,
+    }),
+    128_000
+  );
+
+  // 2. Rejections across search & resource objects
+  const rejectCases = [
+    ["search vipType", { ...baseSearch, vipType: "1" }, makeFreeMiguResource(), 268_000],
+    ["resource vipFlag", baseSearch, makeFreeMiguResource({ extra: { vipFlag: "1" } }), 268_000],
+    ["resource loginListenFlag", baseSearch, makeFreeMiguResource({ extra: { loginListenFlag: "1" } }), 268_000],
+    ["resource auditionsFlag", baseSearch, makeFreeMiguResource({ extra: { auditionsFlag: "11", auditionsLength: 60 } }), 268_000],
+    ["resource digital album", baseSearch, makeFreeMiguResource({ extra: { isInDAlbum: "1" } }), 268_000],
+    ["resource disabled validStatus", baseSearch, makeFreeMiguResource({ extra: { validStatus: false } }), 268_000],
+    ["empty resource array", baseSearch, { code: "000000", resource: [] }, 268_000],
+    ["error code response", baseSearch, { code: "999999", resource: makeFreeMiguResource().resource }, 268_000],
+    ["copyrightId conflict", baseSearch, makeFreeMiguResource({ copyrightId: "60054709999" }), 268_000],
+    ["contentId conflict", baseSearch, makeFreeMiguResource({ contentId: "60090209999999" }), 268_000],
+    ["duration mismatch >10s", baseSearch, makeFreeMiguResource({ length: "00:03:10" }), 268_000],
+    ["negative duration", baseSearch, makeFreeMiguResource({ length: "-120" }), 268_000],
+    ["invalid id", { ...baseSearch, contentId: "0000" }, makeFreeMiguResource(), 268_000],
+  ];
+  for (const [label, sItem, infoRoot, expDur] of rejectCases) {
+    const res = buildMiguGuestPlaybackPlan({ searchItem: sItem, infoRoot, expectedDurationMs: expDur });
+    assert.equal(res.ok, false, `Expected rejection for ${label}`);
+    assert.equal(res.candidates.length, 0, `Expected 0 URLs for ${label}`);
+  }
+  assert.equal(precheckMiguSearchCandidate({ ...baseSearch, isVip: 1 }, 268_000).ok, false);
+});
+
+test("handleMusicUnblock & evalMigu: guest hit without userId recognizes 128k via pqSize, skips VIP/missing/ID-conflict without probing, and deduplicates", async () => {
+  resetVerifiedUnblockCacheForTests();
+  const requestedUrls = [];
+  const mockFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    requestedUrls.push(u);
+    if (u.includes("search_all.do")) {
+      return jsonResp({
+        code: "000000",
+        songResultData: {
+          result: [
+            // Candidate 1: search-level VIP -> skipped before resourceinfo.do
+            { copyrightId: "CID_VIP_S", contentId: "CNT_VIP_S", name: "江南", singers: [{ name: "林俊杰" }], vipType: "1" },
+            // Candidate 2: resource-level ID conflict -> skipped before listenSong.do
+            { copyrightId: "CID_CONFLICT", contentId: "CNT_CONFLICT", name: "江南", singers: [{ name: "林俊杰" }], vipType: "" },
+            // Duplicate of Candidate 2 -> deduplicated without second resourceinfo.do
+            { copyrightId: "CID_CONFLICT", contentId: "CNT_CONFLICT", name: "江南", singers: [{ name: "林俊杰" }], vipType: "" },
+          ],
+        },
+      });
+    }
+    if (u.includes("resourceinfo.do") && u.includes("CID_CONFLICT")) {
+      return jsonResp(makeFreeMiguResource({ copyrightId: "CID_OTHER", contentId: "CNT_CONFLICT" }));
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const blockedResp = await handleMusicUnblock(
+    { id: "ext_generic_dGVzdA", name: "江南", artist: "林俊杰", dt: 268_000, sources: "migu", skipProbe: "1" },
+    {},
+    { fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const blockedBody = await blockedResp.json();
+  assert.equal(blockedBody.code, 404);
+  assert.equal(requestedUrls.some((u) => u.includes("CID_VIP_S")), false, "search VIP must not query resourceinfo");
+  assert.equal(requestedUrls.filter((u) => u.includes("CID_CONFLICT")).length, 1, "duplicate ID pair must not re-query");
+  assert.equal(requestedUrls.some((u) => u.includes("listenSong.do")), false, "ID conflict must never probe listenSong.do");
+
+  // Clean guest hit: verifies no userId in listenSong.do and 128_000 br from pqSize
+  requestedUrls.length = 0;
+  const hitFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    requestedUrls.push(u);
+    if (u.includes("search_all.do")) {
+      return jsonResp({
+        code: "000000",
+        songResultData: {
+          result: [{ copyrightId: "60054701999", contentId: "60090200000999", name: "江南", singers: [{ name: "林俊杰" }], vipType: "" }],
+        },
+      });
+    }
+    if (u.includes("resourceinfo.do")) {
+      return jsonResp(makeFreeMiguResource({ pqSize: 4_301_430, hqSize: 10_753_257 }));
+    }
+    if (u.includes("listenSong.do")) {
+      assert.doesNotMatch(u, /userId/i, "listenSong.do must not carry userId");
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://freetyst.nf.migu.cn/media/jiangnan_guest.mp3" },
+      });
+    }
+    if (u.includes("freetyst.nf.migu.cn/media/jiangnan_guest.mp3")) {
+      return rangeAudioResp(4_301_430, "audio/mpeg", 206);
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const okResp = await handleMusicUnblock(
+    { id: "ext_generic_amlhbmduYW4", name: "江南", artist: "林俊杰", dt: 268_000, sources: "migu" },
+    {},
+    { fetchImpl: hitFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const okBody = await okResp.json();
+  assert.equal(okBody.code, 200);
+  assert.equal(okBody.data.source, "migu");
+  assert.equal(okBody.data.verified, true);
+  assert.equal(okBody.data.br, 128_000);
+  assert.equal(okBody.data.size, 4_301_430);
+  assert.doesNotMatch(okBody.data.url, /userId/i);
+
+  // Benchmark evalMigu shares the exact same guest helper & forced probe on skipProbe=true
+  const benchRes = await evalMigu(
+    { title: "江南", artist: "林俊杰", durationMs: 268_000 },
+    { skipProbe: true, fetchImpl: hitFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal(benchRes.gotUrl, true);
+  assert.equal(benchRes.verified, true);
+  assert.equal(benchRes.br, 128_000);
+  assert.doesNotMatch(benchRes.url, /userId/i);
+});
+
+test("skipProbe=1 high-risk verification: rejects Migu 200 JSON and Kuwo 181521B clip, advances to next valid candidate without duplicate probes, keeps non-high-risk sources unchanged, and respects cancellation", async () => {
+  resetVerifiedUnblockCacheForTests();
+
+  // 1. Migu skipProbe=1: Candidate 1 returns HTTP 200 application/json error -> rejected, Candidate 2 valid audio -> wins with verified=true
+  let miguProbeCalls = 0;
+  const miguMockFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    if (u.includes("search_all.do")) {
+      return jsonResp({
+        code: "000000",
+        songResultData: {
+          result: [
+            { copyrightId: "MIGU_JSON_1", contentId: "CNT_1", name: "十年", singers: [{ name: "陈奕迅" }], vipType: "" },
+            { copyrightId: "MIGU_REAL_2", contentId: "CNT_2", name: "十年", singers: [{ name: "陈奕迅" }], vipType: "" },
+          ],
+        },
+      });
+    }
+    if (u.includes("resourceinfo.do") && u.includes("MIGU_JSON_1")) {
+      return jsonResp(
+        makeFreeMiguResource({
+          copyrightId: "MIGU_JSON_1",
+          contentId: "CNT_1",
+          songName: "十年",
+          singer: "陈奕迅",
+          length: "00:03:25",
+          pqSize: 3_287_878,
+          hqSize: 8_219_378,
+        })
+      );
+    }
+    if (u.includes("resourceinfo.do") && u.includes("MIGU_REAL_2")) {
+      return jsonResp(
+        makeFreeMiguResource({
+          copyrightId: "MIGU_REAL_2",
+          contentId: "CNT_2",
+          songName: "十年",
+          singer: "陈奕迅",
+          length: "00:03:25",
+          pqSize: 3_287_878,
+          hqSize: 8_219_378,
+        })
+      );
+    }
+    if (u.includes("listenSong.do") && u.includes("MIGU_JSON_1")) {
+      miguProbeCalls++;
+      return jsonResp({ code: "200002", info: "当前歌曲需要会员权限" }, 200);
+    }
+    if (u.includes("listenSong.do") && u.includes("MIGU_REAL_2")) {
+      miguProbeCalls++;
+      return rangeAudioResp(3_287_878, "audio/mpeg", 206);
+    }
+    throw new Error(`Unexpected Migu URL: ${u}`);
+  };
+
+  const miguResp = await handleMusicUnblock(
+    { id: "ext_generic_c2hpbmlhbg", name: "十年", artist: "陈奕迅", dt: 205_000, sources: "migu", skipProbe: "1" },
+    {},
+    { fetchImpl: miguMockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const miguBody = await miguResp.json();
+  assert.equal(miguBody.code, 200);
+  assert.equal(miguBody.data.verified, true);
+  assert.equal(miguBody.data.br, 128_000);
+  assert.match(miguBody.data.url, /MIGU_REAL_2/);
+  assert.equal(miguProbeCalls, 2);
+
+  // 2. Kuwo skipProbe=1: Candidate 1 returns 181,521B short clip on both convert_url3 and playUrl (same URL deduplicated!), Candidate 2 returns 4,001,298B full MP3 -> wins
+  const kuwoMediaProbes = [];
+  const kuwoMockFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    if (u.includes("search.kuwo.cn/r.s")) {
+      return jsonResp({
+        abslist: [
+          { MUSICRID: "MUSIC_101", SONGNAME: "孤勇者", ARTIST: "陈奕迅", DURATION: "256" },
+          { MUSICRID: "MUSIC_102", SONGNAME: "孤勇者", ARTIST: "陈奕迅", DURATION: "255" },
+        ],
+      });
+    }
+    if (u.includes("convert_url3") && u.includes("rid=101")) {
+      return jsonResp({ code: 200, url: "https://sycdn.kuwo.cn/clip/short_181521.mp3" });
+    }
+    if (u.includes("playUrl") && u.includes("mid=101")) {
+      // Returns identical URL -> probedUrls set must prevent a second Range probe!
+      return jsonResp({ code: 200, data: { url: "https://sycdn.kuwo.cn/clip/short_181521.mp3" } });
+    }
+    if (u.includes("convert_url3") && u.includes("rid=102")) {
+      return jsonResp({ code: 200, url: "https://sycdn.kuwo.cn/full/real_4001298.mp3" });
+    }
+    if (u.includes("sycdn.kuwo.cn/clip/short_181521.mp3")) {
+      kuwoMediaProbes.push(u);
+      return rangeAudioResp(181_521, "audio/mpeg", 206);
+    }
+    if (u.includes("sycdn.kuwo.cn/full/real_4001298.mp3")) {
+      kuwoMediaProbes.push(u);
+      return rangeAudioResp(4_001_298, "audio/mpeg", 206);
+    }
+    throw new Error(`Unexpected Kuwo URL: ${u}`);
+  };
+
+  const kuwoResp = await handleMusicUnblock(
+    { id: "ext_generic_Z3V5b25nemhl", name: "孤勇者", artist: "陈奕迅", dt: 256_000, sources: "kuwo", skipProbe: "1" },
+    {},
+    { fetchImpl: kuwoMockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const kuwoBody = await kuwoResp.json();
+  assert.equal(kuwoBody.code, 200);
+  assert.equal(kuwoBody.data.source, "kuwo");
+  assert.equal(kuwoBody.data.verified, true);
+  assert.equal(kuwoBody.data.url, "https://sycdn.kuwo.cn/full/real_4001298.mp3");
+  assert.equal(
+    kuwoMediaProbes.filter((u) => u.includes("short_181521")).length,
+    1,
+    "Identical candidate URL across convert_url3 and playUrl must only be probed once"
+  );
+
+  // 3. Non-high-risk source (kugou) under skipProbe=1 keeps optimistic fast return (verified=false, 0 media Range probe)
+  let kugouMediaProbed = false;
+  const kugouMockFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    if (u.includes("mobilecdn.kugou.com/api/v3/search/song")) {
+      return jsonResp({
+        data: { info: [{ songname: "江南", singername: "林俊杰", duration: 268, hash: "abc123hash", album_id: "9" }] },
+      });
+    }
+    if (u.includes("wwwapi.kugou.com/yy/index.php")) {
+      return jsonResp({ data: { play_url: "https://fs.kugou.com/fast/track.mp3", bitrate: 320, filesize: 10_000_000 } });
+    }
+    if (u.includes("fs.kugou.com")) {
+      kugouMediaProbed = true;
+      return rangeAudioResp(10_000_000);
+    }
+    throw new Error(`Unexpected Kugou URL: ${u}`);
+  };
+  const kugouFastResp = await handleMusicUnblock(
+    { id: "ext_generic_a2dfZmFzdA", name: "江南", artist: "林俊杰", dt: 268_000, sources: "kugou", skipProbe: "1" },
+    {},
+    { fetchImpl: kugouMockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const kugouFastBody = await kugouFastResp.json();
+  assert.equal(kugouFastBody.code, 200);
+  assert.equal(kugouFastBody.data.source, "kugou");
+  assert.equal(kugouFastBody.data.verified, false);
+  assert.equal(kugouMediaProbed, false, "Non-high-risk source must keep skipProbe=1 fast path");
+
+  // 4. External deadlineSignal cancellation stops Migu cleanly without probing media
+  const abortCtrl = new AbortController();
+  let mediaCalledAfterAbort = false;
+  const cancelFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    if (u.includes("search_all.do")) {
+      abortCtrl.abort();
+      return jsonResp({
+        code: "000000",
+        songResultData: {
+          result: [{ copyrightId: "C1", contentId: "N1", name: "江南", singers: [{ name: "林俊杰" }], vipType: "" }],
+        },
+      });
+    }
+    mediaCalledAfterAbort = true;
+    return rangeAudioResp(4_301_430);
+  };
+  const cancelResp = await handleMusicUnblock(
+    { id: "ext_generic_Y2FuY2Vs", name: "江南", artist: "林俊杰", dt: 268_000, sources: "migu", skipProbe: "1" },
+    {},
+    { fetchImpl: cancelFetch, dnsLookup: PUBLIC_DNS, deadlineSignal: abortCtrl.signal }
+  );
+  const cancelBody = await cancelResp.json();
+  assert.equal(cancelBody.code, 504);
+  assert.equal(mediaCalledAfterAbort, false);
+});
+
+test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3s and never bypasses strict syntax or SSRF checks", async () => {
+  resetVerifiedUnblockCacheForTests();
+  let clock = 5_000_000;
+  let rangeHits = 0;
+
+  const mockFetch = async (rawUrl) => {
+    const u = String(rawUrl);
+    if (u.includes("search.kuwo.cn/r.s")) {
+      return jsonResp({
+        abslist: [{ MUSICRID: "MUSIC_777", SONGNAME: "倔强", ARTIST: "五月天", DURATION: "262" }],
+      });
+    }
+    if (u.includes("convert_url3")) {
+      return jsonResp({ code: 200, url: "https://sycdn.kuwo.cn/strict/juejiang.mp3" });
+    }
+    if (u === "https://sycdn.kuwo.cn/strict/juejiang.mp3") {
+      rangeHits++;
+      return rangeAudioResp(4_183_147, "audio/mpeg", 206);
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  // Step 1: skipProbe=1 forces strict probe (rangeHits -> 1) and populates 3s one-shot bridge
+  const unblockResp = await handleMusicUnblock(
+    { id: "ext_generic_YnJpZGdl", name: "倔强", artist: "五月天", dt: 262_000, sources: "kuwo", skipProbe: "1" },
+    {},
+    { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  const unblockBody = await unblockResp.json();
+  assert.equal(unblockBody.code, 200);
+  assert.equal(rangeHits, 1);
+
+  // Mismatched bitrate or duration does NOT consume or hit the bridge (must perform real network probe)
+  const diffBrProbe = await handleMusicProbe(
+    { url: unblockBody.data.url, dt: 262_000, br: 128_000 },
+    {},
+    { clockMs: () => clock + 100, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal((await diffBrProbe.json()).ok, true);
+  assert.equal(rangeHits, 2, "Different bitrate must not reuse cached strict probe");
+
+  const diffDtProbe = await handleMusicProbe(
+    { url: unblockBody.data.url, dt: 240_000, br: 320_000 },
+    {},
+    { clockMs: () => clock + 150, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal((await diffDtProbe.json()).ok, true);
+  assert.equal(rangeHits, 3, "Different duration must not reuse cached strict probe");
+
+  // Exact same URL + duration + bitrate within 3s -> hits one-shot bridge (rangeHits stays 3!)
+  clock += 1_200;
+  const firstExactProbe = await handleMusicProbe(
+    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    {},
+    { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal((await firstExactProbe.json()).ok, true);
+  assert.equal(rangeHits, 3, "Exact match within 3s must reuse strict probe once without duplicate network request");
+
+  // Second call immediately after -> bridge entry was consumed, must re-probe over network (rangeHits -> 4)
+  const secondExactProbe = await handleMusicProbe(
+    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    {},
+    { clockMs: () => clock + 50, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal((await secondExactProbe.json()).ok, true);
+  assert.equal(rangeHits, 4, "Second probe must not reuse single-use bridge entry");
+
+  // Expired (>3s) entry must not reuse
+  await handleMusicUnblock(
+    { id: "ext_generic_YnJpZGdlMg", name: "倔强", artist: "五月天", dt: 262_000, sources: "kuwo", skipProbe: "1" },
+    {},
+    { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal(rangeHits, 5);
+  clock += 3_001;
+  const expiredProbe = await handleMusicProbe(
+    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    {},
+    { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+  );
+  assert.equal((await expiredProbe.json()).ok, true);
+  assert.equal(rangeHits, 6, "Probe at >=3s must expire and perform fresh Range check");
+
+  // Strict syntax & security rejections can NEVER be bypassed
+  for (const unsafeUrl of [
+    "http://sycdn.kuwo.cn/strict/juejiang.mp3",
+    "https://sycdn.kuwo.cn:8443/strict/juejiang.mp3",
+    "https://user:pass@sycdn.kuwo.cn/strict/juejiang.mp3",
+    "https://127.0.0.1/strict/juejiang.mp3",
+    "https://proj.supabase.co/storage/v1/juejiang.mp3",
+  ]) {
+    const unsafeResp = await handleMusicProbe(
+      { url: unsafeUrl, dt: 262_000, br: 320_000 },
+      {},
+      { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
+    );
+    const unsafeBody = await unsafeResp.json();
+    assert.equal(unsafeBody.ok, false, `Unsafe URL must be rejected: ${unsafeUrl}`);
+    assert.equal(unsafeBody.reason, "invalid-url");
+  }
+});
