@@ -297,7 +297,33 @@ class CrossPlatformTrackIdMappingTest {
         assertEquals(1, resourceCalls2.get())
         assertTrue(events2.any { it.platform == "migu" && it.hitType == IdMappingHitType.ID_MAP_HIT })
 
-        // Verify resolveMiguById falls back to the fixed listenSong.do endpoint with encoded IDs.
+        // Verify resolveMiguById falls back to anonymous guest listenSong.do (without userId)
+        // only when resourceinfo.do returns a valid, non-restricted resource with format metadata.
+        val validGuestResourceJson = """
+            {
+              "code": "000000",
+              "resource": [{
+                "copyrightId": "CP_001_ABC",
+                "contentId": "CNT_002_XYZ",
+                "songName": "晴天",
+                "singer": "周杰伦",
+                "length": "00:04:29",
+                "vipType": "",
+                "chargeAuditions": "0",
+                "isInDAlbum": "0",
+                "preSale": "0",
+                "validStatus": true,
+                "materialValidStatus": true,
+                "newRateFormats": [
+                  {"formatType": "PQ", "fileType": "mp3", "size": "4304000"},
+                  {"formatType": "HQ", "fileType": "mp3", "size": "10760000"}
+                ],
+                "rateFormats": [
+                  {"formatType": "PQ", "fileType": "mp3", "size": "4304000"}
+                ]
+              }]
+            }
+        """.trimIndent()
         val capturedProbeUrls = CopyOnWriteArrayList<String>()
         val directEngine = MusicUnblockEngine(
             clockMs = now::get,
@@ -310,7 +336,7 @@ class CrossPlatformTrackIdMappingTest {
         ).apply {
             configureCrossPlatformTesting(
                 store = store2,
-                httpTextExecutor = { _, _ -> """{"resource":[]}""" }
+                httpTextExecutor = { _, _ -> validGuestResourceJson }
             )
         }
         val directFallback = directEngine.resolveMiguById(
@@ -321,7 +347,31 @@ class CrossPlatformTrackIdMappingTest {
         assertTrue(directFallback!!.url.startsWith("https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do"))
         assertTrue(directFallback.url.contains("copyrightId=CP_001_ABC"))
         assertTrue(directFallback.url.contains("contentId=CNT_002_XYZ"))
+        assertFalse("Guest listenSong.do must never carry fixed userId", directFallback.url.contains("userId", ignoreCase = true))
         assertEquals(1, capturedProbeUrls.size)
+
+        // Counter-example: empty resource array must be rejected before constructing or probing listenSong.do.
+        val emptyResourceProbes = CopyOnWriteArrayList<String>()
+        val emptyResourceEngine = MusicUnblockEngine(
+            clockMs = now::get,
+            customProbeExecutor = { req ->
+                emptyResourceProbes.add(req.url.toString())
+                localClient.newCall(
+                    req.newBuilder().url("$baseUrl/migu-fallback.mp3").build()
+                ).execute()
+            }
+        ).apply {
+            configureCrossPlatformTesting(
+                store = store2,
+                httpTextExecutor = { _, _ -> """{"code":"000000","resource":[]}""" }
+            )
+        }
+        val emptyFallback = emptyResourceEngine.resolveMiguById(
+            MiguTrackId(copyrightId = "CP_001_ABC", contentId = "CNT_002_XYZ"),
+            expectedDurationMs = 269_000L
+        )
+        assertNull("Empty resourceinfo.do must not construct or probe guest listenSong.do", emptyFallback)
+        assertTrue("Empty resourceinfo.do must trigger zero audio probes", emptyResourceProbes.isEmpty())
     }
 
     @Test

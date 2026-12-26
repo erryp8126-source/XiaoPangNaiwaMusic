@@ -2512,6 +2512,23 @@ class MusicUnblockEngine internal constructor(
         return ok
     }
 
+    private fun rebindRecentStrictProbeBitrate(
+        url: String,
+        expectedDurationMs: Long,
+        fromBitrate: Int,
+        toBitrate: Int
+    ) {
+        if (fromBitrate == toBitrate) return
+        val oldKey = ProbeKey(url, expectedDurationMs, fromBitrate)
+        val newKey = ProbeKey(url, expectedDurationMs, toBitrate)
+        synchronized(recentStrictProbes) {
+            val ts = recentStrictProbes.remove(oldKey)
+            if (ts != null) {
+                recentStrictProbes[newKey] = ts
+            }
+        }
+    }
+
     private data class KuwoDemotionEntry(
         val rids: Set<String>,
         val expiresAtMs: Long
@@ -4806,15 +4823,16 @@ class MusicUnblockEngine internal constructor(
         timeoutOverride: AtomicBoolean? = null,
         observedOutcomes: MutableList<SourceOutcomeCategory>? = null,
         resolvedDurationOut: AtomicLong? = null,
-        searchDurationMs: Long = 0L
+        searchDurationMs: Long = 0L,
+        searchItem: JsonObject? = null,
+        probedUrls: MutableSet<String> = HashSet()
     ): UnblockResult? {
-        val valid = MiguTrackId.parse(trackId.copyrightId, trackId.contentId) ?: run {
+        val valid = MiguGuestPlanner.normalizeTrackId(trackId) ?: run {
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             return null
         }
         if (isCurrentWorkerCancelled()) throw InterruptedException()
         val encodedCopyrightId = enc(valid.copyrightId)
-        val encodedContentId = enc(valid.contentId)
         val urlApi =
             "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=$encodedCopyrightId&resourceType=2"
         val urlBody = httpGetText(
@@ -4824,65 +4842,88 @@ class MusicUnblockEngine internal constructor(
             timeoutOverride = timeoutOverride
         )
         if (urlBody == null) {
-            observedOutcomes?.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
-        } else {
-            val uRoot = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull()
-            if (uRoot == null) {
-                observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
+            if (isMiguKnownDurationMismatch(expectedDurationMs, 0L, searchDurationMs)) {
+                observedOutcomes?.add(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
             } else {
-                val resArr = uRoot.getAsJsonArray("resource")
-                val resObj = resArr?.takeIf { it.size() > 0 }?.get(0)?.takeIf { it.isJsonObject }?.asJsonObject
-                val resDur = if (resObj != null) {
-                    parseDurationFromJson(resObj, "duration", "length", "songTime", "timeLength", "playTime")
-                } else {
-                    0L
+                observedOutcomes?.add(activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY)
+            }
+            return null
+        }
+        val uRoot = runCatching { JsonParser.parseString(urlBody).asJsonObject }.getOrNull() ?: run {
+            observedOutcomes?.add(SourceOutcomeCategory.PARSE_ERROR)
+            return null
+        }
+        val plan = when (
+            val planRes = MiguGuestPlanner.planResourcePlayback(
+                trackId = valid,
+                searchObj = searchItem,
+                infoRoot = uRoot,
+                expectedDurationMs = expectedDurationMs,
+                searchDurationMs = searchDurationMs
+            )
+        ) {
+            is MiguGuestPlanner.ResourcePlanResult.Rejected -> {
+                if (planRes.resolvedDurationMs > 0L) {
+                    resolvedDurationOut?.set(planRes.resolvedDurationMs)
                 }
-                if (resDur > 0L) resolvedDurationOut?.set(resDur)
-                if (isMiguKnownDurationMismatch(expectedDurationMs, resDur, searchDurationMs)) {
-                    observedOutcomes?.add(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
-                    return null
+                observedOutcomes?.add(planRes.category)
+                return null
+            }
+            is MiguGuestPlanner.ResourcePlanResult.Ok -> {
+                if (planRes.plan.resolvedDurationMs > 0L) {
+                    resolvedDurationOut?.set(planRes.plan.resolvedDurationMs)
                 }
-                val formats = resObj
-                    ?.let { it.getAsJsonArray("newRateFormats") ?: it.getAsJsonArray("rateFormats") }
-                var sawFormatCandidate = false
-                if (formats != null && formats.size() > 0) {
-                    for (i in formats.size() - 1 downTo 0) {
-                        val f = formats[i].asJsonObject
-                        val rawPath = f.get("androidUrl")?.takeIf { !it.isJsonNull }?.asString
-                            ?: f.get("url")?.takeIf { !it.isJsonNull }?.asString
-                            ?: continue
-                        sawFormatCandidate = true
-                        val finalUrl = rawPath.replace(Regex("ftp://[^/]+"), "https://freetyst.nf.migu.cn")
-                        if (!finalUrl.startsWith("http") || finalUrl == rejectedUrl) {
-                            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                        } else if (validateCandidateAudioUrl(finalUrl, expectedDurationMs, 320_000)) {
-                            return UnblockResult(url = finalUrl, br = 320000, platform = "migu")
-                        } else {
-                            observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
-                        }
-                    }
-                }
-                if (!sawFormatCandidate) {
-                    observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                }
+                planRes.plan
             }
         }
-        if (isCurrentWorkerCancelled()) throw InterruptedException()
-        if (fastIdBudget && clockMs() >= lookupDeadlineMs) {
-            observedOutcomes?.add(SourceOutcomeCategory.TIMEOUT)
-            return null
+
+        for (cand in plan.candidates) {
+            if (isCurrentWorkerCancelled()) throw InterruptedException()
+            if (fastIdBudget && clockMs() >= lookupDeadlineMs) {
+                observedOutcomes?.add(SourceOutcomeCategory.TIMEOUT)
+                return null
+            }
+            if (!cand.url.startsWith("http") || cand.url == rejectedUrl) {
+                observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                continue
+            }
+            if (!probedUrls.add(cand.url)) continue
+            val probedBytes = AtomicLong(-1L)
+            if (validateCandidateAudioUrl(
+                    cand.url,
+                    expectedDurationMs,
+                    MiguGuestPlanner.MIGU_PROBE_BITRATE_FLOOR_BPS,
+                    probedTotalBytesOut = probedBytes,
+                    forceProbe = true
+                )
+            ) {
+                val totalBytes = probedBytes.get().takeIf { it > 0L }
+                val mappedBr = MiguGuestPlanner.resolveMappedBitrateBps(
+                    probedTotalBytes = totalBytes,
+                    pqSize = plan.pqSize,
+                    hqSize = plan.hqSize,
+                    candidate = cand
+                )
+                if (mappedBr in 0 until MiguGuestPlanner.MIGU_PROBE_BITRATE_FLOOR_BPS &&
+                    activeWorkerContext.get()?.skipProbe == true
+                ) {
+                    rebindRecentStrictProbeBitrate(
+                        url = cand.url,
+                        expectedDurationMs = expectedDurationMs,
+                        fromBitrate = MiguGuestPlanner.MIGU_PROBE_BITRATE_FLOOR_BPS,
+                        toBitrate = mappedBr
+                    )
+                }
+                return UnblockResult(
+                    url = cand.url,
+                    br = mappedBr,
+                    size = totalBytes ?: cand.expectedSize,
+                    platform = "migu"
+                )
+            } else {
+                observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+            }
         }
-        // 备选直接拼接
-        val direct =
-            "https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId=$encodedCopyrightId&contentId=$encodedContentId&toneFlag=HQ&resourceType=2&userId=15548614588710179085069&netType=00"
-        if (direct == rejectedUrl) {
-            observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-            return null
-        }
-        if (validateCandidateAudioUrl(direct, expectedDurationMs, 320_000)) {
-            return UnblockResult(url = direct, br = 320000, platform = "migu")
-        }
-        observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         return null
     }
 
@@ -4948,6 +4989,9 @@ class MusicUnblockEngine internal constructor(
             ) ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
             val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
                 ?: return SourceOutcomeCategory.PARSE_ERROR to emptyList()
+            if (!MiguGuestPlanner.isSuccessResponse(root)) {
+                return SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND to emptyList()
+            }
             val resultList = root.getAsJsonObject("songResultData")?.getAsJsonArray("result")
                 ?: return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
             if (resultList.size() == 0) return SourceOutcomeCategory.SEARCH_EMPTY to emptyList()
@@ -4957,10 +5001,7 @@ class MusicUnblockEngine internal constructor(
             return (if (items.isEmpty()) SourceOutcomeCategory.SEARCH_EMPTY else null) to items
         }
 
-        fun parseMiguId(obj: JsonObject): MiguTrackId? = MiguTrackId.parse(
-            copyrightId = obj.get("copyrightId")?.takeIf { !it.isJsonNull }?.asString,
-            contentId = obj.get("contentId")?.takeIf { !it.isJsonNull }?.asString
-        )
+        fun parseMiguId(obj: JsonObject): MiguTrackId? = MiguGuestPlanner.parseValidTrackId(obj)
 
         fun miguItemKey(obj: JsonObject): String =
             parseMiguId(obj)?.let { "${it.copyrightId}|${it.contentId}" }.orEmpty()
@@ -5026,14 +5067,22 @@ class MusicUnblockEngine internal constructor(
         data class DeferredMiguWinner(val result: UnblockResult, val trackId: MiguTrackId)
         val observed = ArrayList<SourceOutcomeCategory>()
         val probedMiguKeys = LinkedHashSet<String>()
+        val probedCandidateUrls = HashSet<String>()
         var deferredMismatch: DeferredMiguWinner? = null
         var probed = 0
         for ((idx, candidate) in candidatesToProbe.withIndex()) {
             if (probed >= MAX_PROBING_CANDIDATES) break
             val obj = candidate.item
-            val trackId = parseMiguId(obj) ?: run {
-                observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                continue
+            val trackId = when (val check = MiguGuestPlanner.inspectSearchItem(obj)) {
+                is MiguGuestPlanner.SearchItemCheck.Ok -> check.trackId
+                is MiguGuestPlanner.SearchItemCheck.Restricted -> {
+                    observed.add(SourceOutcomeCategory.UNAUTHORIZED_OR_NOT_FOUND)
+                    continue
+                }
+                is MiguGuestPlanner.SearchItemCheck.Invalid -> {
+                    observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
+                    continue
+                }
             }
             if (!probedMiguKeys.add("${trackId.copyrightId}|${trackId.contentId}")) continue
             probed++
@@ -5045,7 +5094,9 @@ class MusicUnblockEngine internal constructor(
                 rejectedUrl = rejectedUrl,
                 observedOutcomes = observed,
                 resolvedDurationOut = resolvedDur,
-                searchDurationMs = searchDurMs
+                searchDurationMs = searchDurMs,
+                searchItem = obj,
+                probedUrls = probedCandidateUrls
             ) ?: continue
             if (isCurrentWorkerCancelled()) throw InterruptedException()
             val resolvedDurMs = resolvedDur.get()
@@ -5698,11 +5749,54 @@ class MusicUnblockEngine internal constructor(
         return mp3XingHeaderMatchesDuration(buf1, id3Size, totalBytes, expectedDurationMs, 0)
     }
 
+    private fun isMiguHostUrl(rawUrl: String): Boolean {
+        val host = runCatching { URI(rawUrl.trim()).host?.lowercase(Locale.ROOT)?.trimEnd('.') }.getOrNull()
+            ?: return false
+        return host == "migu.cn" || host.endsWith(".migu.cn")
+    }
+
+    private fun isDiscernibleAudioMime(contentType: String?): Boolean {
+        val normalized = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return normalized.startsWith("audio/") ||
+            normalized == "application/ogg" ||
+            normalized == "video/mp4"
+    }
+
+    internal fun hasRecognizableAudioMagicBytes(prefix: ByteArray): Boolean {
+        if (prefix.size < 4) return false
+        val b0 = prefix[0].toInt() and 0xFF
+        val b1 = prefix[1].toInt() and 0xFF
+        val b2 = prefix[2].toInt() and 0xFF
+        val b3 = prefix[3].toInt() and 0xFF
+        if (b0 == 0x49 && b1 == 0x44 && b2 == 0x33 && b3 in 2..4) return true
+        if (b0 == 0xFF && (b1 and 0xE0) == 0xE0 && b1 != 0xFF) return true
+        if (b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43) return true
+        if (b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53) return true
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) {
+            return prefix.size < 12 || (
+                prefix[8] == 'W'.code.toByte() &&
+                    prefix[9] == 'A'.code.toByte() &&
+                    prefix[10] == 'V'.code.toByte() &&
+                    prefix[11] == 'E'.code.toByte()
+                )
+        }
+        if (b0 == 0x41 && b1 == 0x44 && b2 == 0x49 && b3 == 0x46) return true
+        if (prefix.size >= 8 &&
+            prefix[4] == 'f'.code.toByte() &&
+            prefix[5] == 't'.code.toByte() &&
+            prefix[6] == 'y'.code.toByte() &&
+            prefix[7] == 'p'.code.toByte()
+        ) return true
+        return false
+    }
+
     internal fun validateCandidateAudioUrl(
         url: String,
         expectedDurationMs: Long = 0L,
         bitrateBps: Int = 0,
-        skipProbe: Boolean = activeWorkerContext.get()?.skipProbe == true
+        skipProbe: Boolean = activeWorkerContext.get()?.skipProbe == true,
+        probedTotalBytesOut: AtomicLong? = null,
+        forceProbe: Boolean = false
     ): Boolean {
         val ctx = activeWorkerContext.get()
         ctx?.lastProbeOutcome?.set(null)
@@ -5712,19 +5806,27 @@ class MusicUnblockEngine internal constructor(
             return false
         }
         if (skipProbe) {
-            // Kuwo can return a spoken notice. Migu's playback endpoint can return
+            // Kuwo can return a spoken notice. Migu's playback endpoint and inline CDNs can return
             // HTTP 200 with a JSON error instead of audio. Check both before use.
             val host = runCatching { URI(url).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: run {
                 ctx?.lastProbeOutcome?.set(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                 return false
             }
-            val needsProbe = host == "app.pd.nf.migu.cn" || host == "kuwo.cn" ||
+            val isMiguHost = host == "app.pd.nf.migu.cn" || host == "migu.cn" || host.endsWith(".migu.cn")
+            val needsProbe = forceProbe || isMiguHost || host == "kuwo.cn" ||
                 host.endsWith(".kuwo.cn") || host.contains("kwcdn")
             if (!needsProbe) return true
             if (SafeHttpGuard.validateStrictProbeUrlSyntax(url) != null) {
                 val key = ProbeKey(url, expectedDurationMs, bitrateBps)
                 synchronized(recentStrictProbes) { recentStrictProbes.remove(key) }
-                val ok = checkAudioUrlReachable(url, expectedDurationMs, bitrateBps, strictProbeEndpoint = true)
+                val ok = checkAudioUrlReachable(
+                    url,
+                    expectedDurationMs,
+                    bitrateBps,
+                    strictProbeEndpoint = true,
+                    probedTotalBytesOut = probedTotalBytesOut,
+                    requireTrustedMigu200 = forceProbe || isMiguHost
+                )
                 if (ok && !isCurrentWorkerCancelled()) synchronized(recentStrictProbes) {
                     val now = clockMs()
                     recentStrictProbes.entries.removeAll { now - it.value !in 0L until 3_000L }
@@ -5735,7 +5837,13 @@ class MusicUnblockEngine internal constructor(
                 return ok
             }
         }
-        val ok = checkAudioUrlReachable(url, expectedDurationMs, bitrateBps)
+        val ok = checkAudioUrlReachable(
+            url,
+            expectedDurationMs,
+            bitrateBps,
+            probedTotalBytesOut = probedTotalBytesOut,
+            requireTrustedMigu200 = forceProbe || isMiguHostUrl(url)
+        )
         if (ok) ctx?.lastProbeOutcome?.set(null)
         return ok
     }
@@ -5754,7 +5862,9 @@ class MusicUnblockEngine internal constructor(
         bitrateBps: Int = 0,
         strictProbeEndpoint: Boolean = false,
         timeoutSeen: AtomicBoolean? = activeWorkerContext.get()?.timeoutSeen,
-        economyPositionMs: Long? = null
+        economyPositionMs: Long? = null,
+        probedTotalBytesOut: AtomicLong? = null,
+        requireTrustedMigu200: Boolean = isMiguHostUrl(url)
     ): Boolean {
         val ctx = activeWorkerContext.get()
         ctx?.lastProbeOutcome?.set(null)
@@ -5813,7 +5923,9 @@ class MusicUnblockEngine internal constructor(
                 if (resp.code != 200 && resp.code != 206) {
                     return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
-                if (!isValidAudioContentType(resp.header("Content-Type"), url)) {
+                val effectiveContentType = resp.header("Content-Type")?.takeIf { it.isNotBlank() }
+                    ?: resp.body?.contentType()?.toString()
+                if (!isValidAudioContentType(effectiveContentType, url)) {
                     return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
                 val rangeInfo = parseContentRangeInfo(
@@ -5823,6 +5935,24 @@ class MusicUnblockEngine internal constructor(
                 )
                 if (!rangeInfo.valid) {
                     return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                }
+                if (requireTrustedMigu200 && resp.code == 200 &&
+                    rangeInfo.totalBytes == null && !isDiscernibleAudioMime(effectiveContentType)
+                ) {
+                    val knownBodyLen = resp.body?.contentLength()?.takeIf { it >= 0L }
+                    if (knownBodyLen != null &&
+                        !isReasonableAudioByteSize(knownBodyLen, expectedDurationMs, bitrateBps)
+                    ) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    }
+                    val src = resp.body?.source() ?: return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    if (!src.request(512L)) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    }
+                    val prefix = src.buffer.snapshot().toByteArray()
+                    if (!hasRecognizableAudioMagicBytes(prefix)) {
+                        return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
+                    }
                 }
                 if (economyPositionMs != null) {
                     val bytes = rangeInfo.totalBytes ?: return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
@@ -5849,7 +5979,10 @@ class MusicUnblockEngine internal constructor(
                             "bytes 0-41/${rangeInfo.totalBytes}", ignoreCase = true
                         ) == true && isReasonableAudioByteSize(rangeInfo.totalBytes, expectedDurationMs, 900_000)) {
                         val header = resp.body?.source()?.readByteArray(42L)
-                        if (header != null && flacMatchesDuration(header, expectedDurationMs)) return true
+                        if (header != null && flacMatchesDuration(header, expectedDurationMs)) {
+                            probedTotalBytesOut?.set(rangeInfo.totalBytes)
+                            return true
+                        }
                     }
                     // Some MP3 endpoints (e.g. Kuwo convert_url3 format=mp3) serve complete
                     // 128 kbps MP3 while the caller assumed 320 kbps. Accept only when a bounded
@@ -5867,17 +6000,19 @@ class MusicUnblockEngine internal constructor(
                         totalBytes in resolveMinValidAudioBytes(expectedDurationMs)..0xFFFF_FFFFL &&
                         totalBytes >= (expectedDurationMs / 1000L) * 4400L &&
                         normalizedBps in 128_001L..320_000L &&
-                        isMp3Candidate(resp.header("Content-Type"), url) &&
+                        isMp3Candidate(effectiveContentType, url) &&
                         resp.header("Content-Range")?.trim()?.equals("bytes 0-1/$totalBytes", ignoreCase = true) == true &&
                         initLenOk &&
                         resp.body?.source()?.request(2L) == true &&
                         verifyMp3XingHeader(url, totalBytes, expectedDurationMs, runProbe)
                     ) {
+                        probedTotalBytesOut?.set(totalBytes)
                         return true
                     }
                     safeLogW("Rejected undersized/trial audio (${rangeInfo.totalBytes}B) via Range GET")
                     return failProbe(SourceOutcomeCategory.AUDIO_REJECTED_DURATION)
                 }
+                rangeInfo.totalBytes?.let { probedTotalBytesOut?.set(it) }
                 true
             }
         } catch (e: InterruptedException) {
