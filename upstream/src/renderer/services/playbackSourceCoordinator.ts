@@ -1444,8 +1444,35 @@ export class PlaybackSourceCoordinator {
         >();
         const resolvingWorkers = new Map<
           AbortController,
-          { key: string; service: string; at: number; isOfficial: boolean }
+          { key: string; service: string; at: number; isOfficial: boolean; longSlot: boolean }
         >();
+        const hasOtherLongIndependentResolving = (currentService: string): boolean =>
+          Array.from(resolvingWorkers.values()).some(
+            (w) =>
+              !w.isOfficial &&
+              w.longSlot &&
+              w.service !== currentService &&
+              !['custom', 'lxMusic', 'qq-bound'].includes(w.key)
+          );
+        const hasQueuedIndependentFallback = (currentService: string): boolean => {
+          for (let i = nextIdx; i < fallbackList.length; i++) {
+            const queued = fallbackList[i]!;
+            const queuedKey = queued.key.replace(/#verified$/, '');
+            if (
+              queued.isOfficial ||
+              queued.key.endsWith('#verified') ||
+              Boolean((queued as any).__forceServerProbe) ||
+              ['custom', 'lxMusic', 'qq-bound'].includes(queuedKey)
+            ) {
+              continue;
+            }
+            const queuedService = this.service(queued.key);
+            if (queuedService !== currentService && !isServiceRunning(queuedService)) {
+              return true;
+            }
+          }
+          return false;
+        };
         let requestTimedOut = false;
 
         const activeWorkerControllers = new Set<AbortController>();
@@ -2371,12 +2398,34 @@ export class PlaybackSourceCoordinator {
                 patientActive = true;
                 patientService = service;
               }
-              const rotate = !patient && !retry && !isEarlyOfficialRetry && !opts.preserveSourceOrder &&
-                !optimisticClaimed && nextIdx < fallbackList.length &&
-                !['custom', 'lxMusic', 'qq-bound'].includes(key) && !provider.key.endsWith('#verified');
               const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
               const baseRotateMs = budgetMs >= 12000 ? 4000 : 2500;
               const remainingBudgetMs = Math.max(0, startedAt + budgetMs - at);
+              const baseRotateEligible =
+                !patient &&
+                !retry &&
+                !isEarlyOfficialRetry &&
+                !opts.preserveSourceOrder &&
+                nextIdx < fallbackList.length &&
+                !['custom', 'lxMusic', 'qq-bound'].includes(key) &&
+                !provider.key.endsWith('#verified');
+              const postOptimisticFailureRotate = Boolean(
+                baseRotateEligible &&
+                optimisticClaimed &&
+                optimisticFailed &&
+                !forceRefresh &&
+                !provider.isOfficial &&
+                !(provider as any).__forceServerProbe &&
+                !settled &&
+                !optimisticVerifiedAndFinishing &&
+                !starting &&
+                !switchingInProgress &&
+                standbyVerifiedQueue.length === 0 &&
+                hasOtherLongIndependentResolving(service) &&
+                hasQueuedIndependentFallback(service) &&
+                remainingBudgetMs >= baseRotateMs + MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS
+              );
+              const rotate = (baseRotateEligible && !optimisticClaimed) || postOptimisticFailureRotate;
               const grantIndependentShortGrace =
                 rotate &&
                 !provider.isOfficial &&
@@ -2401,6 +2450,7 @@ export class PlaybackSourceCoordinator {
               const grantPostNeutralGdWindow =
                 Boolean(opts.allowPostNeutralGdWindow) &&
                 rotate &&
+                !postOptimisticFailureRotate &&
                 !forceRefresh &&
                 !provider.isOfficial &&
                 patientNeutralSkippedGd &&
@@ -2429,6 +2479,7 @@ export class PlaybackSourceCoordinator {
               const canUseSoleRotatingTailExtension =
                 Boolean(opts.allowSoleRotatingTailExtension) &&
                 rotate &&
+                !postOptimisticFailureRotate &&
                 !forceRefresh &&
                 !provider.isOfficial &&
                 !grantIndependentShortGrace &&
@@ -2439,9 +2490,11 @@ export class PlaybackSourceCoordinator {
                 baseRotateMs < 3200 &&
                 remainingBudgetMs >=
                   timeoutMs + SOLE_ROTATING_TAIL_EXTENSION_MS + MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS;
-              const resolveTimeoutMs = canUseSoleRotatingTailExtension
-                ? Math.min(fullTimeout, timeoutMs + SOLE_ROTATING_TAIL_EXTENSION_MS)
-                : timeoutMs;
+              const resolveTimeoutMs = postOptimisticFailureRotate
+                ? fullTimeout
+                : canUseSoleRotatingTailExtension
+                  ? Math.min(fullTimeout, timeoutMs + SOLE_ROTATING_TAIL_EXTENSION_MS)
+                  : timeoutMs;
               let soleRotatingTailExtended = false;
               let tailTimer: ReturnType<typeof setTimeout> | undefined;
               let rotated = false;
@@ -2500,6 +2553,21 @@ export class PlaybackSourceCoordinator {
                   timer = undefined;
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
                   const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+                  if (postOptimisticFailureRotate) {
+                    if (
+                      optimisticVerifiedAndFinishing ||
+                      Boolean(starting) ||
+                      switchingInProgress ||
+                      standbyVerifiedQueue.length > 0 ||
+                      !hasOtherLongIndependentResolving(service) ||
+                      !hasQueuedIndependentFallback(service) ||
+                      liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS
+                    ) {
+                      return;
+                    }
+                    abortForRotation();
+                    return;
+                  }
                   if (
                     canUseSoleRotatingTailExtension &&
                     !soleRotatingTailExtensionUsed &&
@@ -2559,7 +2627,8 @@ export class PlaybackSourceCoordinator {
                   key,
                   service,
                   at,
-                  isOfficial: Boolean(provider.isOfficial)
+                  isOfficial: Boolean(provider.isOfficial),
+                  longSlot: !rotate
                 });
                 try {
                   rawCand = await provider.resolve({
@@ -2804,6 +2873,7 @@ export class PlaybackSourceCoordinator {
                   !masterAbort.signal.aborted &&
                   !cancelledByError &&
                   !neutralSkipped &&
+                  !rotated &&
                   !replacedByPendingStandby &&
                   (!candidate || !standbyVerifiedQueue.includes(candidate)) &&
                   (!workerCtrl.signal.aborted || optimisticFailed)
