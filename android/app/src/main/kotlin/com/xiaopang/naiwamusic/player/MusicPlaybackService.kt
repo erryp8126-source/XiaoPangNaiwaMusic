@@ -770,24 +770,135 @@ class MusicPlaybackService : MediaSessionService() {
             if (!paused && !deferScheduleForIncomingSelection) schedule(stale)
         }
 
+        private val AUTHORITY_USERINFO_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@""")
+        private val CANONICAL_IPV4_REGEX = Regex("""^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$""")
+        private val NUMERIC_OR_HEX_LABEL_REGEX = Regex("""^(?:\d+|0[xX][0-9a-fA-F]+)$""")
+        private val LOCAL_BLOCKED_HOSTNAMES = setOf("localhost", "localhost.localdomain")
+        private val LOCAL_BLOCKED_HOST_SUFFIXES = setOf(".local", ".internal", ".localhost")
+
+        private fun parseCanonicalIpv4BytesOrNull(host: String): ByteArray? {
+            if (!CANONICAL_IPV4_REGEX.matches(host)) return null
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val bytes = ByteArray(4)
+            for (i in 0 until 4) {
+                val n = parts[i].toIntOrNull() ?: return null
+                if (n !in 0..255) return null
+                bytes[i] = n.toByte()
+            }
+            return bytes
+        }
+
         internal fun isTrustedSelfHostedLoopbackStreamUrl(rawUrl: String?, expectedPort: Int): Boolean {
             if (expectedPort !in 1..65535) return false
             val trimmed = rawUrl?.trim().orEmpty()
-            if (trimmed.isEmpty()) return false
+            if (trimmed.isEmpty() || AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return false
             val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
             return parsed.rawUserInfo == null &&
+                parsed.rawFragment == null &&
                 parsed.scheme.equals("http", ignoreCase = true) &&
                 parsed.host == "127.0.0.1" &&
                 parsed.port == expectedPort &&
                 parsed.path == "/selfhosted/stream"
         }
 
+        internal fun extractTrustedSelfHostedServerId(rawUrl: String?, expectedPort: Int): String? {
+            if (!isTrustedSelfHostedLoopbackStreamUrl(rawUrl, expectedPort)) return null
+            val parsed = runCatching { java.net.URI(rawUrl!!.trim()) }.getOrNull() ?: return null
+            val rawQuery = parsed.rawQuery?.takeIf { it.isNotBlank() } ?: return null
+            var serverId = ""
+            var itemId = ""
+            for (pair in rawQuery.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val key = runCatching {
+                    URLDecoder.decode(pair.substring(0, eq).replace("+", "%2B"), "UTF-8")
+                }.getOrNull() ?: continue
+                val value = runCatching {
+                    URLDecoder.decode(pair.substring(eq + 1).replace("+", "%2B"), "UTF-8")
+                }.getOrNull()?.trim().orEmpty()
+                when (key) {
+                    "serverId" -> if (serverId.isEmpty()) serverId = value
+                    "item" -> if (itemId.isEmpty()) itemId = value
+                }
+            }
+            return if (serverId.isNotEmpty() && itemId.isNotEmpty()) serverId else null
+        }
+
+        internal fun canSpeculativelyPrequeueSelfHostedStream(
+            currentActivePlayUrl: String?,
+            candidateStreamUrl: String?,
+            expectedPort: Int
+        ): Boolean {
+            val currentServerId = extractTrustedSelfHostedServerId(currentActivePlayUrl, expectedPort) ?: return false
+            val candidateServerId = extractTrustedSelfHostedServerId(candidateStreamUrl, expectedPort) ?: return false
+            return currentServerId == candidateServerId
+        }
+
+        internal fun isSelfHostedQueueCandidate(item: NativeQueueItem): Boolean {
+            if (item.source.trim().equals("selfhosted", ignoreCase = true)) return true
+            if (item.id.trim().startsWith("sh_", ignoreCase = true)) return true
+            val trimmedUrl = item.url.trim()
+            if (trimmedUrl.isNotEmpty()) {
+                val path = runCatching { java.net.URI(trimmedUrl).path }.getOrNull().orEmpty()
+                if (path.equals("/selfhosted", ignoreCase = true) ||
+                    path.startsWith("/selfhosted/", ignoreCase = true) ||
+                    trimmedUrl.contains("/selfhosted/", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        internal fun isAllowedPublicHttpFallbackUrl(rawUrl: String?): Boolean {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty() || AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return false
+            if (AudioCacheManager.isCacheOnlyUrl(trimmed)) return false
+            val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+            if (parsed.rawUserInfo != null) return false
+            val scheme = parsed.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val path = parsed.path.orEmpty()
+            if (path.equals("/selfhosted", ignoreCase = true) ||
+                path.startsWith("/selfhosted/", ignoreCase = true) ||
+                path.equals("/local-file", ignoreCase = true) ||
+                path.equals("/local-cover", ignoreCase = true)
+            ) {
+                return false
+            }
+            val rawHost = parsed.host?.lowercase()?.trim()?.trimEnd('.') ?: return false
+            if (rawHost.isEmpty()) return false
+            if (rawHost in LOCAL_BLOCKED_HOSTNAMES ||
+                LOCAL_BLOCKED_HOST_SUFFIXES.any { rawHost.endsWith(it) }
+            ) {
+                return false
+            }
+            val cleanLiteral = rawHost.removePrefix("[").removeSuffix("]")
+            if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+                val addr = runCatching { java.net.InetAddress.getByName(rawHost) }.getOrNull() ?: return false
+                return SafeHttpGuard.isPublicAddress(addr)
+            }
+            if (cleanLiteral.contains(':')) return false
+            val ipv4Bytes = parseCanonicalIpv4BytesOrNull(cleanLiteral)
+            if (ipv4Bytes != null) {
+                val addr = runCatching { java.net.InetAddress.getByAddress(ipv4Bytes) }.getOrNull() ?: return false
+                return SafeHttpGuard.isPublicAddress(addr)
+            }
+            val labels = cleanLiteral.split('.').filter { it.isNotEmpty() }
+            if (labels.isEmpty() || labels.all { NUMERIC_OR_HEX_LABEL_REGEX.matches(it) }) {
+                return false
+            }
+            return true
+        }
+
         internal fun isTrustedSelfHostedLoopbackCoverUrl(rawUrl: String?, expectedPort: Int): Boolean {
             if (expectedPort !in 1..65535) return false
             val trimmed = rawUrl?.trim().orEmpty()
-            if (trimmed.isEmpty()) return false
+            if (trimmed.isEmpty() || AUTHORITY_USERINFO_REGEX.containsMatchIn(trimmed)) return false
             val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
             return parsed.rawUserInfo == null &&
+                parsed.rawFragment == null &&
                 parsed.scheme.equals("http", ignoreCase = true) &&
                 parsed.host == "127.0.0.1" &&
                 parsed.port == expectedPort &&
@@ -796,12 +907,19 @@ class MusicPlaybackService : MediaSessionService() {
 
         internal data class SpeculativePrefetchResolution(
             val url: String? = null,
-            val suppressedByFailureHint: Boolean = false
+            val suppressedByFailureHint: Boolean = false,
+            val stopSpeculativePrequeue: Boolean = false
         )
 
         internal data class SpeculativePrequeuePick<T>(
             val index: Int,
             val item: T,
+            val url: String
+        )
+
+        internal data class QueueAdvancePick(
+            val index: Int,
+            val item: NativeQueueItem,
             val url: String
         )
 
@@ -829,12 +947,113 @@ class MusicPlaybackService : MediaSessionService() {
                 if (!res.url.isNullOrBlank()) {
                     return SpeculativePrequeuePick(idx, item, res.url)
                 }
-                // 被失败提示抑制时立即停止预排，绝不越过当前候选预装后续曲目，防止串播/跳歌
-                if (res.suppressedByFailureHint) {
+                // 被失败提示抑制或混合队列遇到待实际切歌时再尝试的私有流时立即停止预排，绝不越序预装后续曲目
+                if (res.suppressedByFailureHint || res.stopSpeculativePrequeue) {
                     return null
                 }
             }
             return null
+        }
+
+        internal suspend fun selectNativeQueueAdvanceTarget(
+            queue: List<NativeQueueItem>,
+            currentIndex: Int,
+            delta: Int,
+            currentSongId: String,
+            skipCurrentOnFailure: Boolean,
+            maxAttemptsLimit: Int = MAX_NATIVE_SKIP_FAILS,
+            prepareItem: (NativeQueueItem) -> NativeQueueItem,
+            isAbortedBeforeResolve: () -> Boolean = { false },
+            isAbortedAfterPrepare: () -> Boolean = isAbortedBeforeResolve,
+            resolveUrl: suspend (NativeQueueItem) -> String?,
+            onCandidateFailed: (NativeQueueItem, Int, Int) -> Unit = { _, _, _ -> }
+        ): QueueAdvancePick? {
+            if (queue.isEmpty() || maxAttemptsLimit <= 0) return null
+            val size = queue.size
+            val safeIdx = if (currentIndex < 0) -1 else currentIndex.coerceIn(0, size - 1)
+            val startIdx = if (safeIdx < 0) 0 else ((safeIdx + delta) % size + size) % size
+            val step = if (delta >= 0) 1 else -1
+            val maxAttempts = minOf(maxAttemptsLimit, size)
+            for (attempt in 0 until maxAttempts) {
+                if (isAbortedBeforeResolve()) return null
+                val idx = ((startIdx + attempt * step) % size + size) % size
+                val selected = queue[idx]
+                if (skipCurrentOnFailure && selected.id == currentSongId) continue
+                val item = prepareItem(selected)
+                if (isAbortedAfterPrepare()) return null
+                val resolvedUrl = resolveUrl(item)
+                if (!resolvedUrl.isNullOrBlank()) {
+                    return QueueAdvancePick(idx, item, resolvedUrl)
+                }
+                onCandidateFailed(item, attempt, maxAttempts)
+            }
+            return null
+        }
+
+        internal fun resolveQueueItemUrlWithOutcome(
+            item: NativeQueueItem,
+            localServerPort: Int,
+            speculativePrefetch: Boolean = false,
+            currentActivePlayUrl: String? = null,
+            ignoreCaches: Boolean = false,
+            isCancelled: (() -> Boolean)? = null,
+            isCompleteCached: (NativeQueueItem) -> Boolean = { false },
+            lookupRememberedUrl: (NativeQueueItem) -> String? = { null },
+            resolveCatalogSource: ((NativeQueueItem) -> SpeculativePrefetchResolution)? = null
+        ): SpeculativePrefetchResolution {
+            // 1. 本地音乐及已命中本机下载（local:///）直接放行
+            if (item.url.startsWith("local:///")) {
+                return SpeculativePrefetchResolution(url = item.url)
+            }
+            // 2. 自托管私有曲库条目（或携带 /selfhosted 路由的条目）：
+            //    严格要求 source=selfhosted 且匹配当前进程端口的受信任回环流地址，绝不落入通用 HTTP 兜底。
+            //    普通混合队列推测性预排遇到未命中本机下载的私有流时原地停止预排（不挂载、不探测、不越序跳到后续曲目），
+            //    仅当前实际播放地址也是同一私有服务器有效回环流时保留连续预排；实际切歌/自然结束时正常返回回环 URI。
+            if (isSelfHostedQueueCandidate(item)) {
+                val trustedSelfHostedStream = item.source.trim().equals("selfhosted", ignoreCase = true) &&
+                    isTrustedSelfHostedLoopbackStreamUrl(item.url, localServerPort)
+                if (!trustedSelfHostedStream) {
+                    return SpeculativePrefetchResolution(
+                        url = null,
+                        stopSpeculativePrequeue = speculativePrefetch
+                    )
+                }
+                if (speculativePrefetch &&
+                    !canSpeculativelyPrequeueSelfHostedStream(
+                        currentActivePlayUrl = currentActivePlayUrl,
+                        candidateStreamUrl = item.url,
+                        expectedPort = localServerPort
+                    )
+                ) {
+                    return SpeculativePrefetchResolution(
+                        url = null,
+                        stopSpeculativePrequeue = true
+                    )
+                }
+                return SpeculativePrefetchResolution(url = item.url)
+            }
+
+            if (isCancelled?.invoke() == true) return SpeculativePrefetchResolution()
+
+            // 3. 完整文件优先读取磁盘，避免旧 CDN 地址引发无效网络重试或错误的预加载分片清理。
+            if (!ignoreCaches && item.id.isNotBlank()) {
+                item.cachedPlaybackUrl(isCompleteCached(item)) {
+                    lookupRememberedUrl(item)
+                }?.let { return SpeculativePrefetchResolution(url = it) }
+            }
+
+            // 4. 网易云 / 全网曲库（external）在线解析
+            val itemSource = item.source.ifBlank { "netease" }
+            val isExternalSource = itemSource.equals("external", ignoreCase = true)
+            if (itemSource.equals("netease", ignoreCase = true) || isExternalSource) {
+                return resolveCatalogSource?.invoke(item) ?: SpeculativePrefetchResolution()
+            }
+
+            // 5. 其他普通公网 HTTP 来源（如 Bilibili 等）保持原有兜底，但严禁错误端口/回环/私网/带凭据 URL 混入
+            if (isAllowedPublicHttpFallbackUrl(item.url)) {
+                return SpeculativePrefetchResolution(url = item.url)
+            }
+            return SpeculativePrefetchResolution()
         }
 
         internal fun resolveMultiSourceWithPrefetchStopLoss(
@@ -857,7 +1076,14 @@ class MusicPlaybackService : MediaSessionService() {
                 onDiagnostics: (com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.RequestDiagnostics) -> Unit
             ) -> String?
         ): SpeculativePrefetchResolution {
-            val validFallbackUrl = fallbackExistingHttpUrl?.takeIf { it.startsWith("http") }
+            val validFallbackUrl = if (
+                itemSource.trim().equals("selfhosted", ignoreCase = true) ||
+                songId.trim().startsWith("sh_", ignoreCase = true)
+            ) {
+                null
+            } else {
+                fallbackExistingHttpUrl?.takeIf { isAllowedPublicHttpFallbackUrl(it) }
+            }
             val snapshotEpoch = cache.currentEpoch()
             val failureKey = if (speculativePrefetch) {
                 BackgroundPrefetchFailureCache.buildKey(
@@ -3115,6 +3341,8 @@ class MusicPlaybackService : MediaSessionService() {
         val snapshotQueue = nativeQueue
         val snapshotIndex = nativeQueueIndex
         val snapshotSongId = currentSongId
+        val snapshotPlayUrl = currentPlayUrl
+        val snapshotLocalPort = NaiwaApp.instance.localServerPort
         val snapshotQuality = nativeMusicQuality
         val snapshotCookie = nativeUserCookie
         val snapshotAccount = accountCacheFingerprint(snapshotCookie)
@@ -3139,6 +3367,7 @@ class MusicPlaybackService : MediaSessionService() {
             val owner = currentCoroutineContext()[Job]
             fun stale() = owner !== prebufferJob || userPaused || currentInstanceId != tokenInstanceId ||
                 queueRevision != snapshotRevision ||
+                NaiwaApp.instance.localServerPort != snapshotLocalPort ||
                 nativeMusicQuality != snapshotQuality ||
                 accountCacheFingerprint(nativeUserCookie) != snapshotAccount ||
                 !::exoPlayer.isInitialized || nativePlayMode == 1 || stopAfterCurrent
@@ -3220,7 +3449,9 @@ class MusicPlaybackService : MediaSessionService() {
                     resolveItemUrlNativelyWithOutcome(
                         item = queuePlaybackItem(item),
                         cancelled = cancelCheck,
-                        speculativePrefetch = true
+                        speculativePrefetch = true,
+                        currentActivePlayUrl = snapshotPlayUrl,
+                        localServerPort = snapshotLocalPort
                     )
                 }
             ) ?: return@launch
@@ -3924,44 +4155,52 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             val size = workingQueue.size
-            val safeIdx = if (workingIndex < 0) -1 else workingIndex.coerceIn(0, size - 1)
-            val startIdx = if (safeIdx < 0) 0 else ((safeIdx + delta) % size + size) % size
-            val step = if (delta >= 0) 1 else -1
-            val maxAttempts = minOf(MAX_NATIVE_SKIP_FAILS, size)
 
             for (round in 0 until 2) {
                 if (round > 0) delay(1800L)
-                for (attempt in 0 until maxAttempts) {
-                    if (advanceSeq != nativeAdvanceSeq) return@launch
-                    val idx = ((startIdx + attempt * step) % size + size) % size
-                    val selected = workingQueue[idx]
-                    if (recoveryFailure != null && selected.id == snapshotSongId) continue
-                    val item = queuePlaybackItem(selected)
-                    if (advanceSeq != nativeAdvanceSeq || userPaused) return@launch
-                    val resolvedUrl = resolveQueueTarget(
-                        localOrComplete = {
-                            item.url.startsWith("local:///") ||
-                                (!hasOnlineNetwork() && AudioCacheManager.isCached(
-                                    this@MusicPlaybackService, "song_${item.id}_${nativeMusicQuality}"))
-                        },
-                        online = ::hasOnlineNetwork,
-                        wait = { delay(500L) },
-                        resolve = { resolveItemUrlNatively(item, expectedAdvanceSeq = advanceSeq) }
-                    )
-                    if (!resolvedUrl.isNullOrBlank()) {
-                        uiHandler.post {
-                            if (userPaused || currentInstanceId != requestToken || advanceSeq != nativeAdvanceSeq) {
-                                return@post
-                            }
-                            val canReuseOptimistic = optimisticApplied &&
-                                idx == optimisticIdx &&
-                                item.id == optimisticItem?.id
-                            playNativeQueueItem(idx, item, resolvedUrl, reuseOptimisticState = canReuseOptimistic)
-                        }
-                        return@launch
-                    } else {
+                val picked = selectNativeQueueAdvanceTarget(
+                    queue = workingQueue,
+                    currentIndex = workingIndex,
+                    delta = delta,
+                    currentSongId = snapshotSongId,
+                    skipCurrentOnFailure = recoveryFailure != null,
+                    maxAttemptsLimit = MAX_NATIVE_SKIP_FAILS,
+                    prepareItem = ::queuePlaybackItem,
+                    isAbortedBeforeResolve = { advanceSeq != nativeAdvanceSeq },
+                    isAbortedAfterPrepare = { advanceSeq != nativeAdvanceSeq || userPaused },
+                    resolveUrl = { item ->
+                        resolveQueueTarget(
+                            localOrComplete = {
+                                item.url.startsWith("local:///") ||
+                                    (!hasOnlineNetwork() && AudioCacheManager.isCached(
+                                        this@MusicPlaybackService, "song_${item.id}_${nativeMusicQuality}"))
+                            },
+                            online = ::hasOnlineNetwork,
+                            wait = { delay(500L) },
+                            resolve = { resolveItemUrlNatively(item, expectedAdvanceSeq = advanceSeq) }
+                        )
+                    },
+                    onCandidateFailed = { item, attempt, maxAttempts ->
                         Log.w(TAG, "Native resolve failed for [${item.name}], trying next ($attempt/$maxAttempts, round=$round)")
                     }
+                )
+                if (advanceSeq != nativeAdvanceSeq || userPaused) return@launch
+                if (picked != null) {
+                    uiHandler.post {
+                        if (userPaused || currentInstanceId != requestToken || advanceSeq != nativeAdvanceSeq) {
+                            return@post
+                        }
+                        val canReuseOptimistic = optimisticApplied &&
+                            picked.index == optimisticIdx &&
+                            picked.item.id == optimisticItem?.id
+                        playNativeQueueItem(
+                            picked.index,
+                            picked.item,
+                            picked.url,
+                            reuseOptimisticState = canReuseOptimistic
+                        )
+                    }
+                    return@launch
                 }
             }
 
@@ -4062,112 +4301,102 @@ class MusicPlaybackService : MediaSessionService() {
         expectedAdvanceSeq: Int? = null,
         cancelled: (() -> Boolean)? = null,
         rejectedUrl: String? = null,
-        speculativePrefetch: Boolean = false
+        speculativePrefetch: Boolean = false,
+        currentActivePlayUrl: String? = null,
+        localServerPort: Int = NaiwaApp.instance.localServerPort
     ): SpeculativePrefetchResolution {
-        // 1. 本地音乐及本机回环自托管曲库流直接使用
-        if (item.url.startsWith("local:///")) {
-            return SpeculativePrefetchResolution(item.url)
-        }
-        if (item.source.equals("selfhosted", ignoreCase = true) &&
-            isTrustedSelfHostedLoopbackStreamUrl(item.url, NaiwaApp.instance.localServerPort)
-        ) {
-            return SpeculativePrefetchResolution(item.url)
-        }
-
         val cancelCheck: (() -> Boolean)? = cancelled ?: if (expectedAdvanceSeq != null) {
             { expectedAdvanceSeq != nativeAdvanceSeq || userPaused }
         } else null
-        if (cancelCheck?.invoke() == true) return SpeculativePrefetchResolution()
-
-        val engine = NaiwaApp.instance.unblockEngine
-        val isSpeculative = speculativePrefetch && !ignoreCaches && rejectedUrl == null
         val snapshotQuality = nativeMusicQuality
         val snapshotCookie = nativeUserCookie
         val snapshotAccount = accountCacheFingerprint(snapshotCookie)
         val snapshotSources = nativeUnblockSources.toList()
         val snapshotEpoch = resolvedUrlCache.currentEpoch()
-        val handoffEpoch = if (isSpeculative) engine.currentPrefetchHandoffEpoch() else null
         val itemSource = item.source.ifBlank { "netease" }
-        fun stillSameContext(): Boolean =
-            cancelCheck?.invoke() != true &&
-                nativeMusicQuality == snapshotQuality &&
-                accountCacheFingerprint(nativeUserCookie) == snapshotAccount &&
-                resolvedUrlCache.currentEpoch() == snapshotEpoch &&
-                (handoffEpoch == null || engine.currentPrefetchHandoffEpoch() == handoffEpoch) &&
-                (!speculativePrefetch || nativeUnblockSources == snapshotSources)
 
-        // 2. 完整文件优先读取磁盘，避免旧 CDN 地址引发无效网络重试或错误的预加载分片清理。
-        if (!ignoreCaches && item.id.isNotBlank()) {
-            val completeCacheKey = "song_${item.id}_${snapshotQuality}"
-            item.cachedPlaybackUrl(AudioCacheManager.isCached(this, completeCacheKey)) {
-                resolvedUrlCache.get(item.id, snapshotQuality, itemSource, snapshotAccount)
-            }?.let { return SpeculativePrefetchResolution(it) }
-        }
+        return resolveQueueItemUrlWithOutcome(
+            item = item,
+            localServerPort = localServerPort,
+            speculativePrefetch = speculativePrefetch,
+            currentActivePlayUrl = currentActivePlayUrl,
+            ignoreCaches = ignoreCaches,
+            isCancelled = cancelCheck,
+            isCompleteCached = { candidate ->
+                AudioCacheManager.isCached(this, "song_${candidate.id}_${snapshotQuality}")
+            },
+            lookupRememberedUrl = { candidate ->
+                resolvedUrlCache.get(candidate.id, snapshotQuality, itemSource, snapshotAccount)
+            },
+            resolveCatalogSource = resolveCatalog@{ candidate ->
+                val engine = NaiwaApp.instance.unblockEngine
+                val isSpeculative = speculativePrefetch && !ignoreCaches && rejectedUrl == null
+                val handoffEpoch = if (isSpeculative) engine.currentPrefetchHandoffEpoch() else null
+                val isExternalSource = itemSource.equals("external", ignoreCase = true)
+                fun stillSameContext(): Boolean =
+                    cancelCheck?.invoke() != true &&
+                        nativeMusicQuality == snapshotQuality &&
+                        accountCacheFingerprint(nativeUserCookie) == snapshotAccount &&
+                        resolvedUrlCache.currentEpoch() == snapshotEpoch &&
+                        (handoffEpoch == null || engine.currentPrefetchHandoffEpoch() == handoffEpoch) &&
+                        (!speculativePrefetch || nativeUnblockSources == snapshotSources)
 
-        // 3. 网易云 / 全网曲库（external）：网易云数字 ID 先试官方直连，external 直接走多平台解锁引擎
-        val isExternalSource = itemSource.equals("external", ignoreCase = true)
-        if (itemSource.equals("netease", ignoreCase = true) || isExternalSource) {
-            if (!isExternalSource && item.id.isNotBlank() && item.id.all { it.isDigit() }) {
-                val ncmUrl = fetchOfficialUrlOnly(item, snapshotQuality, snapshotCookie, rejectedUrl)
-                if (!stillSameContext()) return SpeculativePrefetchResolution()
-                if (!ncmUrl.isNullOrBlank()) {
-                    backgroundPrefetchFailureCache.invalidateSong(item.id)
-                    resolvedUrlCache.putIfEpochMatches(
-                        snapshotEpoch, item.id, snapshotQuality, ncmUrl, itemSource, snapshotAccount
-                    )
-                    return SpeculativePrefetchResolution(ncmUrl)
+                if (!isExternalSource && candidate.id.isNotBlank() && candidate.id.all { it.isDigit() }) {
+                    val ncmUrl = fetchOfficialUrlOnly(candidate, snapshotQuality, snapshotCookie, rejectedUrl)
+                    if (!stillSameContext()) return@resolveCatalog SpeculativePrefetchResolution()
+                    if (!ncmUrl.isNullOrBlank()) {
+                        backgroundPrefetchFailureCache.invalidateSong(candidate.id)
+                        resolvedUrlCache.putIfEpochMatches(
+                            snapshotEpoch, candidate.id, snapshotQuality, ncmUrl, itemSource, snapshotAccount
+                        )
+                        return@resolveCatalog SpeculativePrefetchResolution(ncmUrl)
+                    }
+                    if (candidate.isPodcast) return@resolveCatalog SpeculativePrefetchResolution()
                 }
-                if (item.isPodcast) return SpeculativePrefetchResolution()
-            }
 
-            // 回退内置多平台解锁引擎（仅普通队列推测性预取启用短 TTL 确定失败止损）
-            val outcome = resolveMultiSourceWithPrefetchStopLoss(
-                cache = backgroundPrefetchFailureCache,
-                speculativePrefetch = isSpeculative,
-                songId = item.id,
-                songName = item.name,
-                artists = item.artist,
-                itemSource = itemSource,
-                quality = snapshotQuality,
-                accountFingerprint = snapshotAccount,
-                configuredSources = snapshotSources,
-                expectedDurationMs = item.dt,
-                fallbackExistingHttpUrl = item.url,
-                isOnline = ::hasOnlineNetwork,
-                isSourceCooled = { src -> engine.healthTracker.isCoolingDown(src) },
-                stillSameContext = ::stillSameContext,
-                runUnblock = { enabledSources, onDiagnostics ->
-                    runCatching {
-                        engine.unblock(
-                            item.id,
-                            item.name,
-                            item.artist,
-                            enabledSources,
-                            item.dt,
-                            { !stillSameContext() },
-                            forceRefresh = ignoreCaches,
-                            rejectedUrl = rejectedUrl,
-                            originalSource = itemSource,
-                            speculativePrefetchHandoffEpoch = handoffEpoch,
-                            onRequestDiagnostics = onDiagnostics
-                        )?.url
-                    }.getOrNull()
-                }
-            )
-            if (!stillSameContext()) return SpeculativePrefetchResolution()
-            if (!outcome.url.isNullOrBlank() && outcome.url.startsWith("http") && outcome.url != item.url) {
-                resolvedUrlCache.putIfEpochMatches(
-                    snapshotEpoch, item.id, snapshotQuality, outcome.url, itemSource, snapshotAccount
+                // 回退内置多平台解锁引擎（仅普通队列推测性预取启用短 TTL 确定失败止损）
+                val outcome = resolveMultiSourceWithPrefetchStopLoss(
+                    cache = backgroundPrefetchFailureCache,
+                    speculativePrefetch = isSpeculative,
+                    songId = candidate.id,
+                    songName = candidate.name,
+                    artists = candidate.artist,
+                    itemSource = itemSource,
+                    quality = snapshotQuality,
+                    accountFingerprint = snapshotAccount,
+                    configuredSources = snapshotSources,
+                    expectedDurationMs = candidate.dt,
+                    fallbackExistingHttpUrl = candidate.url,
+                    isOnline = ::hasOnlineNetwork,
+                    isSourceCooled = { src -> engine.healthTracker.isCoolingDown(src) },
+                    stillSameContext = ::stillSameContext,
+                    runUnblock = { enabledSources, onDiagnostics ->
+                        runCatching {
+                            engine.unblock(
+                                candidate.id,
+                                candidate.name,
+                                candidate.artist,
+                                enabledSources,
+                                candidate.dt,
+                                { !stillSameContext() },
+                                forceRefresh = ignoreCaches,
+                                rejectedUrl = rejectedUrl,
+                                originalSource = itemSource,
+                                speculativePrefetchHandoffEpoch = handoffEpoch,
+                                onRequestDiagnostics = onDiagnostics
+                            )?.url
+                        }.getOrNull()
+                    }
                 )
+                if (!stillSameContext()) return@resolveCatalog SpeculativePrefetchResolution()
+                if (!outcome.url.isNullOrBlank() && outcome.url.startsWith("http") && outcome.url != candidate.url) {
+                    resolvedUrlCache.putIfEpochMatches(
+                        snapshotEpoch, candidate.id, snapshotQuality, outcome.url, itemSource, snapshotAccount
+                    )
+                }
+                outcome
             }
-            return outcome
-        }
-
-        // 4. 若队列中已有缓存 http URL（如 Bilibili 等）作为兜底
-        if (item.url.startsWith("http")) {
-            return SpeculativePrefetchResolution(item.url)
-        }
-        return SpeculativePrefetchResolution()
+        )
     }
 
     private fun playNativeQueueItem(
