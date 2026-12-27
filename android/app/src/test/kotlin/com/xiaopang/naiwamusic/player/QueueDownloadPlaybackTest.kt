@@ -95,6 +95,42 @@ class QueueDownloadPlaybackTest {
     }
 
     @Test
+    fun resolveQueueItemUrlWithOutcomeUsesCompleteDiskCacheOrSkipsWhenIgnoreCachesTrue() {
+        val target = original.copy(id = "789", preferDownloaded = false)
+        val checkedCandidates = mutableListOf<NativeQueueItem>()
+        val cachedHit = MusicPlaybackService.resolveQueueItemUrlWithOutcome(
+            item = target,
+            localServerPort = 30488,
+            ignoreCaches = false,
+            isCompleteCached = { candidate ->
+                checkedCandidates.add(candidate)
+                true
+            },
+            lookupRememberedUrl = { error("Must not lookup remembered URL when complete cache hits") },
+            resolveCatalogSource = { error("Must not invoke remote catalog resolver when complete cache hits") }
+        )
+        assertEquals(listOf(target), checkedCandidates)
+        assertEquals(MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX + target.id, cachedHit.url)
+        assertFalse(cachedHit.stopSpeculativePrequeue)
+
+        var remoteCalls = 0
+        val refreshed = MusicPlaybackService.resolveQueueItemUrlWithOutcome(
+            item = target,
+            localServerPort = 30488,
+            ignoreCaches = true,
+            isCompleteCached = { error("Must not query disk cache when ignoreCaches=true") },
+            lookupRememberedUrl = { error("Must not lookup remembered URL when ignoreCaches=true") },
+            resolveCatalogSource = { candidate ->
+                remoteCalls++
+                assertSame(target, candidate)
+                SpeculativePrefetchResolution(url = "https://cdn.example/fresh-789.mp3")
+            }
+        )
+        assertEquals(1, remoteCalls)
+        assertEquals("https://cdn.example/fresh-789.mp3", refreshed.url)
+    }
+
+    @Test
     fun mixedQueueStopsSpeculativePrequeueAtUndownloadedSelfHostedWithoutProbingOrJumpingToNext() = runBlocking {
         val port = 30488
         val localA = NativeQueueItem(

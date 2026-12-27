@@ -4323,7 +4323,8 @@ class MusicPlaybackService : MediaSessionService() {
             ignoreCaches = ignoreCaches,
             isCancelled = cancelCheck,
             isCompleteCached = { candidate ->
-                AudioCacheManager.isCached(this, "song_${candidate.id}_${snapshotQuality}")
+                val completeCacheKey = "song_${candidate.id}_${snapshotQuality}"
+                AudioCacheManager.isCached(this, completeCacheKey)
             },
             lookupRememberedUrl = { candidate ->
                 resolvedUrlCache.get(candidate.id, snapshotQuality, itemSource, snapshotAccount)
