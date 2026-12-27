@@ -553,6 +553,7 @@ export function getActiveNativeHowl(): NativeHowl | null {
 
 export function syncAndroidPlaybackQueue(params: {
   playList: any[];
+  preferDownloaded?: (song: any) => boolean;
   currentIndex: number;
   playMode: number;
   musicQuality?: string;
@@ -616,6 +617,7 @@ export function syncAndroidPlaybackQueue(params: {
         album: song?.al?.name || song?.song?.album?.name || '',
         cover: resolvedCover,
         url: resolvedUrl,
+        ...(params.preferDownloaded?.(song) ? { preferDownloaded: true } : {}),
         source: getNativeTrackSource(song),
         isPodcast: song?.isPodcast === true,
         dt: Number(song?.dt || song?.duration || song?.song?.duration || 0)

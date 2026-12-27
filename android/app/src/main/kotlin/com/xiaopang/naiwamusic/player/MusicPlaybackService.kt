@@ -58,6 +58,7 @@ import androidx.media3.session.SessionResult
 import com.xiaopang.naiwamusic.NaiwaApp
 import com.xiaopang.naiwamusic.MainActivity
 import com.xiaopang.naiwamusic.R
+import com.xiaopang.naiwamusic.download.NativeDownloadManager
 import com.xiaopang.naiwamusic.lyric.FloatingLyricManager
 import com.xiaopang.naiwamusic.server.NeteaseApiClient
 import com.xiaopang.naiwamusic.server.PlaybackConfirmationTracker
@@ -86,6 +87,7 @@ import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -1195,7 +1197,7 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    private data class NativeQueueItem(
+    internal data class NativeQueueItem(
         val id: String,
         val name: String,
         val artist: String,
@@ -1204,8 +1206,40 @@ class MusicPlaybackService : MediaSessionService() {
         val url: String,
         val source: String,
         val dt: Long,
-        val isPodcast: Boolean = false
-    )
+        val isPodcast: Boolean = false,
+        val preferDownloaded: Boolean = false
+    ) {
+        // Resolve only the target of a handoff, never the entire queue on the UI thread.
+        // Keep this a copy so deletion or replacement is picked up on the next pass.
+        fun forPlayback(lookup: (String) -> String?): NativeQueueItem {
+            if (!preferDownloaded || isPodcast || url.startsWith("local://") ||
+                source.equals("local", true) || source.equals("bilibili", true) ||
+                !DOWNLOAD_ID.matches(id)
+            ) return this
+            val path = runCatching { lookup(id) }.getOrNull() ?: return this
+            if (!path.startsWith("/") || path.startsWith("//") || path.length < 2) return this
+            return copy(url = "local:///" + URLEncoder.encode(path, "UTF-8").replace("+", "%20"))
+        }
+
+        fun cachedPlaybackUrl(complete: Boolean, rememberedUrl: () -> String?): String? =
+            if (complete) "${LOCAL_CACHE_SYNTHETIC_URL_PREFIX}$id" else rememberedUrl()
+
+        companion object {
+            private val DOWNLOAD_ID = Regex("""(?:[1-9]\d*|(?:ext|sh)_[^/\\\x00-\x1f]+)""")
+
+            fun downloadChoiceChanged(
+                targetId: String, previous: List<NativeQueueItem>, incoming: List<NativeQueueItem>?
+            ): Boolean {
+                if (targetId.isBlank() || incoming == null) return false
+                val before = previous.firstOrNull { it.id == targetId } ?: return false
+                val after = incoming.firstOrNull { it.id == targetId } ?: return false
+                return before.preferDownloaded != after.preferDownloaded
+            }
+        }
+    }
+
+    private fun queuePlaybackItem(item: NativeQueueItem): NativeQueueItem =
+        item.forPlayback { NativeDownloadManager.findQueuedSongPath(this, it) }
 
     private val gson = Gson()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -3186,7 +3220,7 @@ class MusicPlaybackService : MediaSessionService() {
                 isCancelled = cancelCheck,
                 resolveItem = { item ->
                     resolveItemUrlNativelyWithOutcome(
-                        item = item,
+                        item = queuePlaybackItem(item),
                         cancelled = cancelCheck,
                         speculativePrefetch = true
                     )
@@ -3231,7 +3265,7 @@ class MusicPlaybackService : MediaSessionService() {
                     workingQueue, workingIndex, snapshotSongId, idx, item.id,
                     snapshotPlayMode, snapshotIsFm, snapshotStopAfter, ::stale
                 )
-                if (secondCandidate != null) {
+                if (secondCandidate != null && !secondCandidate.preferDownloaded) {
                     runTwoStepSequentialPrefetch(
                         prepareFirst = { true },
                         waitBeforeSecond = { delay(300L) },
@@ -3902,8 +3936,10 @@ class MusicPlaybackService : MediaSessionService() {
                 for (attempt in 0 until maxAttempts) {
                     if (advanceSeq != nativeAdvanceSeq) return@launch
                     val idx = ((startIdx + attempt * step) % size + size) % size
-                    val item = workingQueue[idx]
-                    if (recoveryFailure != null && item.id == snapshotSongId) continue
+                    val selected = workingQueue[idx]
+                    if (recoveryFailure != null && selected.id == snapshotSongId) continue
+                    val item = queuePlaybackItem(selected)
+                    if (advanceSeq != nativeAdvanceSeq || userPaused) return@launch
                     val resolvedUrl = resolveQueueTarget(
                         localOrComplete = {
                             item.url.startsWith("local:///") ||
@@ -4062,18 +4098,12 @@ class MusicPlaybackService : MediaSessionService() {
                 (handoffEpoch == null || engine.currentPrefetchHandoffEpoch() == handoffEpoch) &&
                 (!speculativePrefetch || nativeUnblockSources == snapshotSources)
 
-        // 2. 优先命中内存 URL 缓存（15 分钟 TTL）或完整本地音频缓存（零探测秒切）
+        // 2. 完整文件优先读取磁盘，避免旧 CDN 地址引发无效网络重试或错误的预加载分片清理。
         if (!ignoreCaches && item.id.isNotBlank()) {
-            resolvedUrlCache.get(item.id, snapshotQuality, itemSource, snapshotAccount)?.let { cachedUrl ->
-                return SpeculativePrefetchResolution(cachedUrl)
-            }
             val completeCacheKey = "song_${item.id}_${snapshotQuality}"
-            if (AudioCacheManager.isCached(this, completeCacheKey)) {
-                return SpeculativePrefetchResolution(
-                    item.url.takeIf { isRemoteCacheableHttpUrl(it) }
-                        ?: "${LOCAL_CACHE_SYNTHETIC_URL_PREFIX}${item.id}"
-                )
-            }
+            item.cachedPlaybackUrl(AudioCacheManager.isCached(this, completeCacheKey)) {
+                resolvedUrlCache.get(item.id, snapshotQuality, itemSource, snapshotAccount)
+            }?.let { return SpeculativePrefetchResolution(it) }
         }
 
         // 3. 网易云 / 全网曲库（external）：网易云数字 ID 先试官方直连，external 直接走多平台解锁引擎
@@ -4330,7 +4360,10 @@ class MusicPlaybackService : MediaSessionService() {
                                     url = o.get("url")?.takeIf { !it.isJsonNull }?.asString ?: "",
                                     source = o.get("source")?.takeIf { !it.isJsonNull }?.asString ?: "netease",
                                     dt = o.get("dt")?.takeIf { !it.isJsonNull }?.asLong ?: 0L,
-                                    isPodcast = o.get("isPodcast")?.asBoolean == true
+                                    isPodcast = o.get("isPodcast")?.asBoolean == true,
+                                    preferDownloaded = o.get("preferDownloaded")?.let {
+                                        it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean
+                                    } == true
                                 )
                             )
                         }
@@ -4347,6 +4380,9 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 val hasActiveInFlightPreparation = prebufferJob?.isActive == true
                 val inFlightNextId = if (hasActiveInFlightPreparation) pendingPreparation?.target.orEmpty() else ""
+                val downloadChanged = NativeQueueItem.downloadChoiceChanged(
+                    prevNextId.ifBlank { inFlightNextId }, previousQueue, parsedItems
+                )
                 val pendingNativeSync = pendingTrackSyncJson != null && isNativeManagedTrack && currentSongId.isNotBlank()
                 reconcileSyncedQueue(
                     previousQueue = previousQueue,
@@ -4358,7 +4394,7 @@ class MusicPlaybackService : MediaSessionService() {
                     pendingNativeSync = pendingNativeSync,
                     isFm = nativeIsFm,
                     sourceChanged = sourceChanged,
-                    settingsChanged = settingsChanged,
+                    settingsChanged = settingsChanged || downloadChanged,
                     preparedId = prevNextId,
                     inFlightNextId = inFlightNextId,
                     paused = userPaused,

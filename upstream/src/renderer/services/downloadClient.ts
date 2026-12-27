@@ -184,19 +184,32 @@ function androidDownloadUrl(path: unknown): string | undefined {
   }
 }
 
+type AndroidDownloadHint = Pick<AndroidDownloadedLookupOptions, 'downloadedIds' | 'hasManualSourceConfig'> & {
+  isRealAndroid: boolean;
+};
+
+export function shouldPreferAndroidQueueDownload(
+  track: AndroidTrackForDownload,
+  options: AndroidDownloadHint
+): boolean {
+  if (!options.isRealAndroid || !track || track.playMusicUrl?.startsWith('local://')) return false;
+  const id = androidDownloadId(track);
+  if (!id || (!track.isDownloadedTrack && !options.downloadedIds?.has(id))) return false;
+  try {
+    return !options.hasManualSourceConfig?.();
+  } catch {
+    // Keep the original queue if the WebView cannot read saved source preferences.
+    return false;
+  }
+}
+
 export function shouldSkipAndroidRemotePrepare(
   track: AndroidTrackForDownload,
-  options: Pick<AndroidDownloadedLookupOptions, 'downloadedIds' | 'hasManualSourceConfig'> & {
-    isRealAndroid: boolean;
-  }
+  options: AndroidDownloadHint
 ): boolean {
-  if (!options.isRealAndroid || !track) return false;
-  const id = androidDownloadId(track);
-  return Boolean(
-    id && !id.startsWith('sh_') &&
-    (track.playMusicUrl?.startsWith('local://') || track.isDownloadedTrack || options.downloadedIds?.has(id)) &&
-    !options.hasManualSourceConfig?.()
-  );
+  if (!options.isRealAndroid || !track || String(track.id).startsWith('sh_')) return false;
+  return Boolean(track.playMusicUrl?.startsWith('local://')) ||
+    shouldPreferAndroidQueueDownload(track, options);
 }
 
 // Only mutate the per-request copy. A timed-out bridge says nothing about the disk index.

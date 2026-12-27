@@ -8,16 +8,20 @@ import {
   evaluateAmllLyricUpgrade
 } from '@/services/amllLyricsService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import { shouldPreferAndroidQueueDownload } from '@/services/downloadClient';
+import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import {
   isWeakOrDataSaverNetwork,
   playbackSourceCoordinator
 } from '@/services/playbackSourceCoordinator';
 import type { usePlayerStore } from '@/store';
 import { useFavoriteStore } from '@/store/modules/favorite';
+import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import type { Artist, ILyric, ILyricText, SongResult } from '@/types/music';
 import { getImgUrl, isAndroid, isElectron } from '@/utils';
 import {
   isAndroidAudioCached,
+  isIOSNativeEnv,
   isLocalFavoriteSupportedSong,
   onAndroidEvent,
   syncAndroidPlaybackQueue,
@@ -198,14 +202,17 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
       !isSelfHostedSong(matchedSong) &&
       isAndroidAudioCached(matchedSong.id, savedQuality);
 
+    const fromIndexedDownload = isLocalUrl && !matchedSong.playMusicUrl?.startsWith('local://') &&
+      matchedSong.source !== 'local' && !/^(local_|dl_)/.test(String(matchedSong.id)) && !isIOSNativeEnv();
     const inferredMeta = inferPlaybackMetaFromUrl(resolvedUrl, {
-      isDownloaded: Boolean(matchedSong.isDownloadedTrack),
+      isDownloaded: fromIndexedDownload || Boolean(matchedSong.isDownloadedTrack),
       fromDiskCache: hitDiskCache,
       fallbackQuality: savedQuality,
-      existing: matchedSong.playbackMeta
+      existing: fromIndexedDownload ? undefined : matchedSong.playbackMeta
     });
     const updatedSong: SongResult = {
       ...matchedSong,
+      ...(fromIndexedDownload ? { isDownloadedTrack: true } : {}),
       playMusicUrl: resolvedUrl,
       playbackMeta: withAndroidStreamQuality(inferredMeta, payload.streamQuality, payload.instanceId, matchedSong.id),
       playLoading: false,
@@ -298,6 +305,7 @@ const setupAndroidBackgroundSync = () => {
   if (!isAndroid || androidBgSyncInitialized) return;
   androidBgSyncInitialized = true;
 
+  const availability = isIOSNativeEnv() ? null : useOfflineAvailabilityStore();
   let syncTimer: number | null = null;
   const pushQueueToNative = async () => {
     try {
@@ -316,6 +324,12 @@ const setupAndroidBackgroundSync = () => {
       );
       syncAndroidPlaybackQueue({
         playList: store.playList || [],
+        // Only pass a hint. Native code rechecks the index at handoff time.
+        preferDownloaded: availability ? (song) => shouldPreferAndroidQueueDownload(song, {
+          isRealAndroid: true,
+          downloadedIds: availability.downloadedIds,
+          hasManualSourceConfig: () => SongSourceConfigManager.isManualConfig(song.id)
+        }) : undefined,
         currentIndex: curIdx,
         playMode: store.playMode ?? 0,
         musicQuality: settingsStore.setData?.musicQuality || 'higher',
@@ -355,6 +369,7 @@ const setupAndroidBackgroundSync = () => {
       getPlayerStore().playMode,
       getPlayerStore().playMusic?.id,
       getPlayerStore().playMusicUrl,
+      availability?.downloadedIds,
       getPlayerStore().isFmPlaying,
       getPlayerStore().sleepTimer?.type,
       getPlayerStore().sleepTimer?.remainingSongs

@@ -47,11 +47,7 @@ class NativeDownloadManager internal constructor(
         eventEmitter: (String, String) -> Unit
     ) : this(
         context = context,
-        downloadDirProvider = {
-            kotlin.runCatching { context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) }
-                .getOrNull()
-                ?.let { File(it, "AlgerMusicPlayer") }
-        },
+        downloadDirProvider = { appDownloadDir(context) },
         eventEmitter = eventEmitter
     )
 
@@ -59,6 +55,24 @@ class NativeDownloadManager internal constructor(
         private const val TAG = "NativeDownloadManager"
         private const val MAX_DOWNLOAD_BYTES = 200L * 1024L * 1024L // 单曲上限 200MB
         internal const val INDEX_FILE_NAME = ".alger_downloads_index.json"
+        // The foreground bridge and background service share the same index, including
+        // while an Activity is being recreated. Never retain the Activity in the service.
+        private val indexLock = Any()
+
+        private fun appDownloadDir(context: Context): File? =
+            runCatching { context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) }
+                .getOrNull()?.let { File(it, "AlgerMusicPlayer") }
+
+        private fun readPlayableDownload(directory: File?, id: JsonElement?): String? {
+            val dir = directory ?: return null
+            return synchronized(indexLock) {
+                findPlayableDownloadedPath(dir, File(dir, INDEX_FILE_NAME), id)
+            }
+        }
+
+        internal fun findQueuedSongPath(context: Context, songId: String): String? =
+            readPlayableDownload(appDownloadDir(context), JsonPrimitive(songId))
+
         internal val SUPPORTED_AUDIO_EXTENSIONS = setOf(
             "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav"
         )
@@ -401,7 +415,6 @@ class NativeDownloadManager internal constructor(
 
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val indexLock = Any()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -436,17 +449,11 @@ class NativeDownloadManager internal constructor(
         return SafeHttpGuard.validateUrlSyntax(rawUrl, SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS) != null
     }
 
-    private fun resolveExistingDownloadDir(): File? = downloadDirProvider()
-
     private fun getIndexFile(): File = File(getDownloadDir(), INDEX_FILE_NAME)
 
     fun findDownloadedSongPath(songIdElement: JsonElement?): String? {
         if (normalizeLookupSongId(songIdElement) == null) return null
-        return synchronized(indexLock) {
-            val dir = resolveExistingDownloadDir() ?: return@synchronized null
-            val indexFile = File(dir, INDEX_FILE_NAME)
-            findPlayableDownloadedPath(dir, indexFile, songIdElement)
-        }
+        return readPlayableDownload(downloadDirProvider(), songIdElement)
     }
 
     fun findDownloadedSongPath(songId: String?): String? =

@@ -20,6 +20,7 @@ import {
   preferDownloadedTrack,
   prepareDownload,
   queueMobileDownload,
+  shouldPreferAndroidQueueDownload,
   shouldSkipAndroidRemotePrepare
 } from '../src/renderer/services/downloadClient.ts';
 import {
@@ -8387,4 +8388,52 @@ test('安卓查盘与远端预解析尊重下载索引、手选、临时降档�
   assert.equal(shouldSkipAndroidRemotePrepare({ id: 'sh_1' }, options), false);
   assert.equal(await preferAndroidDownloadedTrack({ id: 43 }, { ...options, isOffline: true }), 'not-downloaded');
   assert.equal(calls, 1);
+});
+
+test('锁屏队列仅传下载提示，保留原地址，移除下载或手动选源后不再提示', async (t) => {
+  const moduleUrl = new URL('../src/renderer/utils/bridge/nativeHowl.ts', import.meta.url).href;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === moduleUrl && specifier === './core') {
+        return next(new URL('core.ts', moduleUrl).href, context);
+      }
+      return next(specifier, context);
+    }
+  });
+  const { syncAndroidPlaybackQueue } = await import(moduleUrl).finally(() => hook.deregister());
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const events = [];
+  globalThis.window = { AlgerAndroid: { audioSyncQueue: (json) => events.push(JSON.parse(json)) } };
+  const tracks = [
+    { id: 42, playMusicUrl: 'https://example.com/old.mp3' }, { id: 'ext_qq_23' }, { id: 'sh_17' },
+    { id: 44, manualSourceNoCache: true }, { id: 45, isPodcast: true }, { id: 46, temporaryDowngrade: true },
+    { id: 47, source: 'bilibili' }, { id: 48 }, { id: 49 }, { id: 'local_1', source: 'local' }, { id: 50 }
+  ];
+  const original = structuredClone(tracks);
+  const downloadedIds = new Set(tracks.slice(0, -1).map(s => String(s.id)));
+  const preferDownloaded = song => shouldPreferAndroidQueueDownload(song, {
+    isRealAndroid: true, downloadedIds, hasManualSourceConfig: () => {
+      if (song.id === 49) throw new Error('storage unavailable');
+      return song.id === 48;
+    }
+  });
+  const sync = (canLookup) => {
+    syncAndroidPlaybackQueue({ playList: tracks, currentIndex: 0, playMode: 0, preferDownloaded: canLookup });
+    const items = events.at(-1).items;
+    assert.equal(items[0].url, original[0].playMusicUrl);
+    assert.equal(items[1].url, '');
+    assert.equal(JSON.stringify(items).includes('local:///'), false);
+    return items.filter(s => s.preferDownloaded === true).map(s => s.id);
+  };
+  assert.deepEqual(sync(preferDownloaded), ['42', 'ext_qq_23', 'sh_17']);
+  downloadedIds.delete('42');
+  downloadedIds.add('50');
+  assert.deepEqual(sync(preferDownloaded), ['ext_qq_23', 'sh_17', '50']);
+  assert.deepEqual(sync(undefined), []);
+  assert.equal(events.length, 3);
+  assert.deepEqual(tracks, original);
 });
