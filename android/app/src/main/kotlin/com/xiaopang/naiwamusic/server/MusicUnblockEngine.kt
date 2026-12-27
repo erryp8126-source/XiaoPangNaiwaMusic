@@ -3724,6 +3724,25 @@ class MusicUnblockEngine internal constructor(
         forceAudioProbe: Boolean = false
     ): UnblockResult? {
         val effectiveSkipProbe = if (forceAudioProbe) false else (activeWorkerContext.get()?.skipProbe == true)
+        fun checkedKuwoTrack(url: String): UnblockResult? {
+            // Validate against the requested rate first. A short preview cannot lower its own size gate.
+            val requested = 320_000
+            val measured = AtomicLong(0L)
+            if (!validateCandidateAudioUrl(url, expectedDurationMs, requested, skipProbe = effectiveSkipProbe,
+                    probedTotalBytesOut = measured)) return null
+            val size = measured.get()
+            // convert_url3 often returns 128k for an MP3 request. Only remap a clear match,
+            // allowing a little space for ID3 tags and differences between catalog durations.
+            val br = if (size > 0L && expectedDurationMs >= 90_000L) {
+                val bps = size * 8000.0 / expectedDurationMs
+                intArrayOf(128_000, 160_000, 192_000, 224_000, 256_000, 320_000)
+                    .firstOrNull { abs(bps - it) <= it * 0.05 } ?: requested
+            } else requested
+            if (effectiveSkipProbe && size > 0L && !isCurrentWorkerCancelled()) {
+                rebindRecentStrictProbeBitrate(url, expectedDurationMs, requested, br)
+            }
+            return UnblockResult(url = url, br = br, size = size, platform = "kuwo")
+        }
         val valid = KuwoTrackId.parse(trackId.rid) ?: run {
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             return null
@@ -3747,9 +3766,8 @@ class MusicUnblockEngine internal constructor(
                 val playUrl = urlJson.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim()
                 if (playUrl.isNullOrBlank() || !playUrl.startsWith("http") || playUrl == rejectedUrl) {
                     observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
-                } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, 320_000, skipProbe = effectiveSkipProbe)) {
-                    return UnblockResult(url = playUrl, br = 320000, platform = "kuwo")
                 } else {
+                    checkedKuwoTrack(playUrl)?.let { return it }
                     observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }
             }
@@ -3779,9 +3797,7 @@ class MusicUnblockEngine internal constructor(
             observedOutcomes?.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
             return null
         }
-        if (validateCandidateAudioUrl(altUrl, expectedDurationMs, 320_000, skipProbe = effectiveSkipProbe)) {
-            return UnblockResult(url = altUrl, br = 320000, platform = "kuwo")
-        }
+        checkedKuwoTrack(altUrl)?.let { return it }
         observedOutcomes?.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
         return null
     }

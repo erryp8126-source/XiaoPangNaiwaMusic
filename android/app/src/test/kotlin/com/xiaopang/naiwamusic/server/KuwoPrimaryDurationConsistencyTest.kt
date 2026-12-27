@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URLDecoder
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -76,6 +77,41 @@ class KuwoPrimaryDurationConsistencyTest {
             gdRetryDelayMs = 0L
         )
         return engine
+    }
+
+    @Test
+    fun verifiedBitrateFollowsMediaSizeAndReusesTheStrictProbeOnlyOnce() {
+        fun runCase(total: Long, expectedRate: Int, useBackup: Boolean) {
+            val media = "https://sycdn.kuwo.cn/full/example.mp3"
+            val probes = AtomicInteger()
+            val engine = makeEngine(
+                textHttpExecutor = { req ->
+                    val body = when (req.url.host) {
+                        "search.kuwo.cn" -> kuwoSearchJson(listOf(kuwoItem("17", "倔强", "五月天", "262")))
+                        "antiserver.kuwo.cn" -> if (useBackup) "{}" else """{"url":"$media"}"""
+                        "www.kuwo.cn" -> """{"data":{"url":"$media"}}"""
+                        else -> error("Unexpected host")
+                    }
+                    jsonResp(req, 200, body)
+                },
+                probeExecutor = { req ->
+                    probes.incrementAndGet()
+                    validAudioResp(req).newBuilder().header("Content-Range", "bytes 0-1/$total").build()
+                }
+            )
+            val result = requireNotNull(engine.unblock("17", "倔强", "五月天", listOf("kuwo"), 262_000L,
+                skipProbe = true, originalSource = "netease"))
+            assertEquals(expectedRate, result.br)
+            assertEquals(total, result.size)
+            assertEquals(1, probes.get())
+            assertTrue(engine.checkPlaybackProbe(media, 262_000L, result.br, AtomicBoolean()))
+            assertEquals(1, probes.get())
+            assertTrue(engine.checkPlaybackProbe(media, 262_000L, result.br, AtomicBoolean()))
+            assertEquals(2, probes.get())
+        }
+        runCase(4_183_147L, 128_000, false)
+        runCase(6_288_000L, 192_000, true)
+        runCase(10_480_000L, 320_000, false)
     }
 
     @Test
