@@ -115,6 +115,29 @@ test("Kuwo matches late results only with a precise target, distinct safe IDs an
   assert.equal(select([...blocked, row(21), row(21), row(22), row(23), row(24)]).length, 3);
 });
 
+test("the 60-song benchmark does not borrow an ID or duration from a different recording", () => {
+  const target = { title: "青花瓷", artist: "周杰伦" };
+  const duet = { id: 1, name: "青花瓷（正式版）", ar: [{ name: "周杰伦." }, { name: "其他歌手" }], dt: 95037 };
+  const solo = { id: 2, name: "青花瓷", ar: [{ name: "周杰伦" }], dt: 239000 };
+  const live = { ...solo, id: 3, name: "青花瓷 (Live)" };
+  assert.equal(benchmarkMod.matchBenchmarkCatalogSong(target, [duet, live]), undefined);
+  assert.equal(benchmarkMod.matchBenchmarkCatalogSong(target, [duet, live, solo]), solo);
+});
+
+test("a preview is only negative evidence when the requested duration is unknown", () => {
+  const target = { targetTitle: "青花瓷", targetArtists: "周杰伦", expectedDurationMs: 0 };
+  const preview = { MUSICRID: "MUSIC_31", SONGNAME: "青花瓷", ARTIST: "周杰伦", DURATION: "239",
+    payInfo: { play: 1111, listen_fragment: 1 } };
+  const other = { MUSICRID: "MUSIC_32", SONGNAME: "青花瓷", ARTIST: "周杰伦", DURATION: "270" };
+  const pick = musicApiMod.selectKuwoPlaybackCandidates;
+  assert.deepEqual(pick([preview, other], target), []);
+  assert.deepEqual(pick([other, preview], target), []);
+  assert.deepEqual(pick([preview, { ...other, DURATION: 240 }], target), ["32"]);
+  assert.deepEqual(pick([preview, other], { ...target, expectedDurationMs: 270_000 }), ["32"]);
+  assert.deepEqual(pick([{ ...preview, ARTIST: "其他歌手" }, other], target), ["32"]);
+  assert.deepEqual(pick([{ ...preview, SONGNAME: "青花瓷 (Live)" }, other], target), ["32"]);
+});
+
 test("Kuwo auto substitution checks known durations and the combination of preview flags", () => {
   const check = (duration, dt = 90_000, payInfo) =>
     musicApiMod.precheckKuwoSearchCandidate({ MUSICRID: "MUSIC_1", DURATION: duration, payInfo }, dt).ok;

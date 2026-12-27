@@ -2037,18 +2037,35 @@ export function resolveKuwoBitrateBps(size: number, durationMs: number): number 
 /** Use the rest of the same search page only if the head contains no eligible recording. */
 export function selectKuwoPlaybackCandidates(items: unknown[], target: KuwoPlaybackTarget) {
   const blocked = new Set<string>();
+  // With no trusted duration a same-name re-recording can win just because the
+  // original is preview-only. Use the catalog duration as a veto, never as a URL.
+  const referenceDurations = new Set<number>();
+  const key = (text: string) => compactTrackText(normalizeTrackText(text));
   const checked = items.slice(0, kuwoCatalogSize(target)).map((item, index) => {
     const pre = precheckKuwoSearchCandidate(item, target.expectedDurationMs);
     const row = item as Record<string, unknown>;
     if (!pre.ok) {
-      if (pre.reason === "listen_fragment_prompt") blocked.add(kuwoSearchRid(row)!);
+      if (pre.reason === "listen_fragment_prompt") {
+        blocked.add(kuwoSearchRid(row)!);
+        const name = row.SONGNAME || row.NAME;
+        const raw = row.DURATION ?? row.duration;
+        if (!target.expectedDurationMs && target.targetArtists && typeof name === "string" &&
+            typeof row.ARTIST === "string" && key(name) === key(target.targetTitle) &&
+            key(row.ARTIST) === key(target.targetArtists) && (typeof raw === "number" || typeof raw === "string")) {
+          const duration = parseDurationToMs(raw);
+          if (duration >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS) referenceDurations.add(duration);
+        }
+      }
       return null;
     }
     const title = typeof row.SONGNAME === "string" && row.SONGNAME.trim() ? row.SONGNAME : row.NAME;
     if (typeof title !== "string" || typeof row.ARTIST !== "string") return null;
     return { index, rid: pre.rid, title, artists: row.ARTIST, durationMs: pre.durationMs };
   });
-  const valid = checked.filter((x) => x !== null).filter((x) => !blocked.has(x.rid));
+  const valid = checked.filter((x) => x !== null).filter((x) => !blocked.has(x.rid) &&
+    (!referenceDurations.size || [...referenceDurations].some(
+      (dt) => x.durationMs > 0 && !isKuwoPrimaryDurationMismatch(dt, x.durationMs)
+    )));
   const head = valid.filter((x) => x.index < MAX_SEARCH_CANDIDATES);
   const selected = rankAutoUnblockCandidates(head, (x) => x, target);
   if (selected.length === 0) {

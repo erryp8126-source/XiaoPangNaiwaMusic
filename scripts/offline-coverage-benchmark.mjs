@@ -96,7 +96,6 @@ const {
 const { PlaybackSourceCoordinator, TOTAL_PLAYBACK_BUDGET_MS } = coordinatorMod;
 const { isRestrictedAudioPreview } = previewMod;
 
-const DEFAULT_CN_IP = '116.25.146.177';
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const GDSTUDIO_HEADERS = {
@@ -285,7 +284,7 @@ let anonCookie = '';
 async function getNeteaseAnonCookie() {
   if (anonCookie) return anonCookie;
   try {
-    const res = await ncmApi.register_anonimous({ realIP: DEFAULT_CN_IP });
+    const res = await ncmApi.register_anonimous({});
     if (Array.isArray(res?.cookie)) {
       anonCookie = res.cookie.map((c) => c.split(';')[0]).join('; ');
     }
@@ -295,43 +294,37 @@ async function getNeteaseAnonCookie() {
   return anonCookie;
 }
 
+export function matchBenchmarkCatalogSong(entry, songs) {
+  const ranked = rankAutoUnblockCandidates(
+    songs,
+    (s) => ({
+      title: String(s?.name || ''),
+      artists: Array.isArray(s?.ar) ? s.ar.map((a) => a?.name || '').join(' / ') : '',
+      durationMs: Number(s?.dt || 0)
+    }),
+    { targetTitle: entry.title, targetArtists: entry.artist, expectedDurationMs: 0 }
+  );
+  return ranked.find(({ item }) => /^[1-9]\d{0,15}$/.test(String(item?.id)))?.item;
+}
+
 async function hydrateSongFromNetease(entry) {
   const cookie = await getNeteaseAnonCookie();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await ncmApi.cloudsearch({
-        keywords: `${entry.title} ${entry.artist}`,
-        type: 1,
-        limit: 8,
-        cookie,
-        realIP: DEFAULT_CN_IP
-      });
-      const songs = Array.isArray(res?.body?.result?.songs) ? res.body.result.songs : [];
-      const ranked = rankCandidates(
-        songs,
-        (s) => ({
-          title: String(s?.name || ''),
-          artists: Array.isArray(s?.ar) ? s.ar.map((a) => a?.name || '').join(' ') : '',
-          durationMs: Number(s?.dt || 0)
-        }),
-        { targetTitle: entry.title, targetArtists: entry.artist, expectedDurationMs: 0 }
-      );
-      const matched = ranked[0]?.item;
-      if (matched) {
-        return {
-          ...entry,
-          neteaseId: String(matched.id),
-          durationMs: Number(matched.dt || 0) || 0,
-          neteaseMatched: true
-        };
-      }
-      break;
-    } catch (e) {
-      if (attempt === 0 && (e?.status === 405 || e?.body?.code === 405 || e?.body?.code === -460)) {
-        await new Promise((r) => setTimeout(r, 600));
-        continue;
-      }
+  try {
+    const res = await ncmApi.cloudsearch({
+      keywords: `${entry.title} ${entry.artist}`, type: 1, limit: 8, cookie
+    });
+    const songs = Array.isArray(res?.body?.result?.songs) ? res.body.result.songs : [];
+    const matched = matchBenchmarkCatalogSong(entry, songs);
+    if (matched) {
+      return {
+        ...entry,
+        neteaseId: String(matched.id),
+        durationMs: Number(matched.dt || 0) || 0,
+        neteaseMatched: true
+      };
     }
+  } catch {
+    // Do not immediately repeat a failed anonymous request.
   }
   // Fallback catalog hydration via GDStudio netease search if direct anonymous cloudsearch was throttled
   try {
@@ -340,7 +333,7 @@ async function hydrateSongFromNetease(entry) {
       4200
     );
     if (Array.isArray(list) && list.length > 0) {
-      const ranked = rankCandidates(
+      const ranked = rankAutoUnblockCandidates(
         list,
         (m) => ({
           title: String(m?.name || ''),
@@ -386,8 +379,7 @@ async function evalNeteaseOfficial(song, { skipProbe = false, signal } = {}) {
       id: song.neteaseId,
       level: 'higher',
       encodeType: 'flac',
-      cookie,
-      realIP: DEFAULT_CN_IP
+      cookie
     });
     if (signal?.aborted) throw createAbortError('ABORTED');
     const detail = res?.body?.data?.[0];
@@ -691,7 +683,7 @@ async function evalKugou(song, { skipProbe = false, signal, timeoutMs } = {}) {
       const albumId = String(obj?.album_id ?? '').trim();
       const playText = await fetchTextWithTimeout(
         `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash)}&album_id=${encodeURIComponent(albumId)}&mid=1`,
-        { Cookie: 'kg_mid=2333; kg_dfid=2333' },
+        {},
         playTimeout,
         signal
       ).catch((err) => {
