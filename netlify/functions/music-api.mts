@@ -1630,6 +1630,17 @@ function artistTokensMatchJs(t: string, c: string): boolean {
   return c === t || (Math.min(c.length, t.length) >= 2 && (c.includes(t) || t.includes(c)));
 }
 
+// Automatic playback must not turn a partial artist search hit into an exact match.
+// Keep the bilingual stage names accepted by the Android player (e.g. G.E.M.邓紫棋).
+function recordingArtistMatches(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  if (shorter.length < 2) return false;
+  const han = longer.replace(/[^\u3400-\u4dbf\u4e00-\u9fff]/g, "");
+  const latin = longer.replace(/[^a-z0-9]/g, "");
+  return Boolean(han && latin && (shorter === han || shorter === latin));
+}
+
 function normalizeAlbumForCompare(raw: string): string {
   const norm = normalizeTrackText(raw);
   if (!norm) return "";
@@ -1645,6 +1656,7 @@ function albumsMatch(targetAlbum: string, candidateAlbum: string): boolean {
 }
 
 function evaluateCandidateRankingSignals(params: {
+  matchRecordingArtist?: boolean;
   targetTitle: string;
   targetArtists: string;
   expectedDurationMs: number;
@@ -1694,14 +1706,15 @@ function evaluateCandidateRankingSignals(params: {
       artistReliable = false;
       artistMatchTier = 0;
     } else {
-      const pMatched = targetSet.primary.filter((t) => candEffectivePool.some((c) => artistTokensMatchJs(t, c))).length;
-      const aMatched = targetSet.aliases.filter((t) => candEffectivePool.some((c) => artistTokensMatchJs(t, c))).length;
+      const match = params.matchRecordingArtist ? recordingArtistMatches : artistTokensMatchJs;
+      const pMatched = targetSet.primary.filter((t) => candEffectivePool.some((c) => match(t, c))).length;
+      const aMatched = targetSet.aliases.filter((t) => candEffectivePool.some((c) => match(t, c))).length;
       const anyMatched = pMatched > 0 || aMatched > 0;
       const allTargetMatched =
         (targetSet.primary.length > 0 && pMatched === targetSet.primary.length) ||
         (targetSet.aliases.length > 0 && aMatched === targetSet.aliases.length);
       const targetAll = Array.from(new Set([...targetSet.primary, ...targetSet.aliases]));
-      const hasExtra = effectivePrimaryPool.some((c) => !targetAll.some((t) => artistTokensMatchJs(t, c)));
+      const hasExtra = effectivePrimaryPool.some((c) => !targetAll.some((t) => match(t, c)));
       artistReliable = anyMatched;
       artistMatchTier = allTargetMatched && !hasExtra ? 3 : allTargetMatched ? 2 : anyMatched ? 1 : 0;
     }
@@ -1897,6 +1910,7 @@ export function isAutoUnblockSameVersionCandidate(params: {
   candidateAlbum?: string;
 }): boolean {
   const sig = evaluateCandidateRankingSignals({
+    matchRecordingArtist: true,
     targetTitle: params.targetTitle,
     targetArtists: params.targetArtists,
     expectedDurationMs: params.expectedDurationMs ?? 0,
@@ -2002,11 +2016,22 @@ export function precheckKuwoSearchCandidate(
 
 type KuwoPlaybackTarget = { targetTitle: string; targetArtists: string; expectedDurationMs: number };
 
-function kuwoCatalogSize(target: KuwoPlaybackTarget): number {
+export function kuwoCatalogSize(target: KuwoPlaybackTarget): number {
   const artist = compactTrackText(normalizeTrackText(target.targetArtists));
   return target.expectedDurationMs >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
     compactTrackText(normalizeTrackText(target.targetTitle)) && artist && !UNKNOWN_ARTIST_PLACEHOLDERS.has(artist)
     ? KUWO_EXTENDED_CATALOG_SIZE : MAX_SEARCH_CANDIDATES;
+}
+
+/** Estimate only after the original size/preview checks. Never lower a probe's own size gate. */
+export function resolveKuwoBitrateBps(size: number, durationMs: number): number {
+  if (size > 0 && durationMs >= 90_000) {
+    const measured = (size * 8000) / durationMs;
+    return [128_000, 160_000, 192_000, 224_000, 256_000, 320_000].find(
+      (rate) => Math.abs(measured - rate) <= rate * 0.05
+    ) ?? 320_000;
+  }
+  return 320_000;
 }
 
 /** Use the rest of the same search page only if the head contains no eligible recording. */
@@ -2856,13 +2881,7 @@ export async function handleMusicUnblock(
         const media = await validateCandidateUrl(url, requested, signal, { sourceKey: "kuwo", probedUrls });
         if (!media || signal.aborted) return null;
         const size = media.totalBytes ?? 0;
-        let br = requested;
-        if (size > 0 && expectedDurationMs >= 90_000) {
-          const measured = (size * 8000) / expectedDurationMs;
-          br = [128_000, 160_000, 192_000, 224_000, 256_000, 320_000].find(
-            (rate) => Math.abs(measured - rate) <= rate * 0.05
-          ) ?? requested;
-        }
+        const br = resolveKuwoBitrateBps(size, expectedDurationMs);
         if (skipProbe && media.strictProbed) {
           recordRecentStrictProbe(media.url, expectedDurationMs, br, clockMs());
         }
@@ -2884,8 +2903,8 @@ export async function handleMusicUnblock(
         if (checkedPrimary) return checkedPrimary;
         if (signal.aborted) return null;
         const altText = await fetchAllowlistedTextServer(
-          `http://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
-          { ...defaultHeaders, Referer: "http://www.kuwo.cn/" },
+          `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
+          { ...defaultHeaders, Referer: "https://www.kuwo.cn/" },
           3500,
           signal,
           runtimeOpts.fetchImpl,

@@ -78,6 +78,11 @@ const previewMod = await import(
 const {
   checkAudioUrlReachable,
   rankCandidates,
+  rankAutoUnblockCandidates,
+  kuwoCatalogSize,
+  selectKuwoPlaybackCandidates,
+  resolveKuwoBitrateBps,
+  validateStrictProbeUrlSyntax,
   parseDurationToMs,
   isSuspiciousKuwoPlaceholderUrl,
   PROBE_HTTP_TIMEOUT_MS
@@ -85,6 +90,7 @@ const {
 const {
   buildMiguGuestPlaybackPlan,
   precheckMiguSearchCandidate,
+  extractMiguCandidateArtists,
   resolveMeasuredMiguBitrateBps
 } = miguGuestMod;
 const { PlaybackSourceCoordinator, TOTAL_PLAYBACK_BUDGET_MS } = coordinatorMod;
@@ -534,7 +540,7 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal,
 
 export async function evalMigu(
   song,
-  { skipProbe = false, signal, timeoutMs, fetchImpl = globalThis.fetch, dnsLookup } = {}
+  { skipProbe = false, signal, timeoutMs, fetchImpl, dnsLookup } = {}
 ) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
@@ -560,14 +566,12 @@ export async function evalMigu(
       return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'error-response', ms: performance.now() - t0 };
     }
     const list = Array.isArray(root?.songResultData?.result) ? root.songResultData.result : [];
-    const ranked = rankCandidates(
+    const ranked = rankAutoUnblockCandidates(
       list,
       (obj) => ({
         title: String(obj?.name || obj?.songName || ''),
-        artists: Array.isArray(obj?.singers)
-          ? obj.singers.map((s) => s?.name || '').filter(Boolean).join(' ')
-          : String(obj?.singer || ''),
-        durationMs: parseDurationToMs(obj?.duration ?? obj?.length ?? obj?.songTime)
+        artists: extractMiguCandidateArtists(obj),
+        durationMs: parseDurationToMs(obj?.duration ?? obj?.length ?? obj?.songTime ?? obj?.timeLength ?? obj?.playTime)
       }),
       { targetTitle: song.title, targetArtists: song.artist, expectedDurationMs: song.durationMs }
     );
@@ -577,12 +581,13 @@ export async function evalMigu(
     let gotAnyUrl = false;
     const probedMiguIds = new Set();
     const probedUrls = new Set();
-    for (const { item: obj } of ranked.slice(0, 3)) {
+    for (const { item: obj } of ranked) {
       if (signal?.aborted) break;
       const pre = precheckMiguSearchCandidate(obj, song.durationMs || 0);
       if (!pre.ok) continue;
       const idPairKey = `${pre.copyrightId}|${pre.contentId}`;
       if (probedMiguIds.has(idPairKey)) continue;
+      if (probedMiguIds.size >= 3) break;
       probedMiguIds.add(idPairKey);
 
       const infoText = await fetchTextWithTimeout(
@@ -618,6 +623,8 @@ export async function evalMigu(
           signal,
           fetchImpl,
           dnsLookup,
+          requireTrusted200: true,
+          strictProbeEndpoint: Boolean(skipProbe && validateStrictProbeUrlSyntax(candSpec.url)),
           onProbeResult: (info) => {
             observedTotalBytes = info.totalBytes;
           }
@@ -715,37 +722,30 @@ async function evalKugou(song, { skipProbe = false, signal, timeoutMs } = {}) {
   }
 }
 
-async function evalKuwo(song, { skipProbe = false, signal, timeoutMs } = {}) {
+export async function evalKuwo(song, { skipProbe = false, signal, timeoutMs, fetchImpl, dnsLookup } = {}) {
   const t0 = performance.now();
   const keyword = `${song.title} ${song.artist}`.trim();
   const searchTimeout = boundTimeout(3800, timeoutMs);
   const urlTimeout = boundTimeout(3500, timeoutMs);
+  const target = { targetTitle: song.title, targetArtists: song.artist, expectedDurationMs: song.durationMs || 0 };
   try {
     const searchText = await fetchTextWithTimeout(
-      `http://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=8`,
+      `https://search.kuwo.cn/r.s?all=${encodeURIComponent(keyword)}&ft=music&rformat=json&encoding=utf8&pcjson=1&vipver=1&pn=0&rn=${kuwoCatalogSize(target)}`,
       {},
       searchTimeout,
-      signal
+      signal,
+      fetchImpl
     );
     const root = parseJsonLenient(searchText) || parseJsonLenient(convertSingleQuotedJson(searchText));
     const list = Array.isArray(root?.abslist) ? root.abslist : [];
-    const ranked = rankCandidates(
-      list,
-      (obj) => ({
-        title: String(obj?.SONGNAME || obj?.NAME || ''),
-        artists: String(obj?.ARTIST || ''),
-        durationMs: parseDurationToMs(obj?.DURATION ?? obj?.duration)
-      }),
-      { targetTitle: song.title, targetArtists: song.artist, expectedDurationMs: song.durationMs }
-    );
-    if (ranked.length === 0) {
+    const rids = selectKuwoPlaybackCandidates(list, target);
+    if (rids.length === 0) {
       return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'not-found', ms: performance.now() - t0 };
     }
     let gotAnyUrl = false;
-    for (const { item: obj } of ranked.slice(0, 3)) {
+    const probed = new Set();
+    for (const rid of rids) {
       if (signal?.aborted) break;
-      const rid = String(obj?.MUSICRID || '').trim().replace(/^MUSIC_/i, '');
-      if (!rid) continue;
       for (const candidateReq of [
         {
           url: `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3`,
@@ -753,12 +753,12 @@ async function evalKuwo(song, { skipProbe = false, signal, timeoutMs } = {}) {
           pick: (j) => j?.url
         },
         {
-          url: `http://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
-          headers: { Referer: 'http://www.kuwo.cn/' },
+          url: `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
+          headers: { Referer: 'https://www.kuwo.cn/' },
           pick: (j) => j?.data?.url
         }
       ]) {
-        const txt = await fetchTextWithTimeout(candidateReq.url, candidateReq.headers, urlTimeout, signal).catch((err) => {
+        const txt = await fetchTextWithTimeout(candidateReq.url, candidateReq.headers, urlTimeout, signal, fetchImpl).catch((err) => {
           if (signal?.aborted || isAbortLikeError(err)) throw err;
           return null;
         });
@@ -766,18 +766,20 @@ async function evalKuwo(song, { skipProbe = false, signal, timeoutMs } = {}) {
         const playUrl = String(candidateReq.pick(parsed) || '').trim();
         if (!playUrl || !playUrl.startsWith('http')) continue;
         gotAnyUrl = true;
-        if (isSuspiciousKuwoPlaceholderUrl(playUrl)) continue;
-        if (skipProbe) {
-          return { searched: true, gotUrl: true, verified: false, url: playUrl, br: 320_000, error: null, ms: performance.now() - t0 };
-        }
+        if (isSuspiciousKuwoPlaceholderUrl(playUrl) || probed.has(playUrl)) continue;
+        probed.add(playUrl);
+        let size = 0;
         const ok = await checkAudioUrlReachable(playUrl, {
           expectedDurationMs: song.durationMs,
           bitrateBps: 320_000,
           timeoutMs: PROBE_HTTP_TIMEOUT_MS,
-          signal
+          signal, fetchImpl, dnsLookup,
+          strictProbeEndpoint: Boolean(skipProbe && validateStrictProbeUrlSyntax(playUrl)),
+          onProbeResult: (info) => { size = info.totalBytes || 0; }
         });
-        if (ok) {
-          return { searched: true, gotUrl: true, verified: true, url: playUrl, br: 320_000, error: null, ms: performance.now() - t0 };
+        if (ok && !signal?.aborted) {
+          const br = resolveKuwoBitrateBps(size, song.durationMs);
+          return { searched: true, gotUrl: true, verified: true, url: playUrl, br, size, error: null, ms: performance.now() - t0 };
         }
       }
     }

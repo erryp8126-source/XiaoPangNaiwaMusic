@@ -80,6 +80,12 @@ test("automatic playback keeps clips, duets and different recordings out of a so
   }
   assert.equal(match("红豆", "王菲&其他歌手"), false);
   assert.equal(match("红豆", "其他歌手 / 王菲"), false);
+  assert.equal(match("红豆", "王菲菲"), false);
+  assert.equal(match("红豆", "王菲翻唱团"), false);
+  assert.equal(musicApiMod.isAutoUnblockSameVersionCandidate({
+    targetTitle: "Love Story", targetArtists: "Taylor Swift",
+    candidateTitle: "Love Story", candidateArtists: "Taylor Swifton",
+  }), false);
   assert.equal(match("红豆糕"), false);
   assert.equal(match("红豆", "王菲", 22_000, 0), false);
   assert.equal(match("红豆", "王菲", 22_000, 22_000), true);
@@ -120,6 +126,42 @@ test("Kuwo auto substitution checks known durations and the combination of previ
   assert.equal(check("0:99"), false);
   assert.equal(check(90, 90_000, { play: "1111", listen_fragment: "1" }), false);
   assert.equal(check(90, 90_000, { play: "1111", listen_fragment: "0" }), true);
+});
+
+test("Kuwo benchmark and app select the same late recording, require a probe and report the same rate", async () => {
+  const seen = [];
+  const fetchImpl = async (raw) => {
+    const u = new URL(raw);
+    const row = (id) => ({ MUSICRID: "MUSIC_" + id, SONGNAME: "富士山下", ARTIST: "陈奕迅", DURATION: "259" });
+    seen.push([u.protocol, u.pathname, u.searchParams.get("rn") ?? u.searchParams.get("rid") ?? u.searchParams.get("mid")]);
+    if (u.pathname === "/r.s") return jsonResp({ abslist: [
+      ...Array.from({ length: 8 }, (_, i) => ({ ...row(i+1), payInfo: { play: 1111, listen_fragment: 1 } })),
+      { ...row(9), ARTIST: "陈奕迅翻唱团" }, { ...row(10), SONGNAME: "富士山下 (Live)" }, row(11),
+    ] });
+    if (u.pathname === "/anti.s") return jsonResp({});
+    if (u.pathname.endsWith("/playUrl")) return jsonResp({ data: { url: "https://sycdn.kuwo.cn/full.mp3" } });
+    if (u.pathname === "/full.mp3") return rangeAudioResp(4_144_000, "audio/mpeg", 206);
+    throw new Error("Unexpected request");
+  };
+  resetVerifiedUnblockCacheForTests();
+  const opts = { skipProbe: true, fetchImpl, dnsLookup: PUBLIC_DNS };
+  const song = { title: "富士山下", artist: "陈奕迅", durationMs: 259_000 };
+  const response = await handleMusicUnblock(
+    { id: "fixture", name: song.title, artist: song.artist, dt: song.durationMs, sources: "kuwo", skipProbe: "1" },
+    {}, opts
+  );
+  const { data } = await response.json();
+  const expected = seen.splice(0);
+  assert.deepEqual(expected, [
+    ["https:", "/r.s", "20"], ["https:", "/anti.s", "11"],
+    ["https:", "/api/v1/www/music/playUrl", "11"], ["https:", "/full.mp3", null],
+  ]);
+  const bench = await benchmarkMod.evalKuwo(song, opts);
+  assert.deepEqual(seen, expected);
+  assert.equal(bench.br, 128_000);
+  assert.equal(bench.verified, true);
+  assert.equal(bench.url, data.url);
+  assert.equal(bench.br, data.br);
 });
 
 test("Kuwo filters unusable results before budgeting three distinct requests", async () => {
