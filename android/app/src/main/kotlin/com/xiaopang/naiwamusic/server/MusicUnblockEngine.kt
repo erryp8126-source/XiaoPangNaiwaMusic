@@ -3864,12 +3864,25 @@ class MusicUnblockEngine internal constructor(
             KuwoTrackId.parse(obj.get("MUSICRID")?.takeIf { it.isJsonPrimitive && !it.asJsonPrimitive.isBoolean }?.asString)?.rid.orEmpty()
 
         val blockedRids = HashSet<String>()
+        // Metadata from a preview may rule out a conflicting re-recording when dt
+        // is unknown. The preview RID itself can never be used for playback.
+        val referenceDurations = HashSet<Long>()
+        fun recordingKey(text: String) = compactTrackText(normalizeTrackText(text))
         fun registerPreviewOnlyRows(rows: List<JsonObject>) {
             for (row in rows) {
                 val payInfo = row.get("payInfo")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                 fun flag(key: String) = payInfo.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.trim()
                 if (flag("play") == "1111" && flag("listen_fragment") == "1") {
-                    kuwoItemKey(row).takeIf { it.isNotEmpty() }?.let { blockedRids.add(it) }
+                    val rid = kuwoItemKey(row).takeIf { it.isNotEmpty() } ?: continue
+                    blockedRids.add(rid)
+                    if (expectedDurationMs <= 0L && artists.isNotBlank()) {
+                        fun text(key: String) = row.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString.orEmpty()
+                        val title = text("SONGNAME").ifBlank { text("NAME") }
+                        if (recordingKey(title) == recordingKey(songName) && recordingKey(text("ARTIST")) == recordingKey(artists)) {
+                            val duration = parseDurationFromJson(row, "DURATION", "duration")
+                            if (duration >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS) referenceDurations.add(duration)
+                        }
+                    }
                 }
             }
         }
@@ -3877,6 +3890,10 @@ class MusicUnblockEngine internal constructor(
         fun validKuwoRow(row: JsonObject): Boolean {
             val rid = kuwoItemKey(row)
             if (rid.isEmpty() || rid in blockedRids) return false
+            if (referenceDurations.isNotEmpty()) {
+                val ms = parseDurationFromJson(row, "DURATION", "duration")
+                if (ms <= 0L || referenceDurations.none { !isKuwoPrimaryDurationMismatch(it, ms) }) return false
+            }
             val duration = row.get("DURATION")?.takeUnless { it.isJsonNull } ?: row.get("duration")
             if (duration == null || duration.isJsonNull) return true
             if (!duration.isJsonPrimitive || duration.asJsonPrimitive.isBoolean) return false

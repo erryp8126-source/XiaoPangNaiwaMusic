@@ -80,6 +80,33 @@ class KuwoPrimaryDurationConsistencyTest {
     }
 
     @Test
+    fun unknownDurationDoesNotPickAConflictingRecordingAfterAnExactPreview() {
+        fun attempts(duration: String, expectedMs: Long = 0L, previewArtist: String = "周杰伦"): List<String> {
+            val tried = CopyOnWriteArrayList<String>()
+            val preview = kuwoItem("31", "青花瓷", previewArtist, "239").dropLast(1) +
+                ""","payInfo":{"play":1111,"listen_fragment":1}}"""
+            val engine = makeEngine(textHttpExecutor = { req ->
+                when (req.url.host) {
+                    "search.kuwo.cn" -> jsonResp(req, 200, kuwoSearchJson(listOf(
+                        preview, kuwoItem("32", "青花瓷", "周杰伦", duration)
+                    )))
+                    "antiserver.kuwo.cn" -> {
+                        tried.add(queryParam(req, "rid"))
+                        jsonResp(req, 200, """{"url":"https://sycdn.kuwo.cn/full/track.mp3"}""")
+                    }
+                    else -> error("Unexpected host")
+                }
+            })
+            engine.unblock("123", "青花瓷", "周杰伦", listOf("kuwo"), expectedMs)
+            return tried.toList()
+        }
+        assertEquals(emptyList<String>(), attempts("270"))
+        assertEquals(listOf("32"), attempts("240"))
+        assertEquals(listOf("32"), attempts("270", expectedMs = 270_000L))
+        assertEquals(listOf("32"), attempts("270", previewArtist = "其他歌手"))
+    }
+
+    @Test
     fun verifiedBitrateFollowsMediaSizeAndReusesTheStrictProbeOnlyOnce() {
         fun runCase(total: Long, expectedRate: Int, useBackup: Boolean) {
             val media = "https://sycdn.kuwo.cn/full/example.mp3"
