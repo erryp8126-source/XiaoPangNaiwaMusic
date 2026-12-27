@@ -719,6 +719,50 @@ function isNonCacheableBoundCandidate(
   );
 }
 
+const PINNED_NON_ORDINARY_SOURCE_KEYS = new Set([
+  'custom',
+  'lxmusic',
+  'qq-bound',
+  'selfhosted',
+  'local',
+  'cache',
+  'bilibili'
+]);
+
+function isOrdinaryShortTtlCachedHttpCandidate(
+  candidate: ResolvedCandidateAudio | null | undefined
+): boolean {
+  if (!candidate?.url || !/^https?:\/\//i.test(candidate.url.trim())) return false;
+  if (isNonCacheableBoundCandidate(candidate) || Boolean(candidate.temporaryDowngrade)) {
+    return false;
+  }
+  const fields = [candidate.source, candidate.strategy, candidate.platform];
+  for (const raw of fields) {
+    if (typeof raw !== 'string') continue;
+    const norm = raw.trim().replace(/#verified$/i, '').toLowerCase();
+    if (norm && PINNED_NON_ORDINARY_SOURCE_KEYS.has(norm)) return false;
+  }
+  try {
+    const parsed = new URL(candidate.url.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === 'cache-hit.naiwamusic.invalid' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.localhost')
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 export class PlaybackSourceCoordinator {
   // Keep only coarse timings in memory. Never store URLs, track IDs or provider errors.
   private readonly timings: Array<{
@@ -1013,6 +1057,18 @@ export class PlaybackSourceCoordinator {
     return this.qqBindEpoch;
   }
 
+  private invalidateCacheIfMatching(
+    cacheKey: string,
+    expectedEpoch: number,
+    expectedUrl: string
+  ): void {
+    if (!cacheKey || !expectedUrl || this.cacheEpoch !== expectedEpoch) return;
+    const current = this.verifiedCache.get(cacheKey);
+    if (current && current.candidate.url === expectedUrl) {
+      this.verifiedCache.delete(cacheKey);
+    }
+  }
+
   public invalidateCache(cacheKey: string): void {
     if (!cacheKey) return;
     this.verifiedCache.delete(cacheKey);
@@ -1168,11 +1224,23 @@ export class PlaybackSourceCoordinator {
 
     const startupWindow = Math.min(NATIVE_STARTUP_WINDOW_MS, Math.max(0, Number(opts.startupWindowMs) || 0));
     const hardDeadline = startedAt + budgetMs + startupWindow;
-    let starting: { deadline: number; signal: AbortSignal } | undefined;
-    const startCandidate: PlayWithCoordinatorOptions['startPlayer'] = async (candidate, position, signal, reusedRemoteUrl) => {
+    let starting:
+      | { deadline: number; signal: AbortSignal; cachedUrlToInvalidate?: string }
+      | undefined;
+    const startCandidate = async (
+      candidate: ResolvedCandidateAudio,
+      position: number,
+      signal: AbortSignal,
+      reusedRemoteUrl?: boolean,
+      cachedUrlToInvalidate?: string
+    ): Promise<void> => {
       firstStartMs ??= this.nowFn() - startedAt;
       opts.onPhase?.('starting');
-      const attempt = { deadline: Math.min(this.nowFn() + startupWindow, hardDeadline), signal };
+      const attempt = {
+        deadline: Math.min(this.nowFn() + startupWindow, hardDeadline),
+        signal,
+        cachedUrlToInvalidate
+      };
       starting = attempt;
       this.pendingStarts.set(masterAbort.signal, candidate.url);
       try {
@@ -1187,7 +1255,11 @@ export class PlaybackSourceCoordinator {
 
     const expireBudget = () => {
       if (masterAbort.signal.aborted) return;
-      if (starting?.signal === masterAbort.signal) this.invalidateCache(opts.cacheKey);
+      if (starting?.signal === masterAbort.signal) {
+        this.invalidateCache(opts.cacheKey);
+      } else if (starting?.cachedUrlToInvalidate && !starting.signal.aborted) {
+        this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, starting.cachedUrlToInvalidate);
+      }
       if (starting && !starting.signal.aborted) captureCurrentPosition();
       budgetTimedOut = true;
       masterAbort.abort();
@@ -1286,48 +1358,370 @@ export class PlaybackSourceCoordinator {
     let terminalResult: PlayWithCoordinatorResult | undefined;
     const makeTerminalResult = () => (terminalResult ??= buildTerminalResult());
 
+    const startAuthEpoch = this.authEpoch;
+    const startQqBindEpoch = this.qqBindEpoch;
+    let switchedDuringCachedTakeover = false;
+    const excludeKeysInMainRace = new Set<string>();
+
+    const selectSingleCachedStandbyProvider = (
+      cached: ResolvedCandidateAudio
+    ): SourceProviderDescriptor | null => {
+      const cachedRawKey = String(
+        cached.fromOfficial ? opts.officialProvider?.key || 'official' : cached.source || cached.platform || ''
+      )
+        .trim()
+        .replace(/#verified$/i, '');
+      const cachedService = cachedRawKey ? this.service(cachedRawKey.toLowerCase()) : '';
+      const isOrdinaryStandbyProvider = (provider: SourceProviderDescriptor): boolean => {
+        const cleanKey = provider.key.replace(/#verified$/i, '');
+        const lowerKey = cleanKey.toLowerCase();
+        if (
+          provider.key.endsWith('#verified') ||
+          Boolean((provider as any).__forceServerProbe) ||
+          PINNED_NON_ORDINARY_SOURCE_KEYS.has(lowerKey) ||
+          (!provider.isOfficial && this.cooling(provider.key))
+        ) {
+          return false;
+        }
+        const providerSvc = this.service(provider.key);
+        return !cachedService || providerSvc !== cachedService;
+      };
+
+      const candidates: SourceProviderDescriptor[] = [];
+      for (const fp of opts.fallbackProviders) {
+        if (isOrdinaryStandbyProvider(fp)) candidates.push(fp);
+      }
+      if (candidates.length > 1) {
+        const preferredKey = opts.preferredFallbackKey
+          ? opts.preferredFallbackKey.replace(/#verified$/i, '').toLowerCase()
+          : null;
+        const rank = (key: string): number => {
+          const score = this.sourceScore(key);
+          const norm = key.replace(/#verified$/i, '').toLowerCase();
+          if (preferredKey && norm === preferredKey && score >= 0) {
+            return 1.5 + score * 0.25;
+          }
+          return score;
+        };
+        candidates.sort((a, b) => rank(b.key) - rank(a.key));
+      }
+      if (
+        opts.officialProvider &&
+        !cached.fromOfficial &&
+        isOrdinaryStandbyProvider(opts.officialProvider)
+      ) {
+        if (this.isOfficialSourceStable()) {
+          candidates.unshift(opts.officialProvider);
+        } else {
+          candidates.push(opts.officialProvider);
+        }
+      }
+      return candidates[0] ?? null;
+    };
+
     const runMainFlow = async (): Promise<PlayWithCoordinatorResult> => {
       // 1. Short-TTL Verified URL Cache Hit (instant < 5ms open)
       let forceRefresh = Boolean(opts.forceRefresh);
       if (!retry && (opts.localCandidate || !forceRefresh)) {
         const cached = opts.localCandidate ?? this.getCachedVerifiedUrl(opts.cacheKey);
         if (cached) {
-          try {
-            await startCandidate(cached, captureCurrentPosition(), masterAbort.signal,
-              !opts.localCandidate && /^https?:/i.test(cached.url));
-            if (!masterAbort.signal.aborted) {
-              const playingState: CoordinatorUiState = {
-                status: 'playing',
-                message: '',
-                buffering: false,
-                playLoading: false
-              };
-              emitState(playingState);
-              return {
-                outcome: 'playing',
-                winner: cached,
-                fromCache: true,
-                skippedProbe: true,
-                switchedAfterFailure: false,
-                preservedPositionSec: preservedPosSec,
-                elapsedMs: this.nowFn() - startedAt,
-                maxObservedConcurrency: 0,
-                uiState: playingState
-              };
+          const initialSeekSec = captureCurrentPosition();
+          const isShortTtlRemoteHttpHit = !opts.localCandidate && /^https?:/i.test(cached.url);
+          const canGuardCachedPendingStart = Boolean(
+            isShortTtlRemoteHttpHit &&
+              opts.canReplacePendingStart &&
+              !opts.preserveSourceOrder &&
+              !forceRefresh &&
+              (opts.initialPositionSec ?? 0) <= 0 &&
+              initialSeekSec <= 0 &&
+              preservedPosSec <= 0 &&
+              isOrdinaryShortTtlCachedHttpCandidate(cached)
+          );
+
+          if (!canGuardCachedPendingStart) {
+            try {
+              await startCandidate(
+                cached,
+                initialSeekSec,
+                masterAbort.signal,
+                isShortTtlRemoteHttpHit
+              );
+              if (!masterAbort.signal.aborted) {
+                const playingState: CoordinatorUiState = {
+                  status: 'playing',
+                  message: '',
+                  buffering: false,
+                  playLoading: false
+                };
+                emitState(playingState);
+                return {
+                  outcome: 'playing',
+                  winner: cached,
+                  fromCache: true,
+                  skippedProbe: true,
+                  switchedAfterFailure: false,
+                  preservedPositionSec: preservedPosSec,
+                  elapsedMs: this.nowFn() - startedAt,
+                  maxObservedConcurrency: 0,
+                  uiState: playingState
+                };
+              }
+            } catch {
+              if (masterAbort.signal.aborted) {
+                return makeTerminalResult();
+              }
+              this.invalidateCache(opts.cacheKey);
+              opts.onPhase?.('switching');
+              forceRefresh = true;
             }
-          } catch {
-            if (masterAbort.signal.aborted) {
+          } else {
+            const cachePlayCtrl = new AbortController();
+            const forwardMasterToCache = () => {
+              if (!cachePlayCtrl.signal.aborted) cachePlayCtrl.abort();
+            };
+            masterAbort.signal.addEventListener('abort', forwardMasterToCache, { once: true });
+
+            const standbyCtrl = new AbortController();
+            let standbyTimer: ReturnType<typeof setTimeout> | undefined;
+            let cacheSettled = false;
+            let takeoverSelected:
+              | { candidate: ResolvedCandidateAudio; providerKey: string; startedAt: number }
+              | undefined;
+            let standbyObservedConcurrency = 0;
+
+            const isCachedTakeoverStillAllowed = (): boolean =>
+              !cacheSettled &&
+              !masterAbort.signal.aborted &&
+              !opts.externalSignal?.aborted &&
+              !cachePlayCtrl.signal.aborted &&
+              this.cacheEpoch === startEpoch &&
+              this.authEpoch === startAuthEpoch &&
+              this.qqBindEpoch === startQqBindEpoch &&
+              captureCurrentPosition() <= 0 &&
+              preservedPosSec <= 0 &&
+              Boolean(opts.canReplacePendingStart?.(cached.url));
+
+            const cleanupCachedTakeover = () => {
+              cacheSettled = true;
+              if (standbyTimer !== undefined) {
+                clearTimeout(standbyTimer);
+                standbyTimer = undefined;
+              }
+              if (!standbyCtrl.signal.aborted) {
+                standbyCtrl.abort();
+              }
+              masterAbort.signal.removeEventListener('abort', forwardMasterToCache);
+            };
+
+            const cachePlayOutcome = startCandidate(
+              cached,
+              initialSeekSec,
+              cachePlayCtrl.signal,
+              true,
+              cached.url
+            ).then(
+              () => ({ kind: 'cache-ready' as const }),
+              (error) => ({ kind: 'cache-error' as const, error })
+            );
+
+            const takeoverOutcome = new Promise<{ kind: 'takeover' }>((resolveTakeover) => {
+              standbyTimer = setTimeout(() => {
+                standbyTimer = undefined;
+                if (!isCachedTakeoverStillAllowed()) return;
+                const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+                if (liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS) return;
+                const standbyProvider = selectSingleCachedStandbyProvider(cached);
+                if (!standbyProvider) return;
+
+                const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
+                const resolveTimeoutMs = Math.max(1, Math.min(fullTimeout, liveRemainingBudgetMs));
+                const standbyKey = standbyProvider.key.replace(/#verified$/i, '');
+                const standbyStartedAt = this.nowFn();
+                standbyObservedConcurrency = 2;
+                if (maxObservedConcurrency < 2) {
+                  maxObservedConcurrency = 2;
+                }
+
+                void (async () => {
+                  try {
+                    const rawCand = await standbyProvider.resolve({
+                      signal: standbyCtrl.signal,
+                      skipProbe: false,
+                      forceRefresh: false,
+                      timeoutMs: resolveTimeoutMs
+                    });
+                    if (
+                      standbyCtrl.signal.aborted ||
+                      !isCachedTakeoverStillAllowed() ||
+                      !rawCand?.url ||
+                      rawCand.url === cached.url ||
+                      isSuspiciousTrialAudioUrl(rawCand.url) ||
+                      isRestrictedAudioPreview(rawCand, expectedDurationMs)
+                    ) {
+                      return;
+                    }
+                    const cand: ResolvedCandidateAudio = {
+                      ...rawCand,
+                      source: rawCand.source || standbyProvider.key,
+                      fromOfficial: Boolean(standbyProvider.isOfficial || rawCand.fromOfficial)
+                    };
+                    delivered.add(standbyKey);
+                    const remainingForProbe = Math.max(0, startedAt + budgetMs - this.nowFn());
+                    if (remainingForProbe <= 0) return;
+                    const probePassed = await opts
+                      .probeUrl(cand.url, {
+                        expectedDurationMs,
+                        bitrateBps: cand.br,
+                        timeoutMs: Math.min(PLAYBACK_PROBE_TIMEOUT_MS, remainingForProbe),
+                        signal: standbyCtrl.signal
+                      })
+                      .catch(() => false);
+                    if (
+                      !probePassed ||
+                      standbyCtrl.signal.aborted ||
+                      !isCachedTakeoverStillAllowed()
+                    ) {
+                      return;
+                    }
+                    takeoverSelected = {
+                      candidate: { ...cand, verified: true },
+                      providerKey: standbyKey,
+                      startedAt: standbyStartedAt
+                    };
+                    resolveTakeover({ kind: 'takeover' });
+                  } catch {
+                    // Single standby failed/aborted: keep original cached start undisturbed.
+                  }
+                })();
+              }, PENDING_START_TAKEOVER_DELAY_MS);
+              (standbyTimer as any).unref?.();
+            });
+
+            const cachedRace = await Promise.race([cachePlayOutcome, takeoverOutcome]);
+            cleanupCachedTakeover();
+
+            if (cachedRace.kind === 'cache-ready') {
+              if (!masterAbort.signal.aborted && !cachePlayCtrl.signal.aborted) {
+                const playingState: CoordinatorUiState = {
+                  status: 'playing',
+                  message: '',
+                  buffering: false,
+                  playLoading: false
+                };
+                emitState(playingState);
+                return {
+                  outcome: 'playing',
+                  winner: cached,
+                  fromCache: true,
+                  skippedProbe: true,
+                  switchedAfterFailure: false,
+                  preservedPositionSec: preservedPosSec,
+                  elapsedMs: this.nowFn() - startedAt,
+                  maxObservedConcurrency: standbyObservedConcurrency,
+                  uiState: playingState
+                };
+              }
               return makeTerminalResult();
             }
-            this.invalidateCache(opts.cacheKey);
-            opts.onPhase?.('switching');
-            forceRefresh = true;
+
+            if (cachedRace.kind === 'cache-error') {
+              if (masterAbort.signal.aborted) {
+                return makeTerminalResult();
+              }
+              this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
+              opts.onPhase?.('switching');
+              forceRefresh = true;
+            } else if (takeoverSelected) {
+              // Abort old hung cached load so its late callbacks can never resurrect.
+              this.pendingStartTakeovers += 1;
+              switchedDuringCachedTakeover = true;
+              this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
+              if (!cachePlayCtrl.signal.aborted) {
+                cachePlayCtrl.abort();
+              }
+              opts.onPhase?.('switching');
+
+              const chosen = takeoverSelected;
+              const replacementCtrl = new AbortController();
+              const forwardMasterToReplacement = () => {
+                if (!replacementCtrl.signal.aborted) replacementCtrl.abort();
+              };
+              masterAbort.signal.addEventListener('abort', forwardMasterToReplacement, { once: true });
+              try {
+                await startCandidate(
+                  chosen.candidate,
+                  captureCurrentPosition(),
+                  replacementCtrl.signal,
+                  false
+                );
+                if (!masterAbort.signal.aborted && !replacementCtrl.signal.aborted) {
+                  this.observe(chosen.providerKey, true, this.nowFn() - chosen.startedAt);
+                  this.recordService(chosen.providerKey, true);
+                  const finalWinner: ResolvedCandidateAudio = {
+                    ...chosen.candidate,
+                    verified: true
+                  };
+                  if (finalWinner.fromOfficial) {
+                    this.recordOfficialSuccess();
+                  }
+                  if (!finalWinner.temporaryDowngrade) {
+                    this.setCachedVerifiedUrl(
+                      opts.cacheKey,
+                      finalWinner,
+                      VERIFIED_PLAYBACK_URL_TTL_MS,
+                      false,
+                      startEpoch
+                    );
+                  }
+                  const playingState: CoordinatorUiState = {
+                    status: 'playing',
+                    message: '',
+                    buffering: false,
+                    playLoading: false
+                  };
+                  emitState(playingState);
+                  return {
+                    outcome: 'playing',
+                    winner: finalWinner,
+                    winnerProviderKey: chosen.providerKey,
+                    fromCache: false,
+                    skippedProbe: false,
+                    switchedAfterFailure: true,
+                    preservedPositionSec: preservedPosSec,
+                    elapsedMs: this.nowFn() - startedAt,
+                    maxObservedConcurrency: Math.max(maxObservedConcurrency, 2),
+                    uiState: playingState
+                  };
+                }
+                return makeTerminalResult();
+              } catch {
+                if (!replacementCtrl.signal.aborted) {
+                  replacementCtrl.abort();
+                }
+                if (masterAbort.signal.aborted) {
+                  return makeTerminalResult();
+                }
+                if (chosen.candidate.fromOfficial) {
+                  this.recordOfficialFailure();
+                } else {
+                  opts.onProviderFailure?.(chosen.providerKey);
+                }
+                excludeKeysInMainRace.add(chosen.providerKey);
+                captureCurrentPosition();
+                opts.onPhase?.('switching');
+                forceRefresh = true;
+              } finally {
+                masterAbort.signal.removeEventListener('abort', forwardMasterToReplacement);
+              }
+            }
           }
         }
       }
 
       // 2. Deconflict back-to-back GDStudio sources (pyncmd + gdmusic) so max-2 race hits independent upstreams first
-      const fallbackList: SourceProviderDescriptor[] = [...opts.fallbackProviders];
+      const fallbackList: SourceProviderDescriptor[] = opts.fallbackProviders.filter(
+        (p) => !excludeKeysInMainRace.has(p.key.replace(/#verified$/i, ''))
+      );
       if (!opts.preserveSourceOrder) {
         const pinned = new Set(['custom', 'lxMusic', 'qq-bound']);
         const preferredKey = opts.preferredFallbackKey
@@ -1369,7 +1763,10 @@ export class PlaybackSourceCoordinator {
       }
       let officialAttemptedAndFailed = false;
       if (opts.officialProvider) {
-        if (retry && attemptState.earlyOfficialRetryStarted) {
+        const officialCleanKey = opts.officialProvider.key.replace(/#verified$/i, '');
+        if (excludeKeysInMainRace.has(officialCleanKey)) {
+          officialAttemptedAndFailed = true;
+        } else if (retry && attemptState.earlyOfficialRetryStarted) {
           // 首轮慢网窗口已提前消耗掉唯一一次官方重试，第二轮去重避免出现第三次官方请求。
           officialAttemptedAndFailed = !delivered.has(opts.officialProvider.key);
         } else {
@@ -1425,7 +1822,7 @@ export class PlaybackSourceCoordinator {
         let optimisticClaimed = false;
         let optimisticVerifiedAndFinishing = false;
         let optimisticFailed = false;
-        let switchedAfterFailure = false;
+        let switchedAfterFailure = switchedDuringCachedTakeover;
         let switchingInProgress = false;
         let officialFirstAttemptExited = false;
         const attemptedFallbackServices = new Set<string>();
@@ -1799,7 +2196,7 @@ export class PlaybackSourceCoordinator {
             winnerProviderKey: source?.key,
             fromCache: false,
             skippedProbe: didSkipProbe,
-            switchedAfterFailure: didSwitch,
+            switchedAfterFailure: didSwitch || switchedDuringCachedTakeover,
             preservedPositionSec: preservedPosSec,
             elapsedMs: this.nowFn() - startedAt,
             maxObservedConcurrency,

@@ -21688,3 +21688,582 @@ test("R143 pending-start zero-progress standby backfill recovers idle slot once 
     assert.equal(events.some(e => e.key.endsWith("#verified")), false, "backfill must not enqueue #verified retry");
   }
 });
+
+test("R178 short-TTL cached remote URL pending start >2500ms takes over with verified independent standby while preserving zero-overhead normal hits and race guards", async t => {
+  const { PlaybackSourceCoordinator } = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
+  );
+
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  const waitHonest = (delayMs, timeoutMs, signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+        return;
+      }
+      const limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : Infinity;
+      let done = false;
+      let tDelay = null;
+      let tTimeout = null;
+      const cleanup = () => {
+        if (tDelay) clearTimeout(tDelay);
+        if (tTimeout) clearTimeout(tTimeout);
+        signal?.removeEventListener?.("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (Number.isFinite(limit) && limit <= delayMs) {
+        tTimeout = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(Object.assign(new Error("Resolve timeout"), { name: "TimeoutError", code: "ETIMEDOUT" }));
+        }, limit);
+      } else {
+        tDelay = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve();
+        }, delayMs);
+      }
+    });
+
+  const runCacheScenario = async (setupFn, maxTicksMs = 9500) => {
+    const baseNow = 5_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: baseNow });
+    let lastMockNow = baseNow;
+    const nowRel = () => Date.now() - baseNow;
+    try {
+      const coordinator = new PlaybackSourceCoordinator({
+        nowFn: () => {
+          const cur = Date.now();
+          // Keep virtual clock for assertions made right after t.mock.timers.reset()
+          if (cur < baseNow + 1_000_000) {
+            lastMockNow = cur;
+            return cur;
+          }
+          return lastMockNow;
+        }
+      });
+      const resolves = [];
+      const probes = [];
+      const starts = [];
+      const phases = [];
+      const states = [];
+      const makeProvider = (
+        key,
+        delayMs,
+        {
+          isOfficial = false,
+          empty = false,
+          url,
+          verified = false,
+          freeTrialInfo,
+          time,
+          dt,
+          temporaryDowngrade
+        } = {}
+      ) => ({
+        key,
+        ...(isOfficial ? { isOfficial: true } : {}),
+        resolve: async ({ signal, timeoutMs, skipProbe, forceRefresh }) => {
+          const rec = {
+            key,
+            startAt: nowRel(),
+            endAt: null,
+            timeoutMs,
+            skipProbe,
+            forceRefresh: Boolean(forceRefresh),
+            outcome: null
+          };
+          resolves.push(rec);
+          try {
+            await waitHonest(delayMs, timeoutMs, signal);
+            rec.endAt = nowRel();
+            if (empty) {
+              rec.outcome = "empty";
+              return null;
+            }
+            rec.outcome = "hit";
+            return {
+              url: url || `https://cdn.example/${key}-fresh.mp3`,
+              source: key,
+              platform: key,
+              br: 320_000,
+              ...(verified ? { verified: true } : {}),
+              ...(freeTrialInfo !== undefined ? { freeTrialInfo } : {}),
+              ...(time !== undefined ? { time } : {}),
+              ...(dt !== undefined ? { dt } : {}),
+              ...(temporaryDowngrade ? { temporaryDowngrade: true } : {})
+            };
+          } catch (err) {
+            rec.endAt = nowRel();
+            rec.outcome =
+              err?.name === "AbortError" ? "aborted" : err?.name === "TimeoutError" ? "timeout" : "error";
+            throw err;
+          }
+        }
+      });
+
+      const { job, onTick } = setupFn({
+        coordinator,
+        makeProvider,
+        resolves,
+        probes,
+        starts,
+        phases,
+        states,
+        nowRel,
+        waitHonest
+      });
+      let settled = false;
+      job.then(() => { settled = true; }, () => { settled = true; });
+      await flush();
+      for (let elapsed = 0; elapsed < maxTicksMs && !settled; elapsed += 50) {
+        t.mock.timers.tick(50);
+        await flush();
+        if (onTick) await onTick(nowRel());
+      }
+      const res = await job;
+      return { res, resolves, probes, starts, phases, states, coordinator };
+    } finally {
+      t.mock.timers.reset();
+    }
+  };
+
+  // 1. Normal fast cache hit (<2500ms): immediate start, ZERO extra resolves, ZERO extra probes
+  {
+    const cacheKey = "r178-fast-hit";
+    const { res, resolves, probes, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, probes, starts, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-kuwo.mp3",
+          source: "kuwo",
+          platform: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            canReplacePendingStart: () => true,
+            getPlayerPositionSec: () => 0,
+            officialProvider: makeProvider("official", 100, { isOfficial: true }),
+            fallbackProviders: [makeProvider("kuwo", 100), makeProvider("migu", 100)],
+            probeUrl: async (url) => {
+              probes.push({ url, at: nowRel() });
+              return true;
+            },
+            startPlayer: async (cand, seek, signal, reused) => {
+              starts.push({ url: cand.url, seek, reused, at: nowRel() });
+              await waitHonest(300, Infinity, signal);
+            }
+          })
+        };
+      }
+    );
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.fromCache, true);
+    assert.equal(res.skippedProbe, true);
+    assert.equal(res.switchedAfterFailure, false);
+    assert.equal(res.winner?.url, "https://cdn.example/cached-kuwo.mp3");
+    assert.equal(resolves.length, 0);
+    assert.equal(probes.length, 0);
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].reused, true);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 0);
+  }
+
+  // 2. Cached remote URL hangs >2500ms + independent standby succeeds (even if cand.verified=true, probeUrl MUST run and pass)
+  //    Also verifies same-service exclusion (cached pyncmd skips gdmusic/qq/joox, picks independent migu; excludes custom/lxMusic/qq-bound)
+  {
+    const cacheKey = "r178-stalled-takeover";
+    let lateCachedResolve;
+    const { res, resolves, probes, starts, phases, states, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, probes, starts, phases, states, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-pyncmd.mp3",
+          source: "pyncmd",
+          platform: "pyncmd"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            canReplacePendingStart: (url) => url === "https://cdn.example/cached-pyncmd.mp3",
+            getPlayerPositionSec: () => 0,
+            onPhase: (p) => phases.push({ p, at: nowRel() }),
+            onStateChange: (s) => states.push({ status: s.status, at: nowRel() }),
+            fallbackProviders: [
+              makeProvider("custom", 50),
+              makeProvider("lxMusic", 50),
+              makeProvider("qq-bound", 50),
+              makeProvider("gdmusic", 50),
+              makeProvider("migu", 300, { verified: true }),
+              makeProvider("kuwo", 100)
+            ],
+            probeUrl: async (url, opts) => {
+              probes.push({ url, at: nowRel() });
+              await waitHonest(100, opts?.timeoutMs, opts?.signal);
+              return true;
+            },
+            startPlayer: async (cand, seek, signal, reused) => {
+              const rec = { url: cand.url, source: cand.source, seek, reused: Boolean(reused), at: nowRel(), abortedAt: null };
+              starts.push(rec);
+              if (cand.url === "https://cdn.example/cached-pyncmd.mp3") {
+                await new Promise((resolve, reject) => {
+                  lateCachedResolve = resolve;
+                  signal.addEventListener(
+                    "abort",
+                    () => {
+                      rec.abortedAt = nowRel();
+                      reject(Object.assign(new Error("Aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+                    },
+                    { once: true }
+                  );
+                });
+                return;
+              }
+              await waitHonest(80, Infinity, signal);
+            }
+          })
+        };
+      }
+    );
+
+    // Late resolution of old cached player promise must be a complete no-op
+    lateCachedResolve?.();
+    await flush();
+
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.fromCache, false);
+    assert.equal(res.skippedProbe, false);
+    assert.equal(res.switchedAfterFailure, true);
+    assert.equal(res.winner?.url, "https://cdn.example/migu-fresh.mp3");
+    assert.equal(res.winnerProviderKey, "migu");
+    assert.ok(res.maxObservedConcurrency <= 2);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 1);
+    assert.deepEqual(resolves.map(r => r.key), ["migu"]);
+    assert.equal(resolves[0].startAt, 2500);
+    assert.equal(resolves[0].skipProbe, false);
+    assert.equal(probes.length, 1);
+    assert.equal(probes[0].url, "https://cdn.example/migu-fresh.mp3");
+    assert.equal(starts.length, 2);
+    assert.equal(starts[0].reused, true);
+    assert.ok(starts[0].abortedAt !== null && starts[0].abortedAt >= 2900);
+    assert.equal(starts[1].url, "https://cdn.example/migu-fresh.mp3");
+    assert.equal(starts[1].reused, false);
+    assert.equal(phases.some(x => x.p === "switching"), true);
+    assert.equal(states.filter(s => s.status === "playing").length, 1);
+    assert.equal(coordinator.getCachedVerifiedUrl(cacheKey)?.url, "https://cdn.example/migu-fresh.mp3");
+  }
+
+  // 3. Replacement candidate fails after taking over -> bounded fallback continues cleanly to remaining source
+  {
+    const cacheKey = "r178-takeover-then-start-fail";
+    const { res, resolves, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-kuwo.mp3",
+          source: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            canReplacePendingStart: (url) => url === "https://cdn.example/cached-kuwo.mp3",
+            getPlayerPositionSec: () => 0,
+            fallbackProviders: [
+              makeProvider("migu", 200),
+              makeProvider("pyncmd", 200)
+            ],
+            probeUrl: async (_url, opts) => {
+              await waitHonest(50, opts?.timeoutMs, opts?.signal);
+              return true;
+            },
+            startPlayer: async (cand, _seek, signal) => {
+              starts.push({ url: cand.url, at: nowRel() });
+              if (cand.url === "https://cdn.example/cached-kuwo.mp3") {
+                await new Promise((_, reject) => {
+                  signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+                });
+              }
+              if (cand.url === "https://cdn.example/migu-fresh.mp3") {
+                throw new Error("Decode error on replacement");
+              }
+              await waitHonest(50, Infinity, signal);
+            }
+          })
+        };
+      }
+    );
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.fromCache, false);
+    assert.equal(res.switchedAfterFailure, true);
+    assert.equal(res.winner?.url, "https://cdn.example/pyncmd-fresh.mp3");
+    assert.equal(coordinator.getCachedVerifiedUrl(cacheKey)?.url, "https://cdn.example/pyncmd-fresh.mp3");
+    assert.ok(resolves.some(r => r.key === "pyncmd"));
+  }
+
+  // 4. Same URL / trial preview / short duration / probe failure: must NOT interrupt original cached pending start
+  for (const [label, badCfg] of [
+    ["same-url", { url: "https://cdn.example/cached-orig.mp3", probeOk: true }],
+    ["free-trial", { freeTrialInfo: { start: 0, end: 30 }, probeOk: true }],
+    ["short-duration", { time: 30_000, probeOk: true }],
+    ["probe-failed", { probeOk: false }]
+  ]) {
+    const cacheKey = `r178-no-takeover-${label}`;
+    let finishOriginal;
+    const { res, resolves, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-orig.mp3",
+          source: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            canReplacePendingStart: () => true,
+            getPlayerPositionSec: () => 0,
+            fallbackProviders: [
+              makeProvider("migu", 200, {
+                url: badCfg.url,
+                verified: true,
+                freeTrialInfo: badCfg.freeTrialInfo,
+                time: badCfg.time
+              }),
+              makeProvider("pyncmd", 200)
+            ],
+            probeUrl: async (_url, opts) => {
+              await waitHonest(50, opts?.timeoutMs, opts?.signal);
+              return badCfg.probeOk;
+            },
+            startPlayer: async (cand, _seek, signal) => {
+              const rec = { url: cand.url, aborted: false, at: nowRel() };
+              starts.push(rec);
+              await new Promise((resolve, reject) => {
+                finishOriginal = resolve;
+                signal.addEventListener("abort", () => {
+                  rec.aborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+              });
+            }
+          }),
+          onTick: (now) => {
+            // Original cached player finally finishes buffering at 3600ms after standby was rejected
+            if (now === 3600) finishOriginal?.();
+          }
+        };
+      }
+    );
+    assert.equal(res.outcome, "playing", label);
+    assert.equal(res.fromCache, true, label);
+    assert.equal(res.switchedAfterFailure, false, label);
+    assert.equal(res.winner?.url, "https://cdn.example/cached-orig.mp3", label);
+    assert.equal(starts.length, 1, label);
+    assert.equal(starts[0].aborted, false, label);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 0, label);
+    assert.deepEqual(resolves.map(r => r.key), ["migu"], `${label}: at most 1 standby resolve`);
+  }
+
+  // 5. Late races during standby resolve/probe (user pause/offline via canReplacePendingStart=false, progress>0, auth/cache epoch bump, track switch cancel)
+  for (const raceMode of ["paused-or-offline", "progress-advanced", "auth-epoch-changed", "track-switched"]) {
+    const cacheKey = `r178-race-${raceMode}`;
+    const extCtrl = new AbortController();
+    let allowReplace = true;
+    let livePosSec = 0;
+    let finishOriginal;
+    const { res, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-race.mp3",
+          source: "kuwo"
+        });
+        if (raceMode === "auth-epoch-changed") {
+          // Pre-populate a newer cache entry after epoch bump at t=2700ms to ensure neither takeover nor stale cache deletion happens
+        }
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 4500,
+            externalSignal: extCtrl.signal,
+            canReplacePendingStart: (url) => allowReplace && url === "https://cdn.example/cached-race.mp3",
+            getPlayerPositionSec: () => livePosSec,
+            fallbackProviders: [makeProvider("migu", 300, { verified: true })],
+            probeUrl: async (_url, opts) => {
+              await waitHonest(200, opts?.timeoutMs, opts?.signal);
+              return true;
+            },
+            startPlayer: async (cand, _seek, signal) => {
+              const rec = { url: cand.url, aborted: false };
+              starts.push(rec);
+              await new Promise((resolve, reject) => {
+                finishOriginal = resolve;
+                signal.addEventListener("abort", () => {
+                  rec.aborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+              });
+            }
+          }),
+          onTick: (now) => {
+            if (now === 2700) {
+              if (raceMode === "paused-or-offline") allowReplace = false;
+              else if (raceMode === "progress-advanced") livePosSec = 0.6;
+              else if (raceMode === "auth-epoch-changed") {
+                coordinator.bumpAuthContext();
+                coordinator.setCachedVerifiedUrl(cacheKey, {
+                  url: "https://cdn.example/new-account-entry.mp3",
+                  source: "official"
+                });
+              } else if (raceMode === "track-switched") {
+                extCtrl.abort();
+              }
+            }
+            if (now === 3300 && raceMode !== "auth-epoch-changed" && raceMode !== "track-switched") {
+              finishOriginal?.();
+            }
+          }
+        };
+      }
+    );
+    if (raceMode === "track-switched") {
+      assert.equal(res.outcome, "cancelled", raceMode);
+      assert.equal(starts.length, 1, raceMode);
+      assert.equal(coordinator.getPendingStartTakeoverCount(), 0, raceMode);
+    } else if (raceMode === "auth-epoch-changed") {
+      // Timed out at 4500ms without taking over, AND must NOT evict the new-epoch cache entry!
+      assert.equal(res.outcome, "timeout", raceMode);
+      assert.equal(starts.length, 1, raceMode);
+      assert.equal(coordinator.getPendingStartTakeoverCount(), 0, raceMode);
+      assert.equal(
+        coordinator.getCachedVerifiedUrl(cacheKey)?.url,
+        "https://cdn.example/new-account-entry.mp3",
+        "budget timeout on old attempt must not delete a new-epoch cache entry"
+      );
+    } else {
+      assert.equal(res.outcome, "playing", raceMode);
+      assert.equal(res.fromCache, true, raceMode);
+      assert.equal(starts.length, 1, raceMode);
+      assert.equal(starts[0].aborted, false, raceMode);
+      assert.equal(coordinator.getPendingStartTakeoverCount(), 0, raceMode);
+    }
+  }
+
+  // 6. Exclusions: localCandidate, non-HTTP cached URL, manual preserveSourceOrder, forceRefresh, resume (initialPositionSec>0), missing canReplacePendingStart, bound/custom/downgrade cached candidate
+  for (const [label, exCfg] of [
+    ["local-candidate", { localCandidate: { url: "local:///disk.flac", source: "cache", verified: true } }],
+    ["non-http-cached", { cachedCand: { url: "local:///song.mp3", source: "local" } }],
+    ["manual-source-order", { preserveSourceOrder: true }],
+    ["force-refresh", { forceRefresh: true }],
+    ["resume-seek", { initialPositionSec: 18 }],
+    ["no-can-replace", { noCanReplace: true }],
+    ["custom-cached", { cachedCand: { url: "https://cdn.example/custom.mp3", source: "custom" } }],
+    ["temp-downgrade-cached", { cachedCand: { url: "https://cdn.example/low.mp3", source: "official", temporaryDowngrade: true } }]
+  ]) {
+    const cacheKey = `r178-excl-${label}`;
+    const { res, resolves, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, waitHonest }) => {
+        if (!exCfg.localCandidate) {
+          coordinator.setCachedVerifiedUrl(
+            cacheKey,
+            exCfg.cachedCand || { url: "https://cdn.example/cached-excl.mp3", source: "kuwo" }
+          );
+        }
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            localCandidate: exCfg.localCandidate,
+            expectedDurationMs: 210_000,
+            initialPositionSec: exCfg.initialPositionSec || 0,
+            preserveSourceOrder: Boolean(exCfg.preserveSourceOrder),
+            forceRefresh: Boolean(exCfg.forceRefresh),
+            budgetMs: 4000,
+            ...(exCfg.noCanReplace ? {} : { canReplacePendingStart: () => true }),
+            getPlayerPositionSec: () => exCfg.initialPositionSec || 0,
+            fallbackProviders: [makeProvider("migu", 100)],
+            probeUrl: async () => true,
+            startPlayer: async (cand, _seek, signal) => {
+              if (exCfg.forceRefresh) {
+                await waitHonest(50, Infinity, signal);
+                return;
+              }
+              await new Promise((_, reject) => {
+                signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+              });
+            }
+          })
+        };
+      }
+    );
+    if (exCfg.forceRefresh) {
+      assert.equal(res.outcome, "playing", label);
+      assert.equal(res.fromCache, false, label);
+    } else {
+      assert.equal(res.outcome, "timeout", label);
+      assert.equal(resolves.length, 0, `${label}: must not launch standby backfill on excluded cache hit`);
+      assert.equal(coordinator.getPendingStartTakeoverCount(), 0, label);
+    }
+  }
+
+  // 7. Both cached start and standby resolve/probe hang forever -> still times out strictly on schedule without extending budget, and invalidates stale same-url cache
+  {
+    const cacheKey = "r178-all-hung-timeout";
+    const { res, resolves, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/hung-cached.mp3",
+          source: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 6000,
+            startupWindowMs: 2000,
+            canReplacePendingStart: () => true,
+            getPlayerPositionSec: () => 0,
+            fallbackProviders: [makeProvider("migu", 50_000), makeProvider("pyncmd", 50_000)],
+            probeUrl: async () => new Promise(() => {}),
+            startPlayer: async (cand, _seek, signal) => {
+              const rec = { url: cand.url, aborted: false };
+              starts.push(rec);
+              await new Promise((_, reject) => {
+                signal.addEventListener("abort", () => {
+                  rec.aborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+              });
+            }
+          })
+        };
+      },
+      9000
+    );
+    assert.equal(res.outcome, "timeout");
+    assert.equal(res.elapsedMs, 6000, "starts at t=0 -> deadline min(0+2000, 6000+2000)=2000, expires strictly at 6000ms budget without extension");
+    assert.equal(resolves.length, 1, "at most 1 standby source resolved (max 2 ways total)");
+    assert.ok(
+      resolves[0].outcome === "timeout" || resolves[0].outcome === "aborted",
+      "hung standby resolver bounded and cleaned up on budget timeout"
+    );
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].aborted, true);
+    assert.equal(coordinator.getCachedVerifiedUrl(cacheKey), null, "stalled cached entry invalidated on budget expiry");
+  }
+});
