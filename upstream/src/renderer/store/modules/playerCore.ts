@@ -72,7 +72,11 @@ import {
 } from '@/utils/selfHostedLibrary';
 import type { Platform, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
-import { preferDownloadedTrack } from '@/services/downloadClient';
+import {
+  preferAndroidDownloadedTrack,
+  preferDownloadedTrack,
+  shouldSkipAndroidRemotePrepare
+} from '@/services/downloadClient';
 import {
   getActiveNativeHowl,
   getNativeCapabilities,
@@ -1041,6 +1045,16 @@ export const usePlayerCoreStore = defineStore(
         canPrepare(Boolean(settings.setData?.powerSavingMode)) &&
         playbackSourceCoordinator.getCacheEpoch() === startEpoch;
       if (!valid()) return false;
+      const onAndroid = isAndroid() && !isIOSNativeEnv();
+      if (
+        onAndroid && shouldSkipAndroidRemotePrepare(song, {
+          isRealAndroid: onAndroid,
+          downloadedIds: useOfflineAvailabilityStore().downloadedIds,
+          hasManualSourceConfig: () => SongSourceConfigManager.isManualConfig(song.id)
+        })
+      ) {
+        return false;
+      }
       let url = song.playMusicUrl;
       if (urlOnly) {
         // Second-track prefetch only resolves & caches an official URL for uncached NetEase numeric tracks.
@@ -1191,7 +1205,7 @@ export const usePlayerCoreStore = defineStore(
       music: SongResult,
       shouldPlay: boolean = true,
       resumePosition?: number,
-      options?: { suppressFailureToast?: boolean }
+      options?: { suppressFailureToast?: boolean; manualSourceHandoff?: boolean }
     ): Promise<PlayMusicOutcome> => {
       playbackSessionEpoch += 1;
       disposeSourceLearner();
@@ -1362,11 +1376,41 @@ export const usePlayerCoreStore = defineStore(
               });
 
         const idStr = String(originalMusic.id || '').trim();
+        const isRealAndroidEnv = isAndroid() && !isIOSNativeEnv();
         if (isElectron && window.electron?.ipcRenderer) {
           await preferDownloadedTrack(originalMusic, window.electron.ipcRenderer);
           if (!playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
+          }
+        } else if (isRealAndroidEnv) {
+          const availability = useOfflineAvailabilityStore();
+          const downloadedIds = availability.downloadedIds;
+          const isPlaybackAttemptStillActive = () =>
+            playbackRequestManager.isRequestValid(requestId) &&
+            (!shouldPlay || (play.value && userPlayIntent.value));
+          const dlOutcome = await preferAndroidDownloadedTrack(originalMusic, {
+            ipc: getNativeIpc(),
+            downloadedIds,
+            availabilityInitialized: availability.initialized,
+            isOffline: isOfflineNow(),
+            hasManualSourceConfig: () =>
+              options?.manualSourceHandoff || SongSourceConfigManager.isManualConfig(originalMusic.id),
+            isStillActive: isPlaybackAttemptStillActive,
+            onStaleDownloaded: (staleId) => {
+              // Don't invalidate a fresh download or a newer scan during the async query.
+              if (availability.downloadedIds === downloadedIds && downloadedIds.has(staleId)) {
+                const next = new Set(downloadedIds);
+                next.delete(staleId);
+                availability.downloadedIds = next;
+              }
+            }
+          });
+          if (dlOutcome === 'cancelled' || !isPlaybackAttemptStillActive()) {
+            return 'cancelled';
+          }
+          if (dlOutcome === 'matched' && availability.downloadedIds === downloadedIds) {
+            availability.markDownloaded(idStr);
           }
         } else if (
           isAndroid() &&
@@ -1465,8 +1509,13 @@ export const usePlayerCoreStore = defineStore(
           isAndroidAudioCached(originalMusic.id, currentQuality);
 
         // Keep the selected item pending during a signal loss. Local and self-hosted LAN music still start immediately.
-        if (shouldPlay && !isDirectPlaybackInput && !hitAndroidDiskCacheEarly && isOfflineNow() &&
-            !useOfflineAvailabilityStore().isOfflinePlayable(originalMusic)) {
+        if (
+          shouldPlay &&
+          !isDirectPlaybackInput &&
+          !hitAndroidDiskCacheEarly &&
+          isOfflineNow() &&
+          (isRealAndroidEnv || !useOfflineAvailabilityStore().isOfflinePlayable(originalMusic))
+        ) {
           if (!await waitWhileOffline()) return 'cancelled';
           if (!isBiliInput && !originalMusic.isPodcast) originalMusic.playMusicUrl = undefined;
         }
@@ -2263,7 +2312,11 @@ export const usePlayerCoreStore = defineStore(
 
         playMusic.value = updatedPlayMusic;
         playMusicUrl.value = updatedPlayMusic.playMusicUrl as string;
-        if (isElectron && updatedPlayMusic.isDownloadedTrack) {
+        if (
+          (isElectron ||
+            (isRealAndroidEnv && Boolean(updatedPlayMusic.playMusicUrl?.startsWith('local:///')))) &&
+          updatedPlayMusic.isDownloadedTrack
+        ) {
           // 不把本机路径回写到可同步的在线歌曲。断网时跳过网络封面请求。
           if (!isOfflineNow()) refreshCoverColors();
         } else {
@@ -2706,6 +2759,7 @@ export const usePlayerCoreStore = defineStore(
       },
       startHandoff: async (candidateSong, seekSec) => {
         const playPromise = handlePlayMusicWithOutcome(candidateSong, true, seekSec, {
+          manualSourceHandoff: true,
           suppressFailureToast: true
         });
         const handoffEpoch = playbackSessionEpoch;
@@ -2716,6 +2770,7 @@ export const usePlayerCoreStore = defineStore(
         const rollbackSong = resolveRollbackSong(snapshot);
         if (!rollbackSong) return false;
         const outcome = await handlePlayMusicWithOutcome(rollbackSong, true, seekSec, {
+          manualSourceHandoff: true,
           suppressFailureToast: true
         });
         return outcome === 'playing';

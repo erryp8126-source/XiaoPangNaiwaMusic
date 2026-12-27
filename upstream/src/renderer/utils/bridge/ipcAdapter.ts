@@ -4,6 +4,7 @@ import {
   getNativeCapabilities,
   invokeAndroidAsync,
   isAndroid,
+  isIOSNativeEnv,
   offAndroidEvent,
   onAndroidEvent
 } from './core';
@@ -61,6 +62,20 @@ export const androidIpcAdapter: NativeIpcAdapter = {
         return invokeAndroidAsync('get-downloads-path', {});
       case 'get-downloaded-music':
         return invokeAndroidAsync('get-downloaded-music', {});
+      case 'check-song-downloaded': {
+        if (isIOSNativeEnv()) {
+          return { isDownloaded: false };
+        }
+        const rawId = args[0];
+        const songId =
+          typeof rawId === 'string' || (typeof rawId === 'number' && Number.isFinite(rawId))
+            ? String(rawId).trim()
+            : '';
+        if (!songId || songId === '0') {
+          return { isDownloaded: false };
+        }
+        return invokeAndroidAsync('check-song-downloaded', { songId }, 800);
+      }
       case 'check-file-exists':
         return invokeAndroidAsync('check-file-exists', { path: args[0] || '' });
       case 'delete-downloaded-music':

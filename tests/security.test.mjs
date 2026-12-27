@@ -17025,16 +17025,19 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     [
       "virtual:r82-hooks",
       `export const useLyrics = () => ({ loadLrc: async () => ({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false }) });
-       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m, playMusicUrl: '' }) });`,
+       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m, playMusicUrl: m.playMusicUrl || '' }) });`,
     ],
     [
       "virtual:r82-audio",
       `export const isPlaybackCancelledError = () => false;
        export const audioService = {
          on() {}, off() {},
-         play: async () => ({ stop() {}, unload() {}, seek: () => 0 }),
+         play: async (url, track) => {
+           globalThis.__r82Env.plays.push({ url, track });
+           return globalThis.__r82Env.sound = { stop() {}, off() {}, unload() {}, seek: () => 0 };
+         },
          stop() {}, pause() {},
-         getCurrentSound: () => null, getCurrentTrack: () => null,
+         getCurrentSound: () => globalThis.__r82Env.sound || null, getCurrentTrack: () => null,
          setPlaybackRate() {}, setVolume() {},
          isActuallyPlaying: () => false, forceResetOperationLock() {},
          getAudioOutputDevices: async () => [], setAudioOutputDevice: async () => true,
@@ -17055,13 +17058,13 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
        };`,
     ],
     ["virtual:r82-preload", `export const preloadService = { consume: () => undefined, cancel() {}, load: async () => ({ unload() {} }) };`],
-    ["virtual:r82-song-cfg", `export const SongSourceConfigManager = { clearTriedSources() {}, getConfig: () => null, setConfig() {} };`],
+    ["virtual:r82-song-cfg", `export const SongSourceConfigManager = { clearTriedSources() {}, getConfig: () => null, isManualConfig: (id) => globalThis.__r82Env.manualId === id, setConfig() {} };`],
     ["virtual:r82-utils", `export const isElectron = false; export const getImgUrl = (u) => u || '';`],
     ["virtual:r82-linear", `export const getImageLinearBackground = async () => ({ backgroundColor: '#111', primaryColor: '#fff' });`],
     ["virtual:r82-toast", `export const showFloatingToast = () => {}; export const showBottomToast = () => {};`],
     [
       "virtual:r82-stores",
-      `export const useOfflineAvailabilityStore = () => ({ get isOffline() { return Boolean(globalThis.__r82Env?.offline); }, markCached() {} });
+      `export const useOfflineAvailabilityStore = () => globalThis.__r82Env.availability;
        export const usePlayHistoryStore = () => ({ addMusic() {}, addPodcast() {} });
        export const useSettingsStore = () => ({
          get setData() {
@@ -17125,6 +17128,7 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
   const prevNavigator = globalThis.navigator;
   const prevLocalStorage = globalThis.localStorage;
   const prevEnv = globalThis.__r82Env;
+  const pendingTimers = new Set();
   const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   let urlCalls = 0;
   try {
@@ -17150,7 +17154,11 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
       addEventListener: (t, fn) => winListeners.set(t, fn),
       removeEventListener: (t) => winListeners.delete(t),
       dispatchEvent: () => true,
-      setTimeout: (...args) => setTimeout(...args),
+      setTimeout: (...args) => {
+        const handle = setTimeout(...args);
+        pendingTimers.add(handle);
+        return handle;
+      },
       clearTimeout: (...args) => clearTimeout(...args),
     };
     Object.defineProperty(globalThis, "navigator", {
@@ -17163,6 +17171,14 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     };
     globalThis.__r82Env = {
       offline: false,
+      plays: [],
+      availability: {
+        initialized: true,
+        get isOffline() { return globalThis.__r82Env.offline; },
+        downloadedIds: new Set(),
+        markCached() {},
+        markDownloaded(id) { this.downloadedIds.add(String(id)); }
+      },
       powerSavingMode: false,
       getMusicUrl: async (id) => {
         urlCalls += 1;
@@ -17216,7 +17232,52 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     assert.equal(await core.prepareNextSong(nextSong, () => true, { urlOnly: true }), true);
     assert.equal(urlCalls, baseCalls + 1);
     core.cancelPreparation();
+
+    // Use the actual player core, bridge, and download client. Only the device and decoder are fake.
+    const { resolvePendingNativeCallback } = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/bridge/core.ts")).href}?r82_spec=1`
+    );
+    const env = globalThis.__r82Env;
+    const downloaded = { ...nextSong, id: 92003, playMusicUrl: "https://audio.example/remote.mp3" };
+    const original = structuredClone(downloaded);
+    env.availability.downloadedIds.add("92003");
+    assert.equal(await core.prepareNextSong({ ...downloaded, playMusicUrl: "" }, () => true, { urlOnly: true }), false);
+    assert.equal(urlCalls, baseCalls + 1);
+    const lookups = [];
+    const rawPath = "/storage/Music/已下载 %+#.mp3";
+    globalThis.window.AlgerAndroid.invokeAsync = (cb, action, data) => {
+      lookups.push([action, JSON.parse(data)]);
+      resolvePendingNativeCallback(cb, true, JSON.stringify({ isDownloaded: true, path: rawPath }));
+    };
+    env.offline = true;
+    assert.equal(await core.handlePlayMusicWithOutcome(downloaded, true), "playing");
+    assert.deepEqual(lookups, [["check-song-downloaded", { songId: "92003" }]]);
+    assert.equal(env.plays.at(-1).url, "local:///" + encodeURIComponent(rawPath));
+    assert.equal(env.plays.at(-1).track.isDownloadedTrack, true);
+    assert.deepEqual(downloaded, original);
+    assert.equal(urlCalls, baseCalls + 1);
+
+    env.offline = false;
+    for (const manualSourceHandoff of [true, false]) {
+      env.manualId = manualSourceHandoff ? null : downloaded.id;
+      assert.equal(await core.handlePlayMusicWithOutcome(downloaded, true, 0, { manualSourceHandoff }), "playing");
+      assert.equal(env.plays.at(-1).url, original.playMusicUrl);
+    }
+    assert.equal(lookups.length, 1, "neither a one-off handoff nor a saved manual source may be overridden");
+    env.manualId = null;
+
+    const started = Promise.withResolvers();
+    globalThis.window.AlgerAndroid.invokeAsync = (cb) => started.resolve(cb);
+    const countBeforePause = env.plays.length;
+    const pending = core.handlePlayMusicWithOutcome(downloaded, true);
+    const cb = await started.promise;
+    await core.handlePause();
+    resolvePendingNativeCallback(cb, true, JSON.stringify({ isDownloaded: true, path: rawPath }));
+    assert.equal(await pending, "cancelled");
+    assert.equal(env.plays.length, countBeforePause);
+    assert.deepEqual(downloaded, original);
   } finally {
+    for (const handle of pendingTimers) clearTimeout(handle);
     hook.deregister();
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
@@ -17597,7 +17658,7 @@ test("R84: safe AMLL TTML subset parsing, lyric quality selection, translation a
     ["virtual:r84-reqmgr", `export const playbackRequestManager = { isRequestValid: () => true };`],
     ["virtual:r84-offline", `export const useOfflineAvailabilityStore = () => ({ isOffline: false });`],
     ["virtual:r84-songcfg", `export const SongSourceConfigManager = { getConfig: () => null };`],
-    ["virtual:r84-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false;`],
+    ["virtual:r84-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false; export const isRealAndroid = false;`],
     ["virtual:r84-linear", `export const getImageLinearBackground = async () => ({});`],
     ["virtual:r84-feedback", `export const notifyPlaybackBufferingRetry = () => {};`],
   ]);
@@ -18549,8 +18610,11 @@ test("R87-1: getSongDetail preserves isolated manual/downgrade URLs against part
     ["virtual:r87-offline", `export const useOfflineAvailabilityStore = () => ({ isOffline: false });`],
     ["virtual:r87-settings", `export const useSettingsStore = () => ({ setData: globalThis.__r87Env.settingsData });`],
     ["virtual:r87-songcfg", `export const SongSourceConfigManager = { getConfig: () => null };`],
-    ["virtual:r87-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false;`],
-    ["virtual:r87-linear", `export const getImageLinearBackground = async () => ({ backgroundColor: "#111", primaryColor: "#222" });`],
+    ["virtual:r87-utils", `export const getImgUrl = (u) => u || ""; export const isElectron = false; export const isRealAndroid = true;`],
+    ["virtual:r87-linear", `export const getImageLinearBackground = async () => {
+      globalThis.__r87Env.colorReads = (globalThis.__r87Env.colorReads ?? 0) + 1;
+      return { backgroundColor: "#111", primaryColor: "#222" };
+    };`],
     ["virtual:r87-feedback", `export const notifyPlaybackBufferingRetry = () => {};`],
   ]);
 
@@ -18633,6 +18697,15 @@ test("R87-1: getSongDetail preserves isolated manual/downgrade URLs against part
     const switchMod = await import(`${pathToFileURL(path.join(rendererRoot, "services/manualSourceSwitch.ts")).href}?r87=1`);
     const { getSongDetail } = hooksMod.useSongDetail();
 
+    const localUrl = "local:///" + encodeURIComponent("/storage/Music/歌曲 #1.mp3");
+    const downloaded = await getSongDetail({
+      id: 7000, isDownloadedTrack: true, playMusicUrl: localUrl, expiredAt: 1
+    }, "req-downloaded");
+    assert.equal(downloaded.playMusicUrl, localUrl);
+    assert.equal(globalThis.__r87Env.colorReads ?? 0, 0, "Android download must not wait for the cover");
+    assert.equal(getMusicUrlCalls, 0);
+    assert.equal(partialChecks, 0);
+
     // 1. Isolated manual candidate keeps verified URL and skips partial cache check & getSongUrl
     getMusicUrlCalls = 0;
     partialChecks = 0;
@@ -18647,6 +18720,7 @@ test("R87-1: getSongDetail preserves isolated manual/downgrade URLs against part
       expiredAt: manualFutureExp,
     }, "req-manual");
     assert.equal(manualRes.playMusicUrl, "https://manual.example.com/pinned.mp3");
+    assert.equal(globalThis.__r87Env.colorReads, 1, "Preserve the ordinary manual-source route");
     assert.equal(manualRes.discardPartialAudioCache, false);
     assert.equal(manualRes.expiredAt, manualFutureExp, "Valid existing future expiry must not be blindly extended");
     assert.equal(partialChecks, 0);

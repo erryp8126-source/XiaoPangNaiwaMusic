@@ -125,3 +125,120 @@ export async function preferDownloadedTrack(
     track.playbackMeta = undefined;
   }
 }
+
+type AndroidTrackForDownload = TrackForDownload & {
+  bvid?: string;
+  isPodcast?: boolean;
+  program?: unknown;
+  manualSourceNoCache?: boolean;
+  temporaryDowngrade?: boolean;
+  _playbackCacheEpoch?: unknown;
+};
+
+type AndroidDownloadedLookupOptions = {
+  ipc?: Pick<NativeIpcAdapter, 'invoke'> | null;
+  downloadedIds?: ReadonlySet<string> | null;
+  availabilityInitialized?: boolean;
+  isOffline?: boolean;
+  hasManualSourceConfig?: () => boolean;
+  isStillActive?: () => boolean;
+  onStaleDownloaded?: (songId: string) => void;
+};
+
+export type AndroidDownloadedLookupOutcome =
+  | 'matched'
+  | 'not-downloaded'
+  | 'skipped'
+  | 'cancelled'
+  | 'error';
+
+function androidDownloadId(track: AndroidTrackForDownload): string {
+  if (
+    track.source === 'local' ||
+    track.source === 'bilibili' ||
+    track.bvid ||
+    track.isPodcast ||
+    track.program ||
+    track.manualSourceNoCache ||
+    track.temporaryDowngrade
+  ) return '';
+
+  const id = track.id;
+  if (typeof id === 'number') return Number.isSafeInteger(id) && id > 0 ? String(id) : '';
+  const key = typeof id === 'string' ? id.trim() : '';
+  return /^(?:[1-9]\d*|(?:ext|sh)_[^/\\\x00-\x1f]+)$/.test(key) ? key : '';
+}
+
+function androidDownloadUrl(path: unknown): string | undefined {
+  // The native index returns a raw filesystem path, never an already encoded URI.
+  if (
+    typeof path !== 'string' ||
+    !/^\/[^/]/.test(path) ||
+    /[\\\x00-\x1f]|\/\.{1,2}(?:\/|$)/.test(path) ||
+    !path.slice(1).trim()
+  ) return;
+  try {
+    return 'local:///' + encodeURIComponent(path);
+  } catch {
+    return; // Malformed UTF-16 from a damaged index.
+  }
+}
+
+export function shouldSkipAndroidRemotePrepare(
+  track: AndroidTrackForDownload,
+  options: Pick<AndroidDownloadedLookupOptions, 'downloadedIds' | 'hasManualSourceConfig'> & {
+    isRealAndroid: boolean;
+  }
+): boolean {
+  if (!options.isRealAndroid || !track) return false;
+  const id = androidDownloadId(track);
+  return Boolean(
+    id && !id.startsWith('sh_') &&
+    (track.playMusicUrl?.startsWith('local://') || track.isDownloadedTrack || options.downloadedIds?.has(id)) &&
+    !options.hasManualSourceConfig?.()
+  );
+}
+
+// Only mutate the per-request copy. A timed-out bridge says nothing about the disk index.
+export async function preferAndroidDownloadedTrack(
+  track: AndroidTrackForDownload,
+  options: AndroidDownloadedLookupOptions
+): Promise<AndroidDownloadedLookupOutcome> {
+  if (!track || track.playMusicUrl?.startsWith('local://')) return 'skipped';
+  const songId = androidDownloadId(track);
+  if (!songId || !options.ipc) return 'skipped';
+  if (
+    options.availabilityInitialized && !track.isDownloadedTrack &&
+    !options.isOffline && !options.downloadedIds?.has(songId)
+  ) return 'skipped';
+  if (options.hasManualSourceConfig?.()) return 'skipped';
+
+  let match: { isDownloaded?: unknown; path?: unknown } | undefined;
+  try {
+    match = await options.ipc.invoke('check-song-downloaded', songId);
+  } catch {
+    // Keep the original online route on IPC errors.
+  }
+  if (options.isStillActive && !options.isStillActive()) return 'cancelled';
+
+  const url = match?.isDownloaded === true && androidDownloadUrl(match.path);
+  if (url) {
+    track.playMusicUrl = url;
+    track.isDownloadedTrack = true;
+    track.playbackMeta = undefined;
+    track.expiredAt = undefined;
+    delete track._playbackCacheEpoch;
+    return 'matched';
+  }
+
+  if (track.isDownloadedTrack) {
+    track.isDownloadedTrack = false;
+    if (track.playMusicUrl && !/^https?:\/\//i.test(track.playMusicUrl)) {
+      track.playMusicUrl = undefined;
+    }
+    track.playbackMeta = undefined;
+  }
+  if (match?.isDownloaded !== false) return 'error';
+  options.onStaleDownloaded?.(songId);
+  return 'not-downloaded';
+}

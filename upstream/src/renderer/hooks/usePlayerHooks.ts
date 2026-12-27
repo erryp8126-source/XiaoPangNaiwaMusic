@@ -8,7 +8,7 @@ import { VERIFIED_PLAYBACK_URL_TTL_MS } from '@/services/playbackSourceCoordinat
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import { useOfflineAvailabilityStore } from '@/store/modules/offlineAvailability';
 import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
-import { getImgUrl, isElectron } from '@/utils';
+import { getImgUrl, isElectron, isRealAndroid } from '@/utils';
 import { isRestrictedAudioPreview } from '@/utils/audioPreview';
 import { decodeExternalTrackId, isExternalSong, isExternalTrackId } from '@/utils/externalTrack';
 import { getImageLinearBackground } from '@/utils/linearColor';
@@ -650,8 +650,11 @@ export const useSongDetail = () => {
       const urlPromise = playMusic.playMusicUrl
         ? Promise.resolve(playMusic.playMusicUrl)
         : getSongUrl(playMusic.id, playMusic, false, requestId);
+      const isDownloadedFastStart =
+        Boolean(requestId && playMusic.isDownloadedTrack) &&
+        (isElectron || (isRealAndroid && Boolean(playMusic.playMusicUrl?.startsWith('local:///'))));
       const colorPromise =
-        (isElectron && requestId && playMusic.isDownloadedTrack) ||
+        isDownloadedFastStart ||
         (playMusic.backgroundColor && playMusic.primaryColor)
           ? Promise.resolve({
               backgroundColor: playMusic.backgroundColor,

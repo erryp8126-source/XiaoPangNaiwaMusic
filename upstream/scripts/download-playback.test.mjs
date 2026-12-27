@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { stripTypeScriptTypes } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFile, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,15 @@ import { MusicCacheQueue } from '../src/main/modules/musicCacheQueue.ts';
 import { saveOptionalPreference } from '../src/main/modules/startupPreferences.ts';
 import { createDesktopAudioGuard } from '../src/renderer/services/desktopAudio.ts';
 import { createDownloadRecords } from '../src/renderer/services/downloadRecords.ts';
-import { createDownloadClient, downloadBatch, queueMobileDownload, prepareDownload, preferDownloadedTrack } from '../src/renderer/services/downloadClient.ts';
+import {
+  createDownloadClient,
+  downloadBatch,
+  preferAndroidDownloadedTrack,
+  preferDownloadedTrack,
+  prepareDownload,
+  queueMobileDownload,
+  shouldSkipAndroidRemotePrepare
+} from '../src/renderer/services/downloadClient.ts';
 import {
   buildDownloadItemMenuDescriptors,
   createDownloadTabController,
@@ -106,7 +114,10 @@ import {
   toSelfHostedSongResult,
   validateSelfHostedServerForm
 } from '../src/renderer/utils/selfHostedLibrary.ts';
-import { isLocalFavoriteSupportedSong } from '../src/renderer/utils/bridge/core.ts';
+import {
+  isLocalFavoriteSupportedSong,
+  resolvePendingNativeCallback
+} from '../src/renderer/utils/bridge/core.ts';
 import { compactStoredTrackRecord } from '../src/renderer/utils/storageQuota.ts';
 
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
@@ -8236,4 +8247,144 @@ test('自托管曲库表单校验、回环流 URL 构造、Token 剥离与会话
     ),
     { name: 'AbortError' }
   );
+});
+
+test('安卓单曲查盘只发歌曲 ID，iOS 和非法输入不查，超时 800 ms 不移除下载标记', async (t) => {
+  const adapterUrl = new URL('../src/renderer/utils/bridge/ipcAdapter.ts', import.meta.url).href;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === adapterUrl) {
+        if (specifier === './core') return next(new URL('core.ts', adapterUrl).href, context);
+        if (specifier === '@/utils/shortcutToast') {
+          return { url: 'data:text/javascript,export function showBottomToast(){}', shortCircuit: true };
+        }
+      }
+      return next(specifier, context);
+    }
+  });
+  const { androidIpcAdapter: ipc } = await import(adapterUrl).finally(() => hook.deregister());
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  globalThis.window = {
+    __ALGER_PLATFORM__: 'ios', setTimeout, clearTimeout,
+    AlgerAndroid: { invokeAsync: (cb, action, data) => calls.push({ cb, action, data: JSON.parse(data) }) }
+  };
+  const action = 'check-song-downloaded';
+  assert.deepEqual(await ipc.invoke(action, 186016), { isDownloaded: false });
+  delete window.__ALGER_PLATFORM__;
+  for (const invalid of [0, '', { path: '/x.mp3' }]) {
+    assert.deepEqual(await ipc.invoke(action, invalid), { isDownloaded: false });
+  }
+  assert.equal(calls.length, 0);
+
+  const remote = 'https://example.com/song.mp3';
+  const copy = { id: 186016, playMusicUrl: remote, isDownloadedTrack: true };
+  let settled = false;
+  const pending = preferAndroidDownloadedTrack(copy, {
+    ipc, isOffline: true, onStaleDownloaded: () => assert.fail('IPC 超时不能清除下载标记')
+  }).finally(() => { settled = true; });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, action);
+  assert.deepEqual(calls[0].data, { songId: '186016' });
+  t.mock.timers.tick(799);
+  await setImmediate();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  assert.equal(await pending, 'error');
+  resolvePendingNativeCallback(calls[0].cb, true, JSON.stringify({ isDownloaded: true, path: '/old.mp3' }));
+  assert.equal(copy.playMusicUrl, remote);
+  assert.equal(copy.isDownloadedTrack, false);
+});
+
+test('安卓下载优先保留数字、外部和自托管 ID，路径仅编码一次且不污染原始列表', async () => {
+  const raw = '/storage/Music/中文 空格 # + %25.mp3';
+  for (const id of [186016, 'ext_qq_001', 'sh_nav_9']) {
+    const source = Object.freeze({
+      id, playMusicUrl: 'https://example.com/old.mp3', expiredAt: 1,
+      playbackMeta: { platform: 'qq-bound' }, _playbackCacheEpoch: 7
+    });
+    const copy = { ...source };
+    const ipc = { invoke: async (action, key) => {
+      assert.equal(action, 'check-song-downloaded');
+      assert.equal(key, String(id));
+      return { isDownloaded: true, path: raw };
+    } };
+    assert.equal(await preferAndroidDownloadedTrack(copy, { ipc, availabilityInitialized: false }), 'matched');
+    assert.equal(copy.id, id);
+    assert.equal(copy.playMusicUrl, 'local:///' + encodeURIComponent(raw));
+    assert.equal(copy.isDownloadedTrack, true);
+    assert.equal(copy.playbackMeta, undefined);
+    assert.equal(copy.expiredAt, undefined);
+    assert.equal('_playbackCacheEpoch' in copy, false);
+    assert.equal(source.playMusicUrl, 'https://example.com/old.mp3');
+    assert.equal(source.isDownloadedTrack, undefined);
+  }
+});
+
+test('安卓核实下载时，仅有效未命中清理失效标记，异常、非法路径和取消不改下载集合', async () => {
+  const remote = 'https://example.com/cached.mp3';
+  const pruned = [];
+  const check = async (invoke, isStillActive = () => true) => {
+    const track = { id: 23, isDownloadedTrack: true, playMusicUrl: remote, playbackMeta: { isDownloaded: true } };
+    const outcome = await preferAndroidDownloadedTrack(track, {
+      ipc: { invoke }, downloadedIds: new Set(['23']), isOffline: true,
+      availabilityInitialized: true, onStaleDownloaded: (id) => pruned.push(id), isStillActive
+    });
+    assert.equal(track.playMusicUrl, remote);
+    assert.equal(track.isDownloadedTrack, outcome === 'cancelled');
+    if (outcome !== 'cancelled') assert.equal(track.playbackMeta, undefined);
+    return outcome;
+  };
+  for (const path of ['', 'relative/a.mp3', 'local:///a.mp3', 'https://example.com/a.mp3',
+    '//network/a.mp3', '/storage/../a.mp3', '/storage/\0bad.mp3', '/storage/\ud800.mp3']) {
+    assert.equal(await check(async () => ({ isDownloaded: true, path })), 'error');
+  }
+  assert.equal(await check(async () => { throw new Error('IPC'); }), 'error');
+  for (const isDownloaded of [true, false]) {
+    const response = Promise.withResolvers();
+    let active = true;
+    const pending = check(() => response.promise, () => active);
+    active = false;
+    response.resolve({ isDownloaded, path: '/storage/late.mp3' });
+    assert.equal(await pending, 'cancelled');
+  }
+  assert.deepEqual(pruned, []);
+  assert.equal(await check(async () => ({ isDownloaded: false })), 'not-downloaded');
+  assert.deepEqual(pruned, ['23']);
+});
+
+test('安卓查盘与远端预解析尊重下载索引、手选、临时降档、播客和 B 站', async () => {
+  const downloadedIds = new Set(['42', 'ext_kw_2', 'sh_1']);
+  let calls = 0;
+  const options = {
+    ipc: { invoke: async () => { calls++; return { isDownloaded: false }; } },
+    availabilityInitialized: true, downloadedIds, isRealAndroid: true
+  };
+  for (const track of [
+    { id: 43 }, { id: 42, source: 'local' }, { id: 42, isPodcast: true }, { id: 42, program: { id: 1 } },
+    { id: 42, source: 'bilibili' }, { id: 42, bvid: 'BV1xx411c7mD' },
+    { id: 42, manualSourceNoCache: true }, { id: 42, temporaryDowngrade: true }
+  ]) {
+    assert.equal(await preferAndroidDownloadedTrack(track, options), 'skipped');
+    assert.equal(shouldSkipAndroidRemotePrepare(track, options), false);
+  }
+  for (const id of ['local_1', 'dl_1', 'BV1xx411c7mD', 0, -5, '', 'ext_../bad', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(await preferAndroidDownloadedTrack({ id }, { ...options, isOffline: true }), 'skipped');
+  }
+  const manual = { ...options, hasManualSourceConfig: () => true };
+  assert.equal(await preferAndroidDownloadedTrack({ id: 42 }, manual), 'skipped');
+  assert.equal(await preferAndroidDownloadedTrack({ id: 42, playMusicUrl: 'local:///a.mp3' }, options), 'skipped');
+  assert.equal(calls, 0);
+  assert.equal(shouldSkipAndroidRemotePrepare({ id: 42 }, manual), false);
+  assert.equal(shouldSkipAndroidRemotePrepare({ id: 42 }, { ...options, isRealAndroid: false }), false);
+  assert.equal(shouldSkipAndroidRemotePrepare({ id: 42 }, options), true);
+  assert.equal(shouldSkipAndroidRemotePrepare({ id: 'ext_kw_2' }, options), true);
+  assert.equal(shouldSkipAndroidRemotePrepare({ id: 'sh_1' }, options), false);
+  assert.equal(await preferAndroidDownloadedTrack({ id: 43 }, { ...options, isOffline: true }), 'not-downloaded');
+  assert.equal(calls, 1);
 });
