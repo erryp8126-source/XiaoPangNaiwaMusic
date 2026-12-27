@@ -551,6 +551,7 @@ test("skipProbe=1 high-risk verification: rejects Migu 200 JSON and Kuwo 181521B
   assert.equal(kuwoBody.code, 200);
   assert.equal(kuwoBody.data.source, "kuwo");
   assert.equal(kuwoBody.data.verified, true);
+  assert.equal(kuwoBody.data.br, 128_000);
   assert.equal(kuwoBody.data.url, "https://sycdn.kuwo.cn/full/real_4001298.mp3");
   assert.equal(
     kuwoMediaProbes.filter((u) => u.includes("short_181521")).length,
@@ -614,6 +615,40 @@ test("skipProbe=1 high-risk verification: rejects Migu 200 JSON and Kuwo 181521B
   assert.equal(mediaCalledAfterAbort, false);
 });
 
+test("Kuwo primary and secondary URLs report measured quality only after passing the original size check", async () => {
+  for (const [bytes, expected, secondary] of [
+    [4_183_147, 128_000, false], [6_288_000, 192_000, true], [10_480_000, 320_000, false],
+    [2_000_000, null, false],
+  ]) {
+    resetVerifiedUnblockCacheForTests();
+    const url = "https://sycdn.kuwo.cn/full/quality.mp3";
+    let probes = 0;
+    const fetchImpl = async (raw) => {
+      if (raw.includes("search.kuwo.cn")) return jsonResp({
+        abslist: [{ MUSICRID: "MUSIC_17", SONGNAME: "倔强", ARTIST: "五月天", DURATION: "262" }],
+      });
+      if (raw.includes("convert_url3")) return jsonResp(secondary ? {} : { url });
+      if (raw.includes("playUrl")) return jsonResp({ data: { url } });
+      if (raw === url) {
+        probes++;
+        return rangeAudioResp(bytes, "audio/mpeg", 206);
+      }
+      throw new Error("Unexpected request");
+    };
+    const response = await handleMusicUnblock(
+      { id: "quality", name: "倔强", artist: "五月天", dt: 262_000, sources: "kuwo", skipProbe: "1" },
+      {}, { fetchImpl, dnsLookup: PUBLIC_DNS }
+    );
+    const { data } = await response.json();
+    assert.equal(probes, 1);
+    if (expected === null) assert.equal(data, null);
+    else {
+      assert.equal(data.br, expected);
+      assert.equal(data.size, bytes);
+    }
+  }
+});
+
 test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3s and never bypasses strict syntax or SSRF checks", async () => {
   resetVerifiedUnblockCacheForTests();
   let clock = 5_000_000;
@@ -644,11 +679,12 @@ test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3
   );
   const unblockBody = await unblockResp.json();
   assert.equal(unblockBody.code, 200);
+  assert.equal(unblockBody.data.br, 128_000);
   assert.equal(rangeHits, 1);
 
   // Mismatched bitrate or duration does NOT consume or hit the bridge (must perform real network probe)
   const diffBrProbe = await handleMusicProbe(
-    { url: unblockBody.data.url, dt: 262_000, br: 128_000 },
+    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
     {},
     { clockMs: () => clock + 100, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
   );
@@ -656,7 +692,7 @@ test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3
   assert.equal(rangeHits, 2, "Different bitrate must not reuse cached strict probe");
 
   const diffDtProbe = await handleMusicProbe(
-    { url: unblockBody.data.url, dt: 240_000, br: 320_000 },
+    { url: unblockBody.data.url, dt: 240_000, br: unblockBody.data.br },
     {},
     { clockMs: () => clock + 150, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
   );
@@ -666,7 +702,7 @@ test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3
   // Exact same URL + duration + bitrate within 3s -> hits one-shot bridge (rangeHits stays 3!)
   clock += 1_200;
   const firstExactProbe = await handleMusicProbe(
-    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    { url: unblockBody.data.url, dt: 262_000, br: unblockBody.data.br },
     {},
     { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
   );
@@ -675,7 +711,7 @@ test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3
 
   // Second call immediately after -> bridge entry was consumed, must re-probe over network (rangeHits -> 4)
   const secondExactProbe = await handleMusicProbe(
-    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    { url: unblockBody.data.url, dt: 262_000, br: unblockBody.data.br },
     {},
     { clockMs: () => clock + 50, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
   );
@@ -691,7 +727,7 @@ test("recentStrictProbes bridge: reuses exact URL+duration+bitrate once within 3
   assert.equal(rangeHits, 5);
   clock += 3_001;
   const expiredProbe = await handleMusicProbe(
-    { url: unblockBody.data.url, dt: 262_000, br: 320_000 },
+    { url: unblockBody.data.url, dt: 262_000, br: unblockBody.data.br },
     {},
     { clockMs: () => clock, fetchImpl: mockFetch, dnsLookup: PUBLIC_DNS }
   );

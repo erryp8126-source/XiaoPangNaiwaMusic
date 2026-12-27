@@ -2850,6 +2850,24 @@ export async function handleMusicUnblock(
       const list = Array.isArray(root?.abslist) ? root.abslist : [];
       const rids = selectKuwoPlaybackCandidates(list, target);
       const probedUrls = new Set<string>();
+      const checkedKuwoTrack = async (url: string) => {
+        // Keep the original size/preview checks. Only infer the displayed bitrate after verification.
+        const requested = 320_000;
+        const media = await validateCandidateUrl(url, requested, signal, { sourceKey: "kuwo", probedUrls });
+        if (!media || signal.aborted) return null;
+        const size = media.totalBytes ?? 0;
+        let br = requested;
+        if (size > 0 && expectedDurationMs >= 90_000) {
+          const measured = (size * 8000) / expectedDurationMs;
+          br = [128_000, 160_000, 192_000, 224_000, 256_000, 320_000].find(
+            (rate) => Math.abs(measured - rate) <= rate * 0.05
+          ) ?? requested;
+        }
+        if (skipProbe && media.strictProbed) {
+          recordRecentStrictProbe(media.url, expectedDurationMs, br, clockMs());
+        }
+        return { url: media.url, br, size, platform: "kuwo", source: "kuwo", verified: media.verified };
+      };
       for (const rid of rids) {
         if (signal.aborted) return null;
 
@@ -2862,23 +2880,8 @@ export async function handleMusicUnblock(
           runtimeOpts.dnsLookup
         );
         const urlJson = urlText ? parseJsonObjectLenient(urlText) : null;
-        const checkedPrimary = await validateCandidateUrl(String(urlJson?.url || ""), 320_000, signal, {
-          sourceKey: "kuwo",
-          probedUrls,
-        });
-        if (checkedPrimary) {
-          if (skipProbe && checkedPrimary.strictProbed && !signal.aborted) {
-            recordRecentStrictProbe(checkedPrimary.url, expectedDurationMs, 320_000, clockMs());
-          }
-          return {
-            url: checkedPrimary.url,
-            br: 320_000,
-            size: checkedPrimary.totalBytes || 0,
-            platform: "kuwo",
-            source: "kuwo",
-            verified: checkedPrimary.verified,
-          };
-        }
+        const checkedPrimary = await checkedKuwoTrack(String(urlJson?.url || ""));
+        if (checkedPrimary) return checkedPrimary;
         if (signal.aborted) return null;
         const altText = await fetchAllowlistedTextServer(
           `http://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=320kmp3`,
@@ -2889,23 +2892,8 @@ export async function handleMusicUnblock(
           runtimeOpts.dnsLookup
         );
         const altJson = altText ? parseJsonObjectLenient(altText) : null;
-        const checkedAlt = await validateCandidateUrl(String(altJson?.data?.url || ""), 320_000, signal, {
-          sourceKey: "kuwo",
-          probedUrls,
-        });
-        if (checkedAlt) {
-          if (skipProbe && checkedAlt.strictProbed && !signal.aborted) {
-            recordRecentStrictProbe(checkedAlt.url, expectedDurationMs, 320_000, clockMs());
-          }
-          return {
-            url: checkedAlt.url,
-            br: 320_000,
-            size: checkedAlt.totalBytes || 0,
-            platform: "kuwo",
-            source: "kuwo",
-            verified: checkedAlt.verified,
-          };
-        }
+        const checkedAlt = await checkedKuwoTrack(String(altJson?.data?.url || ""));
+        if (checkedAlt) return checkedAlt;
       }
       return null;
     }
