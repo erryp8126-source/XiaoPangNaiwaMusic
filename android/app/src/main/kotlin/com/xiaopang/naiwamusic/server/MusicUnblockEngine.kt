@@ -2268,10 +2268,12 @@ class MusicUnblockEngine internal constructor(
     }
 
     private fun registerForegroundInFlight(key: String): Long {
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
-        val token = foregroundInFlightSeq.incrementAndGet()
         synchronized(prefetchHandoffLock) {
+            // Sample both clocks under the same lock as the maps. A waiter with
+            // an older timestamp would otherwise expire a newer entry as clock rollback.
+            val nowMs = clockMs()
+            val nowMonoNs = System.nanoTime()
+            val token = foregroundInFlightSeq.incrementAndGet()
             val epoch = prefetchHandoffEpoch.get()
             val it = foregroundInFlight.entries.iterator()
             while (it.hasNext()) {
@@ -2303,10 +2305,10 @@ class MusicUnblockEngine internal constructor(
     }
 
     private fun isForegroundInFlightActiveForPrefetch(key: String, expectedEpoch: Long): Boolean {
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             if (prefetchHandoffEpoch.get() != expectedEpoch) return false
+            val nowMs = clockMs()
+            val nowMonoNs = System.nanoTime()
             val it = foregroundInFlight.entries.iterator()
             while (it.hasNext()) {
                 val entry = it.next().value
@@ -2341,10 +2343,10 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = result.platform
         ) ?: return false
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             if (prefetchHandoffEpoch.get() != expectedEpoch || isCancelled?.invoke() == true) return false
+            val nowMs = clockMs()
+            val nowMonoNs = System.nanoTime()
             val it = speculativePrefetchHandoff.entries.iterator()
             while (it.hasNext()) {
                 if (!isPrefetchHandoffAlive(it.next().value, nowMs, nowMonoNs)) it.remove()
@@ -2384,10 +2386,10 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = result.platform
         ) ?: return false
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             if (prefetchHandoffEpoch.get() != expectedEpoch || isCancelled?.invoke() == true) return false
+            val nowMs = clockMs()
+            val nowMonoNs = System.nanoTime()
             val it = exhaustedPyncmdPrefetchHandoff.entries.iterator()
             while (it.hasNext()) {
                 if (!isExhaustedPyncmdHandoffAlive(it.next().value, nowMs, nowMonoNs)) it.remove()
@@ -2483,12 +2485,10 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = platform
         ) ?: return null
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             val entry = exhaustedPyncmdPrefetchHandoff.remove(key) ?: return null
             if (isCancelled?.invoke() == true) return null
-            if (!isExhaustedPyncmdHandoffAlive(entry, nowMs, nowMonoNs)) return null
+            if (!isExhaustedPyncmdHandoffAlive(entry, clockMs(), System.nanoTime())) return null
             exhaustedPyncmdHandoffHits.incrementAndGet()
             return entry.result.copy(fromCache = true, verified = true)
         }
@@ -2510,11 +2510,9 @@ class MusicUnblockEngine internal constructor(
             expectedDurationMs = expectedDurationMs,
             platform = platform
         ) ?: return null
-        val nowMs = clockMs()
-        val nowMonoNs = System.nanoTime()
         synchronized(prefetchHandoffLock) {
             val entry = speculativePrefetchHandoff.remove(key) ?: return null
-            if (!isPrefetchHandoffAlive(entry, nowMs, nowMonoNs)) return null
+            if (!isPrefetchHandoffAlive(entry, clockMs(), System.nanoTime())) return null
             prefetchHandoffHits.incrementAndGet()
             return entry.result.copy(fromCache = true, verified = true)
         }

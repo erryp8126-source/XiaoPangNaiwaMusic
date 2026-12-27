@@ -3,6 +3,7 @@ package com.xiaopang.naiwamusic.server
 import com.xiaopang.naiwamusic.player.BackgroundPrefetchFailureCache
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.FOREGROUND_IN_FLIGHT_MAX_ENTRIES
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.FOREGROUND_IN_FLIGHT_TTL_MS
+import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.PREFETCH_HANDOFF_TTL_MS
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.RequestDiagnostics
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.SourceOutcomeCategory
 import org.junit.Assert.assertEquals
@@ -13,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -27,6 +29,71 @@ class PrefetchForegroundYieldTest {
         clockMs = clockMs,
         customSourceRunner = runner
     )
+
+    private fun <T> runContended(
+        engine: MusicUnblockEngine,
+        waitingCall: () -> T,
+        whileBlocked: () -> Unit
+    ): T {
+        // Pin the real monitor only in this JVM test. Do not rely on two calls
+        // happening to enter in reverse order, or on a fixed scheduling delay.
+        val lock = engine.javaClass.getDeclaredField("prefetchHandoffLock")
+            .apply { isAccessible = true }.get(engine) ?: error("Missing handoff monitor")
+        val waiting = FutureTask<T> { waitingCall() }
+        val worker = Thread(waiting)
+        try {
+            synchronized(lock) {
+                worker.start()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (worker.state != Thread.State.BLOCKED && !waiting.isDone && System.nanoTime() < deadline) {
+                    Thread.sleep(1)
+                }
+                assertEquals(Thread.State.BLOCKED, worker.state)
+                whileBlocked()
+            }
+            return waiting.get(3, TimeUnit.SECONDS)
+        } finally {
+            worker.join(3_000)
+        }
+    }
+
+    @Test
+    fun waitingRegistrationMustNotEvictTheRequestRegisteredAheadOfIt() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val engine = makeEngine(now::get) { error("No source request expected") }
+        val register = engine.javaClass.getDeclaredMethod("registerForegroundInFlight", String::class.java)
+            .apply { isAccessible = true }
+        runContended(engine, { register.invoke(engine, "kuwo") }) {
+            now.incrementAndGet()
+            register.invoke(engine, "migu")
+        }
+        assertEquals(2, engine.activeForegroundInFlightCount())
+        engine.invalidateSpeculativePrefetchHandoff()
+    }
+
+    @Test
+    fun foregroundMustNotConsumeAHandoffThatExpiredWhileWaitingForTheLock() {
+        val now = AtomicLong(1_700_000_000_000L)
+        val calls = AtomicInteger()
+        val engine = makeEngine(now::get) { src ->
+            MusicUnblockEngine.UnblockResult(
+                "https://cdn.example.org/${calls.incrementAndGet()}.mp3", 320_000, 9_000_000L, src
+            )
+        }
+        val prefetched = engine.unblock(
+            "547223724", "等待曲", "歌手", listOf("migu"), 130_973L, skipProbe = false,
+            speculativePrefetchHandoffEpoch = engine.currentPrefetchHandoffEpoch()
+        )
+        assertTrue(prefetched?.verified == true)
+        val fresh = runContended(engine, {
+            engine.unblock(
+                "547223724", "等待曲", "歌手", listOf("migu"), 130_973L, skipProbe = true,
+                allowPrefetchHandoff = true
+            )
+        }) { now.addAndGet(PREFETCH_HANDOFF_TTL_MS) }
+        assertEquals("https://cdn.example.org/2.mp3", fresh?.url)
+        assertEquals(0L, engine.getPrefetchHandoffHitCount())
+    }
 
     @Test
     fun foregroundFirstMiguAndKuwoCauseSpeculativeBackgroundToYieldWhileOtherSourceWins() {
