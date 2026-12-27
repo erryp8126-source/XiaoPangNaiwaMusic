@@ -872,7 +872,7 @@ test('切换队列、暂停或校验失败后，旧预加载不能覆盖新结�
   }
 });
 
-test('切歌和换源立即卸载仍在等待网络的音频，迟到的取消不会影响新地址', async () => {
+async function desktopPreloads() {
   const source = await readFile(new URL('../src/renderer/services/preloadService.ts', import.meta.url), 'utf8');
   const script = stripTypeScriptTypes(source.slice(source.indexOf('class PreloadService'), source.indexOf('export const preloadService')));
   const sounds = [];
@@ -883,6 +883,11 @@ test('切歌和换源立即卸载仍在等待网络的音频，迟到的取消�
   }
   const service = new Function('Howl', 'isAndroid', 'window', 'prepareDesktopAudio',
     script + '\nreturn new PreloadService();')(Audio, () => false, {}, () => {});
+  return { sounds, service };
+}
+
+test('切歌和换源立即卸载仍在等待网络的音频，迟到的取消不会影响新地址', async () => {
+  const { sounds, service } = await desktopPreloads();
   const track = { id: 78, name: 'test', dt: 180000, playMusicUrl: 'https://example.org/old' };
   const pending = service.load(track);
   const rejected = assert.rejects(pending, { name: 'AbortError' });
@@ -899,6 +904,74 @@ test('切歌和换源立即卸载仍在等待网络的音频，迟到的取消�
   service.clearAll();
   await cleared;
   assert.deepEqual(sounds.map(s => s.unloaded), [1, 1, 1]);
+});
+
+test('桌面仅允许当前前台网络加载被替换，排除预取、其他地址、取消、已加载及本地音频', async () => {
+  const { sounds, service } = await desktopPreloads();
+  const track = { id: 81, name: 'test', dt: 180000, playMusicUrl: 'https://example.org/start' };
+  const pending = () => service.isPendingRemoteStart(track.id, track.playMusicUrl);
+  const prefetch = service.load(track);
+  assert.equal(pending(), false);
+  const request = new AbortController();
+  const foreground = service.load(track, request.signal);
+  assert.equal(sounds.length, 1);
+  assert.equal(pending(), true);
+  assert.equal(service.isPendingRemoteStart(82, track.playMusicUrl), false);
+  assert.equal(service.isPendingRemoteStart(track.id, 'https://example.org/new'), false);
+  request.abort();
+  assert.equal(pending(), false);
+  const fresh = service.load(track, new AbortController().signal);
+  sounds[0].options.onload();
+  await Promise.all([prefetch, foreground, fresh]);
+  assert.equal(pending(), false);
+  const disk = { ...track, playMusicUrl: 'local:///song.mp3' };
+  const local = service.load(disk, new AbortController().signal);
+  assert.equal(service.isPendingRemoteStart(disk.id, disk.playMusicUrl), false);
+  sounds[1].options.onload();
+  await local;
+  service.clearAll();
+});
+
+test('桌面首个网络音源无进展时 2.5 秒交给已验证备选，旧回调不能覆盖新实例', async t => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const { sounds, service } = await desktopPreloads();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pc = new PlaybackSourceCoordinator();
+  const id = 83;
+  const urls = ['https://example.org/stuck', 'https://example.org/standby'];
+  const starts = [];
+  const job = pc.playWithVerificationAndFallback({
+    cacheKey: 'desktop-pending', budgetMs: 8000, expectedDurationMs: 180000,
+    fallbackProviders: ['kuwo', 'migu'].map((key, i) => ({
+      key, resolve: async () => ({ url: urls[i], source: key, verified: true })
+    })),
+    probeUrl: async () => true,
+    canReplacePendingStart: url => service.isPendingRemoteStart(id, url),
+    startPlayer: async ({ url }, position, signal) => {
+      starts.push(url);
+      const cancel = () => service.cancel(id, url);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const loading = service.load({ id, name: 'test', dt: 180000, playMusicUrl: url }, signal);
+        if (url === urls[1]) sounds[1].options.onload();
+        await loading;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    }
+  });
+  await setImmediate();
+  t.mock.timers.tick(2499);
+  await setImmediate();
+  assert.deepEqual(starts, [urls[0]]);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(starts, urls);
+  assert.equal((await job).outcome, 'playing');
+  assert.equal(pc.getPendingStartTakeoverCount(), 1);
+  sounds[0].options.onload();
+  assert.equal(service.consume(id, urls[1]), sounds[1]);
+  assert.deepEqual(sounds.map(s => s.unloaded), [1, 0]);
 });
 
 test('只有复用远程地址才缩短等待，卡住后重新解析并从原进度播放', async () => {

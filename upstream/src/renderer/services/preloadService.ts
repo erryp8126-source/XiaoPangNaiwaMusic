@@ -6,7 +6,7 @@ import { prepareDesktopAudio } from './desktopAudio';
 
 class PreloadService {
   private loadingPromises = new Map<string | number, {
-    url: string; promise: Promise<Howl>; controller: AbortController
+    url: string; promise: Promise<Howl>; controller: AbortController; playbackSignal?: AbortSignal
   }>();
   private preloadedSounds = new Map<string | number, { url: string; sound: Howl }>();
 
@@ -15,7 +15,7 @@ class PreloadService {
    * 如果已经在加载中，返回现有的 Promise
    * 如果已经加载完成，返回缓存的 Howl 实例
    */
-  public async load(song: SongResult): Promise<Howl> {
+  public async load(song: SongResult, playbackSignal?: AbortSignal): Promise<Howl> {
     if (isAndroid()) {
       // Android 使用原生单实例 Media3 ExoPlayer 后台服务，避免后台预加载打断当前播放
       return null as any;
@@ -28,13 +28,17 @@ class PreloadService {
     const { id, playMusicUrl: url } = song;
     if (!url) throw new Error('歌曲没有 URL');
     const pending = this.loadingPromises.get(id);
-    if (pending?.url === url) return pending.promise;
+    if (pending?.url === url) {
+      // A foreground request may take over an existing background prefetch.
+      if (playbackSignal) pending.playbackSignal = playbackSignal;
+      return pending.promise;
+    }
     const cached = this.preloadedSounds.get(id);
     if (cached?.url === url && cached.sound.state() === 'loaded') return cached.sound;
     if (cached || pending) this.cancel(id);
     const controller = new AbortController();
     const promise = this._performLoad(song, controller.signal);
-    this.loadingPromises.set(id, { url, promise, controller });
+    this.loadingPromises.set(id, { url, promise, controller, playbackSignal });
 
     try {
       const sound = await promise;
@@ -127,6 +131,13 @@ class PreloadService {
       signal.addEventListener('abort', cancel, { once: true });
       if (window.electron) prepareDesktopAudio(sound);
     });
+  }
+
+  /** Only an unconsumed foreground network load can be replaced by a verified standby. */
+  public isPendingRemoteStart(songId: string | number, url: string): boolean {
+    const pending = this.loadingPromises.get(songId);
+    return Boolean(pending?.playbackSignal && !pending.playbackSignal.aborted &&
+      !pending.controller.signal.aborted && pending.url === url && /^https?:\/\//i.test(url));
   }
 
   /**

@@ -1652,6 +1652,8 @@ export const usePlayerCoreStore = defineStore(
               return false;
             }
           };
+          const allowDesktopStandby = isElectron && !preserveSourceOrder && !hasSongCustomConfig &&
+            !useCustomApi && !isDirectPlaybackInput && !isBiliInput && !originalMusic.isPodcast;
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
@@ -1746,6 +1748,12 @@ export const usePlayerCoreStore = defineStore(
               } catch {
                 return false;
               }
+            } : allowDesktopStandby ? url => {
+              const current = playMusic.value;
+              return Boolean(current && userPlayIntent.value && play.value && !autoplayBlockedDuringCoord &&
+                !isOfflineNow() && playbackRequestManager.isRequestValid(requestId) &&
+                current.id === originalMusic.id && playMusicUrl.value === url &&
+                preloadService.isPendingRemoteStart(current.id, url) && !audioService.isActuallyPlaying());
             } : undefined,
             canRetryTimeout: () =>
               userPlayIntent.value && !isOfflineNow() && playbackRequestManager.isRequestValid(requestId) &&
@@ -2450,7 +2458,9 @@ export const usePlayerCoreStore = defineStore(
               // A verified URL can outlive its CDN route. Leave time for fresh sources.
               const staleTimer = isElectron && reusedRemoteUrl ? setTimeout(cancel, 4500) : undefined;
               try {
-                sound = await preloadService.load(target);
+                // Never take over a background prefetch, cached-URL retry or saved-position resume.
+                const foreground = isElectron && shouldPlay && !reusedRemoteUrl && initialPosition === 0;
+                sound = await preloadService.load(target, foreground ? sourceSignal : undefined);
               } finally {
                 clearTimeout(staleTimer);
                 sourceSignal?.removeEventListener('abort', cancel);
