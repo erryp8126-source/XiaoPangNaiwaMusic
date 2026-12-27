@@ -21766,6 +21766,9 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
           isOfficial = false,
           empty = false,
           url,
+          rawSource,
+          rawPlatform,
+          rawStrategy,
           verified = false,
           freeTrialInfo,
           time,
@@ -21796,8 +21799,9 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
             rec.outcome = "hit";
             return {
               url: url || `https://cdn.example/${key}-fresh.mp3`,
-              source: key,
-              platform: key,
+              source: rawSource !== undefined ? rawSource : key,
+              platform: rawPlatform !== undefined ? rawPlatform : key,
+              ...(rawStrategy !== undefined ? { strategy: rawStrategy } : {}),
               br: 320_000,
               ...(verified ? { verified: true } : {}),
               ...(freeTrialInfo !== undefined ? { freeTrialInfo } : {}),
@@ -21831,7 +21835,10 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
       for (let elapsed = 0; elapsed < maxTicksMs && !settled; elapsed += 50) {
         t.mock.timers.tick(50);
         await flush();
-        if (onTick) await onTick(nowRel());
+        if (onTick) {
+          await onTick(nowRel());
+          await flush();
+        }
       }
       const res = await job;
       return { res, resolves, probes, starts, phases, states, coordinator };
@@ -21955,7 +21962,7 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.equal(coordinator.getPendingStartTakeoverCount(), 1);
     assert.deepEqual(resolves.map(r => r.key), ["migu"]);
     assert.equal(resolves[0].startAt, 2500);
-    assert.equal(resolves[0].skipProbe, false);
+    assert.equal(resolves[0].skipProbe, true);
     assert.equal(probes.length, 1);
     assert.equal(probes[0].url, "https://cdn.example/migu-fresh.mp3");
     assert.equal(starts.length, 2);
@@ -22016,17 +22023,33 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.ok(resolves.some(r => r.key === "pyncmd"));
   }
 
-  // 4. Same URL / trial preview / short duration / probe failure: must NOT interrupt original cached pending start
+  // 4. Same URL (including #fragment-only changes) / disallowed standby candidate URLs or bound-local-custom-downgraded metadata / trial preview / short duration / probe failure:
+  //    pre-probe rejections MUST NOT call probeUrl, and NONE of these may interrupt the original cached pending start
   for (const [label, badCfg] of [
-    ["same-url", { url: "https://cdn.example/cached-orig.mp3", probeOk: true }],
-    ["free-trial", { freeTrialInfo: { start: 0, end: 30 }, probeOk: true }],
-    ["short-duration", { time: 30_000, probeOk: true }],
-    ["probe-failed", { probeOk: false }]
+    ["same-url", { url: "https://cdn.example/cached-orig.mp3", probeOk: true, expectProbes: 0 }],
+    ["same-url-fragment", { url: "https://cdn.example/cached-orig.mp3#section-2", probeOk: true, expectProbes: 0 }],
+    ["non-http-local-scheme", { url: "local:///offline.flac", probeOk: true, expectProbes: 0 }],
+    ["loopback-ipv4", { url: "http://127.0.0.1:18991/stream.mp3", probeOk: true, expectProbes: 0 }],
+    ["private-lan-ipv4", { url: "http://192.168.1.25:8080/stream.mp3", probeOk: true, expectProbes: 0 }],
+    ["public-ip-literal", { url: "https://93.184.216.34/stream.mp3", probeOk: true, expectProbes: 0 }],
+    ["loopback-ipv6", { url: "http://[::1]:18991/stream.mp3", probeOk: true, expectProbes: 0 }],
+    ["userinfo-url", { url: "https://user:secret@cdn.example/stream.mp3", probeOk: true, expectProbes: 0 }],
+    ["private-selfhosted-route", { url: "https://cdn.example/selfhosted/stream?id=1", probeOk: true, expectProbes: 0 }],
+    ["private-local-route", { url: "https://cdn.example/local/audio?id=1", probeOk: true, expectProbes: 0 }],
+    ["bound-qq-cand", { rawSource: "qq-bound", probeOk: true, expectProbes: 0 }],
+    ["local-source-cand", { rawSource: "local", probeOk: true, expectProbes: 0 }],
+    ["selfhosted-source-cand", { rawSource: "selfhosted", probeOk: true, expectProbes: 0 }],
+    ["custom-platform-cand", { rawPlatform: "custom", probeOk: true, expectProbes: 0 }],
+    ["lx-strategy-cand", { rawStrategy: "lxMusic", probeOk: true, expectProbes: 0 }],
+    ["temp-downgrade-cand", { temporaryDowngrade: true, probeOk: true, expectProbes: 0 }],
+    ["free-trial", { freeTrialInfo: { start: 0, end: 30 }, probeOk: true, expectProbes: 0 }],
+    ["short-duration", { time: 30_000, probeOk: true, expectProbes: 0 }],
+    ["probe-failed", { probeOk: false, expectProbes: 1 }]
   ]) {
     const cacheKey = `r178-no-takeover-${label}`;
     let finishOriginal;
-    const { res, resolves, starts, coordinator } = await runCacheScenario(
-      ({ coordinator, makeProvider, starts, nowRel, waitHonest }) => {
+    const { res, resolves, probes, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, probes, starts, nowRel, waitHonest }) => {
         coordinator.setCachedVerifiedUrl(cacheKey, {
           url: "https://cdn.example/cached-orig.mp3",
           source: "kuwo"
@@ -22041,13 +22064,18 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
             fallbackProviders: [
               makeProvider("migu", 200, {
                 url: badCfg.url,
+                rawSource: badCfg.rawSource,
+                rawPlatform: badCfg.rawPlatform,
+                rawStrategy: badCfg.rawStrategy,
+                temporaryDowngrade: badCfg.temporaryDowngrade,
                 verified: true,
                 freeTrialInfo: badCfg.freeTrialInfo,
                 time: badCfg.time
               }),
               makeProvider("pyncmd", 200)
             ],
-            probeUrl: async (_url, opts) => {
+            probeUrl: async (url, opts) => {
+              probes.push({ url, at: nowRel() });
               await waitHonest(50, opts?.timeoutMs, opts?.signal);
               return badCfg.probeOk;
             },
@@ -22074,6 +22102,7 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.equal(res.fromCache, true, label);
     assert.equal(res.switchedAfterFailure, false, label);
     assert.equal(res.winner?.url, "https://cdn.example/cached-orig.mp3", label);
+    assert.equal(probes.length, badCfg.expectProbes, `${label}: unexpected probe count`);
     assert.equal(starts.length, 1, label);
     assert.equal(starts[0].aborted, false, label);
     assert.equal(coordinator.getPendingStartTakeoverCount(), 0, label);
@@ -22165,10 +22194,14 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     }
   }
 
-  // 6. Exclusions: localCandidate, non-HTTP cached URL, manual preserveSourceOrder, forceRefresh, resume (initialPositionSec>0), missing canReplacePendingStart, bound/custom/downgrade cached candidate
+  // 6. Exclusions: localCandidate, non-HTTP/IP-literal/userinfo/private-route cached URL, manual preserveSourceOrder, forceRefresh, resume (initialPositionSec>0), missing canReplacePendingStart, bound/custom/downgrade cached candidate
   for (const [label, exCfg] of [
     ["local-candidate", { localCandidate: { url: "local:///disk.flac", source: "cache", verified: true } }],
     ["non-http-cached", { cachedCand: { url: "local:///song.mp3", source: "local" } }],
+    ["private-ip-cached", { cachedCand: { url: "http://192.168.1.10:8080/song.mp3", source: "kuwo" } }],
+    ["public-ip-cached", { cachedCand: { url: "https://93.184.216.34/song.mp3", source: "kuwo" } }],
+    ["userinfo-cached", { cachedCand: { url: "https://u:p@cdn.example/song.mp3", source: "kuwo" } }],
+    ["private-route-cached", { cachedCand: { url: "https://cdn.example/selfhosted/stream?id=9", source: "kuwo" } }],
     ["manual-source-order", { preserveSourceOrder: true }],
     ["force-refresh", { forceRefresh: true }],
     ["resume-seek", { initialPositionSec: 18 }],
@@ -22265,5 +22298,229 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.equal(starts.length, 1);
     assert.equal(starts[0].aborted, true);
     assert.equal(coordinator.getCachedVerifiedUrl(cacheKey), null, "stalled cached entry invalidated on budget expiry");
+  }
+
+  // 8. R178B: Uncooperative startPlayer (never settles, completely ignores signal) + standby parked in resolve or probe (also ignoring signal):
+  //    both external track switch (before/after standby timer) and budget expiry MUST immediately abort signals, clear timers, exit race without leaking,
+  //    invalidate stale cache on timeout, and never replace or emit stale UI updates when late callbacks eventually settle.
+  for (const parkedStage of ["pre-timer", "parked-in-resolve", "parked-in-probe"]) {
+    for (const abortKind of ["external-switch", "budget-timeout"]) {
+      if (parkedStage === "pre-timer" && abortKind === "budget-timeout") continue;
+      const label = `${parkedStage}-${abortKind}`;
+      const cacheKey = `r178b-uncooperative-${label}`;
+      const extCtrl = new AbortController();
+      let cacheSignal = null;
+      let standbyResolveSignal = null;
+      let standbyProbeSignal = null;
+      let releaseLateStandby = null;
+      let signalsAbortedSynchronouslyOnSwitch = false;
+
+      const { res, resolves, probes, starts, phases, states, coordinator } = await runCacheScenario(
+        ({ coordinator, resolves, probes, starts, phases, states, nowRel, waitHonest }) => {
+          coordinator.setCachedVerifiedUrl(cacheKey, {
+            url: "https://cdn.example/uncooperative-cached.mp3",
+            source: "kuwo"
+          });
+          const uncooperativeMigu = {
+            key: "migu",
+            resolve: async ({ signal, skipProbe, timeoutMs }) => {
+              standbyResolveSignal = signal;
+              resolves.push({ key: "migu", startAt: nowRel(), skipProbe, timeoutMs });
+              if (parkedStage === "parked-in-resolve") {
+                // Deliberately ignore signal until manually released after abort/timeout
+                return await new Promise((resolve) => {
+                  releaseLateStandby = () =>
+                    resolve({
+                      url: "https://cdn.example/migu-late.mp3",
+                      source: "migu",
+                      platform: "migu",
+                      br: 320_000
+                    });
+                });
+              }
+              await waitHonest(100, timeoutMs, signal);
+              return {
+                url: "https://cdn.example/migu-fresh.mp3",
+                source: "migu",
+                platform: "migu",
+                br: 320_000
+              };
+            }
+          };
+
+          return {
+            job: coordinator.playWithVerificationAndFallback({
+              cacheKey,
+              expectedDurationMs: 210_000,
+              budgetMs: 4500,
+              externalSignal: extCtrl.signal,
+              canReplacePendingStart: () => true,
+              getPlayerPositionSec: () => 0,
+              onPhase: (p) => phases.push({ p, at: nowRel() }),
+              onStateChange: (s) => states.push({ status: s.status, at: nowRel() }),
+              fallbackProviders: [uncooperativeMigu],
+              probeUrl: async (url, opts) => {
+                standbyProbeSignal = opts?.signal ?? null;
+                probes.push({ url, at: nowRel() });
+                // Deliberately ignore signal until manually released after abort/timeout
+                return await new Promise((resolve) => {
+                  releaseLateStandby = () => resolve(true);
+                });
+              },
+              startPlayer: async (cand, _seek, signal) => {
+                cacheSignal = signal;
+                starts.push({ url: cand.url, at: nowRel() });
+                // Never settles and completely ignores AbortSignal!
+                return await new Promise(() => {});
+              }
+            }),
+            onTick: (now) => {
+              const switchAt = parkedStage === "pre-timer" ? 1200 : 2800;
+              if (abortKind === "external-switch" && now === switchAt) {
+                extCtrl.abort();
+                signalsAbortedSynchronouslyOnSwitch =
+                  Boolean(cacheSignal?.aborted) &&
+                  (parkedStage === "pre-timer"
+                    ? resolves.length === 0
+                    : parkedStage === "parked-in-resolve"
+                      ? Boolean(standbyResolveSignal?.aborted)
+                      : Boolean(standbyProbeSignal?.aborted));
+              }
+            }
+          };
+        },
+        7000
+      );
+
+      if (abortKind === "external-switch") {
+        const expectedAt = parkedStage === "pre-timer" ? 1200 : 2800;
+        assert.equal(res.outcome, "cancelled", label);
+        assert.equal(res.elapsedMs, expectedAt, `${label}: race must exit immediately despite hung startPlayer`);
+        assert.equal(signalsAbortedSynchronouslyOnSwitch, true, `${label}: signals/timer must abort synchronously on masterAbort`);
+        assert.equal(
+          coordinator.getCachedVerifiedUrl(cacheKey)?.url,
+          "https://cdn.example/uncooperative-cached.mp3",
+          `${label}: external track switch keeps cache untouched`
+        );
+      } else {
+        assert.equal(res.outcome, "timeout", label);
+        assert.equal(res.elapsedMs, 4500, `${label}: budget timeout exits strictly at 4500ms`);
+        assert.equal(cacheSignal?.aborted, true, `${label}: cachePlayCtrl aborted on timeout`);
+        if (parkedStage === "parked-in-resolve") {
+          assert.equal(standbyResolveSignal?.aborted, true, `${label}: standbyCtrl aborted during resolve`);
+        } else {
+          assert.equal(standbyProbeSignal?.aborted, true, `${label}: standbyCtrl aborted during probe`);
+        }
+        assert.equal(
+          coordinator.getCachedVerifiedUrl(cacheKey),
+          null,
+          `${label}: stalled cached URL must be invalidated on budget expiry`
+        );
+      }
+
+      const probesBeforeLate = probes.length;
+      const phasesBeforeLate = phases.length;
+      const statesBeforeLate = states.length;
+      releaseLateStandby?.();
+      await flush();
+
+      if (parkedStage === "pre-timer") {
+        assert.equal(resolves.length, 0, `${label}: cleared standby timer must never fire`);
+      }
+      assert.equal(probes.length, probesBeforeLate, `${label}: late resolve must not trigger post-abort probe`);
+      assert.equal(starts.length, 1, `${label}: late standby completion must never start a replacement`);
+      assert.equal(phases.length, phasesBeforeLate, `${label}: no post-abort phase emissions`);
+      assert.equal(states.length, statesBeforeLate, `${label}: no post-abort UI state emissions`);
+      assert.equal(coordinator.getPendingStartTakeoverCount(), 0, label);
+    }
+  }
+
+  // 9. R178B boundary guards:
+  //    (a) original cached start wins simultaneously with standby probe completion -> preserve original playback
+  //    (b) masterAbort triggered right at switching boundary -> never attach uncancelled replacement startPlayer
+  {
+    const cacheKey = "r178b-simultaneous-original-win";
+    let finishOriginal;
+    const { res, starts, coordinator } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-tie.mp3",
+          source: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            canReplacePendingStart: () => true,
+            getPlayerPositionSec: () => 0,
+            fallbackProviders: [makeProvider("migu", 150)],
+            probeUrl: async (_url, opts) => {
+              await waitHonest(100, opts?.timeoutMs, opts?.signal);
+              // Original cached player becomes ready right as probe completes before switching
+              finishOriginal?.();
+              return true;
+            },
+            startPlayer: async (cand, _seek, signal) => {
+              const rec = { url: cand.url, aborted: false };
+              starts.push(rec);
+              await new Promise((resolve) => {
+                finishOriginal = resolve;
+                signal.addEventListener("abort", () => {
+                  rec.aborted = true;
+                }, { once: true });
+              });
+            }
+          })
+        };
+      }
+    );
+    assert.equal(res.outcome, "playing");
+    assert.equal(res.fromCache, true);
+    assert.equal(res.winner?.url, "https://cdn.example/cached-tie.mp3");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].aborted, false);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 0);
+  }
+
+  {
+    const cacheKey = "r178b-abort-at-switch-boundary";
+    const extCtrl = new AbortController();
+    const { res, starts, states } = await runCacheScenario(
+      ({ coordinator, makeProvider, starts, states, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, {
+          url: "https://cdn.example/cached-switch-abort.mp3",
+          source: "kuwo"
+        });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey,
+            expectedDurationMs: 210_000,
+            budgetMs: 8000,
+            externalSignal: extCtrl.signal,
+            canReplacePendingStart: () => true,
+            getPlayerPositionSec: () => 0,
+            onPhase: (p) => {
+              if (p === "switching") {
+                extCtrl.abort();
+              }
+            },
+            onStateChange: (s) => states.push({ status: s.status, at: nowRel() }),
+            fallbackProviders: [makeProvider("migu", 150)],
+            probeUrl: async (_url, opts) => {
+              await waitHonest(100, opts?.timeoutMs, opts?.signal);
+              return true;
+            },
+            startPlayer: async (cand) => {
+              starts.push({ url: cand.url, at: nowRel() });
+              return await new Promise(() => {});
+            }
+          })
+        };
+      }
+    );
+    assert.equal(res.outcome, "cancelled");
+    assert.equal(starts.length, 1, "expired master must never start an uncancelled replacement");
+    assert.equal(states.some(s => s.status === "playing"), false);
   }
 });

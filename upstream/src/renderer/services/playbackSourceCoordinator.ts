@@ -721,39 +721,108 @@ function isNonCacheableBoundCandidate(
 
 const PINNED_NON_ORDINARY_SOURCE_KEYS = new Set([
   'custom',
+  'lx',
   'lxmusic',
   'qq-bound',
   'selfhosted',
   'local',
+  'downloaded',
   'cache',
   'bilibili'
 ]);
 
+const NON_ORDINARY_HOST_TLDS = new Set([
+  'local',
+  'internal',
+  'localhost',
+  'invalid',
+  'lan',
+  'home',
+  'corp',
+  'intranet',
+  'localdomain'
+]);
+
+const INTERNAL_PRIVATE_AUDIO_ROUTE_RE =
+  /^\/+(?:selfhosted|local(?:-file|-cover|-media)?|api\/(?:selfhosted|local))(?:\/|$)/i;
+
 function isOrdinaryShortTtlCachedHttpCandidate(
   candidate: ResolvedCandidateAudio | null | undefined
 ): boolean {
-  if (!candidate?.url || !/^https?:\/\//i.test(candidate.url.trim())) return false;
-  if (isNonCacheableBoundCandidate(candidate) || Boolean(candidate.temporaryDowngrade)) {
+  const rawUrl = typeof candidate?.url === 'string' ? candidate.url.trim() : '';
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl) || /^https?:\/\/[^/?#]*@/i.test(rawUrl)) {
+    return false;
+  }
+  if (
+    !candidate ||
+    isNonCacheableBoundCandidate(candidate) ||
+    Boolean(candidate.temporaryDowngrade) ||
+    Boolean((candidate as any).fromDiskCache)
+  ) {
     return false;
   }
   const fields = [candidate.source, candidate.strategy, candidate.platform];
   for (const raw of fields) {
     if (typeof raw !== 'string') continue;
     const norm = raw.trim().replace(/#verified$/i, '').toLowerCase();
-    if (norm && PINNED_NON_ORDINARY_SOURCE_KEYS.has(norm)) return false;
+    if (!norm) continue;
+    if (
+      PINNED_NON_ORDINARY_SOURCE_KEYS.has(norm) ||
+      norm.startsWith('lx-') ||
+      norm.startsWith('custom-') ||
+      norm.startsWith('selfhosted')
+    ) {
+      return false;
+    }
   }
   try {
-    const parsed = new URL(candidate.url.trim());
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     if (
       !host ||
+      host.includes(':') ||
+      host.startsWith('[') ||
+      host.endsWith(']') ||
       host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
       host === 'cache-hit.naiwamusic.invalid' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.localhost')
+      host === 'lvh.me' ||
+      host.endsWith('.lvh.me') ||
+      host === 'localtest.me' ||
+      host.endsWith('.localtest.me') ||
+      host.endsWith('.nip.io') ||
+      host.endsWith('.sslip.io') ||
+      host.endsWith('.xip.io')
+    ) {
+      return false;
+    }
+    const labels = host.split('.');
+    if (labels.length < 2 || labels.some((label) => !label)) {
+      return false;
+    }
+    const tld = labels[labels.length - 1]!;
+    if (
+      NON_ORDINARY_HOST_TLDS.has(tld) ||
+      labels.every((label) => /^(?:\d+|0x[0-9a-f]+)$/i.test(label)) ||
+      (!/^[a-z]{2,63}$/.test(tld) && !/^xn--[a-z0-9-]{2,59}$/.test(tld))
+    ) {
+      return false;
+    }
+    let decodedPath = parsed.pathname;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      // keep raw pathname if percent-encoding is malformed
+    }
+    if (
+      INTERNAL_PRIVATE_AUDIO_ROUTE_RE.test(parsed.pathname) ||
+      INTERNAL_PRIVATE_AUDIO_ROUTE_RE.test(decodedPath)
     ) {
       return false;
     }
@@ -761,6 +830,23 @@ function isOrdinaryShortTtlCachedHttpCandidate(
     return false;
   }
   return true;
+}
+
+function stripAudioUrlFragment(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const hashIdx = trimmed.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  try {
+    const parsed = new URL(withoutHash);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return withoutHash;
+  }
+}
+
+function isSameAudioUrlIgnoringFragment(a: string, b: string): boolean {
+  return stripAudioUrlFragment(a) === stripAudioUrlFragment(b);
 }
 
 export class PlaybackSourceCoordinator {
@@ -1173,9 +1259,29 @@ export class PlaybackSourceCoordinator {
       buffering: true,
       playLoading: true
     };
+    let masterAborted = false;
+    let terminalStateEmitted = false;
     const emitState = (next: CoordinatorUiState) => {
+      if (terminalStateEmitted) return;
+      if (
+        (next.status === 'playing' || next.status === 'loading') &&
+        (masterAborted || opts.externalSignal?.aborted)
+      ) {
+        return;
+      }
+      if (
+        next.status === 'cancelled' ||
+        next.status === 'timeout' ||
+        next.status === 'no-source'
+      ) {
+        terminalStateEmitted = true;
+      }
       uiState = next;
       opts.onStateChange?.(next);
+    };
+    const emitPhase = (phase: PlaybackPhase) => {
+      if (terminalStateEmitted || masterAborted || opts.externalSignal?.aborted) return;
+      opts.onPhase?.(phase);
     };
 
     if (opts.externalSignal?.aborted) {
@@ -1199,7 +1305,7 @@ export class PlaybackSourceCoordinator {
     }
 
     emitState(uiState);
-    opts.onPhase?.(retry ? 'retrying' : 'resolving');
+    emitPhase(retry ? 'retrying' : 'resolving');
 
     const captureCurrentPosition = (): number => {
       try {
@@ -1234,8 +1340,11 @@ export class PlaybackSourceCoordinator {
       reusedRemoteUrl?: boolean,
       cachedUrlToInvalidate?: string
     ): Promise<void> => {
+      if (masterAbort.signal.aborted || signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       firstStartMs ??= this.nowFn() - startedAt;
-      opts.onPhase?.('starting');
+      emitPhase('starting');
       const attempt = {
         deadline: Math.min(this.nowFn() + startupWindow, hardDeadline),
         signal,
@@ -1262,6 +1371,7 @@ export class PlaybackSourceCoordinator {
       }
       if (starting && !starting.signal.aborted) captureCurrentPosition();
       budgetTimedOut = true;
+      masterAborted = true;
       masterAbort.abort();
       resolveBudgetTimeout();
     };
@@ -1280,6 +1390,7 @@ export class PlaybackSourceCoordinator {
     const onExternalAbort = () => {
       if (!masterAbort.signal.aborted) {
         externallyCancelled = true;
+        masterAborted = true;
         masterAbort.abort();
       }
       resolveBudgetTimeout();
@@ -1287,6 +1398,7 @@ export class PlaybackSourceCoordinator {
     opts.externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const cleanupMaster = () => {
+      starting = undefined;
       this.pendingStarts.delete(masterAbort.signal);
       clearTimeout(budgetTimer);
       opts.externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -1471,26 +1583,25 @@ export class PlaybackSourceCoordinator {
                 return makeTerminalResult();
               }
               this.invalidateCache(opts.cacheKey);
-              opts.onPhase?.('switching');
+              emitPhase('switching');
               forceRefresh = true;
             }
           } else {
+            if (masterAbort.signal.aborted || opts.externalSignal?.aborted) {
+              return makeTerminalResult();
+            }
             const cachePlayCtrl = new AbortController();
-            const forwardMasterToCache = () => {
-              if (!cachePlayCtrl.signal.aborted) cachePlayCtrl.abort();
-            };
-            masterAbort.signal.addEventListener('abort', forwardMasterToCache, { once: true });
-
             const standbyCtrl = new AbortController();
             let standbyTimer: ReturnType<typeof setTimeout> | undefined;
             let cacheSettled = false;
+            let cacheReadyWon = false;
             let takeoverSelected:
               | { candidate: ResolvedCandidateAudio; providerKey: string; startedAt: number }
               | undefined;
             let standbyObservedConcurrency = 0;
 
-            const isCachedTakeoverStillAllowed = (): boolean =>
-              !cacheSettled &&
+            const canSwitchFromPendingCachedStart = (): boolean =>
+              !cacheReadyWon &&
               !masterAbort.signal.aborted &&
               !opts.externalSignal?.aborted &&
               !cachePlayCtrl.signal.aborted &&
@@ -1501,8 +1612,10 @@ export class PlaybackSourceCoordinator {
               preservedPosSec <= 0 &&
               Boolean(opts.canReplacePendingStart?.(cached.url));
 
-            const cleanupCachedTakeover = () => {
-              cacheSettled = true;
+            const isCachedTakeoverStillAllowed = (): boolean =>
+              !cacheSettled && canSwitchFromPendingCachedStart();
+
+            const cleanupStandbyOnly = () => {
               if (standbyTimer !== undefined) {
                 clearTimeout(standbyTimer);
                 standbyTimer = undefined;
@@ -1510,169 +1623,171 @@ export class PlaybackSourceCoordinator {
               if (!standbyCtrl.signal.aborted) {
                 standbyCtrl.abort();
               }
-              masterAbort.signal.removeEventListener('abort', forwardMasterToCache);
             };
 
-            const cachePlayOutcome = startCandidate(
-              cached,
-              initialSeekSec,
-              cachePlayCtrl.signal,
-              true,
-              cached.url
-            ).then(
-              () => ({ kind: 'cache-ready' as const }),
-              (error) => ({ kind: 'cache-error' as const, error })
-            );
-
-            const takeoverOutcome = new Promise<{ kind: 'takeover' }>((resolveTakeover) => {
-              standbyTimer = setTimeout(() => {
-                standbyTimer = undefined;
-                if (!isCachedTakeoverStillAllowed()) return;
-                const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
-                if (liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS) return;
-                const standbyProvider = selectSingleCachedStandbyProvider(cached);
-                if (!standbyProvider) return;
-
-                const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
-                const resolveTimeoutMs = Math.max(1, Math.min(fullTimeout, liveRemainingBudgetMs));
-                const standbyKey = standbyProvider.key.replace(/#verified$/i, '');
-                const standbyStartedAt = this.nowFn();
-                standbyObservedConcurrency = 2;
-                if (maxObservedConcurrency < 2) {
-                  maxObservedConcurrency = 2;
-                }
-
-                void (async () => {
-                  try {
-                    const rawCand = await standbyProvider.resolve({
-                      signal: standbyCtrl.signal,
-                      skipProbe: false,
-                      forceRefresh: false,
-                      timeoutMs: resolveTimeoutMs
-                    });
-                    if (
-                      standbyCtrl.signal.aborted ||
-                      !isCachedTakeoverStillAllowed() ||
-                      !rawCand?.url ||
-                      rawCand.url === cached.url ||
-                      isSuspiciousTrialAudioUrl(rawCand.url) ||
-                      isRestrictedAudioPreview(rawCand, expectedDurationMs)
-                    ) {
-                      return;
-                    }
-                    const cand: ResolvedCandidateAudio = {
-                      ...rawCand,
-                      source: rawCand.source || standbyProvider.key,
-                      fromOfficial: Boolean(standbyProvider.isOfficial || rawCand.fromOfficial)
-                    };
-                    delivered.add(standbyKey);
-                    const remainingForProbe = Math.max(0, startedAt + budgetMs - this.nowFn());
-                    if (remainingForProbe <= 0) return;
-                    const probePassed = await opts
-                      .probeUrl(cand.url, {
-                        expectedDurationMs,
-                        bitrateBps: cand.br,
-                        timeoutMs: Math.min(PLAYBACK_PROBE_TIMEOUT_MS, remainingForProbe),
-                        signal: standbyCtrl.signal
-                      })
-                      .catch(() => false);
-                    if (
-                      !probePassed ||
-                      standbyCtrl.signal.aborted ||
-                      !isCachedTakeoverStillAllowed()
-                    ) {
-                      return;
-                    }
-                    takeoverSelected = {
-                      candidate: { ...cand, verified: true },
-                      providerKey: standbyKey,
-                      startedAt: standbyStartedAt
-                    };
-                    resolveTakeover({ kind: 'takeover' });
-                  } catch {
-                    // Single standby failed/aborted: keep original cached start undisturbed.
-                  }
-                })();
-              }, PENDING_START_TAKEOVER_DELAY_MS);
-              (standbyTimer as any).unref?.();
-            });
-
-            const cachedRace = await Promise.race([cachePlayOutcome, takeoverOutcome]);
-            cleanupCachedTakeover();
-
-            if (cachedRace.kind === 'cache-ready') {
-              if (!masterAbort.signal.aborted && !cachePlayCtrl.signal.aborted) {
-                const playingState: CoordinatorUiState = {
-                  status: 'playing',
-                  message: '',
-                  buffering: false,
-                  playLoading: false
-                };
-                emitState(playingState);
-                return {
-                  outcome: 'playing',
-                  winner: cached,
-                  fromCache: true,
-                  skippedProbe: true,
-                  switchedAfterFailure: false,
-                  preservedPositionSec: preservedPosSec,
-                  elapsedMs: this.nowFn() - startedAt,
-                  maxObservedConcurrency: standbyObservedConcurrency,
-                  uiState: playingState
-                };
-              }
-              return makeTerminalResult();
-            }
-
-            if (cachedRace.kind === 'cache-error') {
-              if (masterAbort.signal.aborted) {
-                return makeTerminalResult();
-              }
-              this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
-              opts.onPhase?.('switching');
-              forceRefresh = true;
-            } else if (takeoverSelected) {
-              // Abort old hung cached load so its late callbacks can never resurrect.
-              this.pendingStartTakeovers += 1;
-              switchedDuringCachedTakeover = true;
-              this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
-              if (!cachePlayCtrl.signal.aborted) {
+            const cleanupCachedTakeover = (abortCachePlay: boolean) => {
+              cacheSettled = true;
+              cleanupStandbyOnly();
+              if (abortCachePlay && !cachePlayCtrl.signal.aborted) {
                 cachePlayCtrl.abort();
               }
-              opts.onPhase?.('switching');
+            };
 
-              const chosen = takeoverSelected;
-              const replacementCtrl = new AbortController();
-              const forwardMasterToReplacement = () => {
-                if (!replacementCtrl.signal.aborted) replacementCtrl.abort();
-              };
-              masterAbort.signal.addEventListener('abort', forwardMasterToReplacement, { once: true });
-              try {
-                await startCandidate(
-                  chosen.candidate,
-                  captureCurrentPosition(),
-                  replacementCtrl.signal,
-                  false
-                );
-                if (!masterAbort.signal.aborted && !replacementCtrl.signal.aborted) {
-                  this.observe(chosen.providerKey, true, this.nowFn() - chosen.startedAt);
-                  this.recordService(chosen.providerKey, true);
-                  const finalWinner: ResolvedCandidateAudio = {
-                    ...chosen.candidate,
-                    verified: true
-                  };
-                  if (finalWinner.fromOfficial) {
-                    this.recordOfficialSuccess();
+            let resolveAbortOutcome!: (value: { kind: 'master-aborted' }) => void;
+            const abortOutcome = new Promise<{ kind: 'master-aborted' }>((resolve) => {
+              resolveAbortOutcome = resolve;
+            });
+            const onMasterAbortForCachedGuard = () => {
+              cleanupCachedTakeover(true);
+              resolveAbortOutcome({ kind: 'master-aborted' });
+            };
+            if (masterAbort.signal.aborted) {
+              onMasterAbortForCachedGuard();
+            } else {
+              masterAbort.signal.addEventListener('abort', onMasterAbortForCachedGuard, {
+                once: true
+              });
+            }
+
+            try {
+              const cachePlayOutcome = startCandidate(
+                cached,
+                initialSeekSec,
+                cachePlayCtrl.signal,
+                true,
+                cached.url
+              ).then(
+                () => {
+                  if (
+                    !masterAbort.signal.aborted &&
+                    !opts.externalSignal?.aborted &&
+                    !cachePlayCtrl.signal.aborted
+                  ) {
+                    cacheReadyWon = true;
+                    cacheSettled = true;
                   }
-                  if (!finalWinner.temporaryDowngrade) {
-                    this.setCachedVerifiedUrl(
-                      opts.cacheKey,
-                      finalWinner,
-                      VERIFIED_PLAYBACK_URL_TTL_MS,
-                      false,
-                      startEpoch
-                    );
+                  return { kind: 'cache-ready' as const };
+                },
+                (error) => {
+                  cacheSettled = true;
+                  return { kind: 'cache-error' as const, error };
+                }
+              );
+
+              const takeoverOutcome = new Promise<{ kind: 'takeover' }>((resolveTakeover) => {
+                if (masterAbort.signal.aborted || !isCachedTakeoverStillAllowed()) return;
+                standbyTimer = setTimeout(() => {
+                  standbyTimer = undefined;
+                  if (!isCachedTakeoverStillAllowed()) return;
+                  const liveRemainingBudgetMs = Math.max(0, startedAt + budgetMs - this.nowFn());
+                  if (liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS) return;
+                  const standbyProvider = selectSingleCachedStandbyProvider(cached);
+                  if (!standbyProvider) return;
+
+                  const fullTimeout = Math.min(budgetMs, budgetMs >= 10000 ? 8000 : 6500);
+                  const resolveTimeoutMs = Math.max(1, Math.min(fullTimeout, liveRemainingBudgetMs));
+                  const standbyKey = standbyProvider.key.replace(/#verified$/i, '');
+                  const standbyStartedAt = this.nowFn();
+                  standbyObservedConcurrency = 2;
+                  if (maxObservedConcurrency < 2) {
+                    maxObservedConcurrency = 2;
                   }
+
+                  void (async () => {
+                    try {
+                      const rawCand = await standbyProvider.resolve({
+                        signal: standbyCtrl.signal,
+                        skipProbe: true,
+                        forceRefresh: false,
+                        timeoutMs: resolveTimeoutMs
+                      });
+                      if (
+                        standbyCtrl.signal.aborted ||
+                        !isCachedTakeoverStillAllowed() ||
+                        !rawCand?.url
+                      ) {
+                        return;
+                      }
+                      const cand: ResolvedCandidateAudio = {
+                        ...rawCand,
+                        source: rawCand.source || standbyProvider.key,
+                        fromOfficial: Boolean(standbyProvider.isOfficial || rawCand.fromOfficial)
+                      };
+                      if (
+                        !isOrdinaryShortTtlCachedHttpCandidate(rawCand) ||
+                        !isOrdinaryShortTtlCachedHttpCandidate(cand) ||
+                        isSameAudioUrlIgnoringFragment(cand.url, cached.url) ||
+                        isSuspiciousTrialAudioUrl(cand.url) ||
+                        isRestrictedAudioPreview(cand, expectedDurationMs)
+                      ) {
+                        return;
+                      }
+                      delivered.add(standbyKey);
+                      const remainingForProbe = Math.max(0, startedAt + budgetMs - this.nowFn());
+                      if (remainingForProbe <= 0) return;
+                      const probePassed = await opts
+                        .probeUrl(cand.url, {
+                          expectedDurationMs,
+                          bitrateBps: cand.br,
+                          timeoutMs: Math.min(PLAYBACK_PROBE_TIMEOUT_MS, remainingForProbe),
+                          signal: standbyCtrl.signal
+                        })
+                        .catch(() => false);
+                      if (
+                        !probePassed ||
+                        standbyCtrl.signal.aborted ||
+                        !isCachedTakeoverStillAllowed()
+                      ) {
+                        return;
+                      }
+                      takeoverSelected = {
+                        candidate: { ...cand, verified: true },
+                        providerKey: standbyKey,
+                        startedAt: standbyStartedAt
+                      };
+                      resolveTakeover({ kind: 'takeover' });
+                    } catch {
+                      // Single standby failed/aborted: keep original cached start undisturbed.
+                    }
+                  })();
+                }, PENDING_START_TAKEOVER_DELAY_MS);
+                (standbyTimer as any).unref?.();
+              });
+
+              let cachedRace = await Promise.race([cachePlayOutcome, takeoverOutcome, abortOutcome]);
+              cleanupStandbyOnly();
+
+              if (
+                cachedRace.kind === 'master-aborted' ||
+                masterAbort.signal.aborted ||
+                opts.externalSignal?.aborted
+              ) {
+                cleanupCachedTakeover(true);
+                return makeTerminalResult();
+              }
+              if (cacheReadyWon) {
+                cachedRace = { kind: 'cache-ready' };
+              } else if (cachedRace.kind === 'takeover' && !canSwitchFromPendingCachedStart()) {
+                takeoverSelected = undefined;
+                cachedRace = await Promise.race([cachePlayOutcome, abortOutcome]);
+                if (
+                  cachedRace.kind === 'master-aborted' ||
+                  masterAbort.signal.aborted ||
+                  opts.externalSignal?.aborted
+                ) {
+                  cleanupCachedTakeover(true);
+                  return makeTerminalResult();
+                }
+              }
+
+              cacheSettled = true;
+
+              if (cachedRace.kind === 'cache-ready') {
+                if (
+                  !masterAbort.signal.aborted &&
+                  !opts.externalSignal?.aborted &&
+                  !cachePlayCtrl.signal.aborted
+                ) {
                   const playingState: CoordinatorUiState = {
                     status: 'playing',
                     message: '',
@@ -1682,37 +1797,138 @@ export class PlaybackSourceCoordinator {
                   emitState(playingState);
                   return {
                     outcome: 'playing',
-                    winner: finalWinner,
-                    winnerProviderKey: chosen.providerKey,
-                    fromCache: false,
-                    skippedProbe: false,
-                    switchedAfterFailure: true,
+                    winner: cached,
+                    fromCache: true,
+                    skippedProbe: true,
+                    switchedAfterFailure: false,
                     preservedPositionSec: preservedPosSec,
                     elapsedMs: this.nowFn() - startedAt,
-                    maxObservedConcurrency: Math.max(maxObservedConcurrency, 2),
+                    maxObservedConcurrency: standbyObservedConcurrency,
                     uiState: playingState
                   };
                 }
                 return makeTerminalResult();
-              } catch {
-                if (!replacementCtrl.signal.aborted) {
-                  replacementCtrl.abort();
-                }
-                if (masterAbort.signal.aborted) {
+              }
+
+              if (cachedRace.kind === 'cache-error') {
+                if (masterAbort.signal.aborted || opts.externalSignal?.aborted) {
                   return makeTerminalResult();
                 }
-                if (chosen.candidate.fromOfficial) {
-                  this.recordOfficialFailure();
-                } else {
-                  opts.onProviderFailure?.(chosen.providerKey);
-                }
-                excludeKeysInMainRace.add(chosen.providerKey);
-                captureCurrentPosition();
-                opts.onPhase?.('switching');
+                this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
+                emitPhase('switching');
                 forceRefresh = true;
-              } finally {
-                masterAbort.signal.removeEventListener('abort', forwardMasterToReplacement);
+              } else if (takeoverSelected) {
+                // Abort old hung cached load so its late callbacks can never resurrect.
+                this.pendingStartTakeovers += 1;
+                switchedDuringCachedTakeover = true;
+                this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
+                if (!cachePlayCtrl.signal.aborted) {
+                  cachePlayCtrl.abort();
+                }
+                if (masterAbort.signal.aborted || opts.externalSignal?.aborted) {
+                  return makeTerminalResult();
+                }
+                emitPhase('switching');
+                if (masterAbort.signal.aborted || opts.externalSignal?.aborted) {
+                  return makeTerminalResult();
+                }
+
+                const chosen = takeoverSelected;
+                const replacementCtrl = new AbortController();
+                const forwardMasterToReplacement = () => {
+                  if (!replacementCtrl.signal.aborted) replacementCtrl.abort();
+                };
+                masterAbort.signal.addEventListener('abort', forwardMasterToReplacement, {
+                  once: true
+                });
+                if (masterAbort.signal.aborted || opts.externalSignal?.aborted) {
+                  masterAbort.signal.removeEventListener('abort', forwardMasterToReplacement);
+                  if (!replacementCtrl.signal.aborted) replacementCtrl.abort();
+                  return makeTerminalResult();
+                }
+                try {
+                  const replacementOutcome = startCandidate(
+                    chosen.candidate,
+                    captureCurrentPosition(),
+                    replacementCtrl.signal,
+                    false
+                  ).then(
+                    () => ({ kind: 'replacement-ready' as const }),
+                    (error) => ({ kind: 'replacement-error' as const, error })
+                  );
+                  const replacementRace = await Promise.race([replacementOutcome, abortOutcome]);
+                  if (
+                    replacementRace.kind === 'replacement-ready' &&
+                    !masterAbort.signal.aborted &&
+                    !opts.externalSignal?.aborted &&
+                    !replacementCtrl.signal.aborted
+                  ) {
+                    this.observe(chosen.providerKey, true, this.nowFn() - chosen.startedAt);
+                    this.recordService(chosen.providerKey, true);
+                    const finalWinner: ResolvedCandidateAudio = {
+                      ...chosen.candidate,
+                      verified: true
+                    };
+                    if (finalWinner.fromOfficial) {
+                      this.recordOfficialSuccess();
+                    }
+                    if (!finalWinner.temporaryDowngrade) {
+                      this.setCachedVerifiedUrl(
+                        opts.cacheKey,
+                        finalWinner,
+                        VERIFIED_PLAYBACK_URL_TTL_MS,
+                        false,
+                        startEpoch
+                      );
+                    }
+                    const playingState: CoordinatorUiState = {
+                      status: 'playing',
+                      message: '',
+                      buffering: false,
+                      playLoading: false
+                    };
+                    emitState(playingState);
+                    return {
+                      outcome: 'playing',
+                      winner: finalWinner,
+                      winnerProviderKey: chosen.providerKey,
+                      fromCache: false,
+                      skippedProbe: false,
+                      switchedAfterFailure: true,
+                      preservedPositionSec: preservedPosSec,
+                      elapsedMs: this.nowFn() - startedAt,
+                      maxObservedConcurrency: Math.max(maxObservedConcurrency, 2),
+                      uiState: playingState
+                    };
+                  }
+                  if (
+                    replacementRace.kind === 'master-aborted' ||
+                    masterAbort.signal.aborted ||
+                    opts.externalSignal?.aborted
+                  ) {
+                    if (!replacementCtrl.signal.aborted) {
+                      replacementCtrl.abort();
+                    }
+                    return makeTerminalResult();
+                  }
+                  if (!replacementCtrl.signal.aborted) {
+                    replacementCtrl.abort();
+                  }
+                  if (chosen.candidate.fromOfficial) {
+                    this.recordOfficialFailure();
+                  } else {
+                    opts.onProviderFailure?.(chosen.providerKey);
+                  }
+                  excludeKeysInMainRace.add(chosen.providerKey);
+                  captureCurrentPosition();
+                  emitPhase('switching');
+                  forceRefresh = true;
+                } finally {
+                  masterAbort.signal.removeEventListener('abort', forwardMasterToReplacement);
+                }
               }
+            } finally {
+              masterAbort.signal.removeEventListener('abort', onMasterAbortForCachedGuard);
             }
           }
         }
