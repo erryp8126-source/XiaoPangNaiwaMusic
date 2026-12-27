@@ -86,6 +86,7 @@ class KuwoPrimaryDurationConsistencyTest {
             val probes = AtomicInteger()
             val engine = makeEngine(
                 textHttpExecutor = { req ->
+                    assertTrue(req.url.isHttps)
                     val body = when (req.url.host) {
                         "search.kuwo.cn" -> kuwoSearchJson(listOf(kuwoItem("17", "倔强", "五月天", "262")))
                         "antiserver.kuwo.cn" -> if (useBackup) "{}" else """{"url":"$media"}"""

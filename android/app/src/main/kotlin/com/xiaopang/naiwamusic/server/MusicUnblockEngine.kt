@@ -3778,10 +3778,10 @@ class MusicUnblockEngine internal constructor(
             return null
         }
         // convert_url3 返回酷我短提示音或失效时，继续尝试备选 playUrl 接口
-        val altApi = "http://www.kuwo.cn/api/v1/www/music/playUrl?mid=$encodedRid&type=music&httpsStatus=1&br=320kmp3"
+        val altApi = "https://www.kuwo.cn/api/v1/www/music/playUrl?mid=$encodedRid&type=music&httpsStatus=1&br=320kmp3"
         val altBody = httpGetText(
             altApi,
-            mapOf("User-Agent" to DEFAULT_UA, "Referer" to "http://www.kuwo.cn/"),
+            mapOf("User-Agent" to DEFAULT_UA, "Referer" to "https://www.kuwo.cn/"),
             fastIdBudget = fastIdBudget,
             timeoutOverride = timeoutOverride
         ) ?: run {
