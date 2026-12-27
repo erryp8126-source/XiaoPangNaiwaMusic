@@ -12,8 +12,10 @@ import android.util.Log
 import com.xiaopang.naiwamusic.server.SafeHttpGuard
 import com.google.gson.Gson
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,22 +24,234 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.file.Files
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
  * 原生音乐与歌词下载管理器
  * 兼容 AlgerMusicPlayer v5.1.0 DownloadPage.vue 与 useDownload.ts 的全部事件和数据结构
  */
-class NativeDownloadManager(
-    private val context: Context,
+class NativeDownloadManager internal constructor(
+    private val context: Context?,
+    private val downloadDirProvider: () -> File?,
     private val eventEmitter: (String, String) -> Unit
 ) {
+    constructor(
+        context: Context,
+        eventEmitter: (String, String) -> Unit
+    ) : this(
+        context = context,
+        downloadDirProvider = {
+            kotlin.runCatching { context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) }
+                .getOrNull()
+                ?.let { File(it, "AlgerMusicPlayer") }
+        },
+        eventEmitter = eventEmitter
+    )
+
     companion object {
         private const val TAG = "NativeDownloadManager"
         private const val MAX_DOWNLOAD_BYTES = 200L * 1024L * 1024L // 单曲上限 200MB
+        internal const val INDEX_FILE_NAME = ".alger_downloads_index.json"
+        internal val SUPPORTED_AUDIO_EXTENSIONS = setOf(
+            "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav"
+        )
+        private val ALL_ZERO_ID_REGEX = Regex("^[+-]?0+(?:\\.0+)?$")
+        private val NEGATIVE_NUMERIC_ID_REGEX = Regex("^-\\d+(?:\\.\\d+)?$")
+
+        internal fun createForTesting(
+            downloadDirProvider: () -> File?,
+            eventEmitter: (String, String) -> Unit = { _, _ -> }
+        ): NativeDownloadManager = NativeDownloadManager(
+            context = null,
+            downloadDirProvider = downloadDirProvider,
+            eventEmitter = eventEmitter
+        )
+
+        private data class MatchedDownloadCandidate(
+            val arrayIndex: Int,
+            val downloadTime: Long,
+            val rawPath: String,
+            val expectedSize: Long?
+        )
+
+        internal fun normalizeLookupSongId(element: JsonElement?): String? {
+            if (element == null || element.isJsonNull || !element.isJsonPrimitive) return null
+            val prim = element.asJsonPrimitive
+            if (prim.isBoolean) return null
+            if (prim.isNumber) {
+                val raw = runCatching { prim.asString.trim() }.getOrNull().orEmpty()
+                if (raw.isEmpty() || 'e' in raw || 'E' in raw) return null
+                val bd = runCatching { prim.asBigDecimal }.getOrNull() ?: return null
+                if (bd.signum() <= 0 || bd.stripTrailingZeros().scale() > 0) return null
+                return runCatching { bd.toBigIntegerExact().toString() }.getOrNull()
+            }
+            if (!prim.isString) return null
+            val trimmed = runCatching { prim.asString }.getOrNull()?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            if (ALL_ZERO_ID_REGEX.matches(trimmed) || NEGATIVE_NUMERIC_ID_REGEX.matches(trimmed)) return null
+            if (trimmed.any { it == '/' || it == '\\' || it.code < 0x20 }) return null
+            return trimmed
+        }
+
+        private fun parsePositiveExactLong(element: JsonElement): Long? {
+            if (!element.isJsonPrimitive) return null
+            val prim = element.asJsonPrimitive
+            if (prim.isBoolean) return null
+            val bd = runCatching { prim.asBigDecimal }.getOrNull() ?: return null
+            if (bd.signum() <= 0 || bd.stripTrailingZeros().scale() > 0) return null
+            return runCatching { bd.longValueExact() }.getOrNull()?.takeIf { it > 0L }
+        }
+
+        private fun resolvePlayableDownloadedAudioPath(
+            rawPath: String,
+            realDownloadDir: Path,
+            expectedSize: Long?,
+            onFileStat: ((File) -> Unit)?
+        ): String? {
+            val file = File(rawPath)
+            if (!file.isAbsolute) return null
+            val candidatePath = runCatching { file.toPath() }.getOrNull() ?: return null
+            if (candidatePath.any { seg ->
+                    val s = seg.toString()
+                    s == "." || s == ".."
+                }
+            ) {
+                return null
+            }
+            val fileName = candidatePath.fileName?.toString().orEmpty()
+            if (fileName.isEmpty() || fileName.startsWith(".")) return null
+            val dotIdx = fileName.lastIndexOf('.')
+            if (dotIdx <= 0 || dotIdx == fileName.length - 1) return null
+            val ext = fileName.substring(dotIdx + 1).lowercase(Locale.ROOT)
+            if (ext !in SUPPORTED_AUDIO_EXTENSIONS) return null
+
+            onFileStat?.invoke(file)
+
+            val parentPath = candidatePath.parent ?: return null
+            if (runCatching { Files.isSymbolicLink(parentPath) }.getOrDefault(true)) return null
+            if (runCatching { Files.isSymbolicLink(candidatePath) }.getOrDefault(true)) return null
+            if (!runCatching { Files.isRegularFile(candidatePath, LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)) {
+                return null
+            }
+            val realParent = runCatching { parentPath.toRealPath() }.getOrNull() ?: return null
+            if (realParent != realDownloadDir) return null
+            val realFile = runCatching { candidatePath.toRealPath() }.getOrNull() ?: return null
+            if (realFile.parent != realDownloadDir) return null
+
+            val actualSize = runCatching { Files.size(candidatePath) }.getOrDefault(-1L)
+            if (actualSize <= 0L) return null
+            if (expectedSize != null && actualSize != expectedSize) return null
+            if (!runCatching { Files.isReadable(candidatePath) && file.canRead() }.getOrDefault(false)) {
+                return null
+            }
+            val canReadByte = runCatching {
+                Files.newInputStream(candidatePath, StandardOpenOption.READ).use { it.read() >= 0 }
+            }.getOrDefault(false)
+            if (!canReadByte) return null
+            return file.absolutePath
+        }
+
+        /**
+         * 只读按歌曲 ID 从下载索引中查找第一个有效的本机直属音频文件路径：
+         * 先做纯内存 ID 精确匹配（过滤缺失 ID 与 source=local 自动哈希 ID），
+         * 再按新到旧顺序校验下载目录直属、非符号链接、非临时/备份、音频扩展名与字节大小一致；
+         * 遇到索引或单条损坏、文件缺失/截短或目录不可用时安全跳过，绝不删改索引或磁盘文件。
+         */
+        internal fun findPlayableDownloadedPath(
+            downloadDir: File?,
+            indexFile: File?,
+            songIdElement: JsonElement?,
+            onFileStat: ((File) -> Unit)? = null
+        ): String? {
+            val wantedId = normalizeLookupSongId(songIdElement) ?: return null
+            if (downloadDir == null || indexFile == null) return null
+
+            val dirPath = runCatching { downloadDir.toPath() }.getOrNull() ?: return null
+            if (runCatching { Files.isSymbolicLink(dirPath) }.getOrDefault(true)) return null
+            if (!runCatching { Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)) {
+                return null
+            }
+            val realDownloadDir = runCatching { dirPath.toRealPath() }.getOrNull() ?: return null
+
+            val idxPath = runCatching { indexFile.toPath() }.getOrNull() ?: return null
+            if (runCatching { Files.isSymbolicLink(idxPath) }.getOrDefault(true)) return null
+            if (!runCatching { Files.isRegularFile(idxPath, LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)) {
+                return null
+            }
+
+            val root = runCatching {
+                JsonParser.parseString(indexFile.readText(Charsets.UTF_8))
+            }.getOrNull() ?: return null
+            if (!root.isJsonArray) return null
+            val records = root.asJsonArray
+
+            val matched = ArrayList<MatchedDownloadCandidate>()
+            for (idx in 0 until records.size()) {
+                val el = runCatching { records.get(idx) }.getOrNull() ?: continue
+                if (!el.isJsonObject) continue
+                val obj = el.asJsonObject
+
+                val sourceEl = obj.get("source")
+                if (sourceEl != null && !sourceEl.isJsonNull) {
+                    if (!sourceEl.isJsonPrimitive || !sourceEl.asJsonPrimitive.isString) continue
+                    if (sourceEl.asString.trim().equals("local", ignoreCase = true)) continue
+                }
+
+                val recordId = normalizeLookupSongId(obj.get("id")) ?: continue
+                if (recordId != wantedId) continue
+
+                val pathEl = obj.get("path") ?: continue
+                if (pathEl.isJsonNull || !pathEl.isJsonPrimitive || !pathEl.asJsonPrimitive.isString) continue
+                val rawPath = pathEl.asString.trim()
+                if (rawPath.isEmpty() || rawPath.indexOf('\u0000') >= 0) continue
+
+                val sizeEl = obj.get("size")
+                val expectedSize: Long? = if (sizeEl == null || sizeEl.isJsonNull) {
+                    null
+                } else {
+                    parsePositiveExactLong(sizeEl) ?: continue
+                }
+
+                val downloadTime = obj.get("downloadTime")
+                    ?.takeIf { !it.isJsonNull }
+                    ?.let(::parsePositiveExactLong)
+                    ?: 0L
+
+                matched.add(
+                    MatchedDownloadCandidate(
+                        arrayIndex = idx,
+                        downloadTime = downloadTime,
+                        rawPath = rawPath,
+                        expectedSize = expectedSize
+                    )
+                )
+            }
+
+            if (matched.isEmpty()) return null
+            if (matched.size > 1) {
+                matched.sortWith(
+                    compareByDescending<MatchedDownloadCandidate> { it.downloadTime }
+                        .thenBy { it.arrayIndex }
+                )
+            }
+            for (cand in matched) {
+                val resolved = resolvePlayableDownloadedAudioPath(
+                    rawPath = cand.rawPath,
+                    realDownloadDir = realDownloadDir,
+                    expectedSize = cand.expectedSize,
+                    onFileStat = onFileStat
+                )
+                if (resolved != null) return resolved
+            }
+            return null
+        }
 
         // 仅替换索引，写入失败时保留旧索引和所有媒体文件。
         internal fun replaceIndex(index: File, records: JsonArray) {
@@ -206,7 +420,8 @@ class NativeDownloadManager(
         .build()
 
     fun getDownloadDir(): File {
-        val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "AlgerMusicPlayer")
+        val dir = downloadDirProvider()
+            ?: File(requireNotNull(context).getExternalFilesDir(Environment.DIRECTORY_MUSIC), "AlgerMusicPlayer")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
@@ -221,7 +436,21 @@ class NativeDownloadManager(
         return SafeHttpGuard.validateUrlSyntax(rawUrl, SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS) != null
     }
 
-    private fun getIndexFile(): File = File(getDownloadDir(), ".alger_downloads_index.json")
+    private fun resolveExistingDownloadDir(): File? = downloadDirProvider()
+
+    private fun getIndexFile(): File = File(getDownloadDir(), INDEX_FILE_NAME)
+
+    fun findDownloadedSongPath(songIdElement: JsonElement?): String? {
+        if (normalizeLookupSongId(songIdElement) == null) return null
+        return synchronized(indexLock) {
+            val dir = resolveExistingDownloadDir() ?: return@synchronized null
+            val indexFile = File(dir, INDEX_FILE_NAME)
+            findPlayableDownloadedPath(dir, indexFile, songIdElement)
+        }
+    }
+
+    fun findDownloadedSongPath(songId: String?): String? =
+        if (songId == null) null else findDownloadedSongPath(JsonPrimitive(songId))
 
     fun enqueueDownload(payload: JsonObject): Boolean {
         val url = payload.get("url")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim() ?: ""
@@ -464,6 +693,7 @@ class NativeDownloadManager(
     }
 
     private fun exportCopyToPublicMusic(sourceFile: File, ext: String) {
+        val ctx = context ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val mime = when (ext.lowercase()) {
                 "flac" -> "audio/flac"
@@ -479,15 +709,15 @@ class NativeDownloadManager(
                 put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/AlgerMusicPlayer")
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
-            val uri = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            context.contentResolver.openOutputStream(uri)?.use { out ->
+            val uri = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            ctx.contentResolver.openOutputStream(uri)?.use { out ->
                 sourceFile.inputStream().use { it.copyTo(out) }
             }
             values.clear()
             values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
+            ctx.contentResolver.update(uri, values, null, null)
         } else {
-            MediaScannerConnection.scanFile(context, arrayOf(sourceFile.absolutePath), null, null)
+            MediaScannerConnection.scanFile(ctx, arrayOf(sourceFile.absolutePath), null, null)
         }
     }
 
@@ -558,13 +788,14 @@ class NativeDownloadManager(
             val finalName = "$safeBase.png"
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val ctx = requireNotNull(context)
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
                     put(MediaStore.Images.Media.MIME_TYPE, "image/png")
                     put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/XiaoPangNaiwaMusic")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
-                val resolver = context.contentResolver
+                val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: throw IllegalStateException("无法创建相册图片条目")
                 resolver.openOutputStream(uri)?.use { out ->
@@ -579,11 +810,12 @@ class NativeDownloadManager(
                     addProperty("uri", uri.toString())
                 }
             } else {
-                val picRoot = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: getDownloadDir()
+                val ctx = requireNotNull(context)
+                val picRoot = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: getDownloadDir()
                 val targetDir = File(picRoot, "XiaoPangNaiwaMusic").apply { if (!exists()) mkdirs() }
                 val outFile = File(targetDir, finalName)
                 outFile.writeBytes(bytes)
-                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("image/png"), null)
+                MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf("image/png"), null)
                 JsonObject().apply {
                     addProperty("success", true)
                     addProperty("path", outFile.absolutePath)
@@ -695,7 +927,7 @@ class NativeDownloadManager(
 
     internal fun resolveExt(url: String, hint: String?, responseMime: String? = null): String {
         val cleanHint = hint?.lowercase()?.removePrefix(".")
-        if (cleanHint in listOf("mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav")) return cleanHint!!
+        if (cleanHint in SUPPORTED_AUDIO_EXTENSIONS) return cleanHint!!
         resolveExtFromMime(responseMime)?.let { return it }
         val lower = url.substringBefore("?").lowercase()
         return when {

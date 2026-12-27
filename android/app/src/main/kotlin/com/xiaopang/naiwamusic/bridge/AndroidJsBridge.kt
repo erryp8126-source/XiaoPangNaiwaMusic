@@ -133,6 +133,41 @@ class AndroidJsBridge(
             return true
         }
 
+        internal fun buildCheckSongDownloadedJson(
+            payloadJson: String,
+            lookupPathBySongId: (JsonElement?) -> String?
+        ): String {
+            val matchedPath = runCatching {
+                if (payloadJson.isBlank()) return@runCatching null
+                val parsed = JsonParser.parseString(payloadJson)
+                if (!parsed.isJsonObject) return@runCatching null
+                val songIdEl = parsed.asJsonObject.get("songId")
+                if (NativeDownloadManager.normalizeLookupSongId(songIdEl) == null) return@runCatching null
+                lookupPathBySongId(songIdEl)
+            }.getOrNull()
+
+            return JsonObject().apply {
+                if (!matchedPath.isNullOrEmpty()) {
+                    addProperty("isDownloaded", true)
+                    addProperty("path", matchedPath)
+                } else {
+                    addProperty("isDownloaded", false)
+                }
+            }.toString()
+        }
+
+        internal fun dispatchCheckSongDownloaded(
+            callbackId: String,
+            payloadJson: String,
+            downloadManager: NativeDownloadManager,
+            callbackDispatcher: (String, Boolean, String) -> Unit
+        ) {
+            val resultJson = buildCheckSongDownloadedJson(payloadJson) { songIdEl ->
+                downloadManager.findDownloadedSongPath(songIdEl)
+            }
+            callbackDispatcher(callbackId, true, resultJson)
+        }
+
         internal fun isExternalAudioDeviceType(type: Int): Boolean {
             return when (type) {
                 AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -236,6 +271,9 @@ class AndroidJsBridge(
                     "get-downloaded-music" -> {
                         val list = downloadManager.getDownloadedList()
                         callbackDispatcher(callbackId, true, gson.toJson(list))
+                    }
+                    "check-song-downloaded" -> {
+                        dispatchCheckSongDownloaded(callbackId, payloadJson, downloadManager, callbackDispatcher)
                     }
                     "check-file-exists" -> {
                         val path = payload.get("path")?.asString ?: ""
