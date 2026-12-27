@@ -251,7 +251,8 @@ export const applyNativeTrackSync = (payload: any, fromTrackTransition: boolean 
         if (fromTrackTransition) {
           const { usePlayHistoryStore } = await import('@/store/modules/playHistory');
           const { useSleepTimerStore } = await import('@/store/modules/sleepTimer');
-          usePlayHistoryStore().addMusic(updatedSong);
+          // The download found during this handoff can be replaced or removed later.
+          usePlayHistoryStore().addMusic(fromIndexedDownload ? matchedSong : updatedSong);
           useSleepTimerStore().handleSongChange();
         }
         if (!(updatedSong.lyric && updatedSong.lyric.lrcTimeArray?.length > 0)) {

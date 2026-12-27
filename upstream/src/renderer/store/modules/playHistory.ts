@@ -3,6 +3,7 @@ import { ref } from 'vue';
 
 import type { SongResult } from '@/types/music';
 import type { DjProgram } from '@/types/podcast';
+import { portableHistoryTrack } from '@/utils/cloudSyncMerge';
 import {
   clearMigratedLegacyPlayHistoryKeys,
   compactStoredTrackRecord,
@@ -334,7 +335,9 @@ export const usePlayHistoryStore = defineStore(
     };
 
     const getCompactSnapshot = () => ({
-      musicHistory: musicHistory.value.slice(0, MAX_HISTORY_SIZE).map(stripHeavySongFields),
+      musicHistory: musicHistory.value.slice(0, MAX_HISTORY_SIZE).map((song) =>
+        portableHistoryTrack(stripHeavySongFields(song))
+      ),
       playlistHistory: playlistHistory.value.slice(0, MAX_HISTORY_SIZE),
       albumHistory: albumHistory.value.slice(0, MAX_HISTORY_SIZE),
       podcastHistory: podcastHistory.value.slice(0, MAX_HISTORY_SIZE),
@@ -354,7 +357,9 @@ export const usePlayHistoryStore = defineStore(
       if (!remote || typeof remote !== 'object') return;
       if (mode === 'replace') {
         if (Array.isArray(remote.musicHistory)) {
-          musicHistory.value = remote.musicHistory.slice(0, MAX_HISTORY_SIZE).map(stripHeavySongFields);
+          musicHistory.value = remote.musicHistory.slice(0, MAX_HISTORY_SIZE).map((song) =>
+            portableHistoryTrack(stripHeavySongFields(song))
+          );
         }
         if (Array.isArray(remote.playlistHistory)) {
           playlistHistory.value = remote.playlistHistory.slice(0, MAX_HISTORY_SIZE);
@@ -372,7 +377,7 @@ export const usePlayHistoryStore = defineStore(
       }
 
       if (Array.isArray(remote.musicHistory)) {
-        musicHistory.value = mergeListById(musicHistory.value, remote.musicHistory, true);
+        musicHistory.value = mergeListById(musicHistory.value, remote.musicHistory.map(portableHistoryTrack), true);
       }
       if (Array.isArray(remote.playlistHistory)) {
         playlistHistory.value = mergeListById(playlistHistory.value, remote.playlistHistory);

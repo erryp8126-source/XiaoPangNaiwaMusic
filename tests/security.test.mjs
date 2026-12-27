@@ -11911,6 +11911,45 @@ test("external catalog client distinguishes failure from empty and caches comple
   assert.equal(mergedClient[0].al.picUrl, "https://d.musicapp.migu.cn/qingtian.jpg");
 });
 
+test("catalog history drops another device's audio path and offline badge on first sync and legacy merge", async () => {
+  const { smartMergeCloudSnapshots, portableHistoryTrack } =
+    await import("../upstream/src/renderer/utils/cloudSyncMerge.ts");
+  const { compactStoredTrackRecord } = await import("../upstream/src/renderer/utils/storageQuota.ts");
+  const path = "local:///" + encodeURIComponent("/storage/Music/私有目录/示例.mp3");
+  const records = [
+    { id: 42, source: "netease" },
+    { id: "ext_qq_442", source: "external", externalTrack: { trackId: "442", platform: "qq" } },
+    { id: "sh_12", source: "selfhosted", selfHostedTrack: { itemId: "12", serverId: "library" } }
+  ].map((meta) => ({
+    ...meta, name: "示例", ar: [{ id: 11, name: "歌手" }], dt: 180000, count: 3, lastPlayTime: 140,
+    playMusicUrl: path, isDownloadedTrack: true, playbackMeta: { sourceCategory: "downloaded" }
+  }));
+  const cached = { id: 43, count: 1, lastPlayTime: 160, playbackMeta: { sourceCategory: "cache", fromDiskCache: true } };
+  const deviceA = { schema: "xiaopang-music-sync-v1", deviceName: "A", revision: 1,
+    clientUpdatedAt: 190, updatedAt: 190, playHistory: { musicHistory: [...records, cached] } };
+  const deviceB = { ...deviceA, deviceName: "B", playHistory: { musicHistory: [] } };
+  const untouched = structuredClone(deviceA);
+  for (const snapshot of [smartMergeCloudSnapshots(deviceA, null, 200),
+                          smartMergeCloudSnapshots(deviceB, deviceA, 300)]) {
+    const history = snapshot.playHistory.musicHistory;
+    assert.equal(history.length, 4);
+    for (const song of history) {
+      assert.equal(song.playMusicUrl, undefined);
+      assert.equal(song.isDownloadedTrack, undefined);
+      assert.equal(song.playbackMeta, undefined);
+    }
+    const restored = history.find(t => t.id === "ext_qq_442");
+    assert.deepEqual(restored.externalTrack, records[1].externalTrack);
+    assert.deepEqual(restored.ar, records[1].ar);
+    assert.equal(restored.count, 3);
+    assert.deepEqual(history.find(t => t.id === "sh_12").selfHostedTrack, records[2].selfHostedTrack);
+  }
+  assert.deepEqual(deviceA, untouched);
+  const imported = { id: "local_1", source: "local", name: "本机导入", playMusicUrl: path };
+  assert.equal(portableHistoryTrack(compactStoredTrackRecord(imported)).playMusicUrl, path);
+  assert.equal(compactStoredTrackRecord(records[0]).playMusicUrl, path, "keep local library data intact");
+});
+
 test("external favorite metadata survives merging and fresh-device restoration", async () => {
   const { compactExternalFavorite, toExternalSongResult, encodeExternalTrackId } =
     await import("../upstream/src/renderer/utils/externalTrack.ts");
@@ -17259,6 +17298,15 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     assert.deepEqual(lookups, [["check-song-downloaded", { songId: "92003" }]]);
     assert.equal(env.plays.at(-1).url, "local:///" + encodeURIComponent(rawPath));
     assert.equal(env.plays.at(-1).track.isDownloadedTrack, true);
+    const savedDownload = JSON.parse(env.serializer.serialize({
+      playMusic: env.plays.at(-1).track, playMusicUrl: core.playMusicUrl.value
+    }));
+    assert.equal(savedDownload.playMusicUrl, "");
+    assert.equal(savedDownload.playMusic.id, downloaded.id);
+    assert.equal(savedDownload.playMusic.playMusicUrl, undefined);
+    assert.equal(savedDownload.playMusic.isDownloadedTrack, undefined);
+    const imported = { id: "local_1", source: "local", playMusicUrl: "local:///%2Fuser.mp3" };
+    assert.deepEqual(JSON.parse(env.serializer.serialize({ playMusic: imported })).playMusic, imported);
     assert.deepEqual(downloaded, original);
     assert.equal(urlCalls, baseCalls + 1);
 

@@ -18,6 +18,24 @@ import type {
 
 export const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
+// A catalog song can be downloaded on just one device. Its playback route and
+// availability belong to that device, even if an older snapshot included them.
+export function portableHistoryTrack<T extends Record<string, any>>(track: T): T {
+  if (!track || track.source === 'local' || !/^(?:[1-9]\d*|(?:ext|sh)_.+)$/.test(String(track.id))) {
+    return track;
+  }
+  const category = track.playbackMeta?.sourceCategory;
+  if (!track.isDownloadedTrack && !track.playbackMeta?.fromDiskCache &&
+      !['downloaded', 'local', 'cache'].includes(category) &&
+      !/^local:\/\//i.test(String(track.playMusicUrl || ''))) return track;
+
+  const portable = { ...track };
+  delete portable.playMusicUrl;
+  delete portable.isDownloadedTrack;
+  delete portable.playbackMeta;
+  return portable;
+}
+
 const MERGE_HISTORY_BUCKETS: readonly HistoryBucketKey[] = [
   'musicHistory',
   'playlistHistory',
@@ -695,6 +713,9 @@ export function smartMergeCloudSnapshots(
   if (!remote || typeof remote !== 'object') {
     return {
       ...local,
+      ...(Array.isArray(local.playHistory?.musicHistory) && {
+        playHistory: { ...local.playHistory, musicHistory: local.playHistory.musicHistory.map(portableHistoryTrack) }
+      }),
       revision: Math.max(1, (Number(local.revision) || 0) + 1),
       clientUpdatedAt: nowMs,
       updatedAt: nowMs
@@ -755,7 +776,7 @@ export function smartMergeCloudSnapshots(
   });
 
   const mergedHistory = {
-    musicHistory: musicMerge.items,
+    musicHistory: musicMerge.items.map(portableHistoryTrack),
     playlistHistory: playlistHistMerge.items,
     albumHistory: albumHistMerge.items,
     podcastHistory: podcastHistMerge.items,

@@ -3283,6 +3283,14 @@ export const usePlayerCoreStore = defineStore(
           }
           if (safeState.playMusic && typeof safeState.playMusic === 'object') {
             const pm = { ...safeState.playMusic };
+            // Recheck the device index on restart instead of pinning a path after a deletion.
+            if (isAndroid() && !isIOSNativeEnv() && pm.isDownloadedTrack && pm.source !== 'local' &&
+                /^(?:[1-9]\d*|(?:ext|sh)_.+)$/.test(String(pm.id)) && pm.playMusicUrl?.startsWith('local://')) {
+              safeState.playMusicUrl = '';
+              delete pm.playMusicUrl;
+              delete pm.playbackMeta;
+              delete pm.isDownloadedTrack;
+            }
             if (isEphemeralSelfHostedLoopbackUrl(pm.playMusicUrl) ||
                 pm.playMusicUrl?.startsWith(ANDROID_CACHE_ONLY_PREFIX)) {
               pm.playMusicUrl = undefined;
