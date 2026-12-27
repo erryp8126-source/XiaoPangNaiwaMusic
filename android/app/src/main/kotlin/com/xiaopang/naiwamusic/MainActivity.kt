@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var sideGestureDp: Int = 0
     @Volatile
     private var isWebViewReady: Boolean = false
+    private val playbackEvents: (String, String) -> Unit = ::pushEventToJs
     @Volatile
     private var pendingWidgetRoute: String? = null
     @Volatile
@@ -187,9 +188,7 @@ class MainActivity : AppCompatActivity() {
 
         // 将原生播放器事件回传绑定到当前 WebView
         MusicPlaybackService.isWebViewReady = false
-        MusicPlaybackService.eventEmitter = { channel, payloadJson ->
-            pushEventToJs(channel, payloadJson)
-        }
+        MusicPlaybackService.eventEmitter = playbackEvents
 
         webView = WebView(this)
         setContentView(webView)
@@ -210,10 +209,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // 从通知栏 / 悬浮窗 / 桌面小组件拉回已存在的 Activity 时，同步原生播放状态并处理小组件直达动作
-        if (isWebViewReady) {
-            MusicPlaybackService.onAppForegroundChanged(true)
-        }
+        // 熄屏时也可能先收到跳转意图。只有 onResume 才表明页面回到前台。
         handleWidgetIntent(intent)
     }
 
@@ -252,13 +248,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 若 Activity 是从通知栏冷重建而来且 WebView 尚未加载完毕，不要提前清空 pendingTrackSyncJson；
-        // 前端加载完成后会通过 audioGetActiveTrack() 无缝接管正在播放的原生音轨
-        if (isWebViewReady) {
-            MusicPlaybackService.onAppForegroundChanged(true)
-        } else {
-            MusicPlaybackService.isAppInForeground = true
-        }
+        MusicPlaybackService.onAppForegroundChanged(true)
         syncNetworkStatusToWebView()
     }
 
@@ -286,10 +276,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
         lyricCommandHandler = null
-        if (isFinishing) {
+        isWebViewReady = false
+        if (MusicPlaybackService.eventEmitter === playbackEvents) {
+            MusicPlaybackService.isWebViewReady = false
             MusicPlaybackService.eventEmitter = null
         }
-        MusicPlaybackService.isWebViewReady = false
         runCatching { pendingCameraPermissionRequest?.deny() }
         pendingCameraPermissionRequest = null
         pendingQqWebLoginCallback?.invoke(JsonObject().apply { addProperty("status", "cancelled") })
@@ -446,6 +437,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (isDestroyed || MusicPlaybackService.eventEmitter !== playbackEvents) return
                 isWebViewReady = true
                 MusicPlaybackService.isWebViewReady = true
                 injectSafeAreaCssVars()

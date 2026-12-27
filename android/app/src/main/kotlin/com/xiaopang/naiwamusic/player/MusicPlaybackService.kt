@@ -1095,8 +1095,13 @@ class MusicPlaybackService : MediaSessionService() {
         @Volatile
         var eventEmitter: ((String, String) -> Unit)? = null
 
-        @Volatile
-        var isAppInForeground: Boolean = true
+        private val visibility = PlaybackVisibility(
+            post = { mainHandler.post(it) },
+            canSync = { isWebViewReady && eventEmitter != null },
+            sync = { instance?.syncStateToWebView() },
+            enterBackground = { instance?.onEnteredBackground() }
+        )
+        private val isAppInForeground: Boolean get() = visibility.foreground
 
         @Volatile
         var latestSyncedQueue: JsonObject? = null
@@ -1186,14 +1191,7 @@ class MusicPlaybackService : MediaSessionService() {
         }
 
         fun onAppForegroundChanged(inForeground: Boolean) {
-            isAppInForeground = inForeground
-            mainHandler.post {
-                if (inForeground) {
-                    instance?.syncStateToWebView()
-                } else {
-                    instance?.onEnteredBackground()
-                }
-            }
+            visibility.update(inForeground)
         }
     }
 
@@ -4424,7 +4422,7 @@ class MusicPlaybackService : MediaSessionService() {
     /**
      * 当 App 从后台回到前台时调用：将后台期间原生自动切换的曲目和最新进度同步给 WebView
      */
-    fun syncStateToWebView() {
+    private fun syncStateToWebView() {
         if (!::exoPlayer.isInitialized) return
         snapshotPlayerState()
         pendingTrackSyncJson?.let { json ->
