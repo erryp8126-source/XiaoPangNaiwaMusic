@@ -2533,8 +2533,9 @@ export const usePlayerCoreStore = defineStore(
               // A verified URL can outlive its CDN route. Leave time for fresh sources.
               const staleTimer = isElectron && reusedRemoteUrl ? setTimeout(cancel, 4500) : undefined;
               try {
-                // Never take over a background prefetch, cached-URL retry or saved-position resume.
-                const foreground = isElectron && shouldPlay && !reusedRemoteUrl && initialPosition === 0;
+                // A click on a cached URL is still a foreground start. Keep the 4.5 s
+                // timeout above as a fallback when no verified standby can take over.
+                const foreground = isElectron && shouldPlay && initialPosition === 0;
                 sound = await preloadService.load(target, foreground ? sourceSignal : undefined);
               } finally {
                 clearTimeout(staleTimer);

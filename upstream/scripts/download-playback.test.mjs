@@ -986,6 +986,69 @@ test('桌面首个网络音源无进展时 2.5 秒交给已验证备选，旧回
   assert.deepEqual(sounds.map(s => s.unloaded), [1, 0]);
 });
 
+test('桌面点击复用短期链接时真实 playAudio 可在 2.5 秒换源，续播和暂停不参与抢播', async t => {
+  const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
+  const { sounds, service } = await desktopPreloads();
+  // Run the store's actual preload handoff. Passing the signal directly to service.load here
+  // would hide a cached-URL regression between playerCore and the coordinator.
+  const source = await readFile(new URL('../src/renderer/store/modules/playerCore.ts', import.meta.url), 'utf8');
+  const script = stripTypeScriptTypes(source.slice(source.indexOf('const playAudio ='), source.indexOf('const handlePause =')));
+  const id = 84;
+  const cached = 'https://example.org/cached.mp3';
+  const standby = 'https://example.org/standby.mp3';
+  const played = [];
+  const deps = {
+    play: { value: true }, playMusic: { value: null }, playMusicUrl: { value: '' },
+    isBuffering: { value: false }, isAndroid: () => false, isElectron: true,
+    playbackRequestManager: { isRequestValid: () => true }, preloadService: service,
+    audioService: { play: async (url, _, shouldPlay, position, sound) => {
+      played.push([url, shouldPlay, position]);
+      return sound;
+    } },
+    localStorage: { getItem: () => null }, window: new EventTarget(),
+    console: { log() {}, error() {}, warn() {} }
+  };
+  const playAudio = new Function(...Object.keys(deps), script + '\nreturn playAudio;')(...Object.values(deps));
+  const startPlayer = ({ url }, position, signal, reused) => {
+    deps.playMusicUrl.value = url;
+    deps.playMusic.value = { id, name: 'test', dt: 180000, playMusicUrl: url };
+    return playAudio('request', position, true, signal, reused);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pc = new PlaybackSourceCoordinator();
+  const cacheKey = 'desktop-reused-foreground';
+  pc.setCachedVerifiedUrl(cacheKey, { url: cached, source: 'kuwo' });
+  const probes = [];
+  const job = pc.playWithVerificationAndFallback({
+    cacheKey, budgetMs: 8000, expectedDurationMs: 180000, startPlayer,
+    canReplacePendingStart: url => service.isPendingRemoteStart(id, url),
+    fallbackProviders: [{ key: 'migu', resolve: async () => ({ url: standby, source: 'migu' }) }],
+    probeUrl: async url => { probes.push(url); return true; }
+  });
+  await setImmediate();
+  t.mock.timers.tick(2499);
+  await setImmediate();
+  assert.deepEqual(probes, []);
+  assert.equal(sounds[0].unloaded, 0);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(probes, [standby]);
+  assert.equal(sounds[0].unloaded, 1);
+  sounds[0].options.onload();
+  sounds[1].options.onload();
+  assert.equal((await job).winner?.url, standby);
+  assert.deepEqual(played, [[standby, true, 0]]);
+  for (const [position, shouldPlay] of [[26, true], [0, false]]) {
+    deps.play.value = shouldPlay;
+    const load = startPlayer({ url: cached }, position, new AbortController().signal, true);
+    assert.equal(service.isPendingRemoteStart(id, cached), false);
+    sounds.at(-1).options.onload();
+    await load;
+    assert.deepEqual(played.at(-1), [cached, shouldPlay, position]);
+  }
+  service.clearAll();
+});
+
 test('只有复用远程地址才缩短等待，卡住后重新解析并从原进度播放', async () => {
   const { PlaybackSourceCoordinator } = await import('../src/renderer/services/playbackSourceCoordinator.ts');
   const pc = new PlaybackSourceCoordinator();
