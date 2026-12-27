@@ -360,11 +360,12 @@ class MusicPlaybackService : MediaSessionService() {
                     manualSourceNoCache = false
                 )
             }
+            val cacheOnly = AudioCacheManager.isCacheOnlyUrl(url)
             return NativeLoadCachePlan(
                 customCacheKey = defaultCacheKey,
-                writeResolvedUrlCache = true,
-                allowPlayedStreamWrite = true,
-                discardPartialHighQualityCache = discardPartialRequested,
+                writeResolvedUrlCache = !cacheOnly,
+                allowPlayedStreamWrite = !cacheOnly,
+                discardPartialHighQualityCache = !cacheOnly && discardPartialRequested,
                 temporaryDowngrade = false,
                 effectiveQuality = normRequested,
                 manualSourceNoCache = false
@@ -930,14 +931,14 @@ class MusicPlaybackService : MediaSessionService() {
         private const val AUDIO_BUFFER_TIMEOUT_MS = 10_000L
 
         internal fun sanitizeSyncUrl(rawUrl: String): String =
-            if (rawUrl.startsWith(LOCAL_CACHE_SYNTHETIC_URL_PREFIX)) "" else rawUrl
+            if (AudioCacheManager.isCacheOnlyUrl(rawUrl)) "" else rawUrl
 
         internal fun isRemoteCacheableHttpUrl(rawUrl: String): Boolean {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank()) return false
             val lower = trimmed.lowercase()
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-            if (lower.startsWith(LOCAL_CACHE_SYNTHETIC_URL_PREFIX.lowercase())) return false
+            if (AudioCacheManager.isCacheOnlyUrl(lower)) return false
             val hostPart = lower.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore(':')
             return hostPart.isNotBlank() &&
                 hostPart != "127.0.0.1" &&
@@ -2933,6 +2934,7 @@ class MusicPlaybackService : MediaSessionService() {
         accountKey: String = accountCacheFingerprint(nativeUserCookie)
     ): String? {
         val cacheKey = defaultRemoteCacheKey(songId, url) ?: return null
+        if (AudioCacheManager.isCacheOnlyUrl(url)) return cacheKey
         AudioCacheManager.cancelActivePrecache(cacheKey)
         val precacheMismatch = AudioCacheManager.precachedPrefixes.hasMismatchedPrefix(cacheKey, url)
         val replacePartial = cacheKey == rejectedCacheKey ||

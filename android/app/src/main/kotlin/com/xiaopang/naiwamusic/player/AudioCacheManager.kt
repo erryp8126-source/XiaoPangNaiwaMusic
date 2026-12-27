@@ -95,7 +95,9 @@ object AudioCacheManager {
         fun hasMismatchedPrefix(cacheKey: String?, incomingUrl: String): Boolean {
             val cleanKey = cacheKey?.trim().orEmpty()
             val cleanIncoming = incomingUrl.trim()
-            if (cleanKey.isEmpty() || cleanIncoming.isEmpty()) return false
+            // A synthetic cache read is not a replacement stream. A prewarm may
+            // have finished downloading the entire file before its prefix TTL expired.
+            if (cleanKey.isEmpty() || cleanIncoming.isEmpty() || isCacheOnlyUrl(cleanIncoming)) return false
             synchronized(lock) {
                 val now = clockMs()
                 val entry = entries[cleanKey] ?: return false
@@ -163,9 +165,12 @@ object AudioCacheManager {
     fun getPrecacheSuccessCount(): Long = precacheSuccessCount.get()
     fun getPrecacheBytesTotal(): Long = precacheBytesTotal.get()
 
+    internal fun isCacheOnlyUrl(url: String): Boolean =
+        url.startsWith(MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX, ignoreCase = true)
+
     internal fun isRemoteCacheableHttpUrlString(rawUrl: String?): Boolean {
         val trimmed = rawUrl?.trim().orEmpty()
-        if (trimmed.isEmpty()) return false
+        if (trimmed.isEmpty() || isCacheOnlyUrl(trimmed)) return false
         val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
         val scheme = parsed.scheme?.lowercase() ?: ""
         val host = parsed.host?.lowercase() ?: ""
@@ -392,6 +397,20 @@ object AudioCacheManager {
         }
     }
 
+    // The key may disappear between the completeness check and ExoPlayer's open().
+    // Never send an internal playback URL (or its cached redirect) to a network source.
+    internal fun cacheOnlySource(
+        url: String,
+        key: String?,
+        factory: DataSource.Factory?
+    ): DataSource? {
+        if (!isCacheOnlyUrl(url)) return null
+        if (factory == null || key.isNullOrBlank() || isNoCacheKey(key)) {
+            throw IOException("Cached track is no longer available")
+        }
+        return factory.createDataSource()
+    }
+
     fun buildDataSourceFactory(
         context: Context,
         httpFactory: DataSource.Factory,
@@ -402,17 +421,18 @@ object AudioCacheManager {
         val directFactory = DefaultDataSource.Factory(appCtx, httpFactory)
         val cache = getCache(appCtx)
         if (cache == null) {
-            if (loopbackFactory == null) return directFactory
             return DataSource.Factory {
                 SmartCacheDataSource(
                     cachedSource = directFactory.createDataSource(),
                     directSource = directFactory.createDataSource(),
-                    loopbackSource = loopbackFactory.createDataSource(),
+                    loopbackSource = loopbackFactory?.createDataSource(),
                     isLoopbackStreamUri = isLoopbackStreamUri
                 )
             }
         }
 
+        // No upstream factory: Media3 can only read files from this cache.
+        val readOnlyFactory = CacheDataSource.Factory().setCache(cache)
         val cacheSinkFactory = CacheDataSink.Factory()
             .setCache(cache)
             .setFragmentSize(CacheDataSink.DEFAULT_FRAGMENT_SIZE)
@@ -428,6 +448,7 @@ object AudioCacheManager {
             SmartCacheDataSource(
                 cachedSource = cacheFactory.createDataSource(),
                 directSource = directFactory.createDataSource(),
+                readOnlyFactory = readOnlyFactory,
                 loopbackSource = loopbackFactory?.createDataSource(),
                 isLoopbackStreamUri = isLoopbackStreamUri
             )
@@ -631,6 +652,7 @@ object AudioCacheManager {
     private class SmartCacheDataSource(
         private val cachedSource: DataSource,
         private val directSource: DataSource,
+        private val readOnlyFactory: DataSource.Factory? = null,
         private val loopbackSource: DataSource? = null,
         private val isLoopbackStreamUri: (Uri?) -> Boolean = { false }
     ) : DataSource {
@@ -645,7 +667,11 @@ object AudioCacheManager {
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val chosen = if (loopbackSource != null && isLoopbackStreamUri(dataSpec.uri)) {
+            val diskOnly = cacheOnlySource(dataSpec.uri.toString(), dataSpec.key, readOnlyFactory)
+            val chosen = if (diskOnly != null) {
+                listeners.forEach(diskOnly::addTransferListener)
+                diskOnly
+            } else if (loopbackSource != null && isLoopbackStreamUri(dataSpec.uri)) {
                 loopbackSource
             } else if (shouldBypassDiskCacheForSpec(dataSpec.uri, dataSpec.key)) {
                 directSource

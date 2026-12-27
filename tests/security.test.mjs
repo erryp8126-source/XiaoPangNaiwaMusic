@@ -11501,7 +11501,7 @@ test("track-switching speedups & mobile playlist/playbar frosted-glass polish", 
   assert.doesNotMatch(playerCoreSrc, /import\s*\{\s*getImgUrl\s*\}\s*from\s*'@\/utils'/);
   assert.doesNotMatch(playerCoreSrc, /import\s*\{\s*getImageLinearBackground\s*\}\s*from\s*'@\/utils\/linearColor'/);
   const playLoadingIdx = playerCoreSrc.indexOf("const loadingMusic = { ...music, playLoading: true };");
-  const detailAwaitIdx = playerCoreSrc.indexOf("const updatedPlayMusic = await getSongDetail(originalMusic, requestId);");
+  const detailAwaitIdx = playerCoreSrc.indexOf("await getSongDetail(originalMusic, requestId)");
   assert.ok(playLoadingIdx > 0 && detailAwaitIdx > playLoadingIdx, "playLoading must activate before awaiting detail, and loadLrc must not block getSongDetail");
 
   const musicHookSrc = read("upstream/src/renderer/hooks/MusicHook.ts");
@@ -17000,7 +17000,8 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     [
       "virtual:r82-pinia",
       `const instances = new Map();
-       export const defineStore = (id, setup) => () => {
+       export const defineStore = (id, setup, options) => () => {
+         if (options?.persist?.serializer) globalThis.__r82Env.serializer = options.persist.serializer;
          if (!instances.has(id)) instances.set(id, setup());
          return instances.get(id);
        };
@@ -17025,7 +17026,10 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     [
       "virtual:r82-hooks",
       `export const useLyrics = () => ({ loadLrc: async () => ({ lrcTimeArray: [], lrcArray: [], hasWordByWord: false }) });
-       export const useSongDetail = () => ({ getSongDetail: async (m) => ({ ...m, playMusicUrl: m.playMusicUrl || '' }) });`,
+       export const useSongDetail = () => ({ getSongDetail: async (m) => {
+         globalThis.__r82Env.detailReads++;
+         return { ...m, playMusicUrl: m.playMusicUrl || '' };
+       } });`,
     ],
     [
       "virtual:r82-audio",
@@ -17171,6 +17175,7 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     };
     globalThis.__r82Env = {
       offline: false,
+      detailReads: 0,
       plays: [],
       availability: {
         initialized: true,
@@ -17233,7 +17238,7 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     assert.equal(urlCalls, baseCalls + 1);
     core.cancelPreparation();
 
-    // Use the actual player core, bridge, and download client. Only the device and decoder are fake.
+    // Exercise the actual player core, IPC bridge and download client with a simulated device.
     const { resolvePendingNativeCallback } = await import(
       `${pathToFileURL(path.join(rendererRoot, "utils/bridge/core.ts")).href}?r82_spec=1`
     );
@@ -17265,6 +17270,58 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     }
     assert.equal(lookups.length, 1, "neither a one-off handoff nor a saved manual source may be overridden");
     env.manualId = null;
+
+    // A complete cache is usable after a cold restart without a URL or a network.
+    const beforeDetails = env.detailReads;
+    const bridge = globalThis.window.AlgerAndroid;
+    bridge.invokeAsync = (cb) => resolvePendingNativeCallback(cb, true, JSON.stringify({ isDownloaded: false }));
+    bridge.isAudioCached = (id, quality) => quality === "higher" && ["92004", "ext_qq_11"].includes(id);
+    for (const [id, offline] of [[92004, true], ["ext_qq_11", false]]) {
+      env.offline = offline;
+      const song = { ...nextSong, id, source: offline ? "netease" : "external" };
+      if (offline) {
+        song.expiredAt = 1;
+        song.playMusicUrl = "https://old.example/expired.mp3";
+        env.availability.downloadedIds.add(String(id));
+      }
+      const snapshot = structuredClone(song);
+      assert.equal(await core.handlePlayMusicWithOutcome(song, true), "playing");
+      const active = env.plays.at(-1);
+      assert.equal(active.url, "https://cache-hit.naiwamusic.invalid/song/" + id);
+      assert.equal(active.track.playbackMeta.sourceCategory, "cache");
+      assert.equal(active.track.playMusicUrl, undefined);
+      assert.equal(env.availability.downloadedIds.has(String(id)), false);
+      assert.deepEqual(song, snapshot);
+      const serialized = env.serializer.serialize({ playMusic: active.track, playMusicUrl: core.playMusicUrl.value });
+      assert.equal(serialized.includes("cache-hit.naiwamusic.invalid"), false);
+    }
+    assert.equal(env.detailReads, beforeDetails, "verified cache hit skips remote URL and cover resolution");
+    assert.equal(urlCalls, baseCalls + 1);
+    for (const attrs of [{ temporaryDowngrade: true }, { manualSourceNoCache: true }, { isPodcast: true }]) {
+      const explicit = { ...downloaded, id: 92004, ...attrs };
+      assert.equal(await core.handlePlayMusicWithOutcome(explicit, true), "playing");
+      assert.equal(env.plays.at(-1).url, explicit.playMusicUrl);
+    }
+    // A stale badge alone must not trigger an offline request or synthetic playback.
+    env.offline = true;
+    const stale = { ...nextSong, id: 92005, isDownloadedTrack: true };
+    env.availability.downloadedIds.add("92005");
+    const lookupComplete = Promise.withResolvers();
+    bridge.invokeAsync = (cb) => {
+      resolvePendingNativeCallback(cb, true, JSON.stringify({ isDownloaded: false }));
+      lookupComplete.resolve();
+    };
+    const offlinePlays = env.plays.length;
+    const offlineDetails = env.detailReads;
+    const waiting = core.handlePlayMusicWithOutcome(stale, true);
+    await lookupComplete.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    await core.handlePause();
+    assert.equal(await waiting, "cancelled");
+    assert.equal(env.plays.length, offlinePlays);
+    assert.equal(env.detailReads, offlineDetails);
+    assert.equal(env.availability.downloadedIds.has("92005"), false);
+    env.offline = false;
 
     const started = Promise.withResolvers();
     globalThis.window.AlgerAndroid.invokeAsync = (cb) => started.resolve(cb);

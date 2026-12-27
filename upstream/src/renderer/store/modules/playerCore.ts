@@ -125,6 +125,10 @@ import { resolveSeededFirstSong } from '@/utils/playlistIndexSync';
 import { useOfflineAvailabilityStore } from './offlineAvailability';
 import { usePlayHistoryStore } from './playHistory';
 
+// MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX. Only used for the live
+// player, never as a song URL in a playlist, history, sync or a restored session.
+const ANDROID_CACHE_ONLY_PREFIX = 'https://cache-hit.naiwamusic.invalid/song/';
+
 const isOfflineNow = (): boolean => {
   try {
     return useOfflineAvailabilityStore().isOffline;
@@ -1507,6 +1511,17 @@ export const usePlayerCoreStore = defineStore(
           !originalMusic.manualSourceNoCache &&
           !discardPartialAudioCache &&
           isAndroidAudioCached(originalMusic.id, currentQuality);
+        const useAndroidCacheOnly =
+          hitAndroidDiskCacheEarly &&
+          isRealAndroidEnv &&
+          shouldPlay &&
+          !isBiliInput &&
+          !originalMusic.isPodcast &&
+          !originalMusic.program &&
+          !originalMusic.temporaryDowngrade &&
+          !options?.manualSourceHandoff &&
+          !SongSourceConfigManager.isManualConfig(originalMusic.id) &&
+          /^(?:[1-9]\d*|ext_.+)$/.test(idStr);
 
         // Keep the selected item pending during a signal loss. Local and self-hosted LAN music still start immediately.
         if (
@@ -2205,7 +2220,14 @@ export const usePlayerCoreStore = defineStore(
           return 'failed';
         }
 
-        const updatedPlayMusic = await getSongDetail(originalMusic, requestId);
+        // The native cache has already verified a contiguous file of known length.
+        // No online detail, expiring CDN URL, cover fetch or full-file download is needed.
+        const updatedPlayMusic: SongResult = useAndroidCacheOnly
+          ? { ...originalMusic, playMusicUrl: undefined, isDownloadedTrack: false, discardPartialAudioCache: false }
+          : await getSongDetail(originalMusic, requestId);
+        const playbackUrl = useAndroidCacheOnly
+          ? ANDROID_CACHE_ONLY_PREFIX + encodeURIComponent(idStr)
+          : updatedPlayMusic.playMusicUrl;
 
         // 在获取详情后再次验证请求
         if (!playbackRequestManager.isRequestValid(requestId)) {
@@ -2233,7 +2255,7 @@ export const usePlayerCoreStore = defineStore(
         updatedPlayMusic.playLoading = true;
 
         // 若所有音源均未能返回有效播放地址，立即结束 loading 并给出清晰原因，杜绝无限转圈
-        if (!updatedPlayMusic.playMusicUrl || !String(updatedPlayMusic.playMusicUrl).trim()) {
+        if (!playbackUrl || !String(playbackUrl).trim()) {
           if (!playbackRequestManager.isRequestValid(requestId)) {
             lastPlaybackOutcome.value = 'cancelled';
             return 'cancelled';
@@ -2272,12 +2294,14 @@ export const usePlayerCoreStore = defineStore(
         // 统一补齐播放音源/音质元数据，并在原生缓存命中时标注「本地缓存」
         const isLocalUrl = Boolean(updatedPlayMusic.playMusicUrl?.startsWith('local://'));
         const isSelfHostedResult = isSelfHostedSong(updatedPlayMusic);
-        const hitAndroidDiskCache =
+        const hitAndroidDiskCache = useAndroidCacheOnly || (
           isAndroid() &&
           !isLocalUrl &&
           !isSelfHostedResult &&
           !updatedPlayMusic.manualSourceNoCache &&
-          isAndroidAudioCached(updatedPlayMusic.id, currentQuality);
+          !updatedPlayMusic.temporaryDowngrade &&
+          isAndroidAudioCached(updatedPlayMusic.id, currentQuality)
+        );
 
         updatedPlayMusic.playbackMeta = inferPlaybackMetaFromUrl(updatedPlayMusic.playMusicUrl, {
           isDownloaded: Boolean(updatedPlayMusic.isDownloadedTrack),
@@ -2311,16 +2335,14 @@ export const usePlayerCoreStore = defineStore(
         }
 
         playMusic.value = updatedPlayMusic;
-        playMusicUrl.value = updatedPlayMusic.playMusicUrl as string;
-        if (
-          (isElectron ||
-            (isRealAndroidEnv && Boolean(updatedPlayMusic.playMusicUrl?.startsWith('local:///')))) &&
-          updatedPlayMusic.isDownloadedTrack
-        ) {
-          // 不把本机路径回写到可同步的在线歌曲。断网时跳过网络封面请求。
+        playMusicUrl.value = playbackUrl;
+        const fromDeviceDownload = updatedPlayMusic.isDownloadedTrack &&
+          (isElectron || (isRealAndroidEnv && isLocalUrl));
+        if (useAndroidCacheOnly || fromDeviceDownload) {
+          // 不把本机路径或内部缓存地址回写到可同步的在线歌曲。断网时跳过网络封面请求。
           if (!isOfflineNow()) refreshCoverColors();
         } else {
-          music.playMusicUrl = updatedPlayMusic.playMusicUrl as string;
+          music.playMusicUrl = playbackUrl;
         }
 
         try {
@@ -2350,7 +2372,7 @@ export const usePlayerCoreStore = defineStore(
             const isSameActiveInstance =
               audioService.getCurrentSound() === result &&
               String(playMusic.value?.id ?? '') === String(updatedPlayMusic.id) &&
-              playMusicUrl.value === updatedPlayMusic.playMusicUrl;
+              playMusicUrl.value === playbackUrl;
             if (!isSameActiveInstance || (shouldPlay && (!play.value || !userPlayIntent.value))) {
               lastPlaybackOutcome.value = 'cancelled';
               return 'cancelled';
@@ -3255,12 +3277,14 @@ export const usePlayerCoreStore = defineStore(
       serializer: {
         serialize: (state: Record<string, any>) => {
           const safeState: Record<string, any> = { ...state };
-          if (isEphemeralSelfHostedLoopbackUrl(safeState.playMusicUrl)) {
+          if (isEphemeralSelfHostedLoopbackUrl(safeState.playMusicUrl) ||
+              safeState.playMusicUrl?.startsWith(ANDROID_CACHE_ONLY_PREFIX)) {
             safeState.playMusicUrl = '';
           }
           if (safeState.playMusic && typeof safeState.playMusic === 'object') {
             const pm = { ...safeState.playMusic };
-            if (isEphemeralSelfHostedLoopbackUrl(pm.playMusicUrl)) {
+            if (isEphemeralSelfHostedLoopbackUrl(pm.playMusicUrl) ||
+                pm.playMusicUrl?.startsWith(ANDROID_CACHE_ONLY_PREFIX)) {
               pm.playMusicUrl = undefined;
             }
             if (isEphemeralSelfHostedLoopbackUrl(pm.picUrl)) {

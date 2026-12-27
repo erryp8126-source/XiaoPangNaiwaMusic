@@ -1,5 +1,7 @@
 package com.xiaopang.naiwamusic.player
 
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.PlaceholderDataSource
 import androidx.media3.datasource.cache.Cache
 import com.xiaopang.naiwamusic.config.AppPrefs
 import kotlinx.coroutines.runBlocking
@@ -493,6 +495,46 @@ class AudioCacheManagerTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun syntheticPlaybackReadsOnlyDiskAndFailsClosedIfCacheDisappears() {
+        val url = MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX + "ext_qq_123"
+        val key = "song_ext_qq_123_higher"
+        var opens = 0
+        val readOnly = DataSource.Factory {
+            opens++
+            PlaceholderDataSource.INSTANCE
+        }
+        assertNull(AudioCacheManager.cacheOnlySource("https://audio.example/song.mp3", key, readOnly))
+        assertNull(AudioCacheManager.cacheOnlySource("local:///file.mp3", null, null))
+        assertEquals(PlaceholderDataSource.INSTANCE, AudioCacheManager.cacheOnlySource(url, key, readOnly))
+        for (invalid in listOf(null, "", AudioCacheManager.buildManualSourceNoCacheKey("123", 1))) {
+            assertTrue(runCatching { AudioCacheManager.cacheOnlySource(url, invalid, readOnly) }.exceptionOrNull() is IOException)
+        }
+        assertTrue(runCatching { AudioCacheManager.cacheOnlySource(url, key, null) }.exceptionOrNull() is IOException)
+        assertEquals(1, opens)
+    }
+
+    @Test
+    fun cachedReplayDoesNotEvictACompletedPrewarmOrStartAnotherNetworkRequest() {
+        val key = "song_120_higher"
+        val url = MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX + "120"
+        val registry = AudioCacheManager.PrecachedPrefixRegistry(ttlMs = 60_000L, maxEntries = 2)
+        registry.record(key, "https://cdn.example/audio.mp3", AudioCacheManager.NEXT_TRACK_PRECACHE_BYTES)
+        assertFalse(registry.hasMismatchedPrefix(key, url))
+        assertTrue(registry.hasMismatchedPrefix(key, "https://cdn.example/replacement.mp3"))
+        assertFalse(AudioCacheManager.shouldStartNextTrackPrecache(true, key, url, false, 0L))
+        assertEquals("", MusicPlaybackService.sanitizeSyncUrl(url))
+        assertFalse(MusicPlaybackService.isRemoteCacheableHttpUrl(url))
+        val plan = MusicPlaybackService.resolveNativeLoadCachePlan(
+            songId = "120", url = url, requestedQuality = "higher", temporaryDowngrade = false,
+            effectiveQuality = null, discardPartialRequested = true, defaultCacheKey = key
+        )
+        assertEquals(key, plan.customCacheKey)
+        assertFalse(plan.discardPartialHighQualityCache)
+        assertFalse(plan.writeResolvedUrlCache)
+        assertFalse(plan.allowPlayedStreamWrite)
     }
 
     @Test
