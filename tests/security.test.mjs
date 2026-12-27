@@ -21850,6 +21850,7 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
   // 1. Normal fast cache hit (<2500ms): immediate start, ZERO extra resolves, ZERO extra probes
   {
     const cacheKey = "r178-fast-hit";
+    let pendingChecks = 0;
     const { res, resolves, probes, starts, coordinator } = await runCacheScenario(
       ({ coordinator, makeProvider, probes, starts, nowRel, waitHonest }) => {
         coordinator.setCachedVerifiedUrl(cacheKey, {
@@ -21862,7 +21863,7 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
             cacheKey,
             expectedDurationMs: 210_000,
             budgetMs: 8000,
-            canReplacePendingStart: () => true,
+            canReplacePendingStart: () => { pendingChecks++; return true; },
             getPlayerPositionSec: () => 0,
             officialProvider: makeProvider("official", 100, { isOfficial: true }),
             fallbackProviders: [makeProvider("kuwo", 100), makeProvider("migu", 100)],
@@ -21887,7 +21888,44 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.equal(probes.length, 0);
     assert.equal(starts.length, 1);
     assert.equal(starts[0].reused, true);
+    assert.equal(pendingChecks, 0, "fast cache hit should not query the native instance");
     assert.equal(coordinator.getPendingStartTakeoverCount(), 0);
+  }
+
+  // Android posts audioLoad to the main thread. Until it runs, audioGetState can
+  // still point at the previous instance. Only the live state at takeover matters.
+  for (const state of ["ready-late", "still-other-track", "made-progress", "paused"]) {
+    const cacheKey = "cached-native-" + state;
+    const cachedUrl = "https://cdn.example/native-cache.mp3";
+    const controller = new AbortController();
+    const { res, resolves, probes, starts } = await runCacheScenario(
+      ({ coordinator, makeProvider, probes, starts, nowRel, waitHonest }) => {
+        coordinator.setCachedVerifiedUrl(cacheKey, { url: cachedUrl, source: "kuwo" });
+        return {
+          job: coordinator.playWithVerificationAndFallback({
+            cacheKey, budgetMs: 8000, externalSignal: controller.signal,
+            canReplacePendingStart: url =>
+              url === cachedUrl && nowRel() >= 300 && state !== "still-other-track",
+            getPlayerPositionSec: () => state === "made-progress" && nowRel() >= 1200 ? 0.4 : 0,
+            fallbackProviders: [makeProvider("migu", 100)],
+            probeUrl: async url => { probes.push(url); return true; },
+            startPlayer: async (candidate, _seek, signal, reused) => {
+              starts.push(candidate.source);
+              await waitHonest(reused ? 6500 : 50, Infinity, signal);
+            }
+          }),
+          onTick(now) {
+            if (state === "paused" && now === 1200) controller.abort();
+          }
+        };
+      }
+    );
+    const switched = state === "ready-late";
+    assert.equal(res.outcome, state === "paused" ? "cancelled" : "playing", state);
+    assert.deepEqual(resolves.map(r => r.startAt), switched ? [2500] : [], state);
+    assert.deepEqual(probes, switched ? ["https://cdn.example/migu-fresh.mp3"] : [], state);
+    assert.deepEqual(starts, switched ? ["kuwo", "migu"] : ["kuwo"], state);
+    if (switched) assert.equal(res.winner?.source, "migu");
   }
 
   // 2. Cached remote URL hangs >2500ms + independent standby succeeds (even if cand.verified=true, probeUrl MUST run and pass)

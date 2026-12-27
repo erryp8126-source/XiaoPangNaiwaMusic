@@ -1675,7 +1675,9 @@ export class PlaybackSourceCoordinator {
               );
 
               const takeoverOutcome = new Promise<{ kind: 'takeover' }>((resolveTakeover) => {
-                if (masterAbort.signal.aborted || !isCachedTakeoverStillAllowed()) return;
+                // Android posts the load to the main thread. Its first snapshot can still
+                // describe the previous track. Check the live player only at the deadline.
+                if (masterAbort.signal.aborted) return;
                 standbyTimer = setTimeout(() => {
                   standbyTimer = undefined;
                   if (!isCachedTakeoverStillAllowed()) return;
