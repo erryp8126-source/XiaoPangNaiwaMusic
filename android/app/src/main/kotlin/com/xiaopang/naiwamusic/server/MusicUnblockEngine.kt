@@ -527,6 +527,8 @@ class MusicUnblockEngine internal constructor(
         internal const val KUGOU_PREFETCH_YIELD_DURATION_MS = 30_000L
         internal const val MAX_KUGOU_PREFETCH_YIELD_TRACKS = 16
         private val SAFE_KUGOU_HASH_REGEX = Regex("^[a-z0-9_-]{1,128}$")
+        private val SAFE_GD_ID_REGEX = Regex("^[A-Za-z0-9._~+/=-]{1,160}$")
+        private val EMPTY_LOOKUP_ID = Regex("0+|null|undefined", RegexOption.IGNORE_CASE)
         private val SAFE_KUGOU_ALBUM_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
         internal const val MAX_KUWO_COOLED_TAIL_SEARCH_CANDIDATES = 20
         private val KUWO_CLOCK = Regex("""\d+:[0-5]?\d(?::[0-5]?\d)?""")
@@ -564,6 +566,11 @@ class MusicUnblockEngine internal constructor(
         internal const val KUWO_PRIMARY_MAX_DURATION_DIFF_MS = 10_000L
 
         internal fun isKuwoPrimaryDurationMismatch(
+            expectedDurationMs: Long,
+            candidateDurationMs: Long
+        ): Boolean = isRecordingDurationMismatch(expectedDurationMs, candidateDurationMs)
+
+        private fun isRecordingDurationMismatch(
             expectedDurationMs: Long,
             candidateDurationMs: Long
         ): Boolean =
@@ -2047,8 +2054,8 @@ class MusicUnblockEngine internal constructor(
                 )
                 if (eval.score >= MIN_CANDIDATE_PASS_SCORE) {
                     if (targetTags != null) {
-                        val reason = if (playbackSource == TargetPlatform.KUWO &&
-                            isKuwoPrimaryDurationMismatch(expectedDurationMs, info.durationMs)
+                        val reason = if ((playbackSource == TargetPlatform.KUWO || requireSameRecording) &&
+                            isRecordingDurationMismatch(expectedDurationMs, info.durationMs)
                         ) {
                             CandidateRejectionReason.DURATION_MISMATCH
                         } else recordingRejection(targetTitle, targetTags, expectedDurationMs, info, eval)
@@ -4452,7 +4459,7 @@ class MusicUnblockEngine internal constructor(
 
         fun sanitizeHash(raw: String): String {
             val norm = raw.trim().lowercase(Locale.ROOT)
-            return if (SAFE_KUGOU_HASH_REGEX.matches(norm)) norm else ""
+            return if (SAFE_KUGOU_HASH_REGEX.matches(norm) && !EMPTY_LOOKUP_ID.matches(norm)) norm else ""
         }
 
         fun sanitizeAlbumId(raw: String): String {
@@ -5265,6 +5272,17 @@ class MusicUnblockEngine internal constructor(
         return null
     }
 
+    private fun gdPlaybackId(item: JsonObject): String? {
+        // Some catalogs supply a distinct playback ID alongside the display ID.
+        for (key in listOf("url_id", "id")) {
+            val raw = item.get(key)?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive ?: continue
+            if (!raw.isString && !raw.isNumber) continue
+            val id = raw.asString.trim()
+            if (SAFE_GD_ID_REGEX.matches(id) && !EMPTY_LOOKUP_ID.matches(id)) return id
+        }
+        return null
+    }
+
     private fun searchGdMusic(
         keyword: String,
         songId: String,
@@ -5314,14 +5332,16 @@ class MusicUnblockEngine internal constructor(
                 observed.add(SourceOutcomeCategory.CANDIDATES_FILTERED)
                 continue
             }
-            for (candidate in ranked.take(MAX_PROBING_CANDIDATES)) {
-                val item = candidate.item
-                val trackId = item.get("id")?.takeIf { !it.isJsonNull }?.asString ?: run {
+            // Preserve the request limit per source, not per row in the search results.
+            val lookedUp = HashSet<String>()
+            for (candidate in ranked) {
+                if (lookedUp.size >= MAX_PROBING_CANDIDATES) break
+                val trackId = gdPlaybackId(candidate.item) ?: run {
                     observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                     continue
                 }
-                val trackSource = item.get("source")?.takeIf { !it.isJsonNull }?.asString ?: source
-                val urlEndpoint = "$baseUrl?types=url&source=$trackSource&id=$trackId&br=999"
+                if (!lookedUp.add(trackId)) continue
+                val urlEndpoint = "$baseUrl?types=url&source=$source&id=${enc(trackId)}&br=999"
                 val urlBody = httpGetGdText(urlEndpoint) ?: run {
                     val ctx = activeWorkerContext.get()
                     if (ctx != null && ctx.fastAbortGdRateLimit && ctx.gdRateLimitedInWorker.get()) {
@@ -5342,7 +5362,7 @@ class MusicUnblockEngine internal constructor(
                     observed.add(SourceOutcomeCategory.URL_EMPTY_OR_INVALID)
                 } else if (validateCandidateAudioUrl(playUrl, expectedDurationMs, br)) {
                     val size = urlObj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
-                    return UnblockResult(url = playUrl, br = br, size = size, platform = "gdmusic:$trackSource")
+                    return UnblockResult(url = playUrl, br = br, size = size, platform = "gdmusic:$source")
                 } else {
                     observed.add(activeWorkerContext.get()?.lastProbeOutcome?.get() ?: SourceOutcomeCategory.AUDIO_REJECTED_CONTENT)
                 }

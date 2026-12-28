@@ -103,6 +103,72 @@ class KugouBackupAndUsableIdRecoveryTest {
     }
 
     @Test
+    fun gdSkipsUnusableAndDuplicateIdsBeforeCountingThreeAttempts() {
+        for ((ids, expected) in listOf(
+            listOf(" ", "bad&x=1", "101", "101", "102") to listOf("101", "102"),
+            listOf("101", "101", "103", "104", "102") to listOf("101", "103", "104")
+        )) {
+            val lookups = CopyOnWriteArrayList<String>()
+            val rows = ids.joinToString(",", "[", "]") { id ->
+                val fields = if (id == "102") """"url_id":"102","id":"999"""" else """"id":"$id""""
+                """{"name":"演员","artist":["薛之谦"],"duration":261,$fields}"""
+            }
+            val engine = makeEngine(textHttpExecutor = { req ->
+                val url = req.url
+                if (url.queryParameter("types") == "search") {
+                    jsonResp(req, 200, if (url.queryParameter("source") == "joox") rows else "[]")
+                } else {
+                    val id = url.queryParameter("id").orEmpty()
+                    lookups.add(id)
+                    jsonResp(req, 200, if (id == "102") """{"url":"https://cdn.example.org/test.mp3","br":256}""" else "{}")
+                }
+            })
+            val hit = engine.unblock("108134", "演员", "薛之谦", listOf("gdmusic"), 261_000L)
+            assertEquals(expected, lookups)
+            assertEquals("102" in expected, hit != null)
+        }
+    }
+
+    @Test
+    fun automaticGdAndKugouRejectWrongDurationsBeforeLookup() {
+        for (source in listOf("gdmusic", "kugou")) {
+            val lookups = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(textHttpExecutor = { req ->
+                val url = req.url
+                when {
+                    url.host == "mobilecdn.kugou.com" -> jsonResp(req, 200, """{"data":{"info":[
+                        {"songname":"演员","singername":"薛之谦","duration":214,"hash":"214"},
+                        {"songname":"演员","singername":"薛之谦","duration":316,"hash":"316"}
+                    ]}}""")
+                    url.queryParameter("types") == "search" -> jsonResp(req, 200, """[
+                        {"name":"演员","artist":["薛之谦"],"duration":214,"id":"214"},
+                        {"name":"演员","artist":["薛之谦"],"duration":316,"id":"316"}
+                    ]""")
+                    else -> {
+                        lookups.add(url.queryParameter("hash") ?: url.queryParameter("id").orEmpty())
+                        jsonResp(req, 200, "{}")
+                    }
+                }
+            })
+            assertNull(engine.unblock("108134", "演员", "薛之谦", listOf(source), 261_000L))
+            assertEquals(source, emptyList<String>(), lookups)
+        }
+        fun accepted(expected: Long, duration: Long, automatic: Boolean = true): Boolean {
+            val song = MusicUnblockEngine.TrackCandidate("演员", "薛之谦", duration)
+            return MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                listOf(song), song.title, song.artists, expected, requireSameRecording = automatic
+            ) { it }.ranked.isNotEmpty()
+        }
+        assertTrue(accepted(90_000L, 100_000L))
+        assertFalse(accepted(90_000L, 100_001L))
+        assertFalse(accepted(261_000L, 250_999L))
+        assertTrue(accepted(261_000L, 0L))
+        assertTrue(accepted(0L, 261_000L))
+        assertTrue(accepted(22_000L, 22_000L))
+        assertTrue(accepted(261_000L, 214_000L, automatic = false))
+    }
+
+    @Test
     fun kugouSecondarySearchDoesNotSilentlySwitchArrangements() {
         val searches = AtomicInteger()
         val lookups = CopyOnWriteArrayList<String>()

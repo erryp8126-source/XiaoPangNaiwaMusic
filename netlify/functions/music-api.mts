@@ -1808,7 +1808,7 @@ const OST_QUALIFIER_REGEX =
 const ARRANGEMENT_QUALIFIER =
   /^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$/;
 
-export function isKuwoPrimaryDurationMismatch(
+function isRecordingDurationMismatch(
   expectedDurationMs: number,
   candidateDurationMs: number
 ): boolean {
@@ -1818,6 +1818,8 @@ export function isKuwoPrimaryDurationMismatch(
     Math.abs(candidateDurationMs - expectedDurationMs) > KUWO_PRIMARY_MAX_DURATION_DIFF_MS
   );
 }
+
+export const isKuwoPrimaryDurationMismatch = isRecordingDurationMismatch;
 
 export function extractVersionQualifierTags(rawTitle: string): Set<string> {
   const norm = normalizeTrackText(rawTitle);
@@ -1962,6 +1964,7 @@ export function rankAutoUnblockCandidates<T>(
   const targetAlbum = target.targetAlbum ?? "";
   return rankCandidates(items, extractor, target).filter(({ item }) => {
     const info = extractor(item);
+    if (isRecordingDurationMismatch(expectedDurationMs, info.durationMs ?? 0)) return false;
     return isAutoUnblockSameVersionCandidate({
       targetTitle: target.targetTitle,
       targetArtists: target.targetArtists,
@@ -1973,6 +1976,35 @@ export function rankAutoUnblockCandidates<T>(
       candidateAlbum: info.album ?? "",
     });
   });
+}
+
+// Only real lookup attempts use the per-source budget. A duplicate or a malformed
+// catalog row must not prevent a lower-ranked, matching recording from being tried.
+export function distinctPlaybackLookups<T extends Record<string, unknown>>(
+  ranked: ReadonlyArray<{ item: T | null | undefined }>,
+  source: "kugou" | "gdmusic"
+): Array<{ item: T; id: string }> {
+  const result: Array<{ item: T; id: string }> = [];
+  const seen = new Set<string>();
+  const kugou = source === "kugou";
+  const valid = kugou ? /^[a-z0-9_-]{1,128}$/ : /^[A-Za-z0-9._~+/=-]{1,160}$/;
+  for (const { item } of ranked) {
+    if (!item) continue;
+    const values = kugou ? [item["320hash"], item.hash] : [item.url_id, item.id];
+    for (const value of values) {
+      if (typeof value !== "string" && !Number.isSafeInteger(value)) continue;
+      const raw = String(value).trim();
+      const id = kugou ? raw.toLowerCase() : raw;
+      if (!valid.test(id) || /^(?:0+|null|undefined)$/i.test(id)) continue;
+      if (!seen.has(id)) {
+        seen.add(id);
+        result.push({ item, id });
+      }
+      break;
+    }
+    if (result.length >= MAX_PROBING_CANDIDATES) break;
+  }
+  return result;
 }
 
 // Kugou often strips the performance label from songname_original. Prefer the
@@ -2712,11 +2744,9 @@ export async function handleMusicUnblock(
           }),
           { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
         );
-        for (const { item: matched } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+        for (const { id: trackId } of distinctPlaybackLookups(ranked, "gdmusic")) {
           if (signal.aborted) return null;
-          const trackId = matched?.url_id || matched?.id;
-          if (!trackId) continue;
-          const resolved = await tryGdMusic(source, String(trackId), source === "joox" ? "320" : "999", signal);
+          const resolved = await tryGdMusic(source, trackId, source === "joox" ? "320" : "999", signal);
           if (resolved) {
             return {
               url: resolved.url,
@@ -2850,10 +2880,8 @@ export async function handleMusicUnblock(
         { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
       );
       const probedUrls = new Set<string>();
-      for (const { item: obj } of ranked.slice(0, MAX_PROBING_CANDIDATES)) {
+      for (const { item: obj, id: hash } of distinctPlaybackLookups(ranked, "kugou")) {
         if (signal.aborted) return null;
-        const hash = String(obj?.["320hash"] || obj?.hash || "").trim();
-        if (!hash) continue;
         const albumId = String(obj?.album_id ?? "").trim();
         const playText = await fetchAllowlistedTextServer(
           `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash)}&album_id=${encodeURIComponent(albumId)}&mid=1`,

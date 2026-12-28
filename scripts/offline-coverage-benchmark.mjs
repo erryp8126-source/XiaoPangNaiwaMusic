@@ -79,6 +79,7 @@ const {
   checkAudioUrlReachable,
   rankCandidates,
   rankAutoUnblockCandidates,
+  distinctPlaybackLookups,
   kugouSearchCandidate,
   kuwoCatalogSize,
   selectKuwoPlaybackCandidates,
@@ -487,10 +488,8 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal,
       if (ranked.length === 0) continue;
       searched = true;
 
-      for (const { item } of ranked.slice(0, 3)) {
+      for (const { id: trackId } of distinctPlaybackLookups(ranked, 'gdmusic')) {
         if (signal?.aborted) break;
-        const trackId = item?.url_id || item?.id;
-        if (!trackId) continue;
         const brParam = src === 'joox' ? '320' : '999';
         const urlJson = await fetchGdJsonWithRetry(
           `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(src)}&id=${encodeURIComponent(String(trackId))}&br=${brParam}`,
@@ -673,10 +672,8 @@ async function evalKugou(song, { skipProbe = false, signal, timeoutMs } = {}) {
       return { searched: false, gotUrl: false, verified: false, url: '', br: 0, error: 'not-found', ms: performance.now() - t0 };
     }
     let gotAnyUrl = false;
-    for (const { item: obj } of ranked.slice(0, 3)) {
+    for (const { item: obj, id: hash } of distinctPlaybackLookups(ranked, 'kugou')) {
       if (signal?.aborted) break;
-      const hash = String(obj?.['320hash'] || obj?.hash || '').trim();
-      if (!hash) continue;
       const albumId = String(obj?.album_id ?? '').trim();
       const playText = await fetchTextWithTimeout(
         `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash)}&album_id=${encodeURIComponent(albumId)}&mid=1`,

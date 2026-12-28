@@ -191,6 +191,60 @@ for (const source of ["kugou", "gdmusic"]) {
   });
 }
 
+for (const source of ["gdmusic", "kugou"]) {
+  test(`automatic ${source} lookup spends its budget on distinct usable IDs with a consistent duration`, async () => {
+    for (const [kind, ids, expected] of [
+      ["metadata", [null, "bad&x=1", " ", "101", "101", "102"], ["101", "102"]],
+      ["duration", ["214", "316", "102"], ["102"]],
+      ["cap", ["101", "101", "103", "104", "102"], ["101", "103", "104"]],
+    ]) {
+      resetVerifiedUnblockCacheForTests();
+      const lookups = [];
+      const fetchImpl = async (rawUrl) => {
+        const { hostname, searchParams: p } = new URL(String(rawUrl));
+        const duration = (id) => kind === "duration" && id !== "102" ? Number(id) : 261;
+        if (hostname === "mobilecdn.kugou.com") return jsonResp({ data: { info: ids.map(hash => ({
+          songname: "演员", singername: "薛之谦", duration: duration(hash), hash,
+        })) } });
+        if (p.get("types") === "search") return jsonResp(p.get("source") !== "joox" ? [] : ids.map(id => ({
+          name: "演员", artist: ["薛之谦"], duration: duration(id),
+          ...(id === "102" ? { id: "999", url_id: "102" } : { id }),
+        })));
+        if (hostname === "fs.kugou.com") return rangeAudioResp(9_200_000);
+        const id = p.get("hash") || p.get("id");
+        lookups.push(id);
+        if (id !== "102") return jsonResp({});
+        const url = "https://fs.kugou.com/full/synthetic.mp3";
+        return jsonResp(source === "kugou" ? { data: { play_url: url, bitrate: 256, filesize: 9_200_000 } } :
+          { url, br: 256, size: 9_200_000 });
+      };
+      const result = await (await handleMusicUnblock(
+        { id: "ext_generic_dGVzdA", name: "演员", artist: "薛之谦", dt: 261_000, sources: source },
+        {}, { fetchImpl, dnsLookup: PUBLIC_DNS }
+      )).json();
+      assert.deepEqual(lookups, expected, kind);
+      assert.equal(Boolean(result.data?.url), kind !== "cap", kind);
+    }
+  });
+}
+
+test("automatic duration checks keep unknown durations, real short tracks and the ten-second boundary", () => {
+  const check = (expectedDurationMs, durationMs) => musicApiMod.rankAutoUnblockCandidates(
+    [{ title: "演员", artists: "薛之谦", durationMs }], item => item,
+    { targetTitle: "演员", targetArtists: "薛之谦", expectedDurationMs }
+  ).length;
+  assert.equal(check(261000, 271001), 0);
+  assert.equal(check(261000, 250999), 0);
+  assert.equal(check(261000, 251000), 1);
+  assert.equal(check(90000, 100000), 1);
+  assert.equal(check(90000, 100001), 0);
+  assert.equal(check(261000, 0), 1);
+  assert.equal(check(0, 261000), 1);
+  assert.equal(check(22000, 22000), 1);
+  assert.equal(musicApiMod.rankCandidates([{ title: "演员", artists: "薛之谦", durationMs: 214000 }],
+    item => item, { targetTitle: "演员", targetArtists: "薛之谦", expectedDurationMs: 261000 }).length, 1);
+});
+
 test("the 60-song benchmark does not borrow an ID or duration from a different recording", () => {
   const target = { title: "青花瓷", artist: "周杰伦" };
   const duet = { id: 1, name: "青花瓷（正式版）", ar: [{ name: "周杰伦." }, { name: "其他歌手" }], dt: 95037 };
