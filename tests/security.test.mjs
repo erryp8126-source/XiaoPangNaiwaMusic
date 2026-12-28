@@ -21689,7 +21689,7 @@ test("R143 pending-start zero-progress standby backfill recovers idle slot once 
   }
 });
 
-test("R178 short-TTL cached remote URL pending start >2500ms takes over with verified independent standby while preserving zero-overhead normal hits and race guards", async t => {
+async function cachedPlaybackHarness(t) {
   const { PlaybackSourceCoordinator } = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/services/playbackSourceCoordinator.ts")).href
   );
@@ -21847,6 +21847,11 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     }
   };
 
+  return { runCacheScenario, flush };
+}
+
+test("R178 short-TTL cached remote URL pending start >2500ms takes over with verified independent standby while preserving zero-overhead normal hits and race guards", async t => {
+  const { runCacheScenario, flush } = await cachedPlaybackHarness(t);
   // 1. Normal fast cache hit (<2500ms): immediate start, ZERO extra resolves, ZERO extra probes
   {
     const cacheKey = "r178-fast-hit";
@@ -22561,4 +22566,110 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
     assert.equal(starts.length, 1, "expired master must never start an uncancelled replacement");
     assert.equal(states.some(s => s.status === "playing"), false);
   }
+});
+
+test("R192 cached start failure transfers a pending check to the same fallback slot exactly once", async t => {
+  const { runCacheScenario } = await cachedPlaybackHarness(t);
+  const cacheKey = "r192-recover";
+  const cachedUrl = "https://cdn.example/cached.mp3";
+  const backup = "https://cdn.example/migu-fresh.mp3";
+  const run = (mode) => runCacheScenario(
+    ({ coordinator, makeProvider, starts, probes, states, nowRel, waitHonest }) => {
+      const external = new AbortController();
+      let pending = true;
+      let intent = true;
+      let position = 0;
+      coordinator.setCachedVerifiedUrl(cacheKey, { url: cachedUrl, source: "pyncmd" });
+      const providers = [makeProvider("migu", 100)];
+      if (mode === "reject" || mode === "decode") providers.push(makeProvider("kuwo", 150));
+      if (mode === "pinned") providers.unshift(makeProvider("custom", 50), makeProvider("lxMusic", 150));
+      return {
+        onTick: at => {
+          if (mode === "cancel" && at === 2750) external.abort();
+          if (mode === "late-auth" && at === 3000) coordinator.bumpQqBindingContext();
+        },
+        job: coordinator.playWithVerificationAndFallback({
+          cacheKey,
+          expectedDurationMs: 210_000,
+          budgetMs: 8000,
+          externalSignal: external.signal,
+          getPlayerPositionSec: () => position,
+          canReplacePendingStart: url => pending && url === cachedUrl,
+          canRetryTimeout: () => intent,
+          onPhase: phase => { if (mode === "at-switch" && phase === "switching") intent = false; },
+          onStateChange: s => states.push(s.status),
+          fallbackProviders: providers,
+          probeUrl: async (url, { signal, timeoutMs }) => {
+            const row = { url, at: nowRel() };
+            probes.push(row);
+            try {
+              await waitHonest(url === backup ? 300 : 50, timeoutMs, signal);
+              row.done = nowRel();
+              return mode !== "reject" || url !== backup;
+            } catch (err) {
+              row.aborted = nowRel();
+              throw err;
+            }
+          },
+          startPlayer: async (cand, seek, signal) => {
+            starts.push({ url: cand.url, seek, at: nowRel() });
+            if (cand.url !== cachedUrl) {
+              await waitHonest(mode === "late-auth" ? 600 : 50, Infinity, signal);
+              if (mode === "decode" && cand.url === backup) throw new Error("cannot decode");
+              return;
+            }
+            await waitHonest(2700, Infinity, signal);
+            pending = false; // The native player has already left the loading state.
+            if (mode === "paused") intent = false;
+            if (mode === "auth") coordinator.bumpAuthContext();
+            if (mode === "progress") position = 12;
+            throw new Error("cached player error");
+          }
+        })
+      };
+    }
+  );
+
+  const ok = await run("recover");
+  assert.deepEqual(ok.resolves.map(x => [x.key, x.startAt]), [["migu", 2500]]);
+  assert.deepEqual(ok.probes, [{ url: backup, at: 2600, done: 2900 }]);
+  assert.deepEqual(ok.starts.map(x => [x.url, x.at]), [[cachedUrl, 0], [backup, 2700]]);
+  assert.equal(ok.res.outcome, "playing");
+  assert.equal(ok.res.elapsedMs, 2900);
+  assert.equal(ok.res.switchedAfterFailure, true);
+  assert.equal(ok.res.skippedProbe, false);
+  assert.equal(ok.coordinator.getCachedVerifiedUrl(cacheKey)?.url, backup);
+  assert.equal(ok.coordinator.getPendingStartTakeoverCount(), 0);
+  assert.equal(ok.states.filter(s => s === "playing").length, 1);
+
+  for (const mode of ["cancel", "paused", "auth", "at-switch"]) {
+    const r = await run(mode);
+    assert.equal(r.res.outcome, "cancelled", mode);
+    assert.equal(r.resolves.length, 1, mode);
+    assert.equal(r.starts.length, mode === "cancel" ? 2 : 1, mode);
+    assert.equal(r.probes[0].aborted, mode === "cancel" ? 2750 : 2700, mode);
+    assert.equal(r.states.includes("playing"), false, mode);
+    assert.notEqual(r.coordinator.getCachedVerifiedUrl(cacheKey)?.url, backup, mode);
+  }
+  const rejected = await run("reject");
+  assert.equal(rejected.res.winner?.source, "kuwo");
+  assert.equal(rejected.resolves.find(r => r.key === "kuwo").startAt, 2700);
+  assert.equal(rejected.res.maxObservedConcurrency, 2);
+  assert.notEqual(rejected.coordinator.getCachedVerifiedUrl(cacheKey)?.url, backup);
+  const decode = await run("decode");
+  assert.equal(decode.res.winner?.source, "kuwo");
+  assert.equal(decode.probes[0].aborted, 2750);
+  assert.ok(decode.res.elapsedMs < 3200, "an early player error must release an already verified rival");
+  const changed = await run("late-auth");
+  assert.equal(changed.res.outcome, "cancelled");
+  assert.equal(changed.states.includes("playing"), false);
+  assert.equal(changed.coordinator.getCachedVerifiedUrl(cacheKey), null);
+  const advanced = await run("progress");
+  assert.equal(advanced.probes[0].aborted, 2700);
+  assert.equal(advanced.resolves[1].forceRefresh, true);
+  assert.equal(advanced.starts[1].seek, 12);
+  const pinned = await run("pinned");
+  assert.equal(pinned.probes[0].aborted, 2700);
+  assert.equal(pinned.res.winner?.source, "custom");
+  assert.equal(pinned.res.maxObservedConcurrency, 2);
 });

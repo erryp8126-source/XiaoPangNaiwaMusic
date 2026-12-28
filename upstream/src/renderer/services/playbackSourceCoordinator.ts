@@ -1472,6 +1472,21 @@ export class PlaybackSourceCoordinator {
 
     const startAuthEpoch = this.authEpoch;
     const startQqBindEpoch = this.qqBindEpoch;
+    type PendingCacheProbe = {
+      provider: SourceProviderDescriptor;
+      candidate: ResolvedCandidateAudio;
+      controller: AbortController;
+      result: Promise<boolean>;
+      startedAt: number;
+    };
+    // A failed cached load can leave an independent URL check already in flight.
+    // Keep it local to this attempt and only let the original provider claim it.
+    let probeHandoff: PendingCacheProbe | undefined;
+    const recoveryIsCurrent = () =>
+      this.cacheEpoch === startEpoch &&
+      this.authEpoch === startAuthEpoch &&
+      this.qqBindEpoch === startQqBindEpoch &&
+      opts.canRetryTimeout?.() !== false;
     let switchedDuringCachedTakeover = false;
     const excludeKeysInMainRace = new Set<string>();
 
@@ -1599,6 +1614,7 @@ export class PlaybackSourceCoordinator {
               | { candidate: ResolvedCandidateAudio; providerKey: string; startedAt: number }
               | undefined;
             let standbyObservedConcurrency = 0;
+            const checking: { current?: PendingCacheProbe } = {};
 
             const canSwitchFromPendingCachedStart = (): boolean =>
               !cacheReadyWon &&
@@ -1727,7 +1743,7 @@ export class PlaybackSourceCoordinator {
                       delivered.add(standbyKey);
                       const remainingForProbe = Math.max(0, startedAt + budgetMs - this.nowFn());
                       if (remainingForProbe <= 0) return;
-                      const probePassed = await opts
+                      const result = opts
                         .probeUrl(cand.url, {
                           expectedDurationMs,
                           bitrateBps: cand.br,
@@ -1735,6 +1751,15 @@ export class PlaybackSourceCoordinator {
                           signal: standbyCtrl.signal
                         })
                         .catch(() => false);
+                      checking.current = {
+                        provider: standbyProvider,
+                        candidate: cand,
+                        controller: standbyCtrl,
+                        result,
+                        startedAt: standbyStartedAt
+                      };
+                      const probePassed = await result;
+                      if (!probePassed) checking.current = undefined;
                       if (
                         !probePassed ||
                         standbyCtrl.signal.aborted ||
@@ -1757,7 +1782,19 @@ export class PlaybackSourceCoordinator {
               });
 
               let cachedRace = await Promise.race([cachePlayOutcome, takeoverOutcome, abortOutcome]);
-              cleanupStandbyOnly();
+              if (cachedRace.kind === 'cache-error' && checking.current && !masterAbort.signal.aborted) {
+                // The failed player may have left its pending state. Use the live request
+                // intent when available, but never reuse a zero-position probe after seek.
+                if (!recoveryIsCurrent()) {
+                  onExternalAbort();
+                } else if (
+                  captureCurrentPosition() <= 0 &&
+                  (opts.canRetryTimeout || canSwitchFromPendingCachedStart())
+                ) {
+                  probeHandoff = checking.current;
+                }
+              }
+              if (!probeHandoff) cleanupStandbyOnly();
 
               if (
                 cachedRace.kind === 'master-aborted' ||
@@ -1818,6 +1855,10 @@ export class PlaybackSourceCoordinator {
                 }
                 this.invalidateCacheIfMatching(opts.cacheKey, startEpoch, cached.url);
                 emitPhase('switching');
+                if (probeHandoff && !recoveryIsCurrent()) {
+                  onExternalAbort();
+                  return makeTerminalResult();
+                }
                 forceRefresh = true;
               } else if (takeoverSelected) {
                 // Abort old hung cached load so its late callbacks can never resurrect.
@@ -3102,7 +3143,21 @@ export class PlaybackSourceCoordinator {
               clearEarlyPrefetchTimer();
             }
             incRunning(service);
+            const inherited = probeHandoff?.provider === provider ? probeHandoff : undefined;
+            if (inherited) {
+              probeHandoff = undefined;
+              switchedAfterFailure = true;
+            } else if (probeHandoff && inFlight + 1 >= PLAYBACK_MAX_CONCURRENT_SOURCES) {
+              // Both slots belong to higher-priority providers. Never run a hidden third check.
+              probeHandoff.controller.abort();
+              probeHandoff = undefined;
+            }
+            // The decoder can fail before the probe settles. Cancelling that probe
+            // must not cancel the worker's normal error path (which wakes a rival).
             const workerCtrl = new AbortController();
+            if (inherited) {
+              workerCtrl.signal.addEventListener('abort', () => inherited.controller.abort(), { once: true });
+            }
             activeWorkerControllers.add(workerCtrl);
             inFlight++;
             if (inFlight > maxObservedConcurrency) {
@@ -3362,7 +3417,7 @@ export class PlaybackSourceCoordinator {
                   longSlot: !rotate
                 });
                 try {
-                  rawCand = await provider.resolve({
+                  rawCand = inherited?.candidate ?? await provider.resolve({
                     signal: workerCtrl.signal,
                     skipProbe: useSkipProbe,
                     forceRefresh: forceRefresh || isEarlyOfficialRetry,
@@ -3442,11 +3497,11 @@ export class PlaybackSourceCoordinator {
                 delivered.add(key);
                 sourceStarts.set(cand, {
                   key,
-                  at,
+                  at: inherited?.startedAt ?? at,
                   postNeutralWindow: grantPostNeutralGdWindow,
                   soleRotatingTailExtended
                 });
-                const canSkipOfficialProbe = Boolean(cand.fromOfficial && this.isOfficialSourceStable());
+                const canSkipOfficialProbe = !inherited && Boolean(cand.fromOfficial && this.isOfficialSourceStable());
 
                 // Official stable fast-path inside max-2 race: skip Range verification completely
                 if (canSkipOfficialProbe && !optimisticClaimed) {
@@ -3481,9 +3536,9 @@ export class PlaybackSourceCoordinator {
                   const initialSeekSec = captureCurrentPosition();
                   const startAttemptAt = this.nowFn();
                   let playErrorOccurred = false;
-                  const probeAbort = new AbortController();
+                  const probeAbort = inherited?.controller ?? new AbortController();
                   const forwardAbort = () => probeAbort.abort();
-                  workerCtrl.signal.addEventListener('abort', forwardAbort, { once: true });
+                  if (!inherited) workerCtrl.signal.addEventListener('abort', forwardAbort, { once: true });
 
                   const playPromise = Promise.resolve()
                     .then(() => startCandidate(cand, initialSeekSec, workerCtrl.signal))
@@ -3495,7 +3550,7 @@ export class PlaybackSourceCoordinator {
 
                   // 播放失败可能早于探测结束，立刻接住拒绝，下面仍等待原 Promise 判断是否切源。
                   void playPromise.catch(() => {});
-                  const probePromise = opts
+                  const probePromise = inherited?.result ?? opts
                     .probeUrl(cand.url, {
                       expectedDurationMs,
                       bitrateBps: cand.br,
@@ -3511,6 +3566,10 @@ export class PlaybackSourceCoordinator {
                     return;
                   }
 
+                  if (inherited && !recoveryIsCurrent()) {
+                    onExternalAbort();
+                    return;
+                  }
                   if (probePassed && !playErrorOccurred) {
                     // 保留并行中的备用源直到播放器实际就绪，避免首选链接通过探测却解码失败。
                     optimisticVerifiedAndFinishing = true;
@@ -3529,8 +3588,12 @@ export class PlaybackSourceCoordinator {
                         switchedAfterFailure = true;
                         return;
                       }
+                      if (inherited && !recoveryIsCurrent()) {
+                        onExternalAbort();
+                        return;
+                      }
                       if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
-                        finishWithWinner(cand, workerCtrl, false);
+                        finishWithWinner(cand, workerCtrl, Boolean(inherited));
                         return;
                       }
                     } catch {
@@ -3555,17 +3618,18 @@ export class PlaybackSourceCoordinator {
                 }
 
                 // Non-first candidate: verify with 1-byte Range probe before switching (skip probe if official stable or server already verified)
-                const probePassed =
-                  !isPendingStandbyBackfill && (canSkipOfficialProbe || (!useSkipProbe && cand.verified))
-                    ? true
-                    : await opts
-                        .probeUrl(cand.url, {
-                          expectedDurationMs,
-                          bitrateBps: cand.br,
-                          timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
-                          signal: workerCtrl.signal
-                        })
-                        .catch(() => false);
+                const alreadyVerified =
+                  !isPendingStandbyBackfill && (canSkipOfficialProbe || (!useSkipProbe && cand.verified));
+                const probePassed = inherited
+                  ? await inherited.result
+                  : alreadyVerified || await opts
+                      .probeUrl(cand.url, {
+                        expectedDurationMs,
+                        bitrateBps: cand.br,
+                        timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                        signal: workerCtrl.signal
+                      })
+                      .catch(() => false);
 
                 if (!probePassed) {
                   enqueueServerVerifiedRetry();
@@ -3684,6 +3748,7 @@ export class PlaybackSourceCoordinator {
       if (this.timings.length > 12) this.timings.shift();
       return result;
     } finally {
+      probeHandoff?.controller.abort();
       cleanupMaster();
     }
   }
