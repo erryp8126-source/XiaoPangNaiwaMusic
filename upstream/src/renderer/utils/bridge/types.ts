@@ -58,6 +58,7 @@ export interface AndroidBridgeInterface {
   audioLoad(payloadJson: string): void;
   audioPlay(): void;
   audioPause(): void;
+  audioPauseForSwitch?(previousInstanceId: number, previousSongId: string, selectedSongId: string): void;
   audioSelectPaused?(previousInstanceId: number, songId: string): void;
   audioStop(): void;
   audioSeek(positionSec: number): void;

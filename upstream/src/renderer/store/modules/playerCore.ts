@@ -1209,7 +1209,7 @@ export const usePlayerCoreStore = defineStore(
       music: SongResult,
       shouldPlay: boolean = true,
       resumePosition?: number,
-      options?: { suppressFailureToast?: boolean; manualSourceHandoff?: boolean }
+      options?: { suppressFailureToast?: boolean; manualSourceHandoff?: boolean; manualTrackSelection?: boolean }
     ): Promise<PlayMusicOutcome> => {
       playbackSessionEpoch += 1;
       disposeSourceLearner();
@@ -1238,8 +1238,7 @@ export const usePlayerCoreStore = defineStore(
           : 0);
       if (currentSound) {
         if (isAndroid()) {
-          // 原生壳（Android / iOS）切歌时仅解绑旧实例监听，不提前调用 audioStop()，
-          // 防止误取消原生切歌过渡 WakeLock 与后台自动切歌保险丝；由下一次 audioLoad 无缝替换曲目
+          // 先解绑旧事件，不对共享的原生播放器调用全局 audioStop。
           currentSound.off();
         } else {
           console.log('主动停止并卸载当前音频实例');
@@ -1260,6 +1259,13 @@ export const usePlayerCoreStore = defineStore(
         console.log(`[handlePlayMusic] 无法激活请求: ${requestId}`);
         lastPlaybackOutcome.value = 'cancelled';
         return 'cancelled';
+      }
+
+      // 手动点歌需要先让旧曲停声，自动续播、同曲重试和已预装的无缝切换仍由原生接管。
+      if (currentSound && shouldPlay && options?.manualTrackSelection &&
+          !options.manualSourceHandoff && resumePosition === undefined && isAndroid() && !isIOSNativeEnv()) {
+        const previous = getActiveNativeHowl();
+        if (previous && Object.is(previous, currentSound)) previous.pauseForSwitch(music.id);
       }
 
       const originalMusic = isSelfHostedSong(music)
@@ -2464,7 +2470,7 @@ export const usePlayerCoreStore = defineStore(
     };
 
     const handlePlayMusic = async (music: SongResult, shouldPlay: boolean = true): Promise<boolean> => {
-      return (await handlePlayMusicWithOutcome(music, shouldPlay)) === 'playing';
+      return (await handlePlayMusicWithOutcome(music, shouldPlay, undefined, { manualTrackSelection: true })) === 'playing';
     };
 
     /**

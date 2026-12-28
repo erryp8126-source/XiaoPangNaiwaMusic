@@ -17371,16 +17371,51 @@ test("R82: frontend prewarm respects power saving, slow downlink, backoff, nativ
     assert.equal(env.availability.downloadedIds.has("92005"), false);
     env.offline = false;
 
+    // R198: when the next selection blocks on disk lookup the outgoing sound
+    // must already be silenced, without cancelling the incoming play request.
+    const { NativeHowl } = await import(
+      `${pathToFileURL(path.join(rendererRoot, "utils/bridge/nativeHowl.ts")).href}?r82_spec=1`
+    );
+    const switchActions = [];
+    const outgoing = new NativeHowl({
+      src: ["local:///old.wav"], track: { id: 92002, name: "旧曲" },
+      attachOnly: true, fixedInstanceId: -42, initialPosition: 56, initialPlaying: true
+    });
+    env.sound = outgoing;
+    bridge.audioStop = () => switchActions.push("stop");
+    bridge.audioPause = () => switchActions.push("pause");
+    bridge.audioPauseForSwitch = (...args) => switchActions.push(args);
+    outgoing.on("pause", () => switchActions.push("stale pause callback"));
+    outgoing.pauseForSwitch("92002");
+    outgoing.pauseForSwitch(" ");
+    assert.deepEqual(switchActions, []);
     const started = Promise.withResolvers();
-    globalThis.window.AlgerAndroid.invokeAsync = (cb) => started.resolve(cb);
+    globalThis.window.AlgerAndroid.invokeAsync = (cb) => {
+      switchActions.push("lookup");
+      started.resolve(cb);
+    };
     const countBeforePause = env.plays.length;
-    const pending = core.handlePlayMusicWithOutcome(downloaded, true);
+    const pending = core.handlePlayMusicWithOutcome(downloaded, true, undefined, { manualTrackSelection: true });
     const cb = await started.promise;
+    outgoing.handleNativeEvent({ instanceId: -42, type: "pause", playing: false });
+    assert.deepEqual(switchActions, [[-42, "92002", "92003"], "lookup"]);
+    assert.equal(core.userPlayIntent.value, true);
+    assert.equal(core.playMusic.value.id, 92003);
     await core.handlePause();
     resolvePendingNativeCallback(cb, true, JSON.stringify({ isDownloaded: true, path: rawPath }));
     assert.equal(await pending, "cancelled");
     assert.equal(env.plays.length, countBeforePause);
     assert.deepEqual(downloaded, original);
+    switchActions.length = 0;
+    const replacement = new NativeHowl({
+      src: ["local:///new.wav"], track: { id: 92003 }, attachOnly: true, initialPlaying: true
+    });
+    outgoing.pauseForSwitch(92004);
+    bridge.audioPauseForSwitch = () => { throw new Error("detached bridge"); };
+    replacement.pauseForSwitch(92004);
+    delete bridge.audioPauseForSwitch;
+    replacement.pauseForSwitch(92004);
+    assert.deepEqual(switchActions, [], "stale or unsupported switch must never send a global stop/pause");
   } finally {
     for (const handle of pendingTimers) clearTimeout(handle);
     hook.deregister();
@@ -20206,7 +20241,9 @@ test("R108 Android manual switch entrypoints allow 0/240/480ms taps while preser
       setIsPlay(v) { this.isPlay = v; this.play = v; this.isPlaying = v; },
       cancelPlaybackCheck() {},
       async handlePause() { this.pausedCalls += 1; this.userPlayIntent = false; this.setIsPlay(false); },
-      async handlePlayMusicWithOutcome(song) {
+      manualSelections: [],
+      async handlePlayMusicWithOutcome(song, _play, _position, options) {
+        this.manualSelections.push(options?.manualTrackSelection === true);
         calls.push(song.name);
         core.playMusic = { ...song, playLoading: false };
         return "playing";
@@ -20225,6 +20262,17 @@ test("R108 Android manual switch entrypoints allow 0/240/480ms taps while preser
 
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 5_000_000 });
   try {
+    // R198: explicit taps are distinct from automatic queue advances.
+    {
+      const h = makeHarness("android");
+      await h.store.setPlay(h.songs[2]);
+      await flush();
+      assert.deepEqual(h.core.manualSelections, [true]);
+      const automatic = makeHarness("android");
+      await automatic.store.nextPlay();
+      await flush();
+      assert.deepEqual(automatic.core.manualSelections, [false]);
+    }
     // 1) 0 / 240 / 480ms 3x manual next & prev (with wrap-around)
     {
       const h = makeHarness("android");
@@ -20237,6 +20285,7 @@ test("R108 Android manual switch entrypoints allow 0/240/480ms taps while preser
       h.store.manualNextPlay();
       await flush();
       assert.deepEqual(h.calls, ["S1", "S2", "S3"]);
+      assert.deepEqual(h.core.manualSelections, [true, true, true]);
       assert.equal(h.store.playListIndex.value, 3);
 
       const p = makeHarness("android");
@@ -20249,6 +20298,7 @@ test("R108 Android manual switch entrypoints allow 0/240/480ms taps while preser
       p.store.manualPrevPlay();
       await flush();
       assert.deepEqual(p.calls, ["S4", "S3", "S2"]);
+      assert.deepEqual(p.core.manualSelections, [true, true, true]);
       assert.equal(p.store.playListIndex.value, 2);
     }
 

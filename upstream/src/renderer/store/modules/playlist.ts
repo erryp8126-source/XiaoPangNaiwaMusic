@@ -894,7 +894,9 @@ export const usePlaylistStore = defineStore(
           `[nextPlay] 尝试播放: ${nextSong.name}, 索引: ${currentIndex} -> ${nowPlayListIndex}, 单曲重试: ${singleTrackRetryCount}/${SINGLE_TRACK_MAX_RETRIES}, 连续失败: ${consecutiveFailCount.value}/${MAX_CONSECUTIVE_FAILS}`
         );
 
-        const outcome = await playerCore.handlePlayMusicWithOutcome(nextSong, true);
+        const outcome = await playerCore.handlePlayMusicWithOutcome(nextSong, true, undefined, {
+          manualTrackSelection: fromAndroidManual
+        });
         if (
           gen !== switchGeneration ||
           (isAndroidAppOnly() && !playerCore.userPlayIntent) ||
@@ -1064,7 +1066,9 @@ export const usePlaylistStore = defineStore(
           `[prevPlay] 尝试播放上一首: ${prevSong.name}, 索引: ${currentIndex} -> ${nowPlayListIndex}, 重试: ${singleTrackRetryCount}/${SINGLE_TRACK_MAX_RETRIES}`
         );
 
-        const outcome = await playerCore.handlePlayMusicWithOutcome(prevSong, true);
+        const outcome = await playerCore.handlePlayMusicWithOutcome(prevSong, true, undefined, {
+          manualTrackSelection: fromAndroidManual
+        });
         if (
           gen !== switchGeneration ||
           (isAndroidAppOnly() && !playerCore.userPlayIntent) ||
@@ -1282,7 +1286,9 @@ export const usePlaylistStore = defineStore(
           playListIndex.value = songIndex;
         }
 
-        const outcome = await playerCore.handlePlayMusicWithOutcome(song);
+        const outcome = await playerCore.handlePlayMusicWithOutcome(song, true, undefined, {
+          manualTrackSelection: true
+        });
         if (gen !== switchGeneration || outcome === 'cancelled') {
           return false;
         }

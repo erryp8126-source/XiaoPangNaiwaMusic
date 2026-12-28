@@ -9,6 +9,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BufferingRecoveryTest {
+    @Test fun switchPauseMatchesOnlyTheOutgoingInstanceWhileForegrounded() {
+        val pending = MusicPlaybackService.SwitchPause(7, "A", "B")
+        assertTrue(pending.appliesTo(7, "A", foreground = true, paused = false))
+        assertTrue(pending.copy(instanceId = -12).appliesTo(-12, "A", true, false))
+        assertFalse(pending.appliesTo(8, "B", true, false))
+        assertFalse(pending.appliesTo(9, "A", true, false))
+        assertFalse(pending.appliesTo(7, "B", true, false))
+        assertFalse(pending.appliesTo(7, "A", false, false))
+        assertFalse(pending.appliesTo(7, "A", true, true))
+        assertFalse(pending.copy(instanceId = 0).appliesTo(0, "A", true, false))
+        assertFalse(pending.copy(songId = "").appliesTo(7, "", true, false))
+        assertFalse(pending.copy(targetId = "A").appliesTo(7, "A", true, false))
+        assertFalse(pending.copy(targetId = "  ").appliesTo(7, "A", true, false))
+    }
+
     @Test fun bridgeDoesNotAttachTheOldPositionToANewSongOrReplay() {
         val first = BufferingRecovery.Progress(7, "old", 1.369, 170.04, true)
         assertSame(first, first.forTrack(7, "old"))

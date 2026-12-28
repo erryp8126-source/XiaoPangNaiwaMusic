@@ -5017,8 +5017,21 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
-    fun pause() {
+    internal data class SwitchPause(val instanceId: Int, val songId: String, val targetId: String) {
+        fun appliesTo(activeInstance: Int, activeSong: String, foreground: Boolean, paused: Boolean): Boolean =
+            foreground && !paused && instanceId != 0 && instanceId == activeInstance &&
+                songId.isNotBlank() && songId == activeSong && targetId.isNotBlank() && targetId != songId
+    }
+
+    fun pause() = pause(null)
+
+    internal fun pause(trackSwitch: SwitchPause?) {
         uiHandler.post {
+            // Recheck after dispatch. A queued pause from A must not stop B, or a new instance of A.
+            if (trackSwitch != null && (!::exoPlayer.isInitialized ||
+                    !trackSwitch.appliesTo(currentInstanceId, currentSongId, isAppInForeground, userPaused))) {
+                return@post
+            }
             pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
             pendingBluetoothResumeRunnable = null
             preparedStart = null
@@ -5031,10 +5044,10 @@ class MusicPlaybackService : MediaSessionService() {
             }
             cancelNativeAutoAdvance(keepPreparation = true)
             cancelVolumeFade()
-            releaseTransitionWakeLock()
+            if (trackSwitch == null) releaseTransitionWakeLock()
             if (::exoPlayer.isInitialized) {
                 val targetVol = effectiveTargetVolume()
-                if (crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
+                if (trackSwitch == null && crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
                     animateVolumeTo(0.02f, 220L) {
                         if (userPaused && ::exoPlayer.isInitialized) {
                             exoPlayer.pause()

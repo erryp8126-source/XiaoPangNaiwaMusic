@@ -429,6 +429,19 @@ export class NativeHowl {
     return this.instanceId;
   }
 
+  // The service rechecks the instance on its main thread. Never fall back to a
+  // global pause: by the time the bridge runs the player may own another song.
+  public pauseForSwitch(selectedId: string | number): void {
+    const target = String(selectedId ?? '').trim();
+    if (activeNativeHowl !== this || this._state !== 'loaded' || !this.trackMeta.id ||
+        !target || target === this.trackMeta.id) return;
+    try {
+      window.AlgerAndroid?.audioPauseForSwitch?.(this.instanceId, this.trackMeta.id, target);
+    } catch {
+      // A missing or detached bridge must not block the incoming load.
+    }
+  }
+
   public pause(): this {
     if (activeNativeHowl === this) {
       this._playing = false;
