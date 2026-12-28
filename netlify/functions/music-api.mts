@@ -1975,6 +1975,19 @@ export function rankAutoUnblockCandidates<T>(
   });
 }
 
+// Kugou often strips the performance label from songname_original. Prefer the
+// displayed title when it explicitly identifies a different recording.
+export function kugouSearchCandidate(obj: Record<string, unknown> | null | undefined) {
+  const original = String(obj?.songname_original || "").trim();
+  const displayed = String(obj?.songname || "").trim();
+  const labeled = displayed && displayed !== original && extractVersionQualifierTags(displayed).size > 0;
+  return {
+    title: labeled ? displayed : original || displayed || String(obj?.filename || ""),
+    artists: String(obj?.singername || ""),
+    durationMs: parseDurationToMs(obj?.duration ?? obj?.timelength),
+  };
+}
+
 function kuwoSearchRid(rec: Record<string, unknown>): string | null {
   if (typeof rec.MUSICRID !== "string" && !Number.isSafeInteger(rec.MUSICRID)) return null;
   const rid = String(rec.MUSICRID).trim().replace(/^MUSIC_/i, "").trim();
@@ -2685,7 +2698,7 @@ export async function handleMusicUnblock(
           runtimeOpts.dnsLookup
         );
         if (!Array.isArray(list) || list.length === 0) continue;
-        const ranked = rankCandidates(
+        const ranked = rankAutoUnblockCandidates(
           list,
           (matched: any) => ({
             title: String(matched?.name || ""),
@@ -2831,13 +2844,9 @@ export async function handleMusicUnblock(
       if (!searchText) return null;
       const root = parseJsonObjectLenient(searchText);
       const list = Array.isArray(root?.data?.info) ? root.data.info : [];
-      const ranked = rankCandidates(
+      const ranked = rankAutoUnblockCandidates(
         list,
-        (obj: any) => ({
-          title: String(obj?.songname_original || obj?.songname || obj?.filename || ""),
-          artists: String(obj?.singername || ""),
-          durationMs: parseDurationToMs(obj?.duration ?? obj?.timelength),
-        }),
+        kugouSearchCandidate,
         { targetTitle: songName, targetArtists: artistName, expectedDurationMs }
       );
       const probedUrls = new Set<string>();

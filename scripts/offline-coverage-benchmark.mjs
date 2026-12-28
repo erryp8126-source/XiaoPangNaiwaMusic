@@ -79,6 +79,7 @@ const {
   checkAudioUrlReachable,
   rankCandidates,
   rankAutoUnblockCandidates,
+  kugouSearchCandidate,
   kuwoCatalogSize,
   selectKuwoPlaybackCandidates,
   resolveKuwoBitrateBps,
@@ -472,7 +473,7 @@ async function evalGdStudioSource(song, sourceName, { skipProbe = false, signal,
         signal
       );
       if (!Array.isArray(list) || list.length === 0) continue;
-      const ranked = rankCandidates(
+      const ranked = rankAutoUnblockCandidates(
         list,
         (m) => ({
           title: String(m?.name || ''),
@@ -663,13 +664,9 @@ async function evalKugou(song, { skipProbe = false, signal, timeoutMs } = {}) {
     );
     const root = parseJsonLenient(searchText);
     const list = Array.isArray(root?.data?.info) ? root.data.info : [];
-    const ranked = rankCandidates(
+    const ranked = rankAutoUnblockCandidates(
       list,
-      (obj) => ({
-        title: String(obj?.songname_original || obj?.songname || obj?.filename || ''),
-        artists: String(obj?.singername || ''),
-        durationMs: parseDurationToMs(obj?.duration ?? obj?.timelength)
-      }),
+      kugouSearchCandidate,
       { targetTitle: song.title, targetArtists: song.artist, expectedDurationMs: song.durationMs }
     );
     if (ranked.length === 0) {

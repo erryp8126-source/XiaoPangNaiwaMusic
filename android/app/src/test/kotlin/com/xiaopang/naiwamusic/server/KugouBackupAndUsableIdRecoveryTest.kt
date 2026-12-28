@@ -67,6 +67,69 @@ class KugouBackupAndUsableIdRecoveryTest {
     }
 
     @Test
+    fun automaticSearchResolvesOnlyTheRequestedArrangementAcrossKugouAndGd() {
+        for (source in listOf("kugou", "gdmusic")) {
+            for ((title, expectedId) in listOf("学不会" to "103", "学不会（二胡）" to "101", "学不会（琵琶）" to null)) {
+                val lookups = CopyOnWriteArrayList<String>()
+                val engine = makeEngine(textHttpExecutor = { req ->
+                    val url = req.url
+                    when {
+                        url.host == "mobilecdn.kugou.com" -> jsonResp(req, 200, """{"data":{"info":[
+                            {"songname_original":"学不会","songname":"学不会（二胡）","singername":"林俊杰","duration":230,"hash":"101"},
+                            {"songname":"学不会","singername":"林俊杰、另一位","duration":230,"hash":"102"},
+                            {"songname":"学不会","singername":"林俊杰","duration":230,"hash":"103"}
+                        ]}}""")
+                        url.queryParameter("types") == "search" -> jsonResp(req, 200, """[
+                            {"name":"学不会（二胡）","artist":["林俊杰"],"duration":230,"id":"101"},
+                            {"name":"学不会","artist":["林俊杰","另一位"],"duration":230,"id":"102"},
+                            {"name":"学不会","artist":[{"name":"林俊杰"}],"duration":230,"id":"103"}
+                        ]""")
+                        url.host == "wwwapi.kugou.com" -> {
+                            lookups.add(url.queryParameter("hash").orEmpty())
+                            jsonResp(req, 200, """{"status":1,"data":{"play_url":"https://cdn.example.org/kg.mp3","bitrate":320,"timelength":230000}}""")
+                        }
+                        url.queryParameter("types") == "url" -> {
+                            lookups.add(url.queryParameter("id").orEmpty())
+                            jsonResp(req, 200, """{"url":"https://cdn.example.org/gd.mp3","br":320}""")
+                        }
+                        else -> jsonResp(req, 404, "{}")
+                    }
+                })
+                val hit = engine.unblock("108134", title, "林俊杰", listOf(source), 230_000L)
+                assertEquals("$source $title", listOfNotNull(expectedId), lookups)
+                assertEquals("$source $title", expectedId != null, hit != null)
+            }
+        }
+    }
+
+    @Test
+    fun kugouSecondarySearchDoesNotSilentlySwitchArrangements() {
+        val searches = AtomicInteger()
+        val lookups = CopyOnWriteArrayList<String>()
+        val engine = makeEngine(textHttpExecutor = { req ->
+            when (req.url.host) {
+                "mobilecdn.kugou.com" -> if (searches.incrementAndGet() == 1) {
+                    jsonResp(req, 200, """{"data":{"info":[]}}""")
+                } else {
+                    jsonResp(req, 200, """{"data":{"info":[
+                        {"songname_original":"夜空中最亮的星","songname":"夜空中最亮的星（古筝）","singername":"逃跑计划","duration":252,"hash":"201"},
+                        {"songname":"夜空中最亮的星","singername":"逃跑计划","duration":252,"hash":"202"}
+                    ]}}""")
+                }
+                "wwwapi.kugou.com" -> {
+                    lookups.add(req.url.queryParameter("hash").orEmpty())
+                    jsonResp(req, 200, """{"status":1,"data":{"play_url":"https://cdn.example.org/star.mp3","bitrate":320,"timelength":252000}}""")
+                }
+                else -> jsonResp(req, 404, "{}")
+            }
+        })
+        val hit = engine.unblock("108135", "夜空中最亮的星", "逃跑计划", listOf("kugou"), 252_000L)
+        assertEquals(2, searches.get())
+        assertEquals(listOf("202"), lookups)
+        assertNotNull(hit)
+    }
+
+    @Test
     fun kugouBackupUrlRecoversWhenPrimaryDeadOrRejectedAndForcesRealProbeEvenWithSkipProbe() {
         // 1) Primary returns 404 -> string play_backup_url recovers and wins
         val probedUrls1 = CopyOnWriteArrayList<String>()

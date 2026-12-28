@@ -143,6 +143,54 @@ test("automatic playback distinguishes arrangements even with the same artist an
   assert.equal(ordinary[0]?.item, edit);
 });
 
+for (const source of ["kugou", "gdmusic"]) {
+  test(`automatic recording selection on ${source} resolves only the requested arrangement`, async () => {
+    for (const [name, expectedId] of [["学不会", "103"], ["学不会（二胡）", "101"], ["学不会（琵琶）", null]]) {
+      resetVerifiedUnblockCacheForTests();
+      const lookups = [];
+      let searches = 0;
+      const fetchImpl = async (rawUrl) => {
+        const { hostname, searchParams } = new URL(String(rawUrl));
+        if (hostname === "mobilecdn.kugou.com") {
+          searches++;
+          return jsonResp({ data: { info: [
+            { songname_original: "学不会", songname: "学不会（二胡）", singername: "林俊杰", duration: 230, hash: "101" },
+            { songname: "学不会", singername: "林俊杰、另一位", duration: 230, hash: "102" },
+            { songname: "学不会", singername: "林俊杰", duration: 230, hash: "103" },
+          ] } });
+        }
+        if (searchParams.get("types") === "search") {
+          searches++;
+          return jsonResp([
+            { name: "学不会（二胡）", artist: ["林俊杰"], duration: 230, id: "101" },
+            { name: "学不会", artist: ["林俊杰", "另一位"], duration: 230, id: "102" },
+            { name: "学不会", artist: [{ name: "林俊杰" }], duration: 230, id: "103" },
+          ]);
+        }
+        if (hostname === "wwwapi.kugou.com") {
+          lookups.push(searchParams.get("hash"));
+          return jsonResp({ data: { play_url: "https://fs.kugou.com/full/song.mp3", bitrate: 320, filesize: 9_200_000 } });
+        }
+        if (searchParams.get("types") === "url") {
+          lookups.push(searchParams.get("id"));
+          return jsonResp({ url: "https://fs.kugou.com/full/song.mp3", br: 320, size: 9_200_000 });
+        }
+        if (hostname === "fs.kugou.com") return rangeAudioResp(9_200_000);
+        throw new Error("Unexpected test request");
+      };
+      const response = await handleMusicUnblock(
+        { id: "ext_generic_dGVzdA", name, artist: "林俊杰", dt: 230_000, sources: source },
+        {},
+        { fetchImpl, dnsLookup: PUBLIC_DNS }
+      );
+      const result = await response.json();
+      assert.ok(searches > 0, name);
+      assert.deepEqual(lookups, expectedId ? [expectedId] : [], name);
+      assert.equal(Boolean(result.data?.url), Boolean(expectedId), name);
+    }
+  });
+}
+
 test("the 60-song benchmark does not borrow an ID or duration from a different recording", () => {
   const target = { title: "青花瓷", artist: "周杰伦" };
   const duet = { id: 1, name: "青花瓷（正式版）", ar: [{ name: "周杰伦." }, { name: "其他歌手" }], dt: 95037 };

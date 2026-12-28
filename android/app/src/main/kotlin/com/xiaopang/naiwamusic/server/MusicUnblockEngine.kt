@@ -2015,6 +2015,7 @@ class MusicUnblockEngine internal constructor(
             strictSecondaryMatch: Boolean = false,
             targetAlbum: String = "",
             playbackSource: TargetPlatform? = null,
+            requireSameRecording: Boolean = false,
             extractor: (T) -> TrackCandidate
         ): RankedCandidatesResult<T> {
             data class RankedEntry<E>(
@@ -2027,7 +2028,11 @@ class MusicUnblockEngine internal constructor(
                 val albumMatched: Boolean
             )
             val rejectionCounts = LinkedHashMap<CandidateRejectionReason, Int>()
-            val targetTags = if (playbackSource != null) AutomaticRecordingVersion.tags(targetTitle) else null
+            // Only Kuwo and Migu have a cross-platform ID store. Other automatic lookups
+            // still need the same recording checks, independent of that store.
+            val targetTags = if (playbackSource != null || requireSameRecording) {
+                AutomaticRecordingVersion.tags(targetTitle)
+            } else null
             val ranked = items.mapIndexedNotNull { idx, item ->
                 val info = extractor(item)
                 val eval = evaluateCandidateMatch(
@@ -4484,8 +4489,13 @@ class MusicUnblockEngine internal constructor(
         }
 
         fun extractKugouCandidate(obj: JsonObject): TrackCandidate {
-            val title = safeStr(obj, "songname_original").ifBlank {
-                safeStr(obj, "songname").ifBlank { safeStr(obj, "filename") }
+            val original = safeStr(obj, "songname_original")
+            val displayed = safeStr(obj, "songname")
+            // songname_original can omit the performance label shown in songname.
+            val title = when {
+                original.isBlank() -> displayed.ifBlank { safeStr(obj, "filename") }
+                displayed != original && displayed.isNotBlank() && AutomaticRecordingVersion.tags(displayed).isNotEmpty() -> displayed
+                else -> original
             }
             val artistStr = safeStr(obj, "singername")
             val durMs = parseDurationFromJson(obj, "duration", "timelength")
@@ -4501,7 +4511,8 @@ class MusicUnblockEngine internal constructor(
         val seenHashes = LinkedHashSet<String>()
         round1Items.mapNotNullTo(seenHashes) { kugouItemHash(it).takeIf { h -> h.isNotEmpty() } }
         val round1Ranked = if (round1Items.isNotEmpty()) {
-            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs, extractor = ::extractKugouCandidate)
+            val res = rankCandidatesWithDiagnostics(round1Items, songName, artists, expectedDurationMs,
+                requireSameRecording = true, extractor = ::extractKugouCandidate)
             mergeWorkerRejections(res.rejectionCounts, round1Items.size)
             res.ranked
         } else {
@@ -4542,7 +4553,9 @@ class MusicUnblockEngine internal constructor(
                     h.isEmpty() || seenHashes.add(h)
                 }
                 if (deduped.isNotEmpty()) {
-                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs, allowVersionFallback = false, strictSecondaryMatch = true, extractor = ::extractKugouCandidate)
+                    val secRes = rankCandidatesWithDiagnostics(deduped, songName, artists, expectedDurationMs,
+                        allowVersionFallback = false, strictSecondaryMatch = true, requireSameRecording = true,
+                        extractor = ::extractKugouCandidate)
                     mergeWorkerRejections(secRes.rejectionCounts, deduped.size)
                     secRes.ranked
                 } else {
@@ -5288,12 +5301,15 @@ class MusicUnblockEngine internal constructor(
                 observed.add(SourceOutcomeCategory.SEARCH_EMPTY)
                 continue
             }
-            val ranked = rankCandidates(rawItems, songName, artists, expectedDurationMs) { item ->
+            val result = rankCandidatesWithDiagnostics(rawItems, songName, artists, expectedDurationMs,
+                requireSameRecording = true) { item ->
                 val title = item.get("name")?.takeIf { !it.isJsonNull }?.asString ?: ""
                 val artistStr = extractGdArtistNames(item)
                 val durMs = parseDurationFromJson(item, "duration", "dt", "time")
                 TrackCandidate(title = title, artists = artistStr, durationMs = durMs)
             }
+            mergeWorkerRejections(result.rejectionCounts, rawItems.size)
+            val ranked = result.ranked
             if (ranked.isEmpty()) {
                 observed.add(SourceOutcomeCategory.CANDIDATES_FILTERED)
                 continue
