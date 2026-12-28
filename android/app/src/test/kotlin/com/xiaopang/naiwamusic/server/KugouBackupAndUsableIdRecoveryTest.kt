@@ -130,6 +130,59 @@ class KugouBackupAndUsableIdRecoveryTest {
     }
 
     @Test
+    fun automaticSelectionMatchesGuestCreditsAcrossFieldsWithoutLosingTheLead() {
+        fun track(title: String, singers: String) =
+            MusicUnblockEngine.TrackCandidate(title, singers, 218_000L)
+        val solo = track("圣诞星", "周杰伦")
+        val duet = track("圣诞星", "周杰伦 / 杨瑞代")
+        val credited = track("圣诞星（feat. 杨瑞代）", "周杰伦")
+        fun compare(a: MusicUnblockEngine.TrackCandidate, b: MusicUnblockEngine.TrackCandidate, expected: Boolean) {
+            for ((target, candidate) in listOf(a to b, b to a)) {
+                val result = MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                    listOf(candidate), target.title, target.artists, target.durationMs, requireSameRecording = true
+                ) { it }
+                assertEquals("$target -> $candidate", expected, result.ranked.isNotEmpty())
+            }
+        }
+        compare(credited, duet, true)
+        compare(credited, track(credited.title, duet.artists), true)
+        compare(credited, track("圣诞星【FT.杨瑞代】", solo.artists), true)
+        compare(credited, track("圣诞星 featuring 杨瑞代", solo.artists), true)
+        compare(duet, track(duet.title, "周杰伦 feat. 杨瑞代"), true)
+        compare(track("Star Crossing Night (feat. GALI)", "徐明浩"), track("Star Crossing Night", "徐明浩 / GALI"), true)
+        compare(track("Song (feat. Bob)", "Amy (Ami)"), track("Song", "Ami"), false)
+        compare(track("Song (feat. Bob)", "Amy"), track("Song", "Amy (Bob)"), false)
+        compare(track("Song (feat. Bob)", "Amy"), track("Song feat. Bob (OST)", "Amy"), true)
+        compare(credited, solo, false)
+        compare(credited, track("圣诞星 (feat. 方文山)", solo.artists), false)
+        compare(credited, track("圣诞星（现场版）", duet.artists), false)
+        compare(credited, track("圣诞星 (ft. 杨瑞代) (二胡)", solo.artists), false)
+        compare(credited, track("圣诞星", "杨瑞代"), false)
+        compare(credited, track("圣诞星", "周杰伦 / 杨瑞代 / 方文山"), false)
+        compare(track("星", "杨瑞代"), track("星 (feat. 杨瑞代)", ""), false)
+        compare(track("The Feat", "Taylor Swift"), track("The", "Taylor Swift"), false)
+        compare(track("Left", "Taylor Swift"), track("Left", "Taylor Swift"), true)
+    }
+
+    @Test
+    fun kugouDoesNotDiscardDisplayedGuestWhenOriginalNameIsBare() {
+        for (artist in listOf("周杰伦", "周杰伦 / 杨瑞代")) {
+            val lookups = CopyOnWriteArrayList<String>()
+            val engine = makeEngine(textHttpExecutor = { req ->
+                if (req.url.host == "mobilecdn.kugou.com") jsonResp(req, 200, """{"data":{"info":[
+                    {"songname_original":"圣诞星","songname":"圣诞星 (feat. 杨瑞代)","singername":"周杰伦","duration":218,"hash":"101"}
+                ]}}""") else {
+                    lookups.add(req.url.queryParameter("hash").orEmpty())
+                    jsonResp(req, 200, """{"status":1,"data":{"play_url":"https://cdn.example.org/kg.mp3","bitrate":320,"timelength":218000}}""")
+                }
+            })
+            val result = engine.unblock("108134", "圣诞星", artist, listOf("kugou"), 218_000L)
+            assertEquals(artist, if (artist == "周杰伦") emptyList() else listOf("101"), lookups)
+            assertEquals(artist.contains("/"), result != null)
+        }
+    }
+
+    @Test
     fun automaticGdAndKugouRejectWrongDurationsBeforeLookup() {
         for (source in listOf("gdmusic", "kugou")) {
             val lookups = CopyOnWriteArrayList<String>()

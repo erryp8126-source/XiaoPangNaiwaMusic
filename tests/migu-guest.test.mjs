@@ -228,6 +228,53 @@ for (const source of ["gdmusic", "kugou"]) {
   });
 }
 
+test("automatic playback compares featured performers across title and singer fields", () => {
+  const single = ["圣诞星", "周杰伦"];
+  const duet = ["圣诞星", "周杰伦 / 杨瑞代"];
+  const credited = ["圣诞星（feat. 杨瑞代）", "周杰伦"];
+  for (const [a, b, expected] of [
+    [credited, duet, true],
+    [credited, [credited[0], duet[1]], true],
+    [credited, ["圣诞星【FT.杨瑞代】", single[1]], true],
+    [credited, ["圣诞星 featuring 杨瑞代", single[1]], true],
+    [duet, ["圣诞星", "周杰伦 feat. 杨瑞代"], true],
+    [["Star Crossing Night (feat. GALI)", "徐明浩"], ["Star Crossing Night", "徐明浩 / GALI"], true],
+    [["Song (feat. Bob)", "Amy (Ami)"], ["Song", "Ami"], false],
+    [["Song (feat. Bob)", "Amy"], ["Song", "Amy (Bob)"], false],
+    [["Song (feat. Bob)", "Amy"], ["Song feat. Bob (OST)", "Amy"], true],
+    [credited, single, false],
+    [credited, ["圣诞星 (feat. 方文山)", single[1]], false],
+    [credited, ["圣诞星（现场版）", duet[1]], false],
+    [credited, ["圣诞星 (ft. 杨瑞代) (二胡)", single[1]], false],
+    [credited, ["圣诞星", "杨瑞代"], false],
+    [credited, ["圣诞星", "周杰伦 / 杨瑞代 / 方文山"], false],
+    [["星", "杨瑞代"], ["星 (feat. 杨瑞代)", ""], false],
+    [["The Feat", "Taylor Swift"], ["The", "Taylor Swift"], false],
+    [["Left", "Taylor Swift"], ["Left", "Taylor Swift"], true],
+  ]) {
+    for (const [[targetTitle, targetArtists], [title, artists]] of [[a,b], [b,a]]) {
+      const target = { targetTitle, targetArtists, expectedDurationMs: 218000 };
+      const candidate = { title, artists, durationMs: 218000 };
+      const message = JSON.stringify([targetTitle, targetArtists, title, artists]);
+      assert.equal(musicApiMod.rankAutoUnblockCandidates([candidate], x => x, target).length, Number(expected), message);
+      assert.equal(musicApiMod.isAutoUnblockSameVersionCandidate({
+        ...target, candidateTitle: title, candidateArtists: artists, candidateDurationMs: 218000,
+      }), expected, message);
+    }
+  }
+});
+
+test("automatic playback keeps Kugou's displayed guest and does not change the manual search title", () => {
+  const item = { songname_original: "圣诞星", songname: "圣诞星 (feat. 杨瑞代)", singername: "周杰伦", duration: 218 };
+  const candidates = (artists) => musicApiMod.rankAutoUnblockCandidates([item], musicApiMod.kugouSearchCandidate, {
+    targetTitle: "圣诞星", targetArtists: artists, expectedDurationMs: 218000,
+  });
+  assert.equal(candidates("周杰伦").length, 0);
+  assert.equal(candidates("周杰伦 / 杨瑞代")[0]?.item, item);
+  assert.equal(item.songname_original, "圣诞星");
+  assert.equal(item.songname, "圣诞星 (feat. 杨瑞代)");
+});
+
 test("automatic duration checks keep unknown durations, real short tracks and the ten-second boundary", () => {
   const check = (expectedDurationMs, durationMs) => musicApiMod.rankAutoUnblockCandidates(
     [{ title: "演员", artists: "薛之谦", durationMs }], item => item,

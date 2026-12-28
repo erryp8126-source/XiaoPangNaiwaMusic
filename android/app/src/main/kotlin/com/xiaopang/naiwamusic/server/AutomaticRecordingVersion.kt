@@ -2,6 +2,31 @@ package com.xiaopang.naiwamusic.server
 
 /** Only automatic substitution uses these tags. Keep ordinary catalog results (including covers). */
 internal object AutomaticRecordingVersion {
+    private val bracketedGuest = Regex("""[(\[{] *(?:featuring|feat|ft)(?:\. *| )([^()\[\]{}]+)[)\]}]""")
+    private val trailingGuest = Regex("""(?: [-–—])? (?:featuring|feat|ft)(?:\. *| )([^()\[\]{}]+)(?=$|[(\[{])""")
+    private val guestHint = Regex("""f(?:eat|t)|ｆ(?:ｅａｔ|ｔ)""", RegexOption.IGNORE_CASE)
+    data class Credits(val title: String, val artists: String, val lead: String, val guests: List<String>)
+
+    // Project the credits into the artist list for matching only. Keep the original title
+    // for version tags and never let a guest name stand in for missing artist metadata.
+    fun credits(title: String, artists: String): Credits {
+        if (!guestHint.containsMatchIn(title) && !guestHint.containsMatchIn(artists)) {
+            return Credits(title, artists, artists, emptyList())
+        }
+        val guests = mutableListOf<String>()
+        fun collect(match: MatchResult): String {
+            val guest = match.groupValues[1].trim()
+            if (!guest.any { it.isLetterOrDigit() }) return match.value
+            guests.add(guest)
+            return " "
+        }
+        fun split(value: String) = MusicUnblockEngine.normalizeTrackText(value)
+            .replace(bracketedGuest, ::collect).replace(trailingGuest, ::collect).trim()
+        val song = split(title)
+        val lead = split(artists)
+        return Credits(song, (listOf(lead) + guests).joinToString(" / "), lead, guests)
+    }
+
     private val ost = Regex("""电视剧|电影|影视|网剧|动画|动漫|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|原声|(?<![a-z])ost(?![a-z])""")
     private val live = Regex("""现场|演唱会|音乐会|音乐汇|巡演|巡回|音乐节|巅峰之夜|颁奖典礼|国庆特辑""")
     private val ostLive = Regex("""现场版|演唱会|音乐汇|巡演""")

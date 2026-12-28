@@ -1907,6 +1907,35 @@ export function extractVersionQualifierTags(rawTitle: string): Set<string> {
   return tags;
 }
 
+// A guest can be listed in the title, the artist field, or both. Only parse explicit
+// credit markers and leave the original metadata intact for display and version checks.
+function recordingCredits(title: string, artists: string) {
+  const guests: string[] = [];
+  const hint = /(?:f(?:eat|t)|ｆ(?:ｅａｔ|ｔ))/i;
+  if (!hint.test(title) && !hint.test(artists)) return { title, artists, guests, lead: artists };
+  const collect = (original: string, guest: string) => {
+    if (!compactTrackText(guest)) return original;
+    guests.push(guest.trim());
+    return " ";
+  };
+  const split = (value: string) => normalizeTrackText(value)
+    .replace(/[(\[{] *(?:featuring|feat|ft)(?:\. *| )([^()[\]{}]+)[)\]}]/g, collect)
+    .replace(/(?: [-–—])? (?:featuring|feat|ft)(?:\. *| )([^()[\]{}]+)(?=$|[(\[{])/, collect)
+    .trim();
+  const song = split(title);
+  const lead = split(artists);
+  return { title: song, artists: [lead, ...guests].join(" / "), guests, lead };
+}
+
+// Aliases can identify the lead, but a name in parentheses is not a second performer.
+function accountsForGuests(row: ReturnType<typeof recordingCredits>, required: string[]) {
+  const lead = compactTrackText(normalizeTrackText(row.lead));
+  if (!compactTrackText(row.title) || !lead || UNKNOWN_ARTIST_PLACEHOLDERS.has(lead)) return false;
+  if (!required.length) return true;
+  const primary = extractArtistTokenSetsJs(row.artists).primary;
+  return required.flatMap(splitArtistTokens).every((t) => primary.some((c) => recordingArtistMatches(t, c)));
+}
+
 export function isAutoUnblockSameVersionCandidate(params: {
   targetTitle: string;
   targetArtists: string;
@@ -1917,14 +1946,18 @@ export function isAutoUnblockSameVersionCandidate(params: {
   candidateDurationMs?: number;
   candidateAlbum?: string;
 }): boolean {
+  const target = recordingCredits(params.targetTitle, params.targetArtists);
+  const candidate = recordingCredits(params.candidateTitle, params.candidateArtists);
+  if ((target.guests.length || candidate.guests.length) &&
+      (!accountsForGuests(target, candidate.guests) || !accountsForGuests(candidate, target.guests))) return false;
   const sig = evaluateCandidateRankingSignals({
     matchRecordingArtist: true,
-    targetTitle: params.targetTitle,
-    targetArtists: params.targetArtists,
+    targetTitle: target.title,
+    targetArtists: target.artists,
     expectedDurationMs: params.expectedDurationMs ?? 0,
     targetAlbum: params.targetAlbum ?? "",
-    candidateTitle: params.candidateTitle,
-    candidateArtists: params.candidateArtists,
+    candidateTitle: candidate.title,
+    candidateArtists: candidate.artists,
     candidateDurationMs: params.candidateDurationMs ?? 0,
     candidateAlbum: params.candidateAlbum ?? "",
   });
@@ -1962,7 +1995,11 @@ export function rankAutoUnblockCandidates<T>(
 ): Array<{ item: T; score: number }> {
   const expectedDurationMs = target.expectedDurationMs ?? 0;
   const targetAlbum = target.targetAlbum ?? "";
-  return rankCandidates(items, extractor, target).filter(({ item }) => {
+  const request = recordingCredits(target.targetTitle, target.targetArtists);
+  return rankCandidates(items, (item) => {
+    const info = extractor(item);
+    return { ...info, ...recordingCredits(info.title, info.artists) };
+  }, { ...target, targetTitle: request.title, targetArtists: request.artists }).filter(({ item }) => {
     const info = extractor(item);
     if (isRecordingDurationMismatch(expectedDurationMs, info.durationMs ?? 0)) return false;
     return isAutoUnblockSameVersionCandidate({
@@ -2012,7 +2049,8 @@ export function distinctPlaybackLookups<T extends Record<string, unknown>>(
 export function kugouSearchCandidate(obj: Record<string, unknown> | null | undefined) {
   const original = String(obj?.songname_original || "").trim();
   const displayed = String(obj?.songname || "").trim();
-  const labeled = displayed && displayed !== original && extractVersionQualifierTags(displayed).size > 0;
+  const labeled = displayed && displayed !== original &&
+    (extractVersionQualifierTags(displayed).size > 0 || recordingCredits(displayed, "").guests.length > 0);
   return {
     title: labeled ? displayed : original || displayed || String(obj?.filename || ""),
     artists: String(obj?.singername || ""),
@@ -2130,7 +2168,7 @@ export function selectKuwoPlaybackCandidates(items: unknown[], target: KuwoPlayb
         ...target, candidateTitle: x.title, candidateArtists: x.artists, candidateDurationMs: x.durationMs,
       })
     );
-    selected.push(...rankCandidates(tail, (x) => x, target));
+    selected.push(...rankAutoUnblockCandidates(tail, (x) => x, target));
   }
   const distinct = new Set<string>();
   for (const { item } of selected) {

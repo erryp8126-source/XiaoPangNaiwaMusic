@@ -1205,7 +1205,7 @@ class MusicUnblockEngine internal constructor(
             RegexOption.IGNORE_CASE
         )
         private val TRAILING_FEAT_REGEX = Regex(
-            """\s+(?:feat\.?|ft\.?|featuring)(?:\s+.*)?$""",
+            """\s+(?:feat\.?|ft\.?|featuring)\s+\S.*$""",
             RegexOption.IGNORE_CASE
         )
         private val ALIAS_NOISE_ASCII_MARKERS = listOf(
@@ -1987,6 +1987,32 @@ class MusicUnblockEngine internal constructor(
         ).score
 
         // Ordinary search may return related songs. Only silent substitutions must pass this gate.
+        private fun evaluateRecordingCandidate(
+            target: AutomaticRecordingVersion.Credits,
+            expectedMs: Long,
+            item: TrackCandidate,
+            allowVersionFallback: Boolean,
+            strictSecondaryMatch: Boolean
+        ): CandidateEvaluation {
+            val candidate = AutomaticRecordingVersion.credits(item.title, item.artists)
+            // Stage-name aliases may identify the lead, but cannot stand in for a guest.
+            fun accountsForGuests(row: AutomaticRecordingVersion.Credits, required: List<String>): Boolean {
+                val lead = compactTrackText(normalizeTrackText(row.lead))
+                if (lead.isEmpty() || lead in UNKNOWN_ARTIST_PLACEHOLDERS || compactTrackText(row.title).isEmpty()) return false
+                if (required.isEmpty()) return true
+                val primary = extractArtistTokenSets(row.artists).primary
+                return required.flatMap(::splitArtistTokens).all { t -> primary.any { artistTokensMatch(t, it) } }
+            }
+            if ((target.guests.isNotEmpty() || candidate.guests.isNotEmpty()) &&
+                (!accountsForGuests(target, candidate.guests) || !accountsForGuests(candidate, target.guests))) {
+                return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
+            }
+            return evaluateCandidateMatch(
+                target.title, target.artists, expectedMs, candidate.title, candidate.artists, item.durationMs,
+                allowVersionFallback, strictSecondaryMatch
+            )
+        }
+
         private fun recordingRejection(
             targetTitle: String,
             targetTags: Set<String>,
@@ -2040,9 +2066,12 @@ class MusicUnblockEngine internal constructor(
             val targetTags = if (playbackSource != null || requireSameRecording) {
                 AutomaticRecordingVersion.tags(targetTitle)
             } else null
+            val credits = targetTags?.let { AutomaticRecordingVersion.credits(targetTitle, targetArtists) }
             val ranked = items.mapIndexedNotNull { idx, item ->
                 val info = extractor(item)
-                val eval = evaluateCandidateMatch(
+                val eval = if (credits != null) {
+                    evaluateRecordingCandidate(credits, expectedDurationMs, info, allowVersionFallback, strictSecondaryMatch)
+                } else evaluateCandidateMatch(
                     targetTitle = targetTitle,
                     targetArtists = targetArtists,
                     expectedDurationMs = expectedDurationMs,
@@ -4117,6 +4146,7 @@ class MusicUnblockEngine internal constructor(
             val seenTailRids = LinkedHashSet<String>()
             val survivors = ArrayList<TailEntry>()
             val targetTags = AutomaticRecordingVersion.tags(songName)
+            val credits = AutomaticRecordingVersion.credits(songName, artists)
             for ((idx, obj) in cooledTailItems.withIndex()) {
                 if (!validKuwoRow(obj)) continue
                 val trackId = KuwoTrackId.parse(
@@ -4127,13 +4157,8 @@ class MusicUnblockEngine internal constructor(
                 if (info.durationMs <= 0L) continue
                 if (isKuwoPrimaryDurationMismatch(expectedDurationMs, info.durationMs)) continue
                 if (info.artists.isBlank()) continue
-                val eval = evaluateCandidateMatch(
-                    targetTitle = songName,
-                    targetArtists = artists,
-                    expectedDurationMs = expectedDurationMs,
-                    candidateTitle = info.title,
-                    candidateArtists = info.artists,
-                    candidateDurationMs = info.durationMs,
+                val eval = evaluateRecordingCandidate(
+                    credits, expectedDurationMs, info,
                     allowVersionFallback = false,
                     strictSecondaryMatch = true
                 )
@@ -4501,7 +4526,9 @@ class MusicUnblockEngine internal constructor(
             // songname_original can omit the performance label shown in songname.
             val title = when {
                 original.isBlank() -> displayed.ifBlank { safeStr(obj, "filename") }
-                displayed != original && displayed.isNotBlank() && AutomaticRecordingVersion.tags(displayed).isNotEmpty() -> displayed
+                displayed != original && displayed.isNotBlank() &&
+                    (AutomaticRecordingVersion.tags(displayed).isNotEmpty() ||
+                        AutomaticRecordingVersion.credits(displayed, "").guests.isNotEmpty()) -> displayed
                 else -> original
             }
             val artistStr = safeStr(obj, "singername")
