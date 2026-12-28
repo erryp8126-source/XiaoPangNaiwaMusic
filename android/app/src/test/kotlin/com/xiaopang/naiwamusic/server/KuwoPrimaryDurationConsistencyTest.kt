@@ -174,6 +174,31 @@ class KuwoPrimaryDurationConsistencyTest {
     }
 
     @Test
+    fun automaticPlaybackSeparatesArrangementsOfTheSameLengthWithoutHidingSearchResults() {
+        fun track(title: String) = MusicUnblockEngine.TrackCandidate(title, "周杰伦", 239_000L)
+        fun picks(platform: TargetPlatform, target: String, vararg names: String) =
+            MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                names.map(::track), target, "周杰伦", 239_000L, playbackSource = platform, extractor = { it }
+            ).ranked.map { it.item.title }
+
+        for (source in listOf(TargetPlatform.MIGU, TargetPlatform.KUWO)) {
+            for (tag in listOf("二胡", "变音版", "尤克里里弹唱版", "加速挑战版", "3女版", "交谊舞版",
+                "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版")) {
+                val edit = "青花瓷（$tag）"
+                assertEquals(tag, listOf("青花瓷"), picks(source, "青花瓷", edit, "青花瓷"))
+                assertEquals(tag, listOf(edit), picks(source, "青花瓷 ($tag)", "青花瓷", edit))
+            }
+            assertTrue(picks(source, "青花瓷 (二胡)", "青花瓷 (古筝)").isEmpty())
+            assertTrue(picks(source, "青花瓷 (吉他弹唱版)", "青花瓷 (尤克里里弹唱版)").isEmpty())
+            for (tag in listOf("正式版", "原版", "完整版", "Single Version", "电影《二胡》主题曲")) {
+                assertTrue(tag, picks(source, "青花瓷", "青花瓷 ($tag)").isNotEmpty())
+            }
+        }
+        val edit = track("青花瓷（二胡）")
+        assertEquals(1, MusicUnblockEngine.rankCandidates(listOf(edit), "青花瓷", "周杰伦", 239_000L) { it }.size)
+    }
+
+    @Test
     fun abbreviatedClassicalTitlesRetainComposerMovementOpusAndArtistGuards() {
         val target = "贝多芬: 《月光奏鸣曲》第一乐章, 作品27-2"
         fun allowed(name: String, singer: String = "演奏者", ms: Long = 316_000L): Boolean =

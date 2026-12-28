@@ -5,7 +5,11 @@ internal object AutomaticRecordingVersion {
     private val ost = Regex("""电视剧|电影|影视|网剧|动画|动漫|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|原声|(?<![a-z])ost(?![a-z])""")
     private val live = Regex("""现场|演唱会|音乐会|音乐汇|巡演|巡回|音乐节|巅峰之夜|颁奖典礼|国庆特辑""")
     private val ostLive = Regex("""现场版|演唱会|音乐汇|巡演""")
-    private val dash = Regex("""\s+-\s+(.+)$""")
+    private val dash = Regex("""\s+[-–—]\s+(.+)$""")
+    // As in music-api.mts, retain the specific arrangement, not just a shared "alternate" tag.
+    private val arrangement = Regex(
+        """^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$"""
+    )
     private val qualifierRules = mapOf(
         "accompaniment" to Regex("""伴奏|消音|纯音乐|(?<![a-z])(?:instrumental|karaoke|ktv)(?![a-z])"""),
         "remix" to Regex("""(?<![a-z])(?:dj|remix|mix|slowed|sped up|speed up)(?![a-z])|串烧|混音|加速版|降调版|升调版"""),
@@ -42,6 +46,8 @@ internal object AutomaticRecordingVersion {
                 if (enLive || (if (isOst) ostLive else live).containsMatchIn(part)) add("live")
                 for ((key, re) in qualifierRules) if (re.containsMatchIn(part)) add(key)
                 if (!isOst) {
+                    val compact = part.filterNot { it.isWhitespace() }
+                    if (arrangement.containsMatchIn(compact)) add("arrangement:" + compact.removeSuffix("版"))
                     for ((key, re) in nonOstRules) if (re.containsMatchIn(part)) add(key)
                 }
             }

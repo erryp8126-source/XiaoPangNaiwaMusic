@@ -115,6 +115,34 @@ test("Kuwo matches late results only with a precise target, distinct safe IDs an
   assert.equal(select([...blocked, row(21), row(21), row(22), row(23), row(24)]).length, 3);
 });
 
+test("automatic playback distinguishes arrangements even with the same artist and duration", () => {
+  const original = { targetTitle: "青花瓷", targetArtists: "周杰伦", expectedDurationMs: 239_000 };
+  const same = (targetTitle, candidateTitle) => musicApiMod.isAutoUnblockSameVersionCandidate({
+    ...original, targetTitle, candidateTitle, candidateArtists: original.targetArtists, candidateDurationMs: 239_000,
+  });
+  for (const label of ["二胡", "变音版", "尤克里里弹唱版", "加速挑战版", "3女版", "交谊舞版",
+    "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版"]) {
+    const other = `青花瓷（${label}）`;
+    assert.equal(same("青花瓷", other), false, label);
+    assert.equal(same(other, "青花瓷"), false, label);
+    assert.equal(same(other, `青花瓷 (${label})`), true, label);
+  }
+  assert.equal(same("青花瓷 (二胡)", "青花瓷 (古筝)"), false);
+  assert.equal(same("青花瓷 (吉他弹唱版)", "青花瓷 (尤克里里弹唱版)"), false);
+  for (const tag of ["正式版", "原版", "完整版", "Single Version", "电影《二胡》主题曲"]) {
+    assert.equal(same("青花瓷", `青花瓷 (${tag})`), true, tag);
+  }
+  const row = (id, title) => ({ MUSICRID: "MUSIC_" + id, SONGNAME: title, ARTIST: "周杰伦", DURATION: 239 });
+  const edit = row(1, "青花瓷（二胡)");
+  const requested = row(2, "青花瓷");
+  assert.deepEqual(musicApiMod.selectKuwoPlaybackCandidates([edit, requested], original), ["2"]);
+  assert.deepEqual(musicApiMod.selectKuwoPlaybackCandidates([edit], { ...original, expectedDurationMs: 0 }), []);
+  const ordinary = musicApiMod.rankCandidates([edit], x => ({
+    title: x.SONGNAME, artists: x.ARTIST, durationMs: 239_000,
+  }), original);
+  assert.equal(ordinary[0]?.item, edit);
+});
+
 test("the 60-song benchmark does not borrow an ID or duration from a different recording", () => {
   const target = { title: "青花瓷", artist: "周杰伦" };
   const duet = { id: 1, name: "青花瓷（正式版）", ar: [{ name: "周杰伦." }, { name: "其他歌手" }], dt: 95037 };

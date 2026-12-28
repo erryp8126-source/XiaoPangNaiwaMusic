@@ -1803,6 +1803,10 @@ export const KUWO_PRIMARY_MAX_DURATION_DIFF_MS = 10_000;
 const SAFE_KUWO_RID_REGEX = /^(?!0+$)(?!null$)(?!undefined$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/i;
 const OST_QUALIFIER_REGEX =
   /电视剧|电影|影视|网剧|动画|动漫|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|原声|(?<![a-z])ost(?![a-z])/i;
+// Only qualifiers, never the song's main title. Keep distinct arrangements separate
+// even when a catalog reports the original performer and exactly the same duration.
+const ARRANGEMENT_QUALIFIER =
+  /^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$/;
 
 export function isKuwoPrimaryDurationMismatch(
   expectedDurationMs: number,
@@ -1861,6 +1865,8 @@ export function extractVersionQualifierTags(rawTitle: string): Set<string> {
     }
     // Only version qualifiers participate. A song titled "钢琴曲" or "Mix Tape" is not an edit.
     if (!isOst) {
+      const arrangement = seg.replace(/\s+/g, "");
+      if (ARRANGEMENT_QUALIFIER.test(arrangement)) tags.add("arrangement:" + arrangement.replace(/版$/, ""));
       if (/清唱|(?<![a-z])a\s*cap+pella(?![a-z])/.test(seg)) tags.add("acapella");
       if (/钢琴(?:演奏)?版|钢琴曲|乐器版|吉他版|(?<![a-z])piano(?![a-z])/.test(seg)) tags.add("instrumental");
       if (/重录|重新录制|['’]s version|re[- ]?recorded/.test(seg)) tags.add("rerecording");
