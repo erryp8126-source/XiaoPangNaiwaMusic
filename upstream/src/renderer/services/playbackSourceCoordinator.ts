@@ -2190,7 +2190,15 @@ export class PlaybackSourceCoordinator {
           const deadline = startedLoadAt + PENDING_START_TAKEOVER_DELAY_MS;
           const earlyDeadline = startedLoadAt + EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS;
           const currentSource = sourceStarts.get(cand);
+          // A verified replacement may itself stall. Only use candidates that are
+          // already in the race; do not start another backfill or early retry.
+          const replacingStandby = switchingInProgress;
+          const usableStandby = (other: ResolvedCandidateAudio) =>
+            other.url !== cand.url &&
+            !abandonedPendingStartUrls.has(other.url) &&
+            (!sourceStarts.get(other)?.earlyPrefetch || opts.isExhaustedPrefetchStillValid?.() !== false);
           const canUseEarlyOfficialTakeover = Boolean(
+            !replacingStandby &&
             opts.allowEarlyOfficialPendingTakeover &&
             !retry &&
             !forceRefresh &&
@@ -2221,6 +2229,7 @@ export class PlaybackSourceCoordinator {
           const currentKey = currentSource?.key || '';
           const currentService = currentKey ? this.service(currentKey) : '';
           const canSchedulePendingStandbyBackfill = Boolean(
+            !replacingStandby &&
             !pendingStartStandbyBackfillUsed &&
             !retry &&
             !forceRefresh &&
@@ -2304,12 +2313,7 @@ export class PlaybackSourceCoordinator {
           const standby = new Promise<false>((resolve) => {
             onStandbyReady = () => {
               if (controller.signal.aborted) return;
-              if (
-                !generalTimer &&
-                standbyVerifiedQueue.some(
-                  (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
-                )
-              ) {
+              if (!generalTimer && standbyVerifiedQueue.some(usableStandby)) {
                 clearTimeout(backfillTimer);
                 backfillTimer = undefined;
                 clearBackfillHook();
@@ -2318,14 +2322,13 @@ export class PlaybackSourceCoordinator {
                     settled ||
                     masterAbort.signal.aborted ||
                     controller.signal.aborted ||
+                    (replacingStandby && !recoveryIsCurrent()) ||
                     captureCurrentPosition() > 0 ||
                     !opts.canReplacePendingStart?.(cand.url)
                   ) {
                     return;
                   }
-                  const index = standbyVerifiedQueue.findIndex(
-                    (other) => other.url !== cand.url && !abandonedPendingStartUrls.has(other.url)
-                  );
+                  const index = standbyVerifiedQueue.findIndex(usableStandby);
                   if (index < 0) return;
                   if (index > 0) standbyVerifiedQueue.unshift(...standbyVerifiedQueue.splice(index, 1));
                   resolve(false);
@@ -2517,8 +2520,16 @@ export class PlaybackSourceCoordinator {
               const switchCtrl = new AbortController();
               activeWorkerControllers.add(switchCtrl);
               try {
-                await startCandidate(nextCand, seekSec, switchCtrl.signal);
+                const startedLoadAt = this.nowFn();
+                const play = startCandidate(nextCand, seekSec, switchCtrl.signal);
+                const ready = await awaitPendingStartWithStandby(
+                  nextCand, switchCtrl, play, seekSec, startedLoadAt
+                );
                 activeWorkerControllers.delete(switchCtrl);
+                if (!ready) {
+                  switchedAfterFailure = true;
+                  continue;
+                }
                 if (!settled && !masterAbort.signal.aborted) {
                   finishWithWinner(nextCand, undefined, switchedAfterFailure);
                   return;

@@ -22568,6 +22568,84 @@ test("R178 short-TTL cached remote URL pending start >2500ms takes over with ver
   }
 });
 
+test("R197 only replace a stuck verified standby with a distinct checked candidate at zero progress", async t => {
+  const { runCacheScenario } = await cachedPlaybackHarness(t);
+  const first = "https://a.example.invalid/first";
+  const second = "https://b.example.invalid/second";
+  const third = "https://c.example.invalid/third";
+  const run = mode => runCacheScenario(({ coordinator, nowRel, waitHonest, makeProvider, starts, probes, states }) => {
+    const controller = new AbortController();
+    const a = makeProvider("migu", 50, { url: first });
+    const job = coordinator.playWithVerificationAndFallback({
+      cacheKey: "standby-" + mode,
+      budgetMs: 8000,
+      startupWindowMs: 0,
+      expectedDurationMs: 210_000,
+      externalSignal: controller.signal,
+      preserveSourceOrder: mode === "manual",
+      initialPositionSec: mode === "resume" ? 12 : 0,
+      fallbackProviders: [
+        { key: a.key, resolve: ctx => ctx.skipProbe ? a.resolve(ctx) : Promise.resolve(null) },
+        makeProvider("kuwo", 200, { url: second }),
+        makeProvider("kugou", mode === "late" ? 3100 : 450, { url: mode === "duplicate" ? second : third })
+      ],
+      getPlayerPositionSec: () => mode === "progress" && nowRel() >= 2500 ? 0.5 : 0,
+      canReplacePendingStart: url => url === second && !(mode === "stale" && nowRel() >= 2500),
+      onStateChange: state => states.push(state.status),
+      probeUrl: async (url, opts) => {
+        await waitHonest(100, opts.timeoutMs, opts.signal);
+        probes.push({ url, at: nowRel() });
+        return url !== first && !(url === third && mode === "invalid");
+      },
+      startPlayer: async (cand, seek, signal) => {
+        const rec = { url: cand.url, at: nowRel(), seek };
+        starts.push(rec);
+        try {
+          const delay = cand.url === third ? 100 : cand.url === second && mode === "healthy" ? 300 : 30000;
+          await waitHonest(delay, Infinity, signal);
+        } finally {
+          if (signal.aborted) rec.cancelled = nowRel();
+        }
+      }
+    });
+    return { job, onTick: ms => {
+      if (ms !== 2750) return;
+      if (mode === "pause") controller.abort();
+      if (mode === "account") coordinator.bumpAuthContext();
+    } };
+  });
+  for (const mode of ["stalled", "late"]) {
+    const { res, starts, probes, states, coordinator } = await run(mode);
+    const readyAt = probes.find(p => p.url === third)?.at;
+    assert.equal(readyAt, mode === "late" ? 3350 : 700);
+    assert.equal(res.outcome, "playing", mode);
+    assert.equal(res.winner.url, third);
+    assert.equal(res.switchedAfterFailure, true);
+    assert.equal(res.maxObservedConcurrency, 2);
+    assert.deepEqual(starts.map(s => s.url), [first, second, third]);
+    // A candidate arriving after the deadline wakes the 0ms timer on the next 50ms tick.
+    const firstEligible = Math.max(starts[1].at + 2500, readyAt);
+    assert.equal(starts[1].cancelled, firstEligible + (mode === "late" ? 50 : 0));
+    assert.ok(starts[2].at >= starts[1].cancelled && starts[2].at <= starts[1].cancelled + 50);
+    assert.equal(res.elapsedMs, starts[2].at + 100);
+    assert.equal(probes.filter(p => p.url === third).length, 1);
+    assert.equal(coordinator.getCachedVerifiedUrl("standby-" + mode)?.url, third);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 1);
+    assert.deepEqual(states, ["loading", "playing"]);
+  }
+  const healthy = await run("healthy");
+  assert.equal(healthy.res.winner.url, second);
+  assert.equal(healthy.res.elapsedMs, 600);
+  assert.equal(healthy.starts[1].cancelled, undefined);
+  for (const mode of ["progress", "resume", "manual", "pause", "stale", "account", "duplicate", "invalid"]) {
+    const { res, starts, coordinator } = await run(mode);
+    assert.equal(res.outcome, mode === "pause" ? "cancelled" : "timeout", mode);
+    assert.deepEqual(starts.map(s => s.url), [first, second], mode);
+    assert.equal(starts[1].cancelled, mode === "pause" ? 2750 : 8000, mode);
+    assert.equal(coordinator.getPendingStartTakeoverCount(), 0, mode);
+  }
+});
+
 test("R192 cached start failure transfers a pending check to the same fallback slot exactly once", async t => {
   const { runCacheScenario } = await cachedPlaybackHarness(t);
   const cacheKey = "r192-recover";
