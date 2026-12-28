@@ -115,13 +115,41 @@ test("Kuwo matches late results only with a precise target, distinct safe IDs an
   assert.equal(select([...blocked, row(21), row(21), row(22), row(23), row(24)]).length, 3);
 });
 
+test("a band suffix needs a full title and trusted duration, with exact artist names first", () => {
+  const target = { targetTitle: "总有一天你会出现在我身边", targetArtists: "棱镜", expectedDurationMs: 266031 };
+  const band = { title: target.targetTitle, artists: "棱镜乐队", durationMs: 270000 };
+  const exact = { ...band, artists: target.targetArtists };
+  const pick = (rows, opts = {}) =>
+    musicApiMod.rankAutoUnblockCandidates(rows, x => x, { ...target, ...opts }).map(x => x.item);
+  assert.deepEqual(pick([band]), [band]);
+  assert.deepEqual(pick([exact], { targetArtists: band.artists }), [exact]);
+  assert.deepEqual(pick([{ ...band, durationMs: 266031 }, exact])[0], exact);
+  assert.deepEqual(pick([band], { expectedDurationMs: 0 }), []);
+  assert.deepEqual(pick([band], { expectedDurationMs: 265000 }), [band]);
+  assert.deepEqual(pick([band], { expectedDurationMs: 264999 }), []);
+  const duet = target.targetTitle + " (feat. 阿甲)";
+  assert.deepEqual(pick([{ ...band, title: duet }], { targetTitle: duet }), []);
+  for (const override of [
+    { durationMs: 0 }, { title: target.targetTitle + " (Live)" }, { title: target.targetTitle + " (伴奏)" },
+    { title: target.targetTitle + " (feat. 阿甲)" }, { artists: "棱镜乐队 / 阿乙" },
+    { artists: "棱镜乐队翻唱" }, { artists: "新棱镜乐队" }, { artists: "棱镜乐团" },
+  ]) assert.deepEqual(pick([{ ...band, ...override }]), [], JSON.stringify(override));
+  for (const name of ["群星", "未知歌手", "甲", "某人 / 乙"]) {
+    assert.deepEqual(pick([{ ...band, artists: name + "乐队" }], { targetArtists: name }), []);
+  }
+  assert.deepEqual(pick([{ ...band, durationMs: 35000 }], { expectedDurationMs: 35000 }), []);
+  const title = "目击你刚刚完成这一跳";
+  const rows = [{ title, artists: "寸铁乐队", durationMs: 313000 }];
+  assert.deepEqual(pick(rows, { targetTitle: title, targetArtists: "寸铁", expectedDurationMs: 313846 }), rows);
+});
+
 test("automatic playback distinguishes arrangements even with the same artist and duration", () => {
   const original = { targetTitle: "青花瓷", targetArtists: "周杰伦", expectedDurationMs: 239_000 };
   const same = (targetTitle, candidateTitle) => musicApiMod.isAutoUnblockSameVersionCandidate({
     ...original, targetTitle, candidateTitle, candidateArtists: original.targetArtists, candidateDurationMs: 239_000,
   });
   for (const label of ["二胡", "变音版", "尤克里里弹唱版", "加速挑战版", "3女版", "交谊舞版",
-    "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版"]) {
+    "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版", "变调版", "变速版", "枪声版", "PopMix"]) {
     const other = `青花瓷（${label}）`;
     assert.equal(same("青花瓷", other), false, label);
     assert.equal(same(other, "青花瓷"), false, label);

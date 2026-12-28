@@ -183,7 +183,7 @@ class KuwoPrimaryDurationConsistencyTest {
 
         for (source in listOf(TargetPlatform.MIGU, TargetPlatform.KUWO)) {
             for (tag in listOf("二胡", "变音版", "尤克里里弹唱版", "加速挑战版", "3女版", "交谊舞版",
-                "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版")) {
+                "欢快律动版", "浪漫教堂版", "氛围版", "0.8X版", "合唱版", "古筝演奏版", "变调版", "变速版", "枪声版", "PopMix")) {
                 val edit = "青花瓷（$tag）"
                 assertEquals(tag, listOf("青花瓷"), picks(source, "青花瓷", edit, "青花瓷"))
                 assertEquals(tag, listOf(edit), picks(source, "青花瓷 ($tag)", "青花瓷", edit))

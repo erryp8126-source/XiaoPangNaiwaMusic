@@ -67,6 +67,38 @@ class KugouBackupAndUsableIdRecoveryTest {
     }
 
     @Test
+    fun bandSuffixRequiresMatchingSongAndDurationAndRanksBehindExactCredits() {
+        val title = "总有一天你会出现在我身边"
+        val band = MusicUnblockEngine.TrackCandidate(title, "棱镜乐队", 270_000L)
+        val exact = band.copy(artists = "棱镜")
+        fun pick(rows: List<MusicUnblockEngine.TrackCandidate>, artist: String = "棱镜",
+                 ms: Long = 266_031L, request: String = title) =
+            MusicUnblockEngine.rankCandidatesWithDiagnostics(
+                rows, request, artist, ms, requireSameRecording = true
+            ) { it }.ranked.map { it.item }
+        assertEquals(listOf(band), pick(listOf(band)))
+        assertEquals(listOf(exact), pick(listOf(exact), band.artists))
+        assertEquals(exact, pick(listOf(band.copy(durationMs = 266_031L), exact)).first())
+        assertTrue(pick(listOf(band), ms = 0).isEmpty())
+        assertEquals(listOf(band), pick(listOf(band), ms = 265_000L))
+        assertTrue(pick(listOf(band), ms = 264_999L).isEmpty())
+        val duet = "$title (feat. 阿甲)"
+        assertTrue(pick(listOf(band.copy(title = duet)), request = duet).isEmpty())
+        for (row in listOf(band.copy(durationMs = 0L), band.copy(title = "$title (Live)"),
+            band.copy(title = "$title (伴奏)"), band.copy(title = "$title (feat. 阿甲)"),
+            band.copy(artists = "棱镜乐队 / 阿乙"), band.copy(artists = "棱镜乐队翻唱"),
+            band.copy(artists = "新棱镜乐队"), band.copy(artists = "棱镜乐团"))) {
+            assertTrue(row.toString(), pick(listOf(row)).isEmpty())
+        }
+        for (name in listOf("群星", "未知歌手", "甲", "某人 / 乙")) {
+            assertTrue(name, pick(listOf(band.copy(artists = name + "乐队")), name).isEmpty())
+        }
+        assertTrue(pick(listOf(band.copy(durationMs = 35_000L)), ms = 35_000L).isEmpty())
+        val other = band.copy(title = "目击你刚刚完成这一跳", artists = "寸铁乐队", durationMs = 313_000L)
+        assertEquals(listOf(other), pick(listOf(other), "寸铁", 313_846L, other.title))
+    }
+
+    @Test
     fun automaticSearchResolvesOnlyTheRequestedArrangementAcrossKugouAndGd() {
         for (source in listOf("kugou", "gdmusic")) {
             for ((title, expectedId) in listOf("学不会" to "103", "学不会（二胡）" to "101", "学不会（琵琶）" to null)) {

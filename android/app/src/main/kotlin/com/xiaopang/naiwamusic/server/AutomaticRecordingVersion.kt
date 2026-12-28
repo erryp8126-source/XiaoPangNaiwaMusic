@@ -33,7 +33,7 @@ internal object AutomaticRecordingVersion {
     private val dash = Regex("""\s+[-–—]\s+(.+)$""")
     // As in music-api.mts, retain the specific arrangement, not just a shared "alternate" tag.
     private val arrangement = Regex(
-        """^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$"""
+        """^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|变调|变速|枪声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$"""
     )
     private val qualifierRules = mapOf(
         "accompaniment" to Regex("""伴奏|消音|纯音乐|(?<![a-z])(?:instrumental|karaoke|ktv)(?![a-z])"""),
@@ -72,7 +72,7 @@ internal object AutomaticRecordingVersion {
                 for ((key, re) in qualifierRules) if (re.containsMatchIn(part)) add(key)
                 if (!isOst) {
                     val compact = part.filterNot { it.isWhitespace() }
-                    if (arrangement.containsMatchIn(compact)) add("arrangement:" + compact.removeSuffix("版"))
+                    if (compact == "popmix" || arrangement.containsMatchIn(compact)) add("arrangement:" + compact.removeSuffix("版"))
                     for ((key, re) in nonOstRules) if (re.containsMatchIn(part)) add(key)
                 }
             }

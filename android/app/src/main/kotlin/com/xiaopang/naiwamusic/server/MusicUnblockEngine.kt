@@ -1714,7 +1714,8 @@ class MusicUnblockEngine internal constructor(
             val titleCoreReliable: Boolean = false,
             val artistReliable: Boolean = false,
             val artistMatchTier: Int = 0,
-            val durationTrustTier: Int = 0
+            val durationTrustTier: Int = 0,
+            val bandVariant: Boolean = false
         )
 
         private fun normalizeAlbumForCompare(raw: String): String {
@@ -1986,6 +1987,24 @@ class MusicUnblockEngine internal constructor(
             candidateDurationMs = candidateDurationMs
         ).score
 
+        // Keep the display/lookup metadata intact. A suffix alone is not enough to
+        // infer a band name without both the full title and a close, known duration.
+        private val bandStem = Regex("""^[\u3400-\u4dbf\u4e00-\u9fff]{2,}$""")
+        private fun isBandCreditVariant(
+            target: AutomaticRecordingVersion.Credits, expectedMs: Long, item: TrackCandidate
+        ): Boolean {
+            if (target.artists == item.artists || target.guests.isNotEmpty() ||
+                expectedMs < KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS || item.durationMs <= 0 ||
+                abs(item.durationMs - expectedMs) > TRUSTED_DURATION_DIFF_MS) return false
+            val a = normalizeTrackText(target.artists)
+            val b = normalizeTrackText(item.artists)
+            val (short, long) = if (a.length < b.length) a to b else b to a
+            if (long != short + "乐队" || !bandStem.matches(short) ||
+                short.endsWith("乐队") || short in UNKNOWN_ARTIST_PLACEHOLDERS) return false
+            val name = normalizeTrackText(target.title)
+            return compactTrackText(name).isNotEmpty() && name == normalizeTrackText(item.title)
+        }
+
         // Ordinary search may return related songs. Only silent substitutions must pass this gate.
         private fun evaluateRecordingCandidate(
             target: AutomaticRecordingVersion.Credits,
@@ -2007,10 +2026,13 @@ class MusicUnblockEngine internal constructor(
                 (!accountsForGuests(target, candidate.guests) || !accountsForGuests(candidate, target.guests))) {
                 return CandidateEvaluation(REJECT_CANDIDATE_SCORE, CandidateRejectionReason.ARTIST_MISMATCH, false, false)
             }
-            return evaluateCandidateMatch(
-                target.title, target.artists, expectedMs, candidate.title, candidate.artists, item.durationMs,
+            val bandVariant = isBandCreditVariant(target, expectedMs, item)
+            val result = evaluateCandidateMatch(
+                target.title, target.artists, expectedMs, candidate.title,
+                if (bandVariant) target.artists else candidate.artists, item.durationMs,
                 allowVersionFallback, strictSecondaryMatch
             )
+            return if (bandVariant) result.copy(bandVariant = true) else result
         }
 
         private fun recordingRejection(
@@ -2053,6 +2075,7 @@ class MusicUnblockEngine internal constructor(
         ): RankedCandidatesResult<T> {
             data class RankedEntry<E>(
                 val candidate: ScoredCandidate<E>,
+                val bandVariant: Boolean,
                 val durationDiffMs: Long,
                 val hasVersionPenalty: Boolean,
                 val coreAndArtistReliable: Boolean,
@@ -2100,6 +2123,7 @@ class MusicUnblockEngine internal constructor(
                     }
                     RankedEntry(
                         ScoredCandidate(item, eval.score, idx),
+                        eval.bandVariant,
                         durationDiffMs,
                         eval.hasVersionPenalty,
                         eval.titleCoreReliable && eval.artistReliable,
@@ -2113,7 +2137,8 @@ class MusicUnblockEngine internal constructor(
                     null
                 }
             }.sortedWith(
-                compareBy<RankedEntry<T>> { it.hasVersionPenalty }
+                compareBy<RankedEntry<T>> { it.bandVariant }
+                    .thenBy { it.hasVersionPenalty }
                     .thenByDescending { it.coreAndArtistReliable }
                     .thenByDescending { it.durationTrustTier }
                     .thenByDescending { it.artistMatchTier }
@@ -4138,6 +4163,7 @@ class MusicUnblockEngine internal constructor(
             if (!expandRound1ForCooledSharedGd || cooledTailItems.isEmpty()) return emptyList()
             data class TailEntry(
                 val trackId: KuwoTrackId,
+                val bandVariant: Boolean,
                 val artistMatchTier: Int,
                 val durationTrustTier: Int,
                 val score: Int,
@@ -4171,6 +4197,7 @@ class MusicUnblockEngine internal constructor(
                     survivors.add(
                         TailEntry(
                             trackId = trackId,
+                            bandVariant = eval.bandVariant,
                             artistMatchTier = eval.artistMatchTier,
                             durationTrustTier = eval.durationTrustTier,
                             score = eval.score,
@@ -4181,7 +4208,8 @@ class MusicUnblockEngine internal constructor(
             }
             return survivors
                 .sortedWith(
-                    compareByDescending<TailEntry> { it.artistMatchTier }
+                    compareBy<TailEntry> { it.bandVariant }
+                        .thenByDescending { it.artistMatchTier }
                         .thenByDescending { it.durationTrustTier }
                         .thenByDescending { it.score }
                         .thenBy { it.originalIndex }

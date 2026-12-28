@@ -1806,7 +1806,7 @@ const OST_QUALIFIER_REGEX =
 // Only qualifiers, never the song's main title. Keep distinct arrangements separate
 // even when a catalog reports the original performer and exactly the same duration.
 const ARRANGEMENT_QUALIFIER =
-  /^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$/;
+  /^(?:二胡|古筝|琵琶|小提琴|萨克斯)(?:独奏|演奏)?版?$|(?:弹唱|变音|变声|变调|变速|枪声|加速挑战|交谊舞|律动|教堂|氛围|电音|合唱|对唱|重生|超快)版$|^(?:\d*[男女](?:声|生)?|\d+(?:\.\d+)?[x倍])版$/;
 
 function isRecordingDurationMismatch(
   expectedDurationMs: number,
@@ -1868,7 +1868,7 @@ export function extractVersionQualifierTags(rawTitle: string): Set<string> {
     // Only version qualifiers participate. A song titled "钢琴曲" or "Mix Tape" is not an edit.
     if (!isOst) {
       const arrangement = seg.replace(/\s+/g, "");
-      if (ARRANGEMENT_QUALIFIER.test(arrangement)) tags.add("arrangement:" + arrangement.replace(/版$/, ""));
+      if (arrangement === "popmix" || ARRANGEMENT_QUALIFIER.test(arrangement)) tags.add("arrangement:" + arrangement.replace(/版$/, ""));
       if (/清唱|(?<![a-z])a\s*cap+pella(?![a-z])/.test(seg)) tags.add("acapella");
       if (/钢琴(?:演奏)?版|钢琴曲|乐器版|吉他版|(?<![a-z])piano(?![a-z])/.test(seg)) tags.add("instrumental");
       if (/重录|重新录制|['’]s version|re[- ]?recorded/.test(seg)) tags.add("rerecording");
@@ -1936,6 +1936,24 @@ function accountsForGuests(row: ReturnType<typeof recordingCredits>, required: s
   return required.flatMap(splitArtistTokens).every((t) => primary.some((c) => recordingArtistMatches(t, c)));
 }
 
+// Some catalogs append 乐队 to a single band name. Never infer a band from
+// a substring, an artist list, or a track with no reliable time reference.
+function isBandCreditVariant(
+  target: ReturnType<typeof recordingCredits>, duration: number,
+  candidate: ReturnType<typeof recordingCredits>, otherDuration: number
+): boolean {
+  if (target.artists === candidate.artists || target.guests.length || candidate.guests.length ||
+      !(duration >= KUWO_PRIMARY_STRICT_DURATION_MIN_EXPECTED_MS &&
+      Math.abs(otherDuration - duration) <= TRUSTED_DURATION_DIFF_MS)) return false;
+  const a = normalizeTrackText(target.artists);
+  const b = normalizeTrackText(candidate.artists);
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  if (long !== short + "乐队" || !/^[\u3400-\u4dbf\u4e00-\u9fff]{2,}$/.test(short) ||
+      short.endsWith("乐队") || UNKNOWN_ARTIST_PLACEHOLDERS.has(short)) return false;
+  const name = normalizeTrackText(target.title);
+  return !!compactTrackText(name) && name === normalizeTrackText(candidate.title);
+}
+
 export function isAutoUnblockSameVersionCandidate(params: {
   targetTitle: string;
   targetArtists: string;
@@ -1950,6 +1968,9 @@ export function isAutoUnblockSameVersionCandidate(params: {
   const candidate = recordingCredits(params.candidateTitle, params.candidateArtists);
   if ((target.guests.length || candidate.guests.length) &&
       (!accountsForGuests(target, candidate.guests) || !accountsForGuests(candidate, target.guests))) return false;
+  const bandVariant = isBandCreditVariant(
+    target, params.expectedDurationMs ?? 0, candidate, params.candidateDurationMs ?? 0
+  );
   const sig = evaluateCandidateRankingSignals({
     matchRecordingArtist: true,
     targetTitle: target.title,
@@ -1957,7 +1978,7 @@ export function isAutoUnblockSameVersionCandidate(params: {
     expectedDurationMs: params.expectedDurationMs ?? 0,
     targetAlbum: params.targetAlbum ?? "",
     candidateTitle: candidate.title,
-    candidateArtists: candidate.artists,
+    candidateArtists: bandVariant ? target.artists : candidate.artists,
     candidateDurationMs: params.candidateDurationMs ?? 0,
     candidateAlbum: params.candidateAlbum ?? "",
   });
@@ -1996,9 +2017,15 @@ export function rankAutoUnblockCandidates<T>(
   const expectedDurationMs = target.expectedDurationMs ?? 0;
   const targetAlbum = target.targetAlbum ?? "";
   const request = recordingCredits(target.targetTitle, target.targetArtists);
-  return rankCandidates(items, (item) => {
+  const bandVariants = new Set<T>();
+  const selected = rankCandidates(items, (item) => {
     const info = extractor(item);
-    return { ...info, ...recordingCredits(info.title, info.artists) };
+    const credits = recordingCredits(info.title, info.artists);
+    if (isBandCreditVariant(request, expectedDurationMs, credits, info.durationMs ?? 0)) {
+      bandVariants.add(item);
+      return { ...info, title: credits.title, artists: request.artists };
+    }
+    return { ...info, ...credits };
   }, { ...target, targetTitle: request.title, targetArtists: request.artists }).filter(({ item }) => {
     const info = extractor(item);
     if (isRecordingDurationMismatch(expectedDurationMs, info.durationMs ?? 0)) return false;
@@ -2013,6 +2040,9 @@ export function rankAutoUnblockCandidates<T>(
       candidateAlbum: info.album ?? "",
     });
   });
+  // Exact artist credits always win even if the alternate row was listed first.
+  if (bandVariants.size) selected.sort((a, b) => Number(bandVariants.has(a.item)) - Number(bandVariants.has(b.item)));
+  return selected;
 }
 
 // Only real lookup attempts use the per-source budget. A duplicate or a malformed
