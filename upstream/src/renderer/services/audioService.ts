@@ -1308,6 +1308,12 @@ class AudioService {
         onErrorReject?.(createPlaybackCancelledError());
         return;
       }
+      if (nativeSound.awaitingReplacement && onErrorReject) {
+        // The existing request still owns the fallback. Do not launch a second url_expired retry.
+        this.emit('buffering', true);
+        onErrorReject(new Error('Native startup interrupted'));
+        return;
+      }
       this.emit('buffering', false);
       this.emit('loaderror', { track, error });
       this.emit('url_expired', track);

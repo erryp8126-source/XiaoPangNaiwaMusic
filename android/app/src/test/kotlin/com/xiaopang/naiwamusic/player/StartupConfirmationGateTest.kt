@@ -1,5 +1,6 @@
 package com.xiaopang.naiwamusic.player
 
+import androidx.media3.common.PlaybackException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -7,6 +8,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StartupConfirmationGateTest {
+    @Test
+    fun handoffIsScopedToOnlyTheOriginalErrorAndSelection() {
+        val error = IllegalStateException("first decoder")
+        val ticket = MusicPlaybackService.PendingLoads.Ticket("1607", 7)
+        val handoff = MusicPlaybackService.StartupHandoff(ticket, error)
+        assertTrue(handoff.matches(7, "1607", error))
+        assertFalse(handoff.matches(7, "1607", null))
+        assertFalse(handoff.matches(7, "1607", IllegalStateException("second decoder")))
+        assertFalse(handoff.matches(8, "1607", error))
+        assertFalse(handoff.matches(7, "another", error))
+    }
+
+    @Test
+    fun earlyOutputWriteCanReprepareOnceWithoutRestartingAPausedOrReplacedItem() {
+        val retry = MusicPlaybackService.AudioOutputRetry()
+        val write = PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+        var attempts = 0
+        fun tryWrite(position: Long, play: Boolean = true, pending: Boolean = true, same: Boolean = true) =
+            retry.tryPrepare(7, write, position, play, pending, { same }, { attempts++ })
+        assertFalse(tryWrite(85, play = false))
+        assertFalse(tryWrite(85, pending = false))
+        assertFalse(tryWrite(85, same = false))
+        assertFalse(tryWrite(501))
+        assertFalse(tryWrite(-1))
+        assertTrue(tryWrite(85))
+        assertFalse(tryWrite(85))
+        assertFalse(retry.tryPrepare(7, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+            0, true, true, { true }, { attempts++ }))
+        assertEquals(1, attempts)
+    }
 
     private val remoteUrlA = "https://synthetic-cdn-a.invalid/track-a.mp3"
     private val remoteUrlB = "https://synthetic-cdn-b.invalid/track-b.mp3"
@@ -153,7 +184,7 @@ class StartupConfirmationGateTest {
         assertFalse(
             gate.onProgress(8, "1615", remoteUrlA, "1615", remoteUrlA, true, nowMs = 1_120L, positionMs = 120L)
         )
-        // Elapsed >= 150ms but position did not advance enough (60ms < 80ms -> reset? no, wait: test stalled pos)
+        // Elapsed time alone is insufficient without a matching position advance.
         val stalledGate = StartupConfirmationGate()
         stalledGate.arm(instanceId = 9, songId = "1615", playUrl = remoteUrlA, enabled = true)
         assertEquals(

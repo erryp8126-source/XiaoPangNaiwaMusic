@@ -183,6 +183,7 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
               position: 0.085,
               duration: 240,
               playing: false,
+              awaitingReplacement: true,
               error: 'Synthetic 85ms failure before confirmation'
             });
           }, 15);
@@ -252,4 +253,39 @@ test('cancelPendingLoad remains effective while native startup confirmation is p
   assert.deepEqual(pendingCancels[0], { instanceId: howl.instanceId, songId: '4001' });
   // Duplicate cancel is ignored
   assert.equal(howl.cancelPendingLoad(), false);
+});
+
+test('a failed startup ends on exhaustion, accepts user pause and ignores stale success', () => {
+  pendingCancels.length = 0;
+  const create = id => {
+    const sound = new NativeHowl({
+      src: ['https://synthetic-cdn.invalid/track.mp3'], track: { id },
+      autoplay: true, deferLoad: true, coordinatedStartup: true
+    });
+    sound.activateAndLoad(true);
+    return sound;
+  };
+  const a = create('70');
+  const events = [];
+  for (const type of ['pause', 'play', 'load', 'loaderror']) a.on(type, () => events.push(type));
+  a.handleNativeEvent({ type: 'loaderror', awaitingReplacement: true });
+  assert.equal(a.awaitingReplacement, true);
+  a.handleNativeEvent({ type: 'loaded', playing: true });
+  a.handleNativeEvent({ type: 'play', playing: true });
+  a.handleNativeEvent({ type: 'pause', playing: false });
+  assert.equal(a.playing(), false);
+  assert.deepEqual(events, ['loaderror', 'pause']);
+  a.finishFailedStartup();
+  a.finishFailedStartup();
+  assert.equal(a.state(), 'unloaded');
+  assert.deepEqual(pendingCancels, [{ instanceId: a.instanceId, songId: '70' }]);
+
+  const b = create('70');
+  b.handleNativeEvent({ type: 'loaderror', awaitingReplacement: true });
+  const c = create('70');
+  c.handleNativeEvent({ type: 'play', playing: true });
+  b.finishFailedStartup();
+  assert.equal(pendingCancels.length, 1);
+  assert.equal(c.playing(), true);
+  assert.equal(c.state(), 'loaded');
 });

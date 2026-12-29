@@ -81,6 +81,19 @@ export class NativeHowl {
   private pendingLoadDispatched = false;
   private pendingLoadCancelSent = false;
   private readonly confirmStartup: boolean;
+  private replacementPending = false;
+
+  get awaitingReplacement(): boolean {
+    return this.replacementPending && activeNativeHowl === this;
+  }
+
+  // End only the failed attempt we still own. A late callback must not stop a replacement.
+  public finishFailedStartup(): void {
+    if (!this.awaitingReplacement) return;
+    this.replacementPending = false;
+    this.clearBuffering();
+    this.cancelPendingLoad();
+  }
 
   constructor(options: {
     src: string[];
@@ -271,6 +284,7 @@ export class NativeHowl {
 
   public handleNativeEvent(evt: any): void {
     if (activeNativeHowl !== this) return;
+    if (this.replacementPending && evt.type !== 'pause') return;
     if (evt.instanceId !== undefined && evt.instanceId !== 0 && evt.instanceId !== this.instanceId) {
       return;
     }
@@ -389,8 +403,13 @@ export class NativeHowl {
       }
       case 'loaderror':
         this._playing = false;
-        this._state = 'unloaded';
-        this.clearBuffering();
+        if (this.confirmStartup && !this.loadedEmitted && evt.awaitingReplacement === true) {
+          this.replacementPending = true;
+          this._buffering = true;
+        } else {
+          this._state = 'unloaded';
+          this.clearBuffering();
+        }
         this._emit('loaderror', this.instanceId, evt.error || 'Native player load error');
         break;
       case 'playerror':

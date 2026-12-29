@@ -1583,6 +1583,12 @@ class MusicPlaybackService : MediaSessionService() {
     @Volatile
     private var currentInstanceId: Int = 0
     private val audioOutputRetry = AudioOutputRetry()
+    // A failed candidate is still owned by the foreground coordinator until it
+    // starts its replacement or settles this exact pending load.
+    private var startupHandoff: StartupHandoff? = null
+    private val endAbandonedHandoff = Runnable {
+        startupHandoff?.let { finishStartupHandoff(it.ticket) }
+    }
     private var nativeInstanceSeq: Int = 0
     @Volatile
     private var progress = BufferingRecovery.Progress(0, "")
@@ -1688,7 +1694,7 @@ class MusicPlaybackService : MediaSessionService() {
     )
     private var pendingPreparation: Preparation? = null
     private val prefetchGate = NextTrackPrefetchGate()
-    /** A transient failure creating AudioTrack is local to the device, even for a remote item. */
+    /** One output retry per instance. A write failure is eligible only during an unconfirmed start. */
     internal class AudioOutputRetry {
         private var attemptedInstance: Int? = null
 
@@ -1699,9 +1705,24 @@ class MusicPlaybackService : MediaSessionService() {
             playRequested: Boolean,
             stillCurrent: () -> Boolean,
             prepare: () -> Unit
+        ) = tryPrepare(instanceId, errorCode, positionMs, playRequested, false, stillCurrent, prepare)
+
+        fun tryPrepare(
+            instanceId: Int,
+            errorCode: Int,
+            positionMs: Long,
+            playRequested: Boolean,
+            unconfirmedStart: Boolean,
+            stillCurrent: () -> Boolean,
+            prepare: () -> Unit
         ): Boolean {
-            if (errorCode != PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
-                instanceId == 0 || attemptedInstance == instanceId || positionMs != 0L ||
+            val eligible = when (errorCode) {
+                PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED -> positionMs == 0L
+                PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ->
+                    unconfirmedStart && positionMs in 0L..500L
+                else -> false
+            }
+            if (!eligible || instanceId == 0 || attemptedInstance == instanceId ||
                 !playRequested || !stillCurrent()
             ) return false
             attemptedInstance = instanceId
@@ -1712,6 +1733,11 @@ class MusicPlaybackService : MediaSessionService() {
                 false
             }
         }
+    }
+
+    internal class StartupHandoff(val ticket: PendingLoads.Ticket, private val failure: Throwable) {
+        fun matches(instanceId: Int, songId: String, error: Throwable?): Boolean =
+            ticket.instanceId == instanceId && ticket.song == songId && error === failure
     }
 
     internal data class LoadErrorTarget(
@@ -1904,6 +1930,32 @@ class MusicPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun clearStartupHandoff() {
+        startupHandoff = null
+        uiHandler.removeCallbacks(endAbandonedHandoff)
+    }
+
+    private fun finishStartupHandoff(ticket: PendingLoads.Ticket) {
+        val handoff = startupHandoff ?: return
+        if (handoff.ticket !== ticket) return
+        clearStartupHandoff()
+        // Publish the real terminal error. Don't touch a later attempt, even for the same song.
+        if (handoff.matches(currentInstanceId, currentSongId, exoPlayer.playerError) &&
+            exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.playWhenReady
+        ) {
+            exoPlayer.pause()
+            updateNotification()
+        }
+    }
+
+    private fun awaitingStartupReplacement(): Boolean =
+        startupHandoff?.matches(currentInstanceId, currentSongId, exoPlayer.playerError) == true
+
+    private fun retryingFailedItem(): Boolean =
+        !userPaused && exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_IDLE &&
+            exoPlayer.playerError != null &&
+            (awaitingStartupReplacement() || pausedRecoveryState?.instanceId == currentInstanceId)
+
     private val progressTicker = object : Runnable {
         override fun run() {
             if (::exoPlayer.isInitialized && exoPlayer.isPlaying) {
@@ -2091,7 +2143,8 @@ class MusicPlaybackService : MediaSessionService() {
             transitioning = isTransitioningTrack,
             userPaused = userPaused,
             hasMediaItem = initialized && exoPlayer.mediaItemCount > 0,
-            hasPendingRecovery = pausedRecoveryState?.forInstance(currentInstanceId) != null,
+            hasPendingRecovery = pausedRecoveryState?.forInstance(currentInstanceId) != null ||
+                awaitingStartupReplacement(),
             hasPendingPreparation = preparing.position(currentInstanceId) != null
         )
     }
@@ -2148,6 +2201,7 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        clearStartupHandoff()
         pushWidgetState(forcePaused = true)
         ListeningStatsTracker.onPlayStateChanged(
             this,
@@ -2492,6 +2546,10 @@ class MusicPlaybackService : MediaSessionService() {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!playWhenReady) {
                     cancelBufferingTimeout()
+                    if (awaitingStartupReplacement()) {
+                        clearStartupHandoff()
+                        emitAudioEvent("pause")
+                    }
                     // While waiting for data, isPlaying was already false. ExoPlayer
                     // will not produce another isPlaying change on a lock-screen pause.
                     if (userPaused && (exoPlayer.playbackState == Player.STATE_BUFFERING ||
@@ -2534,6 +2592,9 @@ class MusicPlaybackService : MediaSessionService() {
                         errorCode = error.errorCode,
                         positionMs = resumePositionMs,
                         playRequested = !userPaused && exoPlayer.playWhenReady,
+                        unconfirmedStart = startupConfirmationGate.isPendingFor(
+                            currentInstanceId, currentSongId, currentPlayUrl
+                        ) && activePendingLoadTicket?.active?.get() == true,
                         stillCurrent = {
                             exoPlayer.playerError === error && exoPlayer.playbackState == Player.STATE_IDLE &&
                                 interruptedRetryInstanceId != currentInstanceId && currentPlayUrl.isNotBlank() &&
@@ -2542,7 +2603,7 @@ class MusicPlaybackService : MediaSessionService() {
                         prepare = { exoPlayer.prepare() }
                     )
                 ) {
-                    Log.i(TAG, "Retrying AudioTrack initialization once on the current item")
+                    Log.i(TAG, "Retrying AudioTrack output once on the current item")
                     return
                 }
                 playedStreams.invalidateSong(currentSongId)
@@ -2576,7 +2637,17 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 if (error.errorCode in 2000..2999 && recoverInterruptedAudio(resumePositionMs, rejected)) return
                 if (startupConfirmationGate.consumePendingFailure(currentInstanceId, currentSongId, currentPlayUrl)) {
+                    val ticket = activePendingLoadTicket
                     activePendingLoadTicket = null
+                    if (ticket != null && ticket.active.get() && isAppInForeground && !isNativeManagedTrack &&
+                        isWebViewReady && eventEmitter != null && exoPlayer.playWhenReady &&
+                        exoPlayer.playerError === error && exoPlayer.currentMediaItem?.mediaId == currentSongId &&
+                        exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == currentPlayUrl
+                    ) {
+                        startupHandoff = StartupHandoff(ticket, error)
+                        // A torn-down WebView may never send a terminal response.
+                        uiHandler.postDelayed(endAbandonedHandoff, AUDIO_BUFFER_TIMEOUT_MS)
+                    }
                 }
                 clearPendingSeek()
                 emitAudioEvent(if (hasNotifiedLoaded) "playerror" else "loaderror", error.message)
@@ -2600,6 +2671,14 @@ class MusicPlaybackService : MediaSessionService() {
 
         // 包装 ForwardingPlayer，确保系统通知栏/锁屏/蓝牙始终显示并响应「上一首 / 下一首」
         wrappedPlayer = object : ForwardingPlayer(exoPlayer) {
+            // Legacy MediaSession prioritizes playerError over STATE_BUFFERING.
+            // Only project an in-flight retry. The real exception still reaches the coordinator.
+            override fun getPlayerError(): PlaybackException? =
+                if (retryingFailedItem()) null else super.getPlayerError()
+
+            override fun getPlaybackState(): Int =
+                if (retryingFailedItem()) Player.STATE_BUFFERING else super.getPlaybackState()
+
             override fun getAvailableCommands(): Player.Commands {
                 return super.getAvailableCommands().buildUpon()
                     .add(Player.COMMAND_SEEK_TO_NEXT)
@@ -5062,6 +5141,7 @@ class MusicPlaybackService : MediaSessionService() {
         uiHandler.post {
             if (!stillSelected()) return@post
             runCatching {
+                clearStartupHandoff()
                 clearPendingSeek()
                 cancelNativeAutoAdvance()
                 pausedRecoveryState = null
@@ -5493,6 +5573,7 @@ class MusicPlaybackService : MediaSessionService() {
             ) return false
             pendingTrackSyncJson = null
         }
+        clearStartupHandoff()
         preparedStart = null
         activePendingLoadTicket = null
         pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
@@ -5582,6 +5663,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     internal fun cancelPendingLoad(ticket: PendingLoads.Ticket) {
         uiHandler.post {
+            finishStartupHandoff(ticket)
             cancelPendingLoadOnMainThread(ticket)
         }
     }
@@ -6099,10 +6181,11 @@ class MusicPlaybackService : MediaSessionService() {
         map["position"] = cachedPositionSec
         map["duration"] = cachedDurationSec
         map["playing"] = cachedIsPlaying
+        if (type == "loaderror" && awaitingStartupReplacement()) map["awaitingReplacement"] = true
         if (type == "sync-state") {
             val pendingStartup = startupConfirmationGate.isPendingFor(
                 currentInstanceId, currentSongId, currentPlayUrl
-            )
+            ) || awaitingStartupReplacement()
             if (pendingStartup) {
                 map["playing"] = false
                 map["buffering"] = !userPaused

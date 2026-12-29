@@ -241,7 +241,13 @@ export const usePlayerCoreStore = defineStore(
     };
     audioService.on('load', clearBufferingState);
     audioService.on('play', clearBufferingState);
-    audioService.on('pause', clearBufferingState);
+    audioService.on('pause', () => {
+      if (isAndroid() && getActiveNativeHowl()?.awaitingReplacement) {
+        // A pause from the lock screen also cancels an unresolved replacement.
+        playbackRequestManager.cancelAllRequests();
+      }
+      clearBufferingState();
+    });
     audioService.on('end', clearBufferingState);
     audioService.on('loaderror', clearBufferingState);
     audioService.on('playerror', clearBufferingState);
@@ -1760,6 +1766,7 @@ export const usePlayerCoreStore = defineStore(
           };
           const allowDesktopStandby = isElectron && !preserveSourceOrder && !hasSongCustomConfig &&
             !useCustomApi && !isDirectPlaybackInput && !isBiliInput && !originalMusic.isPodcast;
+          let failedStart: ReturnType<typeof getActiveNativeHowl> = null;
           const coordResult = await playbackSourceCoordinator.playWithVerificationAndFallback({
             cacheKey,
             localCandidate: diskUrl ? { url: diskUrl, source: 'cache', verified: true } : undefined,
@@ -1990,11 +1997,15 @@ export const usePlayerCoreStore = defineStore(
                 return 'autoplay-blocked' as const;
               }
               if (!soundInstance) {
+                const active = isAndroid() ? getActiveNativeHowl() : null;
+                if (active?.awaitingReplacement && playbackRequestManager.isRequestValid(requestId)) {
+                  failedStart = active;
+                }
                 throw new Error('Audio playback failed to start');
               }
               return;
             }
-          });
+          }).finally(() => failedStart?.finishFailedStartup());
 
           if (resolvedLyric && String(playMusic.value?.id) === String(originalMusic.id)) {
             playMusic.value = { ...playMusic.value, lyric: resolvedLyric };
@@ -2651,6 +2662,7 @@ export const usePlayerCoreStore = defineStore(
         if (sourceSignal?.aborted || isPlaybackCancelledError(error) || (requestId && !playbackRequestManager.isRequestValid(requestId))) {
           throw error;
         }
+        if (sourceSignal && isAndroid() && getActiveNativeHowl()?.awaitingReplacement) return null;
         isBuffering.value = false;
         if (isAutoplayBlockedError(error)) {
           console.info('[playAudio] Browser autoplay blocked, staying paused ready-to-play');
