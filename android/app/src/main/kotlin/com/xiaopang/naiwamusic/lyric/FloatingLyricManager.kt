@@ -496,8 +496,68 @@ class FloatingLyricManager(
     private var shouldBeAttached = false
     @Volatile
     private var isHiddenForLandscape = false
-    @Volatile
-    private var isPlayingState = false
+    internal data class PlaybackDisplayEffect(
+        val shouldDispatch: Boolean,
+        val showPauseIcon: Boolean,
+        val renderOnce: Boolean,
+        val startTicker: Boolean,
+        val stopTicker: Boolean
+    )
+
+    internal class OverlayPlaybackState {
+        var showPauseIcon: Boolean = false
+            private set
+        var isAdvancing: Boolean = false
+            private set
+        var tickerScheduled: Boolean = false
+            private set
+
+        fun sync(
+            showPause: Boolean,
+            advancing: Boolean,
+            overlayVisible: Boolean,
+            forceRender: Boolean = false
+        ): PlaybackDisplayEffect {
+            val iconChanged = showPause != showPauseIcon
+            val advancingChanged = advancing != isAdvancing
+            showPauseIcon = showPause
+            isAdvancing = advancing
+            val wantTicker = overlayVisible && advancing
+            val startTicker = wantTicker && !tickerScheduled
+            val stopTicker = !wantTicker && tickerScheduled
+            val renderOnce = overlayVisible && (forceRender || advancingChanged || startTicker)
+            if (startTicker) tickerScheduled = true
+            if (stopTicker) tickerScheduled = false
+            val shouldDispatch = iconChanged || startTicker || stopTicker || renderOnce
+            return PlaybackDisplayEffect(
+                shouldDispatch = shouldDispatch,
+                showPauseIcon = showPause,
+                renderOnce = renderOnce,
+                startTicker = startTicker,
+                stopTicker = stopTicker
+            )
+        }
+
+        fun onOverlayHidden() {
+            tickerScheduled = false
+        }
+
+        fun onOverlayShown(showPause: Boolean, advancing: Boolean): PlaybackDisplayEffect {
+            tickerScheduled = false
+            return sync(showPause = showPause, advancing = advancing, overlayVisible = true, forceRender = true)
+        }
+
+        fun onTickerFire(overlayVisible: Boolean): Boolean {
+            if (!overlayVisible || !isAdvancing) {
+                tickerScheduled = false
+                return false
+            }
+            return true
+        }
+    }
+
+    private val playbackDisplayLock = Any()
+    private val playbackDisplayState = OverlayPlaybackState()
     private var isExpanded = false
     private var isStyleExpanded = false
     private var isLocked = false
@@ -542,9 +602,13 @@ class FloatingLyricManager(
 
     private val lyricTicker = object : Runnable {
         override fun run() {
-            if (!isShowing) return
+            if (!isShowing) {
+                synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
+                return
+            }
             renderFromNativePosition()
-            if (isPlayingState) {
+            val keepTicking = synchronized(playbackDisplayLock) { playbackDisplayState.onTickerFire(isShowing) }
+            if (keepTicking) {
                 mainHandler.postDelayed(this, 50L)
             }
         }
@@ -1012,10 +1076,12 @@ class FloatingLyricManager(
                 isShowing = true
 
                 val svc = MusicPlaybackService.instance
+                val initShowPause = svc?.isCurrentlyPlaying() ?: synchronized(playbackDisplayLock) { playbackDisplayState.showPauseIcon }
+                val initAdvancing = svc?.isActuallyPlaying() ?: synchronized(playbackDisplayLock) { playbackDisplayState.isAdvancing }
+                val showEffect = synchronized(playbackDisplayLock) {
+                    playbackDisplayState.onOverlayShown(showPause = initShowPause, advancing = initAdvancing)
+                }
                 if (svc != null) {
-                    isPlayingState = svc.isCurrentlyPlaying()
-                    playPauseBtn?.iconType =
-                        if (isPlayingState) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
                     val activeId = svc.getCurrentSongId()
                     val activeTitle = svc.getCurrentSongTitle()
                     val activeArtist = svc.getCurrentSongArtist()
@@ -1023,7 +1089,7 @@ class FloatingLyricManager(
                         onNativeTrackChanged(activeId, activeTitle, activeArtist)
                     }
                 }
-                startOrStopTicker()
+                applyPlaybackEffect(showEffect)
             }.onFailure {
                 Log.e(TAG, "Failed to add desktop lyric overlay: ${it.message}")
             }
@@ -1057,8 +1123,9 @@ class FloatingLyricManager(
 
         addControlBtn(FloatingIconType.LOCK) { setLocked(true) }
         addControlBtn(FloatingIconType.PREV) { dispatchControlCommand("prev") }
+        val showPauseNow = synchronized(playbackDisplayLock) { playbackDisplayState.showPauseIcon }
         playPauseBtn = addControlBtn(
-            if (isPlayingState) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE,
+            if (showPauseNow) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE,
             heightDp = 50
         ) {
             dispatchControlCommand("playpause")
@@ -1259,12 +1326,22 @@ class FloatingLyricManager(
 
     // ==================== 播放状态与原生歌词驱动 ====================
 
-    fun onNativePlayStateChanged(playing: Boolean) {
-        isPlayingState = playing
-        mainHandler.post {
-            playPauseBtn?.iconType =
-                if (playing) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
-            startOrStopTicker()
+    fun onNativePlayStateChanged(showPause: Boolean, advancing: Boolean = showPause) {
+        val effect = synchronized(playbackDisplayLock) {
+            playbackDisplayState.sync(showPause = showPause, advancing = advancing, overlayVisible = isShowing)
+        }
+        if (!effect.shouldDispatch) return
+        runOnMain {
+            if (isReleased) return@runOnMain
+            applyPlaybackEffect(effect)
+        }
+    }
+
+    fun onNativePositionChanged() {
+        if (!isShowing) return
+        runOnMain {
+            if (isReleased || !isShowing) return@runOnMain
+            renderFromNativePosition()
         }
     }
 
@@ -1297,7 +1374,7 @@ class FloatingLyricManager(
             if (isReleased) return@runOnMain
             if (lyricState.applyJsLyrics(songId, songTitle, parsed)) {
                 renderFromNativePosition()
-                startOrStopTicker()
+                ensureTickerMatchesAdvancing()
             }
         }
     }
@@ -1314,18 +1391,22 @@ class FloatingLyricManager(
      * 兼容旧桥接接口（本地无时间轴歌曲 / 兜底更新）
      */
     fun updateLyric(text: String, translation: String, songTitle: String, isPlaying: Boolean) {
-        isPlayingState = isPlaying
+        val svc = MusicPlaybackService.instance
+        val showPause = svc?.isCurrentlyPlaying() ?: isPlaying
+        val advancing = svc?.isActuallyPlaying() ?: isPlaying
         runOnMain {
             if (isReleased) return@runOnMain
-            playPauseBtn?.iconType =
-                if (isPlaying) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
             lyricState.updateFallback(text, translation, songTitle)
-            if (!isShowing) return@runOnMain
-            if (lyricState.lyricLines.isEmpty()) {
+            if (isShowing && lyricState.lyricLines.isEmpty()) {
                 topLineView?.setLineData(lyricState.fallbackTopText, active = true, progress = 1f)
                 bottomLineView?.setLineData(lyricState.fallbackBottomText, active = false, progress = 0f)
             }
-            startOrStopTicker()
+            val effect = synchronized(playbackDisplayLock) {
+                playbackDisplayState.sync(showPause = showPause, advancing = advancing, overlayVisible = isShowing)
+            }
+            if (effect.shouldDispatch) {
+                applyPlaybackEffect(effect)
+            }
         }
     }
 
@@ -1357,7 +1438,7 @@ class FloatingLyricManager(
                         if (isReleased) return@runOnMain
                         if (lyricState.applyNativeLyrics(songId, parsed)) {
                             renderFromNativePosition()
-                            startOrStopTicker()
+                            ensureTickerMatchesAdvancing()
                         }
                     }
                 }
@@ -1367,13 +1448,39 @@ class FloatingLyricManager(
         }
     }
 
-    private fun startOrStopTicker() {
-        mainHandler.removeCallbacks(lyricTicker)
-        if (isShowing) {
+    private fun applyPlaybackEffect(effect: PlaybackDisplayEffect) {
+        val (showPause, advancing) = synchronized(playbackDisplayLock) {
+            playbackDisplayState.showPauseIcon to playbackDisplayState.isAdvancing
+        }
+        playPauseBtn?.iconType =
+            if (showPause) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
+        if (!isShowing) {
+            mainHandler.removeCallbacks(lyricTicker)
+            synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
+            return
+        }
+        if (effect.stopTicker || !advancing) {
+            mainHandler.removeCallbacks(lyricTicker)
+        }
+        if (effect.renderOnce) {
             renderFromNativePosition()
-            if (isPlayingState) {
-                mainHandler.postDelayed(lyricTicker, 50L)
-            }
+        }
+        if (effect.startTicker && advancing) {
+            mainHandler.removeCallbacks(lyricTicker)
+            mainHandler.postDelayed(lyricTicker, 50L)
+        }
+    }
+
+    private fun ensureTickerMatchesAdvancing() {
+        val effect = synchronized(playbackDisplayLock) {
+            playbackDisplayState.sync(
+                showPause = playbackDisplayState.showPauseIcon,
+                advancing = playbackDisplayState.isAdvancing,
+                overlayVisible = isShowing
+            )
+        }
+        if (effect.startTicker || effect.stopTicker) {
+            applyPlaybackEffect(effect)
         }
     }
 
@@ -1400,7 +1507,8 @@ class FloatingLyricManager(
         val activeLine = lines[idx]
         val nextLine = lines.getOrNull(idx + 1)
         val rawProgress = LyricParser.computeLineProgress(activeLine, posMs)
-        val progress = if (!isPlayingState && rawProgress < 0.2f) 1f else rawProgress
+        val advancing = synchronized(playbackDisplayLock) { playbackDisplayState.isAdvancing }
+        val progress = if (!advancing && rawProgress < 0.2f) 1f else rawProgress
 
         if (showTranslation && activeLine.translation.isNotBlank()) {
             topLineView?.setLineData(activeLine.text, active = true, progress = progress)
@@ -1476,6 +1584,7 @@ class FloatingLyricManager(
         runOnMain {
             mainHandler.removeCallbacks(autoCollapseRunnable)
             mainHandler.removeCallbacks(lyricTicker)
+            synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
             cancelUnlockNotification()
             val view = rootView
             if (view != null) {

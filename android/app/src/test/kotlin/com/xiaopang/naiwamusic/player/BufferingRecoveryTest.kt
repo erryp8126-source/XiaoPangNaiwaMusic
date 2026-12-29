@@ -479,8 +479,7 @@ class BufferingRecoveryTest {
                 userPaused = false,
                 hasMediaItem = hasItem,
                 hasPendingRecovery = true,
-                hasPendingPreparation = false,
-                hasActiveTrackMeta = hasItem
+                hasPendingPreparation = false
             )
             assertTrue(recoveringIdle.showsPause)
             assertTrue(recoveringIdle.hasControllableTrack)
@@ -499,8 +498,7 @@ class BufferingRecoveryTest {
             userPaused = false,
             hasMediaItem = false,
             hasPendingRecovery = false,
-            hasPendingPreparation = true,
-            hasActiveTrackMeta = true
+            hasPendingPreparation = true
         )
         assertTrue(preparingActive.showsPause)
         assertTrue(preparingActive.hasControllableTrack)
@@ -515,6 +513,24 @@ class BufferingRecoveryTest {
         assertEquals(BufferingRecovery.ControlAction.PLAY, preparingPaused.toggleAction(allowColdLaunch = true))
     }
 
+    @Test fun cancelledUnreadyLoadWithClearedMediaItemsFallsBackToOpenAppInsteadOfNoopPlay() {
+        // cancelPendingLoadOnMainThread() clears media items, preparation, and recovery while retaining
+        // historical currentSongId/currentPlayUrl metadata. Toggle must open the app instead of no-op play().
+        val cancelledUnready = BufferingRecovery.ControlState(
+            effectivelyPlaying = false,
+            transitioning = false,
+            userPaused = true,
+            hasMediaItem = false,
+            hasPendingRecovery = false,
+            hasPendingPreparation = false
+        )
+        assertFalse(cancelledUnready.showsPause)
+        assertFalse(cancelledUnready.hasControllableTrack)
+        assertFalse(cancelledUnready.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.OPEN_APP, cancelledUnready.toggleAction(allowColdLaunch = true))
+        assertEquals(BufferingRecovery.ControlAction.PLAY, cancelledUnready.toggleAction(allowColdLaunch = false))
+    }
+
     @Test fun normalPlayingPausedAndColdStartPreserveOriginalSemantics() {
         val playing = BufferingRecovery.ControlState(
             effectivelyPlaying = true,
@@ -522,8 +538,7 @@ class BufferingRecoveryTest {
             userPaused = false,
             hasMediaItem = true,
             hasPendingRecovery = false,
-            hasPendingPreparation = false,
-            hasActiveTrackMeta = true
+            hasPendingPreparation = false
         )
         assertTrue(playing.showsPause)
         assertTrue(playing.hasControllableTrack)
@@ -542,14 +557,76 @@ class BufferingRecoveryTest {
             userPaused = false,
             hasMediaItem = false,
             hasPendingRecovery = false,
-            hasPendingPreparation = false,
-            hasActiveTrackMeta = false
+            hasPendingPreparation = false
         )
         assertFalse(coldStart.showsPause)
         assertFalse(coldStart.hasControllableTrack)
         assertFalse(coldStart.shouldInterceptMediaPlayPauseToggle)
         assertEquals(BufferingRecovery.ControlAction.OPEN_APP, coldStart.toggleAction(allowColdLaunch = true))
         assertEquals(BufferingRecovery.ControlAction.PLAY, coldStart.toggleAction(allowColdLaunch = false))
+    }
+
+    @Test fun mainThreadCancelDuringWaitingRecoveryPreemptsQueuedRecoveryCompletion() {
+        // Simulate main-looper FIFO queue where a recovery completion runnable is already queued
+        // ahead of a main-thread cancel (ACTION_PLAY_PAUSE / KEYCODE_MEDIA_PLAY_PAUSE / overlay toggle).
+        val pending = BufferingRecovery.Pending(
+            instanceId = 21,
+            expectedDurationMs = 180_000L,
+            resumePosMs = 64_000L,
+            forceAlternate = false,
+            rejectPrevious = false
+        )
+        var userPaused = false
+        var generation = 7
+        var startedByRecovery = false
+        val mainQueue = ArrayDeque<() -> Unit>()
+
+        // Recovery coroutine posts completion runnable onto main queue first.
+        val snapshotGen = generation
+        mainQueue.addLast {
+            val applyPos = BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = pending,
+                expectedInstanceId = 21,
+                currentInstanceId = 21,
+                expectedSongId = "song_21",
+                currentSongId = "song_21",
+                expectedGeneration = snapshotGen,
+                currentGeneration = generation,
+                userPaused = userPaused
+            )
+            if (applyPos != null) {
+                startedByRecovery = true
+            }
+        }
+
+        // Main thread receives cancel while waiting in IDLE recovery.
+        val waitingState = BufferingRecovery.ControlState(
+            effectivelyPlaying = false,
+            transitioning = true,
+            userPaused = false,
+            hasMediaItem = false,
+            hasPendingRecovery = true,
+            hasPendingPreparation = false
+        )
+        assertTrue(
+            BufferingRecovery.shouldExecutePauseInline(
+                onMainThread = true,
+                isTrackSwitchPause = false,
+                pendingRecoveryOrPrep = waitingState.shouldInterceptMediaPlayPauseToggle
+            )
+        )
+        // Non-main-thread, cross-track SwitchPause, and normal-playing pauses remain queued.
+        assertFalse(BufferingRecovery.shouldExecutePauseInline(false, false, true))
+        assertFalse(BufferingRecovery.shouldExecutePauseInline(true, true, true))
+        assertFalse(BufferingRecovery.shouldExecutePauseInline(true, false, false))
+
+        // Inline cancel executes before the queued recovery completion drains.
+        userPaused = true
+        generation++
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+        assertFalse("Queued recovery completion must not start playback after main-thread cancel", startedByRecovery)
     }
 
     @Test fun pausedRecoverySeekResumePreservesPositionAndSourceConstraintsWhileBlockingStaleGeneration() {

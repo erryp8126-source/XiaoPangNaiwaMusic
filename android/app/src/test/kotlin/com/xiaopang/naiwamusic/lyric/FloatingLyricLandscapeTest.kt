@@ -325,4 +325,76 @@ class FloatingLyricLandscapeTest {
         assertEquals("", state.lyricLinesSongId)
         assertTrue(state.lyricLines.isEmpty())
     }
+
+    @Test
+    fun overlayPlaybackStateSeparatesPauseIconFromAdvancingTickerAndDeduplicatesRefreshes() {
+        val display = FloatingLyricManager.OverlayPlaybackState()
+
+        // 1) Opening overlay during disconnected recovery / buffering: show Pause icon, render once, NO 50ms ticker.
+        val shownRecovering = display.onOverlayShown(showPause = true, advancing = false)
+        assertTrue(shownRecovering.shouldDispatch)
+        assertTrue(shownRecovering.showPauseIcon)
+        assertTrue(shownRecovering.renderOnce)
+        assertFalse(shownRecovering.startTicker)
+        assertFalse(shownRecovering.stopTicker)
+        assertFalse(display.tickerScheduled)
+
+        // 2) Repeated updateNotification() calls with unchanged recovering state must NOT post/reset ticker.
+        val dupRecovering = display.sync(showPause = true, advancing = false, overlayVisible = true)
+        assertFalse(dupRecovering.shouldDispatch)
+        assertFalse(dupRecovering.startTicker)
+        assertFalse(dupRecovering.stopTicker)
+        assertFalse(dupRecovering.renderOnce)
+
+        // 3) Audio actually starts advancing -> start 50ms ticker and render once.
+        val startedPlaying = display.sync(showPause = true, advancing = true, overlayVisible = true)
+        assertTrue(startedPlaying.shouldDispatch)
+        assertTrue(startedPlaying.showPauseIcon)
+        assertTrue(startedPlaying.renderOnce)
+        assertTrue(startedPlaying.startTicker)
+        assertFalse(startedPlaying.stopTicker)
+        assertTrue(display.tickerScheduled)
+        assertTrue(display.onTickerFire(overlayVisible = true))
+
+        // 4) Repeated updateNotification() while playing must NOT re-post or reset the active ticker.
+        val dupPlaying = display.sync(showPause = true, advancing = true, overlayVisible = true)
+        assertFalse(dupPlaying.shouldDispatch)
+        assertFalse(dupPlaying.startTicker)
+        assertFalse(dupPlaying.stopTicker)
+        assertTrue(display.tickerScheduled)
+
+        // 5) Entering buffering or disconnected recovery while playing -> keep Pause icon, stop ticker, render once.
+        val enteredRecovery = display.sync(showPause = true, advancing = false, overlayVisible = true)
+        assertTrue(enteredRecovery.shouldDispatch)
+        assertTrue(enteredRecovery.showPauseIcon)
+        assertTrue(enteredRecovery.renderOnce)
+        assertFalse(enteredRecovery.startTicker)
+        assertTrue(enteredRecovery.stopTicker)
+        assertFalse(display.tickerScheduled)
+        assertFalse(display.onTickerFire(overlayVisible = true))
+
+        // 6) User cancels recovery (pauses) -> flip icon to Play, no ticker started.
+        val cancelled = display.sync(showPause = false, advancing = false, overlayVisible = true)
+        assertTrue(cancelled.shouldDispatch)
+        assertFalse(cancelled.showPauseIcon)
+        assertFalse(cancelled.startTicker)
+        assertFalse(cancelled.stopTicker)
+        assertFalse(display.tickerScheduled)
+
+        // 7) Repeated paused notifications do not dispatch.
+        val dupPaused = display.sync(showPause = false, advancing = false, overlayVisible = true)
+        assertFalse(dupPaused.shouldDispatch)
+
+        // 8) Hiding and reopening overlay while actually playing cleanly restarts ticker once.
+        val resumed = display.sync(showPause = true, advancing = true, overlayVisible = true)
+        assertTrue(resumed.startTicker)
+        display.onOverlayHidden()
+        assertFalse(display.tickerScheduled)
+        assertFalse(display.onTickerFire(overlayVisible = false))
+        val reopened = display.onOverlayShown(showPause = true, advancing = true)
+        assertTrue(reopened.shouldDispatch)
+        assertTrue(reopened.renderOnce)
+        assertTrue(reopened.startTicker)
+        assertTrue(display.tickerScheduled)
+    }
 }

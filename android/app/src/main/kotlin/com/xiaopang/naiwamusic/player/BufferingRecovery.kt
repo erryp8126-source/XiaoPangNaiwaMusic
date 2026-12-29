@@ -103,8 +103,7 @@ internal object BufferingRecovery {
         val userPaused: Boolean,
         val hasMediaItem: Boolean,
         val hasPendingRecovery: Boolean,
-        val hasPendingPreparation: Boolean,
-        val hasActiveTrackMeta: Boolean = false
+        val hasPendingPreparation: Boolean
     ) {
         val showsPause: Boolean
             get() = effectivelyPlaying ||
@@ -112,7 +111,7 @@ internal object BufferingRecovery {
 
         val hasControllableTrack: Boolean
             get() = hasMediaItem || hasPendingRecovery || hasPendingPreparation ||
-                (!userPaused && transitioning) || hasActiveTrackMeta
+                (!userPaused && transitioning)
 
         /** True when ExoPlayer is not effectively playing (e.g. STATE_IDLE recovery) yet toggle must cancel/pause. */
         val shouldInterceptMediaPlayPauseToggle: Boolean
@@ -124,6 +123,16 @@ internal object BufferingRecovery {
             else -> ControlAction.OPEN_APP
         }
     }
+
+    /**
+     * When the main thread receives a user cancel during waiting recovery/preparation, run inline
+     * so an already-queued recovery-completion runnable cannot start playback ahead of the cancel.
+     */
+    fun shouldExecutePauseInline(
+        onMainThread: Boolean,
+        isTrackSwitchPause: Boolean,
+        pendingRecoveryOrPrep: Boolean
+    ): Boolean = onMainThread && !isTrackSwitchPause && pendingRecoveryOrPrep
 
     /** Main-thread gate ensuring cancelled, paused, or stale-track recovery results never auto-start. */
     fun resolveRecoveryApplyPosition(

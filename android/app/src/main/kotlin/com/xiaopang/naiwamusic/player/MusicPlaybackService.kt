@@ -1885,8 +1885,7 @@ class MusicPlaybackService : MediaSessionService() {
             userPaused = userPaused,
             hasMediaItem = initialized && exoPlayer.mediaItemCount > 0,
             hasPendingRecovery = pausedRecoveryState?.forInstance(currentInstanceId) != null,
-            hasPendingPreparation = preparing.position(currentInstanceId) != null,
-            hasActiveTrackMeta = currentSongId.isNotBlank() && currentPlayUrl.isNotBlank()
+            hasPendingPreparation = preparing.position(currentInstanceId) != null
         )
     }
 
@@ -1916,6 +1915,8 @@ class MusicPlaybackService : MediaSessionService() {
     fun hasControllableTrack(): Boolean = ::exoPlayer.isInitialized && controlState().hasControllableTrack
 
     fun isCurrentlyPlaying(): Boolean = controlState().showsPause
+
+    fun isActuallyPlaying(): Boolean = ::exoPlayer.isInitialized && exoPlayer.isPlaying
 
     fun getCurrentSongId(): String = currentSongId
     fun getCurrentSongTitle(): String = currentTitle
@@ -2169,12 +2170,16 @@ class MusicPlaybackService : MediaSessionService() {
                     snapshotPlayerState()
                     emitAudioEvent("seek")
                     pushWidgetState()
+                    FloatingLyricManager.activeInstance?.onNativePositionChanged()
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 snapshotPlayerState()
-                FloatingLyricManager.activeInstance?.onNativePlayStateChanged(controlState().showsPause)
+                FloatingLyricManager.activeInstance?.onNativePlayStateChanged(
+                    showPause = controlState().showsPause,
+                    advancing = isPlaying
+                )
                 ListeningStatsTracker.onPlayStateChanged(
                     this@MusicPlaybackService,
                     isPlaying,
@@ -3770,7 +3775,10 @@ class MusicPlaybackService : MediaSessionService() {
         syncFavoriteStateForTrack()
         snapshotPlayerState()
         FloatingLyricManager.activeInstance?.onNativeTrackChanged(currentSongId, currentTitle, currentArtist)
-        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(true)
+        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(
+            showPause = controlState().showsPause,
+            advancing = isActuallyPlaying()
+        )
         ListeningStatsTracker.onTrackChanged(
             this,
             currentSongId,
@@ -4084,7 +4092,10 @@ class MusicPlaybackService : MediaSessionService() {
 
         syncFavoriteStateForTrack()
         FloatingLyricManager.activeInstance?.onNativeTrackChanged(currentSongId, currentTitle, currentArtist)
-        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(autoplay)
+        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(
+            showPause = controlState().showsPause,
+            advancing = isActuallyPlaying()
+        )
         if (autoplay) ensureForegroundNotification()
         updateNotification()
         fetchCoverArtworkAsync(currentCoverUrl, currentInstanceId)
@@ -4538,7 +4549,10 @@ class MusicPlaybackService : MediaSessionService() {
         snapshotPlayerState()
         if (!reuseOptimisticState) {
             FloatingLyricManager.activeInstance?.onNativeTrackChanged(currentSongId, currentTitle, currentArtist)
-            FloatingLyricManager.activeInstance?.onNativePlayStateChanged(true)
+            FloatingLyricManager.activeInstance?.onNativePlayStateChanged(
+                showPause = controlState().showsPause,
+                advancing = isActuallyPlaying()
+            )
         }
         ListeningStatsTracker.onTrackChanged(
             this,
@@ -5032,6 +5046,7 @@ class MusicPlaybackService : MediaSessionService() {
             seeks.begin(currentInstanceId, positionMs)
             emitAudioEvent("seek")
             pushWidgetState()
+            FloatingLyricManager.activeInstance?.onNativePositionChanged()
             return true
         }
         val pending = pausedRecoveryState?.forInstance(currentInstanceId) ?: return false
@@ -5041,6 +5056,7 @@ class MusicPlaybackService : MediaSessionService() {
         seeks.begin(currentInstanceId, updated.resumePosMs)
         emitAudioEvent("seek")
         pushWidgetState()
+        FloatingLyricManager.activeInstance?.onNativePositionChanged()
         return true
     }
 
@@ -5088,42 +5104,53 @@ class MusicPlaybackService : MediaSessionService() {
     fun pause() = pause(null)
 
     internal fun pause(trackSwitch: SwitchPause?) {
-        uiHandler.post {
-            // Recheck after dispatch. A queued pause from A must not stop B, or a new instance of A.
-            if (trackSwitch != null && (!::exoPlayer.isInitialized ||
-                    !trackSwitch.appliesTo(currentInstanceId, currentSongId, isAppInForeground, userPaused))) {
-                return@post
-            }
-            pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
-            pendingBluetoothResumeRunnable = null
-            preparedStart = null
-            activePendingLoadTicket = null
-            userPaused = true
-            isTransitioningTrack = false
-            pendingFadeInOnReady = false
-            if (pausedRecoveryState?.instanceId == currentInstanceId) {
-                interruptedRetryInstanceId = null
-            }
-            cancelNativeAutoAdvance(keepPreparation = true)
-            cancelVolumeFade()
-            if (trackSwitch == null) releaseTransitionWakeLock()
-            if (::exoPlayer.isInitialized) {
-                val targetVol = effectiveTargetVolume()
-                if (trackSwitch == null && crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
-                    animateVolumeTo(0.02f, 220L) {
-                        if (userPaused && ::exoPlayer.isInitialized) {
-                            exoPlayer.pause()
-                            exoPlayer.volume = effectiveTargetVolume()
-                            snapshotPlayerState()
-                            updateNotification()
-                        }
+        val inline = BufferingRecovery.shouldExecutePauseInline(
+            onMainThread = Looper.myLooper() === Looper.getMainLooper(),
+            isTrackSwitchPause = trackSwitch != null,
+            pendingRecoveryOrPrep = controlState().shouldInterceptMediaPlayPauseToggle
+        )
+        if (inline) {
+            pauseOnMainThread(null)
+        } else {
+            uiHandler.post { pauseOnMainThread(trackSwitch) }
+        }
+    }
+
+    private fun pauseOnMainThread(trackSwitch: SwitchPause?) {
+        // Recheck after dispatch. A queued pause from A must not stop B, or a new instance of A.
+        if (trackSwitch != null && (!::exoPlayer.isInitialized ||
+                !trackSwitch.appliesTo(currentInstanceId, currentSongId, isAppInForeground, userPaused))) {
+            return
+        }
+        pendingBluetoothResumeRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingBluetoothResumeRunnable = null
+        preparedStart = null
+        activePendingLoadTicket = null
+        userPaused = true
+        isTransitioningTrack = false
+        pendingFadeInOnReady = false
+        if (pausedRecoveryState?.instanceId == currentInstanceId) {
+            interruptedRetryInstanceId = null
+        }
+        cancelNativeAutoAdvance(keepPreparation = true)
+        cancelVolumeFade()
+        if (trackSwitch == null) releaseTransitionWakeLock()
+        if (::exoPlayer.isInitialized) {
+            val targetVol = effectiveTargetVolume()
+            if (trackSwitch == null && crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
+                animateVolumeTo(0.02f, 220L) {
+                    if (userPaused && ::exoPlayer.isInitialized) {
+                        exoPlayer.pause()
+                        exoPlayer.volume = effectiveTargetVolume()
+                        snapshotPlayerState()
+                        updateNotification()
                     }
-                } else {
-                    exoPlayer.pause()
-                    exoPlayer.volume = targetVol
-                    snapshotPlayerState()
-                    updateNotification()
                 }
+            } else {
+                exoPlayer.pause()
+                exoPlayer.volume = targetVol
+                snapshotPlayerState()
+                updateNotification()
             }
         }
     }
@@ -5716,7 +5743,10 @@ class MusicPlaybackService : MediaSessionService() {
         nm.notify(NOTIFICATION_ID, buildNotification())
         widgetTickCounter = 0
         pushWidgetState()
-        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(controlState().showsPause)
+        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(
+            showPause = controlState().showsPause,
+            advancing = isActuallyPlaying()
+        )
     }
 
     private fun pushWidgetState(forcePaused: Boolean = false) {
