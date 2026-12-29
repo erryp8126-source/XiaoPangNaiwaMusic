@@ -4,6 +4,9 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.PlaceholderDataSource
 import androidx.media3.datasource.cache.Cache
 import com.xiaopang.naiwamusic.config.AppPrefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -160,11 +163,230 @@ class AudioCacheManagerTest {
 
     @Test
     fun linkMustRemainUpBeforeResumingAfterSeek() = runBlocking {
-        val delays = mutableListOf<Long>()
-        MusicPlaybackService.awaitStableLink({ delays.size == 1 || delays.size >= 3 }) {
-            delays.add(it)
+        var nowMs = 0L
+        val waits = mutableListOf<Long>()
+        val samples = mutableListOf<Pair<Long, Boolean>>()
+        // Offline -> brief 250ms reconnect -> drops again -> comes back online at 1250ms and stays up.
+        val isOnlineAt: (Long) -> Boolean = { t -> (t in 500L until 750L) || t >= 1250L }
+
+        MusicPlaybackService.awaitStableLink(
+            online = {
+                val up = isOnlineAt(nowMs)
+                samples.add(nowMs to up)
+                up
+            },
+            networkGeneration = { if (nowMs < 500L) 0L else if (nowMs < 750L) 1L else if (nowMs < 1250L) 2L else 3L }
+        ) { ms ->
+            waits.add(ms)
+            nowMs += ms
         }
-        assertEquals(listOf(500L, 1000L, 500L, 1000L), delays)
+
+        // First reconnect at 500ms drops by 800ms; next online sample at 1300ms must stay continuously up >= 1000ms.
+        val finalOnlineStart = samples.last { !it.second }.first + MusicPlaybackService.OFFLINE_POLL_INTERVAL_MS
+        assertEquals(1300L, finalOnlineStart)
+        assertTrue("Expected >= 1000ms stable hold after unstable reconnect, got ${nowMs - finalOnlineStart}ms",
+            nowMs - finalOnlineStart >= 1000L)
+        assertEquals(2300L, nowMs)
+        assertTrue(samples.filter { it.first >= finalOnlineStart }.all { it.second })
+        assertTrue(waits.any { it == 500L })
+        assertTrue(waits.any { it == 150L })
+    }
+
+    @Test
+    fun continuousOfflinePollsAt500msAndNeverResumes() = runBlocking {
+        var nowMs = 0L
+        val waits = mutableListOf<Long>()
+        var onlineChecks = 0
+        var resumed = false
+        val fourPollsDone = CompletableDeferred<Unit>()
+        val holdGate = CompletableDeferred<Unit>()
+
+        val job = launch {
+            MusicPlaybackService.awaitStableLink(
+                online = {
+                    onlineChecks++
+                    false
+                }
+            ) { ms ->
+                waits.add(ms)
+                nowMs += ms
+                if (waits.size == 4) {
+                    fourPollsDone.complete(Unit)
+                    holdGate.await()
+                }
+            }
+            resumed = true
+        }
+
+        fourPollsDone.await()
+        job.cancel()
+        job.join()
+
+        assertFalse(resumed)
+        assertEquals(listOf(500L, 500L, 500L, 500L), waits)
+        assertEquals(2000L, nowMs)
+        assertEquals(4, onlineChecks)
+    }
+
+    @Test
+    fun confirmedOfflineFirstReconnectConfirmsIn450ms() = runBlocking {
+        var nowMs = 0L
+        val waits = mutableListOf<Long>()
+        val sampleTimes = mutableListOf<Long>()
+        // Offline until 900ms; sampled offline at 0ms & 500ms, online at 1000ms and steady afterwards.
+        MusicPlaybackService.awaitStableLink(
+            online = {
+                sampleTimes.add(nowMs)
+                nowMs >= 900L
+            },
+            networkGeneration = { if (nowMs < 900L) 1L else 2L }
+        ) { ms ->
+            waits.add(ms)
+            nowMs += ms
+        }
+
+        assertEquals(listOf(500L, 500L, 150L, 150L, 150L), waits)
+        assertEquals(1450L, nowMs)
+        assertEquals(listOf(0L, 500L, 1000L, 1150L, 1300L, 1450L), sampleTimes)
+    }
+
+    @Test
+    fun initiallyOnlineKeepsFull1000msBackoff() = runBlocking {
+        var nowMs = 0L
+        val waits = mutableListOf<Long>()
+        var onlineChecks = 0
+
+        MusicPlaybackService.awaitStableLink(
+            online = {
+                onlineChecks++
+                true
+            },
+            networkGeneration = { 7L }
+        ) { ms ->
+            waits.add(ms)
+            nowMs += ms
+        }
+
+        assertEquals(1000L, nowMs)
+        assertTrue("Expected segmented cooldown with few checks, got $onlineChecks", onlineChecks in 2..5)
+        assertTrue(waits.all { it < 1000L })
+        assertEquals(1000L, waits.sum())
+    }
+
+    @Test
+    fun briefReconnectThenDropAndRepeatJitterRequireFresh1000msHold() = runBlocking {
+        var nowMs = 0L
+        val sampleLog = mutableListOf<Pair<Long, Boolean>>()
+        // Offline [0,500), brief up [500,700), offline [700,1200), up [1200,1700), drops [1700,2100), stable >=2100.
+        val isOnlineAt: (Long) -> Boolean = { t ->
+            (t in 500L until 700L) || (t in 1200L until 1700L) || t >= 2100L
+        }
+
+        MusicPlaybackService.awaitStableLink(
+            online = {
+                val up = isOnlineAt(nowMs)
+                sampleLog.add(nowMs to up)
+                up
+            }
+        ) { ms ->
+            nowMs += ms
+        }
+
+        // First drop caught at 800ms -> back online at 1300ms -> second drop caught at 1800ms -> back online at 2300ms.
+        val lastOfflineSample = sampleLog.last { !it.second }.first
+        assertEquals(1800L, lastOfflineSample)
+        val finalReconnectDetectedAt = sampleLog.first { it.first > lastOfflineSample && it.second }.first
+        assertEquals(2300L, finalReconnectDetectedAt)
+        assertEquals(3300L, nowMs)
+        assertTrue(nowMs - finalReconnectDetectedAt >= 1000L)
+        assertTrue(sampleLog.filter { it.first >= finalReconnectDetectedAt }.all { it.second })
+    }
+
+    @Test
+    fun networkGenerationChangeBetweenChecksResetsToFull1000msStability() = runBlocking {
+        var nowMs = 0L
+        val waits = mutableListOf<Long>()
+        // Offline until 500ms (gen 1 -> 2), then stays online()=true while default network swaps at 720ms (gen 3)
+        // and swaps again mid-cooldown at 1200ms (gen 4).
+        val generationAt: (Long) -> Long = { t ->
+            when {
+                t < 500L -> 1L
+                t < 720L -> 2L
+                t < 1200L -> 3L
+                else -> 4L
+            }
+        }
+
+        MusicPlaybackService.awaitStableLink(
+            online = { nowMs >= 500L },
+            networkGeneration = { generationAt(nowMs) }
+        ) { ms ->
+            waits.add(ms)
+            nowMs += ms
+        }
+
+        // 500ms offline -> 650 (gen2 ok) -> 800 (gen3 != 2 -> reset to 1000ms) -> 1050 (gen3 ok) ->
+        // 1300 (gen4 != 3 -> reset to 1000ms) -> 1550, 1800, 2050, 2300 (gen4 steady for 1000ms).
+        assertEquals(2300L, nowMs)
+        assertEquals(listOf(500L, 150L, 150L, 250L, 250L, 250L, 250L, 250L, 250L), waits)
+    }
+
+    @Test
+    fun cancellationDuringAwaitStableLinkPreventsSubsequentRequest() = runBlocking {
+        // Case 1: cancelled while waiting offline.
+        var offlineRequestIssued = false
+        var offlineCancelled = false
+        val enteredOfflineWait = CompletableDeferred<Unit>()
+        val offlineGate = CompletableDeferred<Unit>()
+        val offlineJob = launch {
+            try {
+                MusicPlaybackService.awaitStableLink(online = { false }) {
+                    enteredOfflineWait.complete(Unit)
+                    offlineGate.await()
+                }
+                offlineRequestIssued = true
+            } catch (e: CancellationException) {
+                offlineCancelled = true
+                throw e
+            }
+        }
+        enteredOfflineWait.await()
+        offlineJob.cancel()
+        offlineJob.join()
+        assertTrue(offlineJob.isCancelled)
+        assertTrue(offlineCancelled)
+        assertFalse(offlineRequestIssued)
+
+        // Case 2: cancelled mid-450ms fast-reconnect confirmation window.
+        var nowMs = 0L
+        var confirmRequestIssued = false
+        var confirmCancelled = false
+        val enteredConfirmCheck = CompletableDeferred<Unit>()
+        val confirmGate = CompletableDeferred<Unit>()
+        val confirmJob = launch {
+            try {
+                MusicPlaybackService.awaitStableLink(
+                    online = { nowMs >= 500L },
+                    networkGeneration = { if (nowMs < 500L) 1L else 2L }
+                ) { ms ->
+                    nowMs += ms
+                    if (ms == 150L) {
+                        enteredConfirmCheck.complete(Unit)
+                        confirmGate.await()
+                    }
+                }
+                confirmRequestIssued = true
+            } catch (e: CancellationException) {
+                confirmCancelled = true
+                throw e
+            }
+        }
+        enteredConfirmCheck.await()
+        confirmJob.cancel()
+        confirmJob.join()
+        assertTrue(confirmJob.isCancelled)
+        assertTrue(confirmCancelled)
+        assertFalse(confirmRequestIssued)
     }
 
     @Test

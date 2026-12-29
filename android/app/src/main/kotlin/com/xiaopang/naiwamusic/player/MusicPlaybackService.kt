@@ -91,6 +91,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -1259,11 +1260,45 @@ class MusicPlaybackService : MediaSessionService() {
         internal fun hasUsableTransport(isVpn: Boolean, hasUnderlyingInternet: () -> Boolean): Boolean =
             !isVpn || hasUnderlyingInternet()
 
-        internal suspend fun awaitStableLink(online: () -> Boolean, wait: suspend (Long) -> Unit) {
-            do {
-                awaitOnline(online) { wait(500L) }
-                wait(1000L)
-            } while (!online())
+        internal const val OFFLINE_POLL_INTERVAL_MS = 500L
+        internal const val FAST_RECONNECT_STEP_MS = 150L
+        internal const val FAST_RECONNECT_CHECKS = 3
+        internal const val STABLE_COOLDOWN_STEP_MS = 250L
+        internal const val STABLE_COOLDOWN_CHECKS = 4
+
+        internal suspend fun awaitStableLink(
+            online: () -> Boolean,
+            networkGeneration: () -> Long = { 0L },
+            wait: suspend (Long) -> Unit
+        ) {
+            var observedOffline = false
+            var unstable = false
+            var baselineGeneration = networkGeneration()
+            var linkUp = online()
+            while (true) {
+                while (!linkUp) {
+                    observedOffline = true
+                    wait(OFFLINE_POLL_INTERVAL_MS)
+                    baselineGeneration = networkGeneration()
+                    linkUp = online()
+                }
+                val fastCheck = observedOffline && !unstable
+                val stepMs = if (fastCheck) FAST_RECONNECT_STEP_MS else STABLE_COOLDOWN_STEP_MS
+                val checks = if (fastCheck) FAST_RECONNECT_CHECKS else STABLE_COOLDOWN_CHECKS
+                var stable = true
+                for (i in 0 until checks) {
+                    wait(stepMs)
+                    linkUp = online()
+                    val currentGeneration = if (linkUp) networkGeneration() else baselineGeneration
+                    if (!linkUp || currentGeneration != baselineGeneration) {
+                        baselineGeneration = currentGeneration
+                        stable = false
+                        unstable = true
+                        break
+                    }
+                }
+                if (stable) return
+            }
         }
 
         internal fun isUsableNetworkCapabilities(
@@ -1668,6 +1703,7 @@ class MusicPlaybackService : MediaSessionService() {
     private val playbackConfirmationTracker = PlaybackConfirmationTracker()
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var pendingBluetoothResumeRunnable: Runnable? = null
+    private val defaultNetworkGeneration = AtomicLong(0L)
     private var preloadNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var preloadPolicyReceiver: BroadcastReceiver? = null
     private var lastPreloadEnvironment: PreloadEnvironment? = null
@@ -3014,10 +3050,12 @@ class MusicPlaybackService : MediaSessionService() {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return@runCatching
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    defaultNetworkGeneration.incrementAndGet()
                     schedulePreloadEnvironmentCheck()
                 }
 
                 override fun onLost(network: Network) {
+                    defaultNetworkGeneration.incrementAndGet()
                     schedulePreloadEnvironmentCheck()
                 }
 
@@ -3172,7 +3210,7 @@ class MusicPlaybackService : MediaSessionService() {
             val retrySources = snapshotSources
                 .filterNot { it.equals("kuwo", ignoreCase = true) }
                 .ifEmpty { listOf("pyncmd", "gdmusic", "migu", "kugou") }
-            if (reconnect) awaitStableLink(::hasOnlineNetwork) { delay(it) }
+            if (reconnect) awaitStableLink(::hasOnlineNetwork, defaultNetworkGeneration::get) { delay(it) }
             // Transport loss alone does not invalidate a signed URL or the cached prefix.
             val freshUrl = prepared?.url ?: if (reuseStream) previousUrl else resolveAfterReconnect(::hasOnlineNetwork, { delay(it) }) {
                 if (requiresFrontendAudioResolution(retryItem.source)) {
