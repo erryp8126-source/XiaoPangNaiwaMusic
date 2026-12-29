@@ -90,6 +90,57 @@ internal object BufferingRecovery {
         return if (economy) 128_000 else null
     }
 
+    enum class ControlAction { PAUSE, PLAY, OPEN_APP }
+
+    /**
+     * Unified play/pause display and toggle decision shared by notification, widget push/redraw,
+     * floating lyric overlay, ACTION_PLAY_PAUSE, and media-button toggle.
+     * Leaves isEffectivelyPlaying() semantics untouched for Bluetooth, lifecycle, and stats.
+     */
+    data class ControlState(
+        val effectivelyPlaying: Boolean,
+        val transitioning: Boolean,
+        val userPaused: Boolean,
+        val hasMediaItem: Boolean,
+        val hasPendingRecovery: Boolean,
+        val hasPendingPreparation: Boolean,
+        val hasActiveTrackMeta: Boolean = false
+    ) {
+        val showsPause: Boolean
+            get() = effectivelyPlaying ||
+                (!userPaused && (transitioning || hasPendingRecovery || hasPendingPreparation))
+
+        val hasControllableTrack: Boolean
+            get() = hasMediaItem || hasPendingRecovery || hasPendingPreparation ||
+                (!userPaused && transitioning) || hasActiveTrackMeta
+
+        /** True when ExoPlayer is not effectively playing (e.g. STATE_IDLE recovery) yet toggle must cancel/pause. */
+        val shouldInterceptMediaPlayPauseToggle: Boolean
+            get() = showsPause && !effectivelyPlaying
+
+        fun toggleAction(allowColdLaunch: Boolean = true): ControlAction = when {
+            showsPause -> ControlAction.PAUSE
+            hasControllableTrack || !allowColdLaunch -> ControlAction.PLAY
+            else -> ControlAction.OPEN_APP
+        }
+    }
+
+    /** Main-thread gate ensuring cancelled, paused, or stale-track recovery results never auto-start. */
+    fun resolveRecoveryApplyPosition(
+        pending: Pending?,
+        expectedInstanceId: Int,
+        currentInstanceId: Int,
+        expectedSongId: String,
+        currentSongId: String,
+        expectedGeneration: Int,
+        currentGeneration: Int,
+        userPaused: Boolean
+    ): Long? {
+        if (userPaused || expectedGeneration != currentGeneration) return null
+        if (currentInstanceId != expectedInstanceId || currentSongId != expectedSongId) return null
+        return pending?.forInstance(expectedInstanceId)?.resumePosMs
+    }
+
     data class Pending(
         val instanceId: Int,
         val expectedDurationMs: Long,

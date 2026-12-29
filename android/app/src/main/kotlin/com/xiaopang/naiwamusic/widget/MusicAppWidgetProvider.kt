@@ -62,7 +62,7 @@ class MusicAppWidgetProvider : AppWidgetProvider() {
         ) {
             if (appWidgetIds.isEmpty()) return
             val svc = MusicPlaybackService.instance
-            val hasActiveTrack = svc?.hasActiveTrack() ?: false
+            val hasActiveTrack = svc?.hasControllableTrack() ?: false
             val title = svc?.getCurrentSongTitle()?.ifBlank { "小庞奶娃音乐" } ?: "小庞奶娃音乐"
             val artist = svc?.getCurrentSongArtist()?.ifBlank {
                 if (hasActiveTrack) "小庞奶娃音乐" else "轻点封面打开播放器"

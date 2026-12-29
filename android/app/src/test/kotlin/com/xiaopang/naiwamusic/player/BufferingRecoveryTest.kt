@@ -468,4 +468,198 @@ class BufferingRecoveryTest {
         val afterReady = gate.request(false, true, false, false, READY, true, false, false)
         assertEquals(MusicPlaybackService.PrefetchGateDecision.RUN to true, afterReady)
     }
+
+    @Test fun disconnectedRecoveryDisplayAndToggleCancelInsteadOfCallingPlay() {
+        // Reproduces recoverRemoteAudio(): exoPlayer.stop() -> STATE_IDLE (effectivelyPlaying=false),
+        // isTransitioningTrack=true, userPaused=false, pausedRecoveryState != null.
+        for (hasItem in listOf(true, false)) {
+            val recoveringIdle = BufferingRecovery.ControlState(
+                effectivelyPlaying = false,
+                transitioning = true,
+                userPaused = false,
+                hasMediaItem = hasItem,
+                hasPendingRecovery = true,
+                hasPendingPreparation = false,
+                hasActiveTrackMeta = hasItem
+            )
+            assertTrue(recoveringIdle.showsPause)
+            assertTrue(recoveringIdle.hasControllableTrack)
+            assertTrue(recoveringIdle.shouldInterceptMediaPlayPauseToggle)
+            assertEquals(BufferingRecovery.ControlAction.PAUSE, recoveringIdle.toggleAction(allowColdLaunch = true))
+            assertEquals(BufferingRecovery.ControlAction.PAUSE, recoveringIdle.toggleAction(allowColdLaunch = false))
+        }
+    }
+
+    @Test fun preparingWithoutMediaItemDistinguishesCancelResumeFromColdStart() {
+        // During loadAndPrepare(discardPartial=true), exoPlayer.clearMediaItems() leaves hasMediaItem=false
+        // while BufferingRecovery.Preparation holds the active ticket.
+        val preparingActive = BufferingRecovery.ControlState(
+            effectivelyPlaying = false,
+            transitioning = true,
+            userPaused = false,
+            hasMediaItem = false,
+            hasPendingRecovery = false,
+            hasPendingPreparation = true,
+            hasActiveTrackMeta = true
+        )
+        assertTrue(preparingActive.showsPause)
+        assertTrue(preparingActive.hasControllableTrack)
+        assertTrue(preparingActive.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.PAUSE, preparingActive.toggleAction(allowColdLaunch = true))
+
+        // After pausing during preparation (still no MediaItem), toggle must PLAY rather than cold-launch App.
+        val preparingPaused = preparingActive.copy(transitioning = false, userPaused = true)
+        assertFalse(preparingPaused.showsPause)
+        assertTrue(preparingPaused.hasControllableTrack)
+        assertFalse(preparingPaused.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.PLAY, preparingPaused.toggleAction(allowColdLaunch = true))
+    }
+
+    @Test fun normalPlayingPausedAndColdStartPreserveOriginalSemantics() {
+        val playing = BufferingRecovery.ControlState(
+            effectivelyPlaying = true,
+            transitioning = false,
+            userPaused = false,
+            hasMediaItem = true,
+            hasPendingRecovery = false,
+            hasPendingPreparation = false,
+            hasActiveTrackMeta = true
+        )
+        assertTrue(playing.showsPause)
+        assertTrue(playing.hasControllableTrack)
+        assertFalse(playing.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.PAUSE, playing.toggleAction(allowColdLaunch = true))
+
+        val paused = playing.copy(effectivelyPlaying = false, userPaused = true)
+        assertFalse(paused.showsPause)
+        assertTrue(paused.hasControllableTrack)
+        assertFalse(paused.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.PLAY, paused.toggleAction(allowColdLaunch = true))
+
+        val coldStart = BufferingRecovery.ControlState(
+            effectivelyPlaying = false,
+            transitioning = false,
+            userPaused = false,
+            hasMediaItem = false,
+            hasPendingRecovery = false,
+            hasPendingPreparation = false,
+            hasActiveTrackMeta = false
+        )
+        assertFalse(coldStart.showsPause)
+        assertFalse(coldStart.hasControllableTrack)
+        assertFalse(coldStart.shouldInterceptMediaPlayPauseToggle)
+        assertEquals(BufferingRecovery.ControlAction.OPEN_APP, coldStart.toggleAction(allowColdLaunch = true))
+        assertEquals(BufferingRecovery.ControlAction.PLAY, coldStart.toggleAction(allowColdLaunch = false))
+    }
+
+    @Test fun pausedRecoverySeekResumePreservesPositionAndSourceConstraintsWhileBlockingStaleGeneration() {
+        // 1) Disconnected recovery starts with generation=3 and source constraints (forceAlternate=true, rejectPrevious=true).
+        val initialPending = BufferingRecovery.Pending(
+            instanceId = 19,
+            expectedDurationMs = 240_000L,
+            resumePosMs = 45_000L,
+            forceAlternate = true,
+            rejectPrevious = true
+        )
+        val recoveringState = BufferingRecovery.ControlState(
+            effectivelyPlaying = false,
+            transitioning = true,
+            userPaused = false,
+            hasMediaItem = false,
+            hasPendingRecovery = true,
+            hasPendingPreparation = false
+        )
+        assertEquals(BufferingRecovery.ControlAction.PAUSE, recoveringState.toggleAction())
+
+        // 2) User presses pause -> userPaused=true, generation bumped to 4; old gen=3 result arrives late and MUST NOT apply.
+        val pausedGeneration = 4
+        assertNull(
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = initialPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 19,
+                expectedSongId = "song_19",
+                currentSongId = "song_19",
+                expectedGeneration = 3,
+                currentGeneration = pausedGeneration,
+                userPaused = true
+            )
+        )
+        // Even if generation matched before cancellation took effect, userPaused=true blocks auto-start.
+        assertNull(
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = initialPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 19,
+                expectedSongId = "song_19",
+                currentSongId = "song_19",
+                expectedGeneration = 3,
+                currentGeneration = 3,
+                userPaused = true
+            )
+        )
+
+        // 3) While paused, user drags seekbar -> pending updates resumePosMs while keeping forceAlternate & rejectPrevious.
+        val draggedPending = initialPending.seek(118_500L)
+        assertEquals(118_500L, draggedPending.resumePosMs)
+        assertTrue(draggedPending.forceAlternate)
+        assertTrue(draggedPending.rejectPrevious)
+        val pausedState = recoveringState.copy(transitioning = false, userPaused = true)
+        assertFalse(pausedState.showsPause)
+        assertTrue(pausedState.hasControllableTrack)
+        assertEquals(BufferingRecovery.ControlAction.PLAY, pausedState.toggleAction(allowColdLaunch = true))
+
+        // 4) User explicitly resumes -> new generation=5 applies latest dragged position; old track/instance still rejected.
+        assertEquals(
+            118_500L,
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = draggedPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 19,
+                expectedSongId = "song_19",
+                currentSongId = "song_19",
+                expectedGeneration = 5,
+                currentGeneration = 5,
+                userPaused = false
+            )
+        )
+        // Stale generation from pre-pause recovery still rejected after resume.
+        assertNull(
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = draggedPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 19,
+                expectedSongId = "song_19",
+                currentSongId = "song_19",
+                expectedGeneration = 3,
+                currentGeneration = 5,
+                userPaused = false
+            )
+        )
+        // Old track/instance rejected after switching tracks.
+        assertNull(
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = draggedPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 20,
+                expectedSongId = "song_19",
+                currentSongId = "song_20",
+                expectedGeneration = 5,
+                currentGeneration = 5,
+                userPaused = false
+            )
+        )
+        assertNull(
+            BufferingRecovery.resolveRecoveryApplyPosition(
+                pending = draggedPending,
+                expectedInstanceId = 19,
+                currentInstanceId = 19,
+                expectedSongId = "song_19",
+                currentSongId = "song_other",
+                expectedGeneration = 5,
+                currentGeneration = 5,
+                userPaused = false
+            )
+        )
+    }
 }

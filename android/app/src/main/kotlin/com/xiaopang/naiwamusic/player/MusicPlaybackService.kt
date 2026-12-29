@@ -29,6 +29,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -1839,21 +1840,7 @@ class MusicPlaybackService : MediaSessionService() {
         when (intent?.action) {
             ACTION_PREV -> handleExternalTrackCommand("previoustrack", -1)
             ACTION_NEXT -> handleExternalTrackCommand("nexttrack", 1)
-            ACTION_PLAY_PAUSE -> {
-                if (::exoPlayer.isInitialized && exoPlayer.mediaItemCount > 0) {
-                    if (isEffectivelyPlaying()) pause() else play()
-                } else {
-                    // 服务冷启动尚无音轨时，拉起主界面并自动续播上次歌曲
-                    runCatching {
-                        val launchIntent = Intent(this, MainActivity::class.java).apply {
-                            action = "com.xiaopang.naiwamusic.WIDGET_AUTOPLAY"
-                            putExtra("widget_autoplay", true)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                        startActivity(launchIntent)
-                    }
-                }
-            }
+            ACTION_PLAY_PAUSE -> handlePlayPauseToggle(allowColdLaunch = true)
             ACTION_TOGGLE_FAVORITE -> handleToggleFavoriteFromMedia()
             ACTION_TOGGLE_LYRIC -> handleToggleLyricFromMedia()
             ACTION_UNLOCK_LYRIC -> {
@@ -1890,12 +1877,45 @@ class MusicPlaybackService : MediaSessionService() {
             )
     }
 
+    internal fun controlState(): BufferingRecovery.ControlState {
+        val initialized = ::exoPlayer.isInitialized
+        return BufferingRecovery.ControlState(
+            effectivelyPlaying = isEffectivelyPlaying(),
+            transitioning = isTransitioningTrack,
+            userPaused = userPaused,
+            hasMediaItem = initialized && exoPlayer.mediaItemCount > 0,
+            hasPendingRecovery = pausedRecoveryState?.forInstance(currentInstanceId) != null,
+            hasPendingPreparation = preparing.position(currentInstanceId) != null,
+            hasActiveTrackMeta = currentSongId.isNotBlank() && currentPlayUrl.isNotBlank()
+        )
+    }
+
+    private fun handlePlayPauseToggle(allowColdLaunch: Boolean) {
+        when (controlState().toggleAction(allowColdLaunch = allowColdLaunch)) {
+            BufferingRecovery.ControlAction.PAUSE -> pause()
+            BufferingRecovery.ControlAction.PLAY -> play()
+            BufferingRecovery.ControlAction.OPEN_APP -> {
+                // 服务冷启动尚无音轨时，拉起主界面并自动续播上次歌曲
+                runCatching {
+                    val launchIntent = Intent(this, MainActivity::class.java).apply {
+                        action = "com.xiaopang.naiwamusic.WIDGET_AUTOPLAY"
+                        putExtra("widget_autoplay", true)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(launchIntent)
+                }
+            }
+        }
+    }
+
     fun hasActiveTrack(): Boolean {
         return ::exoPlayer.isInitialized &&
             (exoPlayer.mediaItemCount > 0 || (currentSongId.isNotBlank() && currentPlayUrl.isNotBlank()))
     }
 
-    fun isCurrentlyPlaying(): Boolean = isEffectivelyPlaying()
+    fun hasControllableTrack(): Boolean = ::exoPlayer.isInitialized && controlState().hasControllableTrack
+
+    fun isCurrentlyPlaying(): Boolean = controlState().showsPause
 
     fun getCurrentSongId(): String = currentSongId
     fun getCurrentSongTitle(): String = currentTitle
@@ -2154,7 +2174,7 @@ class MusicPlaybackService : MediaSessionService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 snapshotPlayerState()
-                FloatingLyricManager.activeInstance?.onNativePlayStateChanged(isPlaying)
+                FloatingLyricManager.activeInstance?.onNativePlayStateChanged(controlState().showsPause)
                 ListeningStatsTracker.onPlayStateChanged(
                     this@MusicPlaybackService,
                     isPlaying,
@@ -2341,9 +2361,14 @@ class MusicPlaybackService : MediaSessionService() {
             override fun pause() {
                 userPaused = true
                 isTransitioningTrack = false
+                if (pausedRecoveryState?.instanceId == currentInstanceId) {
+                    interruptedRetryInstanceId = null
+                }
                 cancelNativeAutoAdvance(keepPreparation = true)
                 releaseTransitionWakeLock()
                 super.pause()
+                snapshotPlayerState()
+                updateNotification()
             }
 
             override fun setPlayWhenReady(playWhenReady: Boolean) {
@@ -2357,10 +2382,17 @@ class MusicPlaybackService : MediaSessionService() {
                 } else {
                     userPaused = true
                     isTransitioningTrack = false
+                    if (pausedRecoveryState?.instanceId == currentInstanceId) {
+                        interruptedRetryInstanceId = null
+                    }
                     cancelNativeAutoAdvance(keepPreparation = true)
                     releaseTransitionWakeLock()
                 }
                 super.setPlayWhenReady(playWhenReady)
+                if (!playWhenReady) {
+                    snapshotPlayerState()
+                    updateNotification()
+                }
             }
 
             override fun seekTo(positionMs: Long) {
@@ -2440,6 +2472,29 @@ class MusicPlaybackService : MediaSessionService() {
                         .setCustomLayout(buttons)
                         .setMediaButtonPreferences(buttons)
                         .build()
+                }
+
+                override fun onMediaButtonEvent(
+                    session: MediaSession,
+                    controllerInfo: MediaSession.ControllerInfo,
+                    intent: Intent
+                ): Boolean {
+                    val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (keyEvent != null &&
+                        keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE &&
+                        controlState().shouldInterceptMediaPlayPauseToggle
+                    ) {
+                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                            pause()
+                        }
+                        return true
+                    }
+                    return super.onMediaButtonEvent(session, controllerInfo, intent)
                 }
 
                 override fun onCustomCommand(
@@ -3064,14 +3119,16 @@ class MusicPlaybackService : MediaSessionService() {
         pausedRecoveryState = BufferingRecovery.Pending(snapshotInstanceId, expectedDurationMs, resumePosMs, forceAlternate, rejectPrevious)
         prebufferJob?.cancel()
         prebufferJob = null
+        isTransitioningTrack = !userPaused
         // 释放播放器占用的分片，保留缓存直到新地址解析成功。
         exoPlayer.stop()
         hasNotifiedLoaded = false
-        isTransitioningTrack = true
         uiHandler.removeCallbacks(progressTicker)
         if (!userPaused) {
             emitAudioEvent("recovering")
         }
+        ensureForegroundNotification()
+        updateNotification()
 
         shortAudioRetryJob?.cancel()
         val recoveryGeneration = ++audioRecoveryGeneration
@@ -3110,13 +3167,17 @@ class MusicPlaybackService : MediaSessionService() {
             )
 
             uiHandler.post {
-                if (recoveryGeneration != audioRecoveryGeneration || currentInstanceId != snapshotInstanceId ||
-                    currentSongId != snapshotSongId ||
-                    !::exoPlayer.isInitialized
-                ) {
-                    return@post
-                }
-                val latestPosition = pausedRecoveryState?.forInstance(snapshotInstanceId)?.resumePosMs ?: return@post
+                if (!::exoPlayer.isInitialized) return@post
+                val latestPosition = BufferingRecovery.resolveRecoveryApplyPosition(
+                    pending = pausedRecoveryState,
+                    expectedInstanceId = snapshotInstanceId,
+                    currentInstanceId = currentInstanceId,
+                    expectedSongId = snapshotSongId,
+                    currentSongId = currentSongId,
+                    expectedGeneration = recoveryGeneration,
+                    currentGeneration = audioRecoveryGeneration,
+                    userPaused = userPaused
+                ) ?: return@post
                 if (replacement.lostNetwork || !hasOnlineNetwork()) {
                     recoverRemoteAudio(expectedDurationMs, latestPosition, forceAlternate, rejectPrevious = rejectPrevious)
                     return@post
@@ -3809,7 +3870,7 @@ class MusicPlaybackService : MediaSessionService() {
     fun togglePlayPauseFromOverlay() {
         uiHandler.post {
             if (!::exoPlayer.isInitialized) return@post
-            if (isEffectivelyPlaying()) pause() else play()
+            handlePlayPauseToggle(allowColdLaunch = false)
         }
     }
 
@@ -4953,12 +5014,13 @@ class MusicPlaybackService : MediaSessionService() {
         if (preparing.position(currentInstanceId) != null) {
             isTransitioningTrack = true
             emitAudioEvent("buffering")
+            ensureForegroundNotification()
+            updateNotification()
             return true
         }
         val pending = pausedRecoveryState?.forInstance(currentInstanceId) ?: return false
         if (shortAudioRetryJob?.isActive == true) return true
-        ensureForegroundNotification()
-        updateNotification()
+        isTransitioningTrack = true
         recoverRemoteAudio(pending.expectedDurationMs, pending.resumePosMs, pending.forceAlternate,
             rejectPrevious = pending.rejectPrevious)
         return true
@@ -5591,7 +5653,7 @@ class MusicPlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val isPlaying = isEffectivelyPlaying() || (isTransitioningTrack && !userPaused)
+        val isPlaying = controlState().showsPause
         val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
         val playPauseLabel = if (isPlaying) "暂停" else "播放"
 
@@ -5654,11 +5716,13 @@ class MusicPlaybackService : MediaSessionService() {
         nm.notify(NOTIFICATION_ID, buildNotification())
         widgetTickCounter = 0
         pushWidgetState()
+        FloatingLyricManager.activeInstance?.onNativePlayStateChanged(controlState().showsPause)
     }
 
     private fun pushWidgetState(forcePaused: Boolean = false) {
-        val playing = if (forcePaused) false else (isEffectivelyPlaying() || (isTransitioningTrack && !userPaused))
-        val active = if (forcePaused) false else hasActiveTrack()
+        val state = controlState()
+        val playing = if (forcePaused) false else state.showsPause
+        val active = if (forcePaused) false else state.hasControllableTrack
         MusicAppWidgetProvider.updateAllWidgets(
             context = this,
             title = currentTitle,
