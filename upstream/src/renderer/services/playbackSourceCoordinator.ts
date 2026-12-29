@@ -466,7 +466,7 @@ export interface PlayWithCoordinatorOptions {
     seekTimeSec: number,
     signal: AbortSignal,
     reusedRemoteUrl?: boolean
-  ) => Promise<void>;
+  ) => Promise<void | 'autoplay-blocked'>;
   stopPlayer?: () => void;
   getPlayerPositionSec?: () => number;
   onStateChange?: (state: CoordinatorUiState) => void;
@@ -849,10 +849,17 @@ function isSameAudioUrlIgnoringFragment(a: string, b: string): boolean {
   return stripAudioUrlFragment(a) === stripAudioUrlFragment(b);
 }
 
+interface PlaybackRequestTiming {
+  firstStartMs: number | null;
+  previousMs: number;
+  rotations: number;
+  autoplayBlocked: boolean;
+}
+
 export class PlaybackSourceCoordinator {
   // Keep only coarse timings in memory. Never store URLs, track IDs or provider errors.
   private readonly timings: Array<{
-    outcome: PlayWithCoordinatorResult['outcome'];
+    outcome: PlayWithCoordinatorResult['outcome'] | 'autoplay-blocked';
     firstStartMs: number | null;
     elapsedMs: number;
     rotations: number;
@@ -1189,9 +1196,26 @@ export class PlaybackSourceCoordinator {
   public async playWithVerificationAndFallback(
     opts: PlayWithCoordinatorOptions
   ): Promise<PlayWithCoordinatorResult> {
+    // One sample per request, even when a second attempt finishes after another song.
+    const timing: PlaybackRequestTiming = {
+      firstStartMs: null, previousMs: 0, rotations: 0, autoplayBlocked: false
+    };
+    const finish = (result: PlayWithCoordinatorResult, retry = false) => {
+      const blocked = result.outcome === 'playing' && timing.autoplayBlocked;
+      this.timings.push({
+        outcome: blocked ? 'autoplay-blocked' : result.outcome,
+        firstStartMs: timing.firstStartMs,
+        elapsedMs: result.elapsedMs,
+        rotations: timing.rotations,
+        retry,
+        fromCache: result.fromCache
+      });
+      if (this.timings.length > 12) this.timings.shift();
+      return result;
+    };
     const mayRetry = opts.canRetryTimeout ?? (this.coldStartPending ? opts.canRetryColdStart : undefined);
     if (!mayRetry || opts.externalSignal?.aborted) {
-      return this.playAttempt(opts);
+      return finish(await this.playAttempt(opts, timing));
     }
     this.coldStartPending = false;
     const attemptState = {
@@ -1208,27 +1232,30 @@ export class PlaybackSourceCoordinator {
       onStateChange: state => {
         if (state.status !== 'timeout') opts.onStateChange?.(state);
       }
-    }, attemptState, false, mayRetry);
+    }, timing, attemptState, false, mayRetry);
     if (!first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
       this.slowUntil = this.nowFn() + 90000;
     }
-    if (first.outcome !== 'timeout') return first;
+    if (first.outcome !== 'timeout') return finish(first);
     if (opts.externalSignal?.aborted || !mayRetry()) {
       if (!opts.externalSignal?.aborted) opts.onStateChange?.(first.uiState);
-      return first;
+      return finish(first);
     }
     // 每次点播只额外尝试一轮，不递归，不向 UI 发送中间超时。
+    timing.previousMs = first.elapsedMs;
+    timing.autoplayBlocked = false;
     const retry = await this.playAttempt({
       ...opts,
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? 10000 : undefined),
       initialPositionSec: first.preservedPositionSec,
       forceRefresh: true
-    }, attemptState, true, mayRetry);
-    return { ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs };
+    }, timing, attemptState, true, mayRetry);
+    return finish({ ...retry, elapsedMs: first.elapsedMs + retry.elapsedMs }, true);
   }
 
   private async playAttempt(
     opts: PlayWithCoordinatorOptions,
+    timing: PlaybackRequestTiming,
     attemptState = {
       delivered: new Set<string>(),
       officialResolveTimedOut: false,
@@ -1243,8 +1270,6 @@ export class PlaybackSourceCoordinator {
     const { delivered } = attemptState;
     const startEpoch = this.cacheEpoch;
     const startedAt = this.nowFn();
-    let firstStartMs: number | null = null;
-    let rotations = 0;
     const budgetMs = Math.max(200, Number(opts.budgetMs) || TOTAL_PLAYBACK_BUDGET_MS);
     const expectedDurationMs = Number(opts.expectedDurationMs) || 0;
     let preservedPosSec =
@@ -1343,7 +1368,7 @@ export class PlaybackSourceCoordinator {
       if (masterAbort.signal.aborted || signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      firstStartMs ??= this.nowFn() - startedAt;
+      timing.firstStartMs ??= timing.previousMs + (this.nowFn() - startedAt);
       emitPhase('starting');
       const attempt = {
         deadline: Math.min(this.nowFn() + startupWindow, hardDeadline),
@@ -1353,7 +1378,10 @@ export class PlaybackSourceCoordinator {
       starting = attempt;
       this.pendingStarts.set(masterAbort.signal, candidate.url);
       try {
-        await opts.startPlayer(candidate, position, signal, reusedRemoteUrl);
+        const status = await opts.startPlayer(candidate, position, signal, reusedRemoteUrl);
+        if (!signal.aborted && !masterAbort.signal.aborted) {
+          timing.autoplayBlocked = status === 'autoplay-blocked';
+        }
       } finally {
         if (starting === attempt) {
           starting = undefined;
@@ -3326,7 +3354,7 @@ export class PlaybackSourceCoordinator {
                 if (!retry && !isEarlyOfficialRetry && provider.isOfficial) {
                   attemptState.officialResolveTimedOut = true;
                 }
-                rotations++;
+                timing.rotations++;
                 workerCtrl.abort();
               };
               let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3753,11 +3781,7 @@ export class PlaybackSourceCoordinator {
 
     try {
       const outcome = await Promise.race([runMainFlow(), budgetTimeoutPromise]);
-      const result = outcome === '__BUDGET_TIMEOUT__' ? makeTerminalResult() : outcome;
-      this.timings.push({ outcome: result.outcome, firstStartMs, elapsedMs: result.elapsedMs,
-        rotations, retry, fromCache: result.fromCache });
-      if (this.timings.length > 12) this.timings.shift();
-      return result;
+      return outcome === '__BUDGET_TIMEOUT__' ? makeTerminalResult() : outcome;
     } finally {
       probeHandoff?.controller.abort();
       cleanupMaster();

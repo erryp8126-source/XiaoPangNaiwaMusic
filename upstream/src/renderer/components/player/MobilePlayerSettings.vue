@@ -289,7 +289,7 @@
                 >
                   <div class="min-w-0">
                     <div class="text-sm font-semibold text-white">播放与音源诊断</div>
-                    <div class="text-xs text-slate-400 mt-0.5 truncate">
+                    <div class="text-xs text-slate-400 mt-0.5 break-words">
                       {{ diagnosticsCollapsedSubtitle }}
                     </div>
                   </div>
@@ -306,15 +306,15 @@
                 >
                   <div class="grid grid-cols-3 gap-2">
                     <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
-                      <div class="text-[11px] text-slate-400">P50 起播</div>
+                      <div class="text-[11px] text-slate-400">就绪中位数</div>
                       <div class="text-xs font-bold text-white mt-0.5">
                         {{ coordinatorDiag.p50StartMs !== null ? `${coordinatorDiag.p50StartMs}ms` : '--' }}
                       </div>
                     </div>
                     <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
-                      <div class="text-[11px] text-slate-400">峰值耗时</div>
+                      <div class="text-[11px] text-slate-400">就绪 P90</div>
                       <div class="text-xs font-bold text-white mt-0.5">
-                        {{ coordinatorDiag.maxStartMs !== null ? `${coordinatorDiag.maxStartMs}ms` : '--' }}
+                        {{ coordinatorDiag.p90StartMs !== null ? `${coordinatorDiag.p90StartMs}ms` : '--' }}
                       </div>
                     </div>
                     <div class="rounded-xl bg-slate-900/70 border border-slate-700/70 px-2.5 py-2">
@@ -330,7 +330,14 @@
                   </div>
 
                   <div class="text-[11px] text-slate-400">
-                    最近样本 {{ coordinatorDiag.sampleCount }} 次 · 成功 {{ coordinatorDiag.playingCount }} · 轮换 {{ coordinatorDiag.totalRotations }} · 重试 {{ coordinatorDiag.retryCount }}
+                    近 {{ coordinatorDiag.sampleCount }} 次点播 · 就绪 {{ coordinatorDiag.playingCount }} · 换源 {{ coordinatorDiag.totalRotations }} · 重试 {{ coordinatorDiag.retryCount }}
+                    <div v-if="coordinatorDiag.playingCount < coordinatorDiag.sampleCount">
+                      超时 {{ coordinatorDiag.outcomes.timeout ?? 0 }} · 无音源 {{ coordinatorDiag.outcomes['no-source'] ?? 0 }} · 取消 {{ coordinatorDiag.outcomes.cancelled ?? 0 }}
+                      <span v-if="coordinatorDiag.outcomes['autoplay-blocked']"> · 自动播放受限 {{ coordinatorDiag.outcomes['autoplay-blocked'] }}</span>
+                    </div>
+                    <div v-if="coordinatorDiag.maxStartMs !== null" class="mt-1">
+                      最慢 {{ coordinatorDiag.maxStartMs }}ms。耗时从查找音源算到确认就绪，包含重试，只计成功点播。
+                    </div>
                   </div>
 
                   <div v-if="isAndroidRuntime" class="space-y-1.5">
@@ -990,8 +997,9 @@ const toggleDiagnosticsPanel = () => {
 const diagnosticsCollapsedSubtitle = computed(() => {
   const c = coordinatorDiag.value;
   if (c.sampleCount > 0 && c.p50StartMs !== null) {
-    return `近 ${c.sampleCount} 次切歌 P50 ${c.p50StartMs}ms · 匿名计数`;
+    return `近 ${c.sampleCount} 次点播，${c.playingCount} 次就绪 · 中位数 ${c.p50StartMs}ms`;
   }
+  if (c.sampleCount > 0) return `近 ${c.sampleCount} 次点播均未就绪，查看原因`;
   return '查看匿名切歌耗时与音源冷却状态（不含歌名与链接）';
 });
 
@@ -1125,6 +1133,7 @@ watch(
   (val) => {
     if (val) {
       eqEnabled.value = nativeCapabilities.supportsEq ? audioService.isEQEnabled() : false;
+      coordinatorDiag.value = collectCoordinatorDiagnosticsSnapshot(playbackSourceCoordinator);
       refreshAudioCacheSize();
       if (nativeCapabilities.supportsFloatingLyric) {
         floatingLyricOn.value = Boolean((window as any).AlgerAndroid?.isFloatingLyricEnabled?.());

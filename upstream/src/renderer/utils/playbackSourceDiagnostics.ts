@@ -73,6 +73,7 @@ export interface CoordinatorDiagnosticsSnapshot {
   retryCount: number;
   totalRotations: number;
   p50StartMs: number | null;
+  p90StartMs: number | null;
   avgStartMs: number | null;
   maxStartMs: number | null;
   outcomes: Record<string, number>;
@@ -164,16 +165,15 @@ export function collectCoordinatorDiagnosticsSnapshot(
     if (entry.retry === true) retryCount += 1;
     totalRotations += safeNonNegInt(entry.rotations);
 
-    const firstStart = safeMetricMs(entry.firstStartMs);
-    if (firstStart !== null) {
-      startLatencies.push(firstStart);
-    } else if (outcome === 'playing') {
+    // firstStartMs marks the initial request to the player, before loading or fallback.
+    if (outcome === 'playing') {
       const elapsed = safeMetricMs(entry.elapsedMs);
       if (elapsed !== null) startLatencies.push(elapsed);
     }
   }
 
   let p50StartMs: number | null = null;
+  let p90StartMs: number | null = null;
   let avgStartMs: number | null = null;
   let maxStartMs: number | null = null;
 
@@ -184,6 +184,7 @@ export function collectCoordinatorDiagnosticsSnapshot(
       sorted.length % 2 === 1
         ? sorted[mid]
         : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+    p90StartMs = sorted[Math.ceil(sorted.length * 0.9) - 1];
     const sum = sorted.reduce((acc, v) => acc + v, 0);
     avgStartMs = Math.round(sum / sorted.length);
     maxStartMs = sorted[sorted.length - 1];
@@ -201,6 +202,7 @@ export function collectCoordinatorDiagnosticsSnapshot(
     retryCount,
     totalRotations,
     p50StartMs,
+    p90StartMs,
     avgStartMs,
     maxStartMs,
     outcomes,
@@ -332,7 +334,8 @@ export function formatSanitizedDiagnosticsReport(options: {
     '[Playback Diagnostics | Sanitized]',
     `platform=${platform} version=${appVersion} capturedAt=${capturedIso}`,
     `recentSwitches=${c.sampleCount} playing=${c.playingCount} cacheHits=${c.cacheHitCount}(${c.cacheHitRatePct === null ? '--' : `${c.cacheHitRatePct}%`}) retries=${c.retryCount} rotations=${c.totalRotations}`,
-    `startLatency p50=${formatMsValue(c.p50StartMs)} avg=${formatMsValue(c.avgStartMs)} max=${formatMsValue(c.maxStartMs)}`
+    `timeout=${safeNonNegInt(c.outcomes.timeout)} noSource=${safeNonNegInt(c.outcomes['no-source'])} cancelled=${safeNonNegInt(c.outcomes.cancelled)} blocked=${safeNonNegInt(c.outcomes['autoplay-blocked'])}`,
+    `readyLatency p50=${formatMsValue(c.p50StartMs)} avg=${formatMsValue(c.avgStartMs)} max=${formatMsValue(c.maxStartMs)} p90=${formatMsValue(c.p90StartMs)}`
   ];
 
   const coordParts: string[] = [];

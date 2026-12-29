@@ -7871,6 +7871,101 @@ test('歌单文本导入：跳过纯分享链接行，拆包独立外层书名�
   );
 });
 
+test('起播诊断只统计成功就绪耗时，失败、超时和取消不能拉低中位数', () => {
+  const sample = (outcome, firstStartMs, elapsedMs) =>
+    ({ outcome, firstStartMs, elapsedMs, rotations: 0, retry: false, fromCache: false });
+  const failed = [
+    sample('timeout', 3, 8000),
+    sample('cancelled', 9, 105),
+    sample('no-source', 1, 20),
+    sample('autoplay-blocked', 0, 100)
+  ];
+  const empty = collectCoordinatorDiagnosticsSnapshot({ recentTimings: () => failed });
+  assert.equal(empty.playingCount, 0);
+  assert.equal(empty.p50StartMs, null);
+  assert.equal(empty.maxStartMs, null);
+  const full = collectCoordinatorDiagnosticsSnapshot({
+    recentTimings: () => [
+      ...failed, sample('playing', 19, 2598), sample('playing', 0, 82),
+      sample('playing', 50, Infinity), sample('playing', 100, -2)
+    ]
+  });
+  assert.equal(full.sampleCount, 8);
+  assert.equal(full.p50StartMs, 1340);
+  assert.equal(full.avgStartMs, 1340);
+  assert.equal(full.maxStartMs, 2598);
+  assert.equal(full.p90StartMs, 2598);
+  const report = formatSanitizedDiagnosticsReport({ platform: 'android', coordinator: full });
+  assert.match(report, /timeout=1 noSource=1 cancelled=1 blocked=1/);
+  const tail = collectCoordinatorDiagnosticsSnapshot({
+    recentTimings: () => [90, 20, 6000, 40, 30, 50, 60, 80, 10, 70].map(ms => sample('playing', 0, ms))
+  });
+  assert.equal(tail.p50StartMs, 55);
+  assert.equal(tail.p90StartMs, 90);
+  assert.equal(tail.maxStartMs, 6000);
+});
+
+test('起播诊断将超时再试合为一次点播，含首轮等待且与并行点播隔离', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const pc = new PlaybackSourceCoordinator();
+  const track = { url: 'https://audio.example.test/fixture.wav', verified: true, source: 'test' };
+  let calls = 0;
+  const pending = pc.playWithVerificationAndFallback({
+    cacheKey: 'slow-fixture',
+    budgetMs: 800,
+    canRetryTimeout: () => true,
+    fallbackProviders: [{ key: 'test', resolve: async () => ++calls === 1 ? new Promise(() => {}) : track }],
+    probeUrl: async () => true,
+    startPlayer: () => new Promise(resolve => setTimeout(resolve, 210))
+  });
+  await setImmediate();
+  t.mock.timers.tick(800);
+  await setImmediate();
+  assert.equal(calls, 2);
+  assert.equal(pc.recentTimings().length, 0);
+  pc.setCachedVerifiedUrl('fast-fixture', track);
+  const fast = pc.playWithVerificationAndFallback({
+    cacheKey: 'fast-fixture', fallbackProviders: [],
+    probeUrl: async () => true, startPlayer: async () => {}
+  });
+  assert.equal((await fast).outcome, 'playing');
+  t.mock.timers.tick(210);
+  await setImmediate();
+  const result = await pending;
+  assert.equal(result.outcome, 'playing');
+  assert.equal(result.elapsedMs, 1010);
+  const rows = pc.recentTimings();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(x => [x.outcome, x.retry, x.firstStartMs, x.elapsedMs]), [
+    ['playing', false, 0, 0], ['playing', true, 800, 1010]
+  ]);
+  const snap = collectCoordinatorDiagnosticsSnapshot(pc);
+  assert.equal(snap.playingCount, 2);
+  assert.equal(snap.retryCount, 1);
+  assert.equal(snap.p50StartMs, 505);
+  assert.doesNotMatch(JSON.stringify(rows), /fixture|https:|example/);
+});
+
+test('起播诊断不把浏览器阻止自动播放算成成功，不再发起额外加载', async () => {
+  const pc = new PlaybackSourceCoordinator();
+  let starts = 0;
+  for (let i = 0; i < 14; i++) {
+    const cacheKey = 'blocked-' + i;
+    pc.setCachedVerifiedUrl(cacheKey, { url: 'https://audio.example.test/blocked.wav', verified: true });
+    await pc.playWithVerificationAndFallback({
+      cacheKey, canRetryTimeout: () => true, fallbackProviders: [],
+      probeUrl: async () => true,
+      startPlayer: async () => { starts++; return 'autoplay-blocked'; }
+    });
+  }
+  assert.equal(starts, 14);
+  const snap = collectCoordinatorDiagnosticsSnapshot(pc);
+  assert.equal(snap.sampleCount, 12);
+  assert.equal(snap.playingCount, 0);
+  assert.equal(snap.p50StartMs, null);
+  assert.equal(snap.outcomes['autoplay-blocked'], 12);
+});
+
 test('播放与音源诊断：统计切歌时延与优化计数，严格过滤敏感字段并生成脱敏报告', async () => {
   // 1) Coordinator snapshot aggregation (P50 / avg / max / cache hit rate / counters)
   const snapshot = collectCoordinatorDiagnosticsSnapshot({
@@ -7896,9 +7991,9 @@ test('播放与音源诊断：统计切歌时延与优化计数，严格过滤�
   assert.equal(snapshot.cacheHitRatePct, 50);
   assert.equal(snapshot.retryCount, 2);
   assert.equal(snapshot.totalRotations, 4);
-  assert.equal(snapshot.p50StartMs, 500);
-  assert.equal(snapshot.avgStartMs, 600);
-  assert.equal(snapshot.maxStartMs, 1100);
+  assert.equal(snapshot.p50StartMs, 520);
+  assert.equal(snapshot.avgStartMs, 640);
+  assert.equal(snapshot.maxStartMs, 1150);
   assert.equal(snapshot.counters.pendingStartTakeovers, 2);
   assert.equal(snapshot.counters.earlyPrefetchWins, 2);
 
@@ -7981,7 +8076,7 @@ test('播放与音源诊断：统计切歌时延与优化计数，严格过滤�
     capturedAt: '2026-12-25T05:00:00.000Z'
   });
   assert.match(report, /\[Playback Diagnostics \| Sanitized\]/);
-  assert.match(report, /p50=500ms avg=600ms max=1100ms/);
+  assert.match(report, /p50=520ms avg=640ms max=1150ms/);
   assert.match(report, /pyncmd:cooldown gdmusic:cooldown kuwo:ok migu:ok kugou:ok/);
   assert.match(report, /prefetchHandoff=4/);
   for (const forbidden of ['http://', 'https://', 'secret', 'MUSIC_U', 'cookie', 'passwd', 'leak.invalid']) {

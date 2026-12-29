@@ -1947,11 +1947,12 @@ export const usePlayerCoreStore = defineStore(
               if (signal.aborted) throw new Error('Request cancelled');
               if (lastPlaybackOutcome.value === 'autoplay-blocked') {
                 autoplayBlockedDuringCoord = true;
-                return;
+                return 'autoplay-blocked' as const;
               }
               if (!soundInstance) {
                 throw new Error('Audio playback failed to start');
               }
+              return;
             }
           });
 
