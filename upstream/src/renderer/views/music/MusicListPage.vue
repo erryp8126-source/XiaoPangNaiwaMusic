@@ -309,7 +309,7 @@
                 :can-remove="canRemove"
                 :selectable="isSelecting"
                 :selected="selectedSongs.includes(item.id as number)"
-                @play="handlePlayItem(item)"
+                @play="handlePlayItem"
                 @remove-song="handleRemoveSong"
                 @select="(id, selected) => handleSelect(id, selected)"
               />
@@ -496,7 +496,6 @@ const renderLimit = ref(pageSize); // DOM 渲染上限，数据全部在内存
 const loadingList = ref(false);
 const loadedIds = ref(new Set<number>());
 const isPlaylistLoading = ref(false);
-const completePlaylist = ref<SongResult[]>([]);
 const hasMore = ref(true);
 const searchKeyword = ref('');
 const isFullPlaylistLoaded = ref(false);
@@ -536,24 +535,26 @@ const allFilteredSongs = computed(() => {
   return baseVisibleSongs.value.filter((s) => offlineStore.isOfflinePlayable(s));
 });
 
-// 实际渲染到 DOM 的歌曲（搜索时显示全部匹配，非搜索时按 renderLimit 分页渲染）
-const filteredSongs = computed(() => {
-  if (searchKeyword.value) {
-    const keyword = searchKeyword.value.toLowerCase().trim();
-    return allFilteredSongs.value.filter((song) => {
-      const songName = song.name?.toLowerCase() || '';
-      const albumName = song.al?.name?.toLowerCase() || '';
-      const artists = song.ar || song.artists || [];
-      return (
-        songName.includes(keyword) ||
-        albumName.includes(keyword) ||
-        artists.some((a: any) => a.name?.toLowerCase().includes(keyword)) ||
-        PinyinMatch.match(songName, keyword)
-      );
-    });
-  }
-  return allFilteredSongs.value.slice(0, renderLimit.value);
+// 队列和列表共用筛选结果，首屏渲染上限只影响显示。
+const playbackSongs = computed(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase();
+  if (!keyword) return allFilteredSongs.value;
+  return allFilteredSongs.value.filter((song) => {
+    const songName = song.name?.toLowerCase() || '';
+    const albumName = song.al?.name?.toLowerCase() || '';
+    const artists = song.ar || song.artists || [];
+    return (
+      songName.includes(keyword) ||
+      albumName.includes(keyword) ||
+      artists.some((a: any) => a.name?.toLowerCase().includes(keyword)) ||
+      PinyinMatch.match(songName, keyword)
+    );
+  });
 });
+
+const filteredSongs = computed(() =>
+  searchKeyword.value ? playbackSongs.value : playbackSongs.value.slice(0, renderLimit.value)
+);
 
 // 未渲染项的占位高度，让滚动条从一开始就反映真实总高度
 const estimatedItemHeight = computed(() => (isCompactLayout.value ? 50 : 70));
@@ -566,7 +567,6 @@ const placeholderHeight = computed(() => {
 const resetListState = () => {
   loadedIds.value.clear();
   displayedSongs.value = [];
-  completePlaylist.value = [];
   hasMore.value = true;
   isFullPlaylistLoaded.value = false;
 };
@@ -590,21 +590,18 @@ const formatSong = (item: any) => {
   };
 };
 
-const loadSongs = async (ids: number[], appendToList = true, updateComplete = false) => {
-  if (ids.length === 0) return [];
+const loadSongs = async (ids: number[]) => {
+  if (ids.length === 0) return;
   try {
     const { data } = await getMusicDetail(ids);
     if (data?.songs) {
       const { songs } = data;
       songs.forEach((song: any) => loadedIds.value.add(song.id));
-      if (appendToList) displayedSongs.value.push(...songs);
-      if (updateComplete) completePlaylist.value.push(...songs);
-      return songs;
+      displayedSongs.value.push(...songs);
     }
   } catch (error) {
     console.error('加载歌曲失败:', error);
   }
-  return [];
 };
 
 const loadFullPlaylist = async () => {
@@ -617,7 +614,6 @@ const loadFullPlaylist = async () => {
     }
     const allIds = listInfo.value.trackIds.map((item) => item.id);
     const loadedSongIds = new Set(displayedSongs.value.map((s) => s.id as number));
-    completePlaylist.value = [...displayedSongs.value];
     const unloadedIds = allIds.filter((id) => !loadedSongIds.has(id));
 
     if (unloadedIds.length === 0) {
@@ -628,11 +624,7 @@ const loadFullPlaylist = async () => {
     const batchSize = 500;
     for (let i = 0; i < unloadedIds.length; i += batchSize) {
       const batchIds = unloadedIds.slice(i, i + batchSize);
-      const loadedBatch = await loadSongs(batchIds, false, false);
-      if (loadedBatch.length > 0) {
-        displayedSongs.value = [...displayedSongs.value, ...loadedBatch];
-        completePlaylist.value = [...completePlaylist.value, ...loadedBatch];
-      }
+      await loadSongs(batchIds);
     }
     isFullPlaylistLoaded.value = true;
     hasMore.value = false;
@@ -643,31 +635,19 @@ const loadFullPlaylist = async () => {
   }
 };
 
-const handlePlayAll = () => {
-  if (displayedSongs.value.length === 0) return;
+const queueCurrentList = (startFirst: boolean) => {
+  const songs = playbackSongs.value;
+  if (songs.length === 0) return;
   saveHistory();
-  const list = searchKeyword.value
-    ? filteredSongs.value
-    : isFullPlaylistLoaded.value
-      ? completePlaylist.value
-      : allFilteredSongs.value;
-  playerStore.setPlayList(list.map(formatSong));
-  playerStore.setPlay(formatSong(list[0]));
-  if (!isFullPlaylistLoaded.value) loadFullPlaylist();
+  const queue = songs.map(formatSong);
+  playerStore.setPlayList(queue);
+  // 逐首点播由 SongItem 启动选中的歌曲，避免再次从队首起播。
+  if (startFirst) playerStore.setPlay(queue[0]);
+  if (!isFullPlaylistLoaded.value) void loadFullPlaylist();
 };
 
-const handlePlayItem = (_item: any) => {
-  saveHistory();
-  const list = searchKeyword.value
-    ? filteredSongs.value
-    : isFullPlaylistLoaded.value
-      ? completePlaylist.value
-      : allFilteredSongs.value;
-  if (list.length > 0) {
-    playerStore.setPlayList(list.map(formatSong));
-  }
-  if (!isFullPlaylistLoaded.value) loadFullPlaylist();
-};
+const handlePlayAll = () => queueCurrentList(true);
+const handlePlayItem = () => queueCurrentList(false);
 
 const handleRemoveSong = async (songId: number) => {
   if (!listInfo.value?.id || !canRemove.value) return;
@@ -680,7 +660,6 @@ const handleRemoveSong = async (songId: number) => {
     if (res.status === 200) {
       message.success(t('user.message.deleteSuccess'));
       displayedSongs.value = displayedSongs.value.filter((s) => s.id !== songId);
-      completePlaylist.value = completePlaylist.value.filter((s) => s.id !== songId);
       musicStore.removeSongFromList(songId);
     }
   } catch (error) {
