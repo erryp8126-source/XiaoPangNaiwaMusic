@@ -131,8 +131,8 @@ internal object BufferingRecovery {
     fun shouldExecutePauseInline(
         onMainThread: Boolean,
         isTrackSwitchPause: Boolean,
-        pendingRecoveryOrPrep: Boolean
-    ): Boolean = onMainThread && !isTrackSwitchPause && pendingRecoveryOrPrep
+        pendingRecoveryOrPrep: () -> Boolean
+    ): Boolean = onMainThread && !isTrackSwitchPause && pendingRecoveryOrPrep()
 
     /** Main-thread gate ensuring cancelled, paused, or stale-track recovery results never auto-start. */
     fun resolveRecoveryApplyPosition(

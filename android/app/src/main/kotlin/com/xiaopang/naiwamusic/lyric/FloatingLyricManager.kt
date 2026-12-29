@@ -556,7 +556,6 @@ class FloatingLyricManager(
         }
     }
 
-    private val playbackDisplayLock = Any()
     private val playbackDisplayState = OverlayPlaybackState()
     private var isExpanded = false
     private var isStyleExpanded = false
@@ -603,12 +602,11 @@ class FloatingLyricManager(
     private val lyricTicker = object : Runnable {
         override fun run() {
             if (!isShowing) {
-                synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
+                playbackDisplayState.onOverlayHidden()
                 return
             }
             renderFromNativePosition()
-            val keepTicking = synchronized(playbackDisplayLock) { playbackDisplayState.onTickerFire(isShowing) }
-            if (keepTicking) {
+            if (playbackDisplayState.onTickerFire(isShowing)) {
                 mainHandler.postDelayed(this, 50L)
             }
         }
@@ -1076,11 +1074,8 @@ class FloatingLyricManager(
                 isShowing = true
 
                 val svc = MusicPlaybackService.instance
-                val initShowPause = svc?.isCurrentlyPlaying() ?: synchronized(playbackDisplayLock) { playbackDisplayState.showPauseIcon }
-                val initAdvancing = svc?.isActuallyPlaying() ?: synchronized(playbackDisplayLock) { playbackDisplayState.isAdvancing }
-                val showEffect = synchronized(playbackDisplayLock) {
-                    playbackDisplayState.onOverlayShown(showPause = initShowPause, advancing = initAdvancing)
-                }
+                val initShowPause = svc?.isCurrentlyPlaying() ?: playbackDisplayState.showPauseIcon
+                val initAdvancing = svc?.isActuallyPlaying() ?: playbackDisplayState.isAdvancing
                 if (svc != null) {
                     val activeId = svc.getCurrentSongId()
                     val activeTitle = svc.getCurrentSongTitle()
@@ -1089,7 +1084,9 @@ class FloatingLyricManager(
                         onNativeTrackChanged(activeId, activeTitle, activeArtist)
                     }
                 }
-                applyPlaybackEffect(showEffect)
+                applyPlaybackEffect(
+                    playbackDisplayState.onOverlayShown(showPause = initShowPause, advancing = initAdvancing)
+                )
             }.onFailure {
                 Log.e(TAG, "Failed to add desktop lyric overlay: ${it.message}")
             }
@@ -1123,9 +1120,8 @@ class FloatingLyricManager(
 
         addControlBtn(FloatingIconType.LOCK) { setLocked(true) }
         addControlBtn(FloatingIconType.PREV) { dispatchControlCommand("prev") }
-        val showPauseNow = synchronized(playbackDisplayLock) { playbackDisplayState.showPauseIcon }
         playPauseBtn = addControlBtn(
-            if (showPauseNow) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE,
+            if (playbackDisplayState.showPauseIcon) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE,
             heightDp = 50
         ) {
             dispatchControlCommand("playpause")
@@ -1327,13 +1323,9 @@ class FloatingLyricManager(
     // ==================== 播放状态与原生歌词驱动 ====================
 
     fun onNativePlayStateChanged(showPause: Boolean, advancing: Boolean = showPause) {
-        val effect = synchronized(playbackDisplayLock) {
-            playbackDisplayState.sync(showPause = showPause, advancing = advancing, overlayVisible = isShowing)
-        }
-        if (!effect.shouldDispatch) return
         runOnMain {
             if (isReleased) return@runOnMain
-            applyPlaybackEffect(effect)
+            syncAndApplyPlaybackDisplay(showPause = showPause, advancing = advancing)
         }
     }
 
@@ -1391,22 +1383,17 @@ class FloatingLyricManager(
      * 兼容旧桥接接口（本地无时间轴歌曲 / 兜底更新）
      */
     fun updateLyric(text: String, translation: String, songTitle: String, isPlaying: Boolean) {
-        val svc = MusicPlaybackService.instance
-        val showPause = svc?.isCurrentlyPlaying() ?: isPlaying
-        val advancing = svc?.isActuallyPlaying() ?: isPlaying
         runOnMain {
             if (isReleased) return@runOnMain
+            val svc = MusicPlaybackService.instance
+            val showPause = svc?.isCurrentlyPlaying() ?: isPlaying
+            val advancing = svc?.isActuallyPlaying() ?: isPlaying
             lyricState.updateFallback(text, translation, songTitle)
             if (isShowing && lyricState.lyricLines.isEmpty()) {
                 topLineView?.setLineData(lyricState.fallbackTopText, active = true, progress = 1f)
                 bottomLineView?.setLineData(lyricState.fallbackBottomText, active = false, progress = 0f)
             }
-            val effect = synchronized(playbackDisplayLock) {
-                playbackDisplayState.sync(showPause = showPause, advancing = advancing, overlayVisible = isShowing)
-            }
-            if (effect.shouldDispatch) {
-                applyPlaybackEffect(effect)
-            }
+            syncAndApplyPlaybackDisplay(showPause = showPause, advancing = advancing)
         }
     }
 
@@ -1448,37 +1435,43 @@ class FloatingLyricManager(
         }
     }
 
-    private fun applyPlaybackEffect(effect: PlaybackDisplayEffect) {
-        val (showPause, advancing) = synchronized(playbackDisplayLock) {
-            playbackDisplayState.showPauseIcon to playbackDisplayState.isAdvancing
+    private fun syncAndApplyPlaybackDisplay(showPause: Boolean, advancing: Boolean) {
+        val effect = playbackDisplayState.sync(
+            showPause = showPause,
+            advancing = advancing,
+            overlayVisible = isShowing
+        )
+        if (effect.shouldDispatch) {
+            applyPlaybackEffect(effect)
         }
+    }
+
+    private fun applyPlaybackEffect(effect: PlaybackDisplayEffect) {
         playPauseBtn?.iconType =
-            if (showPause) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
+            if (effect.showPauseIcon) FloatingIconType.PAUSE_CIRCLE else FloatingIconType.PLAY_CIRCLE
         if (!isShowing) {
             mainHandler.removeCallbacks(lyricTicker)
-            synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
+            playbackDisplayState.onOverlayHidden()
             return
         }
-        if (effect.stopTicker || !advancing) {
+        if (effect.stopTicker) {
             mainHandler.removeCallbacks(lyricTicker)
         }
         if (effect.renderOnce) {
             renderFromNativePosition()
         }
-        if (effect.startTicker && advancing) {
+        if (effect.startTicker) {
             mainHandler.removeCallbacks(lyricTicker)
             mainHandler.postDelayed(lyricTicker, 50L)
         }
     }
 
     private fun ensureTickerMatchesAdvancing() {
-        val effect = synchronized(playbackDisplayLock) {
-            playbackDisplayState.sync(
-                showPause = playbackDisplayState.showPauseIcon,
-                advancing = playbackDisplayState.isAdvancing,
-                overlayVisible = isShowing
-            )
-        }
+        val effect = playbackDisplayState.sync(
+            showPause = playbackDisplayState.showPauseIcon,
+            advancing = playbackDisplayState.isAdvancing,
+            overlayVisible = isShowing
+        )
         if (effect.startTicker || effect.stopTicker) {
             applyPlaybackEffect(effect)
         }
@@ -1507,8 +1500,7 @@ class FloatingLyricManager(
         val activeLine = lines[idx]
         val nextLine = lines.getOrNull(idx + 1)
         val rawProgress = LyricParser.computeLineProgress(activeLine, posMs)
-        val advancing = synchronized(playbackDisplayLock) { playbackDisplayState.isAdvancing }
-        val progress = if (!advancing && rawProgress < 0.2f) 1f else rawProgress
+        val progress = if (!playbackDisplayState.isAdvancing && rawProgress < 0.2f) 1f else rawProgress
 
         if (showTranslation && activeLine.translation.isNotBlank()) {
             topLineView?.setLineData(activeLine.text, active = true, progress = progress)
@@ -1584,7 +1576,7 @@ class FloatingLyricManager(
         runOnMain {
             mainHandler.removeCallbacks(autoCollapseRunnable)
             mainHandler.removeCallbacks(lyricTicker)
-            synchronized(playbackDisplayLock) { playbackDisplayState.onOverlayHidden() }
+            playbackDisplayState.onOverlayHidden()
             cancelUnlockNotification()
             val view = rootView
             if (view != null) {

@@ -5106,9 +5106,8 @@ class MusicPlaybackService : MediaSessionService() {
     internal fun pause(trackSwitch: SwitchPause?) {
         val inline = BufferingRecovery.shouldExecutePauseInline(
             onMainThread = Looper.myLooper() === Looper.getMainLooper(),
-            isTrackSwitchPause = trackSwitch != null,
-            pendingRecoveryOrPrep = controlState().shouldInterceptMediaPlayPauseToggle
-        )
+            isTrackSwitchPause = trackSwitch != null
+        ) { controlState().shouldInterceptMediaPlayPauseToggle }
         if (inline) {
             pauseOnMainThread(null)
         } else {

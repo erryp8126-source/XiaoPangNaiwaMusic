@@ -608,17 +608,50 @@ class BufferingRecoveryTest {
             hasPendingRecovery = true,
             hasPendingPreparation = false
         )
+        // Non-main-thread and cross-track SwitchPause must NEVER invoke the ExoPlayer state accessor.
+        assertFalse(
+            BufferingRecovery.shouldExecutePauseInline(
+                onMainThread = false,
+                isTrackSwitchPause = false
+            ) { error("must not read ExoPlayer off main thread") }
+        )
+        assertFalse(
+            BufferingRecovery.shouldExecutePauseInline(
+                onMainThread = true,
+                isTrackSwitchPause = true
+            ) { error("must not read ExoPlayer for queued SwitchPause") }
+        )
+        assertFalse(
+            BufferingRecovery.shouldExecutePauseInline(
+                onMainThread = false,
+                isTrackSwitchPause = true
+            ) { error("must not read ExoPlayer off main thread for SwitchPause") }
+        )
+
+        // Main-thread user pause evaluates accessor at most once.
+        var normalChecks = 0
+        assertFalse(
+            BufferingRecovery.shouldExecutePauseInline(
+                onMainThread = true,
+                isTrackSwitchPause = false
+            ) {
+                normalChecks++
+                false
+            }
+        )
+        assertEquals(1, normalChecks)
+
+        var waitingChecks = 0
         assertTrue(
             BufferingRecovery.shouldExecutePauseInline(
                 onMainThread = true,
-                isTrackSwitchPause = false,
-                pendingRecoveryOrPrep = waitingState.shouldInterceptMediaPlayPauseToggle
-            )
+                isTrackSwitchPause = false
+            ) {
+                waitingChecks++
+                waitingState.shouldInterceptMediaPlayPauseToggle
+            }
         )
-        // Non-main-thread, cross-track SwitchPause, and normal-playing pauses remain queued.
-        assertFalse(BufferingRecovery.shouldExecutePauseInline(false, false, true))
-        assertFalse(BufferingRecovery.shouldExecutePauseInline(true, true, true))
-        assertFalse(BufferingRecovery.shouldExecutePauseInline(true, false, false))
+        assertEquals(1, waitingChecks)
 
         // Inline cancel executes before the queued recovery completion drains.
         userPaused = true
