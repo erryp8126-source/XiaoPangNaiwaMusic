@@ -48,6 +48,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaNotification
@@ -1209,6 +1211,46 @@ class MusicPlaybackService : MediaSessionService() {
             return false
         }
 
+        private fun isExternalHttpMediaUrl(rawUrl: String?): Boolean {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (!isRemoteCacheableHttpUrl(trimmed)) return false
+            val authority = trimmed.lowercase()
+                .substringAfter("://")
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringAfterLast('@')
+            if (authority.startsWith("[")) {
+                val ipv6Host = authority.substringAfter('[').substringBefore(']')
+                return ipv6Host.isNotBlank() && ipv6Host != "::1" && ipv6Host != "0:0:0:0:0:0:0:1"
+            }
+            val host = authority.substringBefore(':')
+            return host.isNotBlank() &&
+                host != "127.0.0.1" &&
+                host != "localhost" &&
+                !host.startsWith("127.") &&
+                host != "0.0.0.0"
+        }
+
+        internal fun shouldFailFastRejectedSingleFileAudioLoad(
+            dataType: Int,
+            trackType: Int,
+            hasTrackFormat: Boolean,
+            requestUrl: String?,
+            redirectedUrl: String?,
+            cacheKey: String?,
+            exception: Throwable?
+        ): Boolean {
+            // Progressive single-file remote audio carries DATA_TYPE_MEDIA, TRACK_TYPE_UNKNOWN,
+            // null trackFormat, and a non-blank cache key; segmented/HLS/manifest/DRM/local loads do not.
+            if (dataType != C.DATA_TYPE_MEDIA) return false
+            if (trackType != C.TRACK_TYPE_UNKNOWN || hasTrackFormat) return false
+            if (cacheKey.isNullOrBlank()) return false
+            if (!isExternalHttpMediaUrl(requestUrl)) return false
+            if (!redirectedUrl.isNullOrBlank() && !isExternalHttpMediaUrl(redirectedUrl)) return false
+            return shouldInvalidateResolvedUrlOnError(exception)
+        }
+
         internal fun shouldTriggerShortAudioRecovery(
             actualDurationMs: Long,
             expectedDurationMs: Long,
@@ -1644,6 +1686,40 @@ class MusicPlaybackService : MediaSessionService() {
     )
     private var pendingPreparation: Preparation? = null
     private val prefetchGate = NextTrackPrefetchGate()
+    internal data class LoadErrorTarget(
+        val requestUrl: String?,
+        val redirectedUrl: String?,
+        val cacheKey: String?
+    )
+
+    internal class RejectedSingleFileAudioLoadErrorHandlingPolicy(
+        private val delegate: LoadErrorHandlingPolicy = DefaultLoadErrorHandlingPolicy(),
+        private val extractTarget: (LoadErrorHandlingPolicy.LoadErrorInfo) -> LoadErrorTarget = { info ->
+            LoadErrorTarget(
+                requestUrl = info.loadEventInfo.dataSpec.uri.toString(),
+                redirectedUrl = info.loadEventInfo.uri.toString(),
+                cacheKey = info.loadEventInfo.dataSpec.key
+            )
+        }
+    ) : LoadErrorHandlingPolicy by delegate {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val target = extractTarget(loadErrorInfo)
+            if (shouldFailFastRejectedSingleFileAudioLoad(
+                    dataType = loadErrorInfo.mediaLoadData.dataType,
+                    trackType = loadErrorInfo.mediaLoadData.trackType,
+                    hasTrackFormat = loadErrorInfo.mediaLoadData.trackFormat != null,
+                    requestUrl = target.requestUrl,
+                    redirectedUrl = target.redirectedUrl,
+                    cacheKey = target.cacheKey,
+                    exception = loadErrorInfo.exception
+                )
+            ) {
+                return C.TIME_UNSET
+            }
+            return delegate.getRetryDelayMsFor(loadErrorInfo)
+        }
+    }
+
     // An audioLoad can still be waiting for the service or main thread when
     // another song is selected. Use identity even for A → B → A.
     internal class PendingLoads {
@@ -2122,6 +2198,7 @@ class MusicPlaybackService : MediaSessionService() {
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(RejectedSingleFileAudioLoadErrorHandlingPolicy())
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)

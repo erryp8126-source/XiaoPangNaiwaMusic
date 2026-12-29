@@ -1,8 +1,17 @@
 package com.xiaopang.naiwamusic.player
 
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.PlaceholderDataSource
 import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.xiaopang.naiwamusic.config.AppPrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -15,6 +24,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 
 class AudioCacheManagerTest {
@@ -387,6 +398,183 @@ class AudioCacheManagerTest {
         assertTrue(confirmJob.isCancelled)
         assertTrue(confirmCancelled)
         assertFalse(confirmRequestIssued)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> uncheckedNull(): T = null as T
+
+    @OptIn(UnstableApi::class)
+    private fun httpStatusError(code: Int): HttpDataSource.InvalidResponseCodeException =
+        HttpDataSource.InvalidResponseCodeException(
+            code,
+            "HTTP $code",
+            null,
+            emptyMap(),
+            uncheckedNull(),
+            ByteArray(0)
+        )
+
+    @OptIn(UnstableApi::class)
+    private fun makeLoadErrorInfo(
+        exception: IOException,
+        dataType: Int = C.DATA_TYPE_MEDIA,
+        trackType: Int = C.TRACK_TYPE_UNKNOWN,
+        trackFormat: Format? = null,
+        errorCount: Int = 1
+    ): LoadErrorHandlingPolicy.LoadErrorInfo {
+        val eventInfo = LoadEventInfo(1L, uncheckedNull(), uncheckedNull(), emptyMap(), 0L, 0L, 0L)
+        val mediaLoadData = MediaLoadData(
+            dataType,
+            trackType,
+            trackFormat,
+            C.SELECTION_REASON_UNKNOWN,
+            null,
+            0L,
+            64_000L
+        )
+        return LoadErrorHandlingPolicy.LoadErrorInfo(eventInfo, mediaLoadData, exception, errorCount)
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun rejectedSingleFileAudioPolicyFailsFastOnDirectAndWrapped403And404() {
+        val defaultPolicy = DefaultLoadErrorHandlingPolicy()
+        val target = MusicPlaybackService.LoadErrorTarget(
+            requestUrl = "https://cdn.example.net/audio/track?sig=expired",
+            redirectedUrl = "https://edge.example.net/audio/track?sig=expired",
+            cacheKey = "song_42_higher"
+        )
+        val policy = MusicPlaybackService.RejectedSingleFileAudioLoadErrorHandlingPolicy(
+            delegate = defaultPolicy,
+            extractTarget = { target }
+        )
+
+        val direct403 = makeLoadErrorInfo(httpStatusError(403), errorCount = 1)
+        val direct404 = makeLoadErrorInfo(httpStatusError(404), errorCount = 1)
+        val wrapped403 = makeLoadErrorInfo(IOException("cache layer", httpStatusError(403)), errorCount = 1)
+        val nested404 = makeLoadErrorInfo(IOException("outer", IOException("inner", httpStatusError(404))), errorCount = 2)
+
+        assertTrue(defaultPolicy.getRetryDelayMsFor(direct403) >= 0L)
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(direct403))
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(direct404))
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(wrapped403))
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(nested404))
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun rejectedSingleFileAudioPolicyKeepsDefaultRetryForTransientAndNon403404Errors() {
+        val defaultPolicy = DefaultLoadErrorHandlingPolicy()
+        val target = MusicPlaybackService.LoadErrorTarget(
+            requestUrl = "https://cdn.example.net/audio/track",
+            redirectedUrl = "https://cdn.example.net/audio/track",
+            cacheKey = "song_42_higher"
+        )
+        val policy = MusicPlaybackService.RejectedSingleFileAudioLoadErrorHandlingPolicy(
+            delegate = defaultPolicy,
+            extractTarget = { target }
+        )
+
+        val keepDefaultErrors = listOf(
+            httpStatusError(429),
+            httpStatusError(500),
+            httpStatusError(503),
+            httpStatusError(401),
+            SocketTimeoutException("read timeout"),
+            ConnectException("offline"),
+            IOException("unexpected disconnect")
+        )
+        for (err in keepDefaultErrors) {
+            val info = makeLoadErrorInfo(err, errorCount = 2)
+            val expectedDelay = defaultPolicy.getRetryDelayMsFor(info)
+            assertTrue("Default policy should retry $err", expectedDelay != C.TIME_UNSET)
+            assertEquals(expectedDelay, policy.getRetryDelayMsFor(info))
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun rejectedSingleFileAudioPolicyProtectsNonSingleFileAndLocalOrCacheUrls() {
+        val defaultPolicy = DefaultLoadErrorHandlingPolicy()
+        val err403 = httpStatusError(403)
+        val err404 = httpStatusError(404)
+        val audioFormat = Format.Builder().setSampleMimeType("audio/mp4").build()
+
+        fun delayFor(
+            target: MusicPlaybackService.LoadErrorTarget,
+            error: IOException = err403,
+            dataType: Int = C.DATA_TYPE_MEDIA,
+            trackType: Int = C.TRACK_TYPE_UNKNOWN,
+            trackFormat: Format? = null
+        ): Pair<Long, Long> {
+            val policy = MusicPlaybackService.RejectedSingleFileAudioLoadErrorHandlingPolicy(
+                delegate = defaultPolicy,
+                extractTarget = { target }
+            )
+            val info = makeLoadErrorInfo(error, dataType = dataType, trackType = trackType, trackFormat = trackFormat, errorCount = 2)
+            return defaultPolicy.getRetryDelayMsFor(info) to policy.getRetryDelayMsFor(info)
+        }
+
+        val remoteTarget = MusicPlaybackService.LoadErrorTarget("https://cdn.example.net/stream", "https://cdn.example.net/stream", "song_42_higher")
+        // Non-progressive data types: HLS playlist/manifest, DRM key, init segment, progressive live.
+        for (dt in listOf(C.DATA_TYPE_MANIFEST, C.DATA_TYPE_DRM, C.DATA_TYPE_MEDIA_INITIALIZATION, C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE)) {
+            val (expected, actual) = delayFor(remoteTarget, dataType = dt)
+            assertEquals("dataType=$dt should stay on default policy", expected, actual)
+        }
+        // HLS / segmented media chunk (known trackType + non-null Format, no custom cache key).
+        run {
+            val segTarget = MusicPlaybackService.LoadErrorTarget("https://cdn.example.net/seg1.ts", "https://cdn.example.net/seg1.ts", null)
+            val (expected, actual) = delayFor(segTarget, trackType = C.TRACK_TYPE_AUDIO, trackFormat = audioFormat)
+            assertEquals(expected, actual)
+        }
+        // Unkeyed media load.
+        run {
+            val unkeyedTarget = MusicPlaybackService.LoadErrorTarget("https://cdn.example.net/raw", "https://cdn.example.net/raw", null)
+            val (expected, actual) = delayFor(unkeyedTarget)
+            assertEquals(expected, actual)
+        }
+        // Loopback self-hosted, local file/content, cache-only synthetic URL, and redirect to loopback.
+        val protectedTargets = listOf(
+            MusicPlaybackService.LoadErrorTarget("http://127.0.0.1:30488/stream", "http://127.0.0.1:30488/stream", "song_42_higher"),
+            MusicPlaybackService.LoadErrorTarget("http://localhost:30488/stream", "http://localhost:30488/stream", "song_42_higher"),
+            MusicPlaybackService.LoadErrorTarget("http://[::1]:30488/stream", "http://[::1]:30488/stream", "song_42_higher"),
+            MusicPlaybackService.LoadErrorTarget("file:///storage/emulated/0/music/a.flac", "file:///storage/emulated/0/music/a.flac", "song_42_higher"),
+            MusicPlaybackService.LoadErrorTarget("content://media/external/audio/media/9", "content://media/external/audio/media/9", "song_42_higher"),
+            MusicPlaybackService.LoadErrorTarget(
+                "${MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX}song_42_higher",
+                "${MusicPlaybackService.LOCAL_CACHE_SYNTHETIC_URL_PREFIX}song_42_higher",
+                "song_42_higher"
+            ),
+            MusicPlaybackService.LoadErrorTarget("https://cdn.example.net/redirect", "http://127.0.0.1:30488/local", "song_42_higher")
+        )
+        for (t in protectedTargets) {
+            val (expected, actual) = delayFor(t, error = err404)
+            assertEquals("Protected target ${t.requestUrl} -> ${t.redirectedUrl} must stay on default policy", expected, actual)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun rejectedSingleFileAudioFailsFastOnceAndStopsAfterReplacementFails() {
+        val target = MusicPlaybackService.LoadErrorTarget(
+            requestUrl = "https://cdn.example.net/audio/track",
+            redirectedUrl = "https://cdn.example.net/audio/track",
+            cacheKey = "song_42_higher"
+        )
+        val policy = MusicPlaybackService.RejectedSingleFileAudioLoadErrorHandlingPolicy(extractTarget = { target })
+
+        // First 403 on reused stream: fail fast without Media3 retry, then allow single refresh.
+        val first403 = httpStatusError(403)
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(makeLoadErrorInfo(first403, errorCount = 1)))
+        assertTrue(MusicPlaybackService.shouldInvalidateResolvedUrlOnError(first403))
+        var reused = true
+        assertTrue(BufferingRecovery.shouldRefresh(reused = reused, cacheKey = target.cacheKey, networkError = true))
+        reused = false
+
+        // Replacement URL also returns 403: fail fast without Media3 retry, and do not refresh again.
+        val replacement403 = httpStatusError(403)
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(makeLoadErrorInfo(replacement403, errorCount = 1)))
+        assertFalse(BufferingRecovery.shouldRefresh(reused = reused, cacheKey = target.cacheKey, networkError = true))
     }
 
     @Test
