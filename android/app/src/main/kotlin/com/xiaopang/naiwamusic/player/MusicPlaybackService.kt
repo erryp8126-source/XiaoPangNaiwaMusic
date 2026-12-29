@@ -313,6 +313,22 @@ class MusicPlaybackService : MediaSessionService() {
         internal const val STALL_BUFFER_MS = 5_000
         internal const val SLOW_DOWNSTREAM_BANDWIDTH_KBPS = 500
 
+        internal inline fun <T> ensureForegroundOnce(
+            alreadyStarted: Boolean,
+            build: () -> T,
+            start: (T) -> Unit,
+            onFailure: (Exception) -> Unit = {}
+        ): Boolean {
+            if (alreadyStarted) return true
+            return try {
+                start(build())
+                true
+            } catch (e: Exception) {
+                onFailure(e)
+                false
+            }
+        }
+
         internal data class NativeLoadCachePlan(
             val customCacheKey: String?,
             val writeResolvedUrlCache: Boolean,
@@ -2364,6 +2380,7 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             override fun pause() {
+                Log.i(TAG, "MediaSession [pause]")
                 userPaused = true
                 isTransitioningTrack = false
                 if (pausedRecoveryState?.instanceId == currentInstanceId) {
@@ -2385,6 +2402,7 @@ class MusicPlaybackService : MediaSessionService() {
                         return
                     }
                 } else {
+                    Log.i(TAG, "MediaSession [setPlayWhenReady=false]")
                     userPaused = true
                     isTransitioningTrack = false
                     if (pausedRecoveryState?.instanceId == currentInstanceId) {
@@ -2484,20 +2502,33 @@ class MusicPlaybackService : MediaSessionService() {
                     controllerInfo: MediaSession.ControllerInfo,
                     intent: Intent
                 ): Boolean {
-                    val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    if (intent.action != Intent.ACTION_MEDIA_BUTTON) {
+                        return super.onMediaButtonEvent(session, controllerInfo, intent)
                     }
-                    if (keyEvent != null &&
-                        keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE &&
-                        controlState().shouldInterceptMediaPlayPauseToggle
-                    ) {
-                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
-                            pause()
+                    val keyEvent = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra<android.os.Parcelable>(Intent.EXTRA_KEY_EVENT) as? KeyEvent
                         }
-                        return true
+                    }.getOrNull() ?: return super.onMediaButtonEvent(session, controllerInfo, intent)
+
+                    val isInitialDown = keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0
+                    when (keyEvent.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                            if (isInitialDown) Log.i(TAG, "External [pause] media-button down")
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            if (controlState().shouldInterceptMediaPlayPauseToggle) {
+                                if (isInitialDown) {
+                                    Log.i(TAG, "External [playpause] media-button down (intercept-cancel)")
+                                    pause()
+                                }
+                                return true
+                            }
+                            if (isInitialDown) Log.i(TAG, "External [playpause] media-button down")
+                        }
                     }
                     return super.onMediaButtonEvent(session, controllerInfo, intent)
                 }
@@ -5635,50 +5666,45 @@ class MusicPlaybackService : MediaSessionService() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(): Notification {
+    private val notificationContentPendingIntent: PendingIntent by lazy {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             action = Intent.ACTION_MAIN
             addCategory(Intent.CATEGORY_LAUNCHER)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val contentPending = PendingIntent.getActivity(
+        PendingIntent.getActivity(
             this,
             10,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    }
 
-        val prevPending = PendingIntent.getService(
+    private fun serviceActionPendingIntent(requestCode: Int, action: String): PendingIntent =
+        PendingIntent.getService(
             this,
-            11,
-            Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PREV),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val playPausePending = PendingIntent.getService(
-            this,
-            12,
-            Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PLAY_PAUSE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val nextPending = PendingIntent.getService(
-            this,
-            13,
-            Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val favPending = PendingIntent.getService(
-            this,
-            14,
-            Intent(this, MusicPlaybackService::class.java).setAction(ACTION_TOGGLE_FAVORITE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val lyricPending = PendingIntent.getService(
-            this,
-            15,
-            Intent(this, MusicPlaybackService::class.java).setAction(ACTION_TOGGLE_LYRIC),
+            requestCode,
+            Intent(this, MusicPlaybackService::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+    private val notificationPrevPendingIntent: PendingIntent by lazy {
+        serviceActionPendingIntent(11, ACTION_PREV)
+    }
+    private val notificationPlayPausePendingIntent: PendingIntent by lazy {
+        serviceActionPendingIntent(12, ACTION_PLAY_PAUSE)
+    }
+    private val notificationNextPendingIntent: PendingIntent by lazy {
+        serviceActionPendingIntent(13, ACTION_NEXT)
+    }
+    private val notificationFavPendingIntent: PendingIntent by lazy {
+        serviceActionPendingIntent(14, ACTION_TOGGLE_FAVORITE)
+    }
+    private val notificationLyricPendingIntent: PendingIntent by lazy {
+        serviceActionPendingIntent(15, ACTION_TOGGLE_LYRIC)
+    }
+
+    private fun buildNotification(): Notification {
         val isPlaying = controlState().showsPause
         val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
         val playPauseLabel = if (isPlaying) "暂停" else "播放"
@@ -5688,22 +5714,22 @@ class MusicPlaybackService : MediaSessionService() {
             .setContentTitle(currentTitle)
             .setContentText(currentArtist.ifBlank { "小庞奶娃音乐" })
             .setSubText(currentAlbum.takeIf { it.isNotBlank() })
-            .setContentIntent(contentPending)
+            .setContentIntent(notificationContentPendingIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(isPlaying || isTransitioningTrack)
             .setOnlyAlertOnce(true)
-            .addAction(android.R.drawable.ic_media_previous, "上一首", prevPending)
-            .addAction(playPauseIcon, playPauseLabel, playPausePending)
-            .addAction(android.R.drawable.ic_media_next, "下一首", nextPending)
+            .addAction(android.R.drawable.ic_media_previous, "上一首", notificationPrevPendingIntent)
+            .addAction(playPauseIcon, playPauseLabel, notificationPlayPausePendingIntent)
+            .addAction(android.R.drawable.ic_media_next, "下一首", notificationNextPendingIntent)
             .addAction(
                 resolveFavoriteIconRes(currentIsFavorite),
                 if (currentIsFavorite) "取消喜欢" else "喜欢",
-                favPending
+                notificationFavPendingIntent
             )
             .addAction(
                 resolveLyricIconRes(currentLyricEnabled),
                 if (currentLyricEnabled) "关闭桌面歌词" else "开启桌面歌词",
-                lyricPending
+                notificationLyricPendingIntent
             )
 
         currentArtworkBitmap?.let { builder.setLargeIcon(it) }
@@ -5718,9 +5744,10 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     private fun ensureForegroundNotification() {
-        val notification = buildNotification()
-        if (!isForegroundStarted) {
-            try {
+        isForegroundStarted = ensureForegroundOnce(
+            alreadyStarted = isForegroundStarted,
+            build = ::buildNotification,
+            start = { notification ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -5730,11 +5757,9 @@ class MusicPlaybackService : MediaSessionService() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
-                isForegroundStarted = true
-            } catch (e: Exception) {
-                Log.e(TAG, "startForeground failed: ${e.message}")
-            }
-        }
+            },
+            onFailure = { e -> Log.e(TAG, "startForeground failed: ${e.message}") }
+        )
     }
 
     private fun updateNotification() {

@@ -772,4 +772,51 @@ class BufferingRecoveryTest {
             )
         )
     }
+
+    @Test fun ensureForegroundOnceSkipsRedundantBuildWhenStartedAndRetriesAfterFailure() {
+        var buildCount = 0
+        var startCount = 0
+        var failureCount = 0
+        var foregroundStarted = false
+
+        // First startForeground throws -> stays false so next call can retry.
+        foregroundStarted = MusicPlaybackService.ensureForegroundOnce(
+            alreadyStarted = foregroundStarted,
+            build = { ++buildCount },
+            start = {
+                startCount++
+                throw IllegalStateException("transient startForeground denial")
+            },
+            onFailure = { failureCount++ }
+        )
+        assertFalse(foregroundStarted)
+        assertEquals(1, buildCount)
+        assertEquals(1, startCount)
+        assertEquals(1, failureCount)
+
+        // Retry succeeds -> builds once and starts foreground once.
+        foregroundStarted = MusicPlaybackService.ensureForegroundOnce(
+            alreadyStarted = foregroundStarted,
+            build = { ++buildCount },
+            start = { startCount++ },
+            onFailure = { failureCount++ }
+        )
+        assertTrue(foregroundStarted)
+        assertEquals(2, buildCount)
+        assertEquals(2, startCount)
+        assertEquals(1, failureCount)
+
+        // Subsequent track switches / recoveries / updateNotification pairs must NOT build a discarded notification.
+        repeat(5) {
+            foregroundStarted = MusicPlaybackService.ensureForegroundOnce(
+                alreadyStarted = foregroundStarted,
+                build = { ++buildCount },
+                start = { startCount++ },
+                onFailure = { failureCount++ }
+            )
+            assertTrue(foregroundStarted)
+        }
+        assertEquals(2, buildCount)
+        assertEquals(2, startCount)
+    }
 }
