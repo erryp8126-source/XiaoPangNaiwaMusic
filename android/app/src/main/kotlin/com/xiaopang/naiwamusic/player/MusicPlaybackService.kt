@@ -1633,6 +1633,7 @@ class MusicPlaybackService : MediaSessionService() {
     @Volatile
     private var suppressDiscontinuitySeekEvent: Boolean = false
     private var hasNotifiedLoaded: Boolean = false
+    private val startupConfirmationGate = StartupConfirmationGate()
     private var isForegroundStarted: Boolean = false
     private var isNativeManagedTrack: Boolean = false
     @Volatile
@@ -1867,6 +1868,42 @@ class MusicPlaybackService : MediaSessionService() {
 
     private var widgetTickCounter: Int = 0
 
+    private fun recordPlayedStreamIfEligible() {
+        val source = exoPlayer.currentMediaItem?.localConfiguration
+        if (!currentTrackTemporaryDowngrade &&
+            !currentTrackManualSourceNoCache &&
+            source != null && source.customCacheKey == "song_${currentSongId}_${nativeMusicQuality}" &&
+            source.uri.toString() == currentPlayUrl && isRemoteCacheableHttpUrl(currentPlayUrl)
+        ) {
+            playedStreams.put(
+                currentSongId, nativeMusicQuality, currentPlayUrl,
+                currentSource, accountCacheFingerprint(nativeUserCookie)
+            )
+        }
+    }
+
+    private fun confirmPendingStartupPlayback() {
+        hasNotifiedLoaded = true
+        activePendingLoadTicket = null
+        recordPlayedStreamIfEligible()
+        emitAudioEvent("loaded")
+        emitAudioEvent("play")
+        syncStreamQuality()
+        if (!userPaused) {
+            scheduleGaplessNextTrack(forceRefresh = false)
+        }
+        updateNotification()
+    }
+
+    private fun releasePendingStartupOnUserPause() {
+        if (startupConfirmationGate.releaseIfReadyOnUserPause(currentInstanceId, currentSongId, currentPlayUrl)) {
+            hasNotifiedLoaded = true
+            activePendingLoadTicket = null
+            emitAudioEvent("loaded")
+            emitAudioEvent("pause")
+        }
+    }
+
     private val progressTicker = object : Runnable {
         override fun run() {
             if (::exoPlayer.isInitialized && exoPlayer.isPlaying) {
@@ -1884,6 +1921,20 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 snapshotPlayerState()
                 val mediaItem = exoPlayer.currentMediaItem
+                val posMs = exoPlayer.currentPosition
+                if (startupConfirmationGate.onProgress(
+                        instanceId = currentInstanceId,
+                        songId = currentSongId,
+                        playUrl = currentPlayUrl,
+                        mediaId = mediaItem?.mediaId,
+                        mediaUri = mediaItem?.localConfiguration?.uri?.toString(),
+                        isPlaying = !userPaused && exoPlayer.isPlaying,
+                        nowMs = SystemClock.elapsedRealtime(),
+                        positionMs = posMs
+                    )
+                ) {
+                    confirmPendingStartupPlayback()
+                }
                 if (mediaItem != null &&
                     mediaItem.mediaId == currentSongId &&
                     mediaItem.localConfiguration?.uri?.toString() == currentPlayUrl
@@ -1892,7 +1943,6 @@ class MusicPlaybackService : MediaSessionService() {
                         ?: nativeQueue.firstOrNull { it.id == currentSongId }?.dt
                         ?: 0L
                     val isPodcast = mediaItem.mediaMetadata.extras?.getBoolean("isPodcast") == true
-                    val posMs = exoPlayer.currentPosition
                     val actualDurMs = exoPlayer.duration
                     val snapshotInstance = currentInstanceId
                     val snapshotSongId = currentSongId
@@ -1930,7 +1980,9 @@ class MusicPlaybackService : MediaSessionService() {
                     }
                 }
                 ListeningStatsTracker.flushPeriodic(this@MusicPlaybackService)
-                emitAudioEvent("timeupdate")
+                if (!startupConfirmationGate.isPendingFor(currentInstanceId, currentSongId, currentPlayUrl)) {
+                    emitAudioEvent("timeupdate")
+                }
                 widgetTickCounter++
                 if (widgetTickCounter >= 12) { // 约每 2.4 秒同步一次桌面小组件进度条与播放态，兼具流畅与省电
                     widgetTickCounter = 0
@@ -2263,33 +2315,70 @@ class MusicPlaybackService : MediaSessionService() {
                         isTransitioningTrack = false
                         releaseTransitionWakeLock()
                         if (!hasNotifiedLoaded) {
-                            hasNotifiedLoaded = true
-                            activePendingLoadTicket = null
-                            initHardwareEqualizer(exoPlayer.audioSessionId)
-                            initLoudnessEnhancer(exoPlayer.audioSessionId)
-                            if (pendingFadeInOnReady && !userPaused) {
-                                pendingFadeInOnReady = false
-                                val fadeMs = crossfadeDurationMs.coerceIn(0L, 3000L)
-                                if (fadeMs > 0L) {
-                                    animateVolumeTo(effectiveTargetVolume(), fadeMs, fromVolume = 0.02f)
-                                } else {
+                            val readyDecision = startupConfirmationGate.onReady(
+                                instanceId = currentInstanceId,
+                                songId = currentSongId,
+                                playUrl = currentPlayUrl,
+                                userPaused = userPaused
+                            )
+                            val shouldInitHardware = readyDecision != StartupConfirmationGate.ReadyDecision.HOLD_SUBSEQUENT_READY
+                            if (shouldInitHardware) {
+                                initHardwareEqualizer(exoPlayer.audioSessionId)
+                                initLoudnessEnhancer(exoPlayer.audioSessionId)
+                                if (pendingFadeInOnReady && !userPaused) {
+                                    pendingFadeInOnReady = false
+                                    val fadeMs = crossfadeDurationMs.coerceIn(0L, 3000L)
+                                    if (fadeMs > 0L) {
+                                        animateVolumeTo(effectiveTargetVolume(), fadeMs, fromVolume = 0.02f)
+                                    } else {
+                                        exoPlayer.volume = effectiveTargetVolume()
+                                    }
+                                } else if (readyDecision == StartupConfirmationGate.ReadyDecision.RELEASE_PAUSED_LOAD) {
+                                    pendingFadeInOnReady = false
                                     exoPlayer.volume = effectiveTargetVolume()
                                 }
                             }
-                            emitAudioEvent("loaded")
+                            when (readyDecision) {
+                                StartupConfirmationGate.ReadyDecision.PASS_THROUGH -> {
+                                    hasNotifiedLoaded = true
+                                    activePendingLoadTicket = null
+                                    emitAudioEvent("loaded")
+                                }
+                                StartupConfirmationGate.ReadyDecision.RELEASE_PAUSED_LOAD -> {
+                                    hasNotifiedLoaded = true
+                                    activePendingLoadTicket = null
+                                    emitAudioEvent("loaded")
+                                    emitAudioEvent("pause")
+                                }
+                                StartupConfirmationGate.ReadyDecision.HOLD_FIRST_READY,
+                                StartupConfirmationGate.ReadyDecision.HOLD_SUBSEQUENT_READY -> {
+                                    // AudioTrack/EQ/fade-in started immediately; defer JS "loaded" until real playback advances.
+                                }
+                            }
                         } else {
                             // Seek 后缓冲完成，立即同步真实位置给前端歌词和进度条
                             emitAudioEvent("timeupdate")
                         }
                         // 在当前歌曲正常播放且网络畅通时，立即提前解析并把下一首直接预装进 ExoPlayer 原生播放列表！
                         // 这样当前曲目播完时 ExoPlayer 内部无缝自动切歌，绝不触发 STATE_ENDED 也不受息屏断网/冻结影响
-                        if (!userPaused) {
+                        if (!userPaused && hasNotifiedLoaded) {
                             scheduleGaplessNextTrack(forceRefresh = false)
                         }
                         updateNotification()
                     }
                     Player.STATE_ENDED -> {
                         uiHandler.removeCallbacks(progressTicker)
+                        if (startupConfirmationGate.consumePendingFailure(
+                                currentInstanceId, currentSongId, currentPlayUrl
+                            )
+                        ) {
+                            activePendingLoadTicket = null
+                            isTransitioningTrack = false
+                            releaseTransitionWakeLock()
+                            emitAudioEvent("loaderror", "Audio ended before startup confirmation")
+                            updateNotification()
+                            return
+                        }
                         handleTrackEnded()
                         updateNotification()
                     }
@@ -2318,6 +2407,16 @@ class MusicPlaybackService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    startupConfirmationGate.onDiscontinuity(
+                        instanceId = currentInstanceId,
+                        songId = currentSongId,
+                        playUrl = currentPlayUrl,
+                        isPlaying = !userPaused && exoPlayer.isPlaying,
+                        nowMs = SystemClock.elapsedRealtime(),
+                        newPositionMs = newPosition.positionMs
+                    )
+                }
                 if (reason == Player.DISCONTINUITY_REASON_SEEK &&
                     exoPlayer.playbackState == Player.STATE_BUFFERING && !userPaused && exoPlayer.playWhenReady) {
                     armBufferingTimeout()
@@ -2345,30 +2444,35 @@ class MusicPlaybackService : MediaSessionService() {
                     currentCoverUrl
                 )
                 if (isPlaying) {
-                    val source = exoPlayer.currentMediaItem?.localConfiguration
-                    if (!currentTrackTemporaryDowngrade &&
-                        !currentTrackManualSourceNoCache &&
-                        source != null && source.customCacheKey == "song_${currentSongId}_${nativeMusicQuality}" &&
-                        source.uri.toString() == currentPlayUrl && isRemoteCacheableHttpUrl(currentPlayUrl)) {
-                        playedStreams.put(
-                            currentSongId, nativeMusicQuality, currentPlayUrl,
-                            currentSource, accountCacheFingerprint(nativeUserCookie)
-                        )
-                    }
+                    val holdForStartupConfirm = startupConfirmationGate.onPlayingStarted(
+                        instanceId = currentInstanceId,
+                        songId = currentSongId,
+                        playUrl = currentPlayUrl,
+                        nowMs = SystemClock.elapsedRealtime(),
+                        positionMs = exoPlayer.currentPosition
+                    )
                     recoveryPlayStartedAt = SystemClock.elapsedRealtime()
                     recoveryPlayStartedPosition = exoPlayer.currentPosition
                     uiHandler.removeCallbacks(progressTicker)
                     uiHandler.post(progressTicker)
                     streamQuality = captureStreamQuality()
-                    emitAudioEvent("play")
-                    syncStreamQuality()
-                    if (!userPaused) {
-                        scheduleGaplessNextTrack(forceRefresh = false)
+                    if (!holdForStartupConfirm) {
+                        recordPlayedStreamIfEligible()
+                        emitAudioEvent("play")
+                        syncStreamQuality()
+                        if (!userPaused) {
+                            scheduleGaplessNextTrack(forceRefresh = false)
+                        }
                     }
                 } else {
+                    val startupHeld = startupConfirmationGate.isPendingFor(
+                        currentInstanceId, currentSongId, currentPlayUrl
+                    )
+                    startupConfirmationGate.onPlayingStopped()
                     recoveryPlayStartedAt = null
                     uiHandler.removeCallbacks(progressTicker)
-                    if ((exoPlayer.playbackState != Player.STATE_BUFFERING || !exoPlayer.playWhenReady) &&
+                    if (!startupHeld &&
+                        (exoPlayer.playbackState != Player.STATE_BUFFERING || !exoPlayer.playWhenReady) &&
                         exoPlayer.playbackState != Player.STATE_ENDED &&
                         exoPlayer.playbackState != Player.STATE_IDLE
                     ) {
@@ -2471,6 +2575,9 @@ class MusicPlaybackService : MediaSessionService() {
                     return
                 }
                 if (error.errorCode in 2000..2999 && recoverInterruptedAudio(resumePositionMs, rejected)) return
+                if (startupConfirmationGate.consumePendingFailure(currentInstanceId, currentSongId, currentPlayUrl)) {
+                    activePendingLoadTicket = null
+                }
                 clearPendingSeek()
                 emitAudioEvent(if (hasNotifiedLoaded) "playerror" else "loaderror", error.message)
                 updateNotification()
@@ -2546,6 +2653,7 @@ class MusicPlaybackService : MediaSessionService() {
                 cancelNativeAutoAdvance(keepPreparation = true)
                 releaseTransitionWakeLock()
                 super.pause()
+                releasePendingStartupOnUserPause()
                 snapshotPlayerState()
                 updateNotification()
             }
@@ -2570,6 +2678,7 @@ class MusicPlaybackService : MediaSessionService() {
                 }
                 super.setPlayWhenReady(playWhenReady)
                 if (!playWhenReady) {
+                    releasePendingStartupOnUserPause()
                     snapshotPlayerState()
                     updateNotification()
                 }
@@ -3069,6 +3178,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     private fun failAudioRecovery(reason: String, allowAdvance: Boolean = true) {
         audioRecoveryGeneration++
+        startupConfirmationGate.reset()
         shortAudioRetryJob?.cancel()
         shortAudioRetryJob = null
         pausedRecoveryState = null
@@ -3318,6 +3428,7 @@ class MusicPlaybackService : MediaSessionService() {
         // 释放播放器占用的分片，保留缓存直到新地址解析成功。
         exoPlayer.stop()
         hasNotifiedLoaded = false
+        startupConfirmationGate.reset()
         uiHandler.removeCallbacks(progressTicker)
         if (!userPaused) {
             emitAudioEvent("recovering")
@@ -3930,6 +4041,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentArtworkBitmap = null
         currentArtworkBytes = null
         playbackConfirmationTracker.reset()
+        startupConfirmationGate.reset()
         currentTrackTemporaryDowngrade = false
         currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
@@ -4247,6 +4359,7 @@ class MusicPlaybackService : MediaSessionService() {
         isTransitioningTrack = autoplay
         userPaused = !autoplay
         hasNotifiedLoaded = false
+        startupConfirmationGate.reset()
         prebufferJob?.cancel()
         prebufferJob = null
         pendingPreparation = null
@@ -4682,6 +4795,7 @@ class MusicPlaybackService : MediaSessionService() {
         currentSongId = item.id
         currentSource = item.source.ifBlank { "netease" }
         playbackConfirmationTracker.reset()
+        startupConfirmationGate.reset()
         currentTrackTemporaryDowngrade = false
         currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
@@ -5013,6 +5127,9 @@ class MusicPlaybackService : MediaSessionService() {
                 val payloadManualSourceNoCache = payload.get("manualSourceNoCache")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asBoolean == true
+                val payloadConfirmStartup = payload.get("confirmStartup")
+                    ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.asBoolean == true
                 val cachePlan = resolveNativeLoadCachePlan(
                     songId = currentSongId,
                     url = url,
@@ -5147,6 +5264,21 @@ class MusicPlaybackService : MediaSessionService() {
                     isPodcast = isPodcastFlag
                 )
                 val initialMs = (initialSeekSec * 1000.0).toLong().coerceAtLeast(0L)
+                startupConfirmationGate.arm(
+                    instanceId = currentInstanceId,
+                    songId = currentSongId,
+                    playUrl = url,
+                    enabled = StartupConfirmationGate.shouldEnable(
+                        requested = payloadConfirmStartup,
+                        autoplay = autoplay,
+                        initialPositionMs = initialMs,
+                        isPodcast = isPodcastFlag,
+                        manualSourceNoCache = cachePlan.manualSourceNoCache,
+                        instanceId = currentInstanceId,
+                        songId = currentSongId,
+                        isRemoteHttpUrl = isRemoteCacheableHttpUrl(url)
+                    )
+                )
                 val ticket = preparing.begin(currentInstanceId, initialMs)
                 snapshotPlayerState()
                 exoPlayer.stop()
@@ -5207,6 +5339,7 @@ class MusicPlaybackService : MediaSessionService() {
                 if (activePendingLoadTicket === loadTicket) {
                     activePendingLoadTicket = null
                 }
+                startupConfirmationGate.reset()
                 isTransitioningTrack = false
                 releaseTransitionWakeLock()
                 emitAudioEvent("loaderror", err.message ?: "Invalid track payload")
@@ -5326,7 +5459,10 @@ class MusicPlaybackService : MediaSessionService() {
         if (trackSwitch == null) releaseTransitionWakeLock()
         if (::exoPlayer.isInitialized) {
             val targetVol = effectiveTargetVolume()
-            if (trackSwitch == null && crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
+            val pendingStartup = startupConfirmationGate.isPendingFor(
+                currentInstanceId, currentSongId, currentPlayUrl
+            )
+            if (trackSwitch == null && !pendingStartup && crossfadeDurationMs > 0L && exoPlayer.isPlaying) {
                 animateVolumeTo(0.02f, 220L) {
                     if (userPaused && ::exoPlayer.isInitialized) {
                         exoPlayer.pause()
@@ -5337,6 +5473,9 @@ class MusicPlaybackService : MediaSessionService() {
                 }
             } else {
                 exoPlayer.pause()
+                if (trackSwitch == null) {
+                    releasePendingStartupOnUserPause()
+                }
                 exoPlayer.volume = targetVol
                 snapshotPlayerState()
                 updateNotification()
@@ -5360,6 +5499,7 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
+        startupConfirmationGate.reset()
         currentTrackTemporaryDowngrade = false
         currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
@@ -5415,6 +5555,7 @@ class MusicPlaybackService : MediaSessionService() {
         pendingBluetoothResumeRunnable = null
         bluetoothResumeGuard.onPlaybackStopped()
         playbackConfirmationTracker.reset()
+        startupConfirmationGate.reset()
         currentTrackTemporaryDowngrade = false
         currentTrackManualSourceNoCache = false
         currentTrackEffectiveQuality = ""
@@ -5959,9 +6100,17 @@ class MusicPlaybackService : MediaSessionService() {
         map["duration"] = cachedDurationSec
         map["playing"] = cachedIsPlaying
         if (type == "sync-state") {
-            map["buffering"] = !userPaused && !cachedIsPlaying &&
-                (pausedRecoveryState?.instanceId == currentInstanceId || preparing.position(currentInstanceId) != null ||
-                    (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING))
+            val pendingStartup = startupConfirmationGate.isPendingFor(
+                currentInstanceId, currentSongId, currentPlayUrl
+            )
+            if (pendingStartup) {
+                map["playing"] = false
+                map["buffering"] = !userPaused
+            } else {
+                map["buffering"] = !userPaused && !cachedIsPlaying &&
+                    (pausedRecoveryState?.instanceId == currentInstanceId || preparing.position(currentInstanceId) != null ||
+                        (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING))
+            }
         }
         if (errorMsg != null) map["error"] = errorMsg
         if (seekTarget != null) map["seekTarget"] = seekTarget

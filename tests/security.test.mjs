@@ -1095,7 +1095,7 @@ test("immersive seek commits the releasing finger's final position and ignores c
 test("native player reconstruction isolates stale seeks, errors and playback callbacks", async () => {
   const { stripTypeScriptTypes } = await import("node:module");
   const source = fs.readFileSync(path.join(repoRoot, "upstream/src/renderer/utils/bridge/nativeHowl.ts"), "utf8");
-  const js = stripTypeScriptTypes(source.replace("import { isAndroid } from './core';", "const isAndroid = true;"));
+  const js = stripTypeScriptTypes(source.replace("import { isAndroid, isIOSNativeEnv } from './core';", "const isAndroid = () => true, isIOSNativeEnv = () => false;"));
   const { NativeHowl, getActiveNativeHowl } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
   const before = Object.getOwnPropertyDescriptor(globalThis, "window");
   const seeks = [], loads = [], buffering = [];
@@ -16643,7 +16643,7 @@ test("R77 Android pending native load cancellation: targeted bridge call, idempo
     "utf8"
   );
   const nativeHowlJs = stripTypeScriptTypes(
-    nativeHowlSrc.replace("import { isAndroid } from './core';", "const isAndroid = () => true;")
+    nativeHowlSrc.replace("import { isAndroid, isIOSNativeEnv } from './core';", "const isAndroid = () => true, isIOSNativeEnv = () => false;")
   );
   const nativeHowlDataUrl = "data:text/javascript;base64," + Buffer.from(nativeHowlJs).toString("base64");
   const { NativeHowl, getActiveNativeHowl } = await import(nativeHowlDataUrl);

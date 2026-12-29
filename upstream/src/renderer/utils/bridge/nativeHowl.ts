@@ -1,4 +1,38 @@
-import { isAndroid } from './core';
+import { isAndroid, isIOSNativeEnv } from './core';
+
+export function shouldConfirmNativeStartup(params: {
+  url: string;
+  track?: { isPodcast?: boolean; manualSourceNoCache?: boolean; isDownloadedTrack?: boolean };
+  autoplay: boolean;
+  seekTime?: number;
+  hasSourceSignal: boolean;
+  attachOnly?: boolean;
+}): boolean {
+  if (!params.hasSourceSignal || !params.autoplay || params.attachOnly || (params.seekTime ?? 0) > 0) {
+    return false;
+  }
+  if (!isAndroid() || isIOSNativeEnv()) return false;
+  const track = params.track || {};
+  if (
+    track.isPodcast === true ||
+    track.manualSourceNoCache === true ||
+    track.isDownloadedTrack === true
+  ) {
+    return false;
+  }
+  try {
+    const { protocol, hostname } = new URL(params.url);
+    const host = hostname.replace(/^\[|\]$/g, '');
+    return (
+      (protocol === 'https:' || protocol === 'http:') &&
+      Boolean(host) &&
+      !/^127\./.test(host) &&
+      !['localhost', '::1', 'cache-hit.naiwamusic.invalid'].includes(host)
+    );
+  } catch {
+    return false;
+  }
+}
 
 // ==================== NativeHowl (Backed by Android ExoPlayer / iOS AVPlayer) ====================
 let activeNativeHowl: NativeHowl | null = null;
@@ -46,6 +80,7 @@ export class NativeHowl {
   private awaitingFirstLoad = true;
   private pendingLoadDispatched = false;
   private pendingLoadCancelSent = false;
+  private readonly confirmStartup: boolean;
 
   constructor(options: {
     src: string[];
@@ -56,6 +91,7 @@ export class NativeHowl {
     seekTime?: number;
     attachOnly?: boolean;
     deferLoad?: boolean;
+    coordinatedStartup?: boolean;
     fixedInstanceId?: number;
     initialPosition?: number;
     initialDuration?: number;
@@ -76,6 +112,14 @@ export class NativeHowl {
     this._volume = options.volume ?? 1;
     this._rate = options.rate ?? 1;
     this._initialSeekTime = options.seekTime && options.seekTime > 0 ? options.seekTime : 0;
+    this.confirmStartup = shouldConfirmNativeStartup({
+      url: this.url,
+      track: options.track,
+      autoplay: !!options.autoplay,
+      seekTime: this._initialSeekTime,
+      hasSourceSignal: !!options.coordinatedStartup,
+      attachOnly: options.attachOnly
+    });
 
     const track = options.track || {};
     const artists = track.ar
@@ -206,6 +250,7 @@ export class NativeHowl {
                 effectiveQuality: this.trackMeta.effectiveQuality
               }
             : {}),
+          ...(this.confirmStartup && autoplay ? { confirmStartup: true } : {}),
           autoplay,
           seekTime: this._initialSeekTime,
           volume: this._volume,

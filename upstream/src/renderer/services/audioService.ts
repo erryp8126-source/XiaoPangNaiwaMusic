@@ -1229,6 +1229,7 @@ class AudioService {
           track,
           autoplay: isPlay,
           deferLoad: true,
+          coordinatedStartup: Boolean(sourceSignal),
           seekTime: seekTime > 0 ? seekTime : 0,
           volume: initialVol,
           rate: this.playbackRate
