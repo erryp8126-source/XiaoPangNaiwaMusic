@@ -154,6 +154,66 @@ export function resolveTemporaryDowngradeQuality(
   return null;
 }
 
+/** A long song cannot be represented by a short announcement, even when the
+ * service supplies the original duration as metadata. Match the Range probe. */
+export function isUndersizedOfficialAudio(detail: { size?: unknown } | undefined, expectedMs: number) {
+  const bytes = Number(detail?.size);
+  return expectedMs >= 90_000 && bytes > 0 && bytes < MIN_VALID_AUDIO_BYTES;
+}
+
+interface OfficialQualityResponse {
+  code?: number;
+  data?: Array<Partial<ResolvedCandidateAudio> & {
+    id?: number | string;
+    code?: number;
+    freeTrialPrivilege?: { cannotListenReason?: number };
+  }>;
+}
+
+function sameAuthorizedTrack(response: OfficialQualityResponse, id: number) {
+  const detail = Array.isArray(response?.data) && response.data.length === 1 ? response.data[0] : null;
+  if (response?.code !== 200 || !detail || String(detail.id) !== String(id) ||
+      (detail.code != null && detail.code !== 200) ||
+      Number(detail.freeTrialPrivilege?.cannotListenReason) > 0) return null;
+  return detail;
+}
+
+/** One check per foreground selection. Share the original account, worker,
+ * cancellation and deadline. Never turn a permission error into a retry. */
+export function createOfficialStandardCheck(
+  id: number, expectedMs: number, requested: string, isCurrent: () => boolean
+) {
+  let attempted = false;
+  return async (
+    primary: OfficialQualityResponse,
+    signal: AbortSignal,
+    remainingMs: number,
+    request: (timeoutMs: number) => Promise<OfficialQualityResponse>
+  ) => {
+    if (attempted || signal.aborted || !Number.isFinite(remainingMs) || remainingMs < 350 ||
+        !Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(expectedMs) || expectedMs < 90_000 ||
+        !resolveTemporaryDowngradeQuality(requested)) return null;
+    const first = sameAuthorizedTrack(primary, id);
+    if (!first || first.level === 'standard' ||
+        (first.url && !isRestrictedAudioPreview(first, expectedMs) &&
+          !isUndersizedOfficialAudio(first, expectedMs)) || !isCurrent()) return null;
+
+    attempted = true;
+    const detail = sameAuthorizedTrack(await request(Math.min(1200, Math.floor(remainingMs))), id);
+    if (signal.aborted || !isCurrent() || !detail?.url || (detail.level && detail.level !== 'standard') ||
+        isRestrictedAudioPreview(detail, expectedMs) || isUndersizedOfficialAudio(detail, expectedMs) ||
+        !Number.isFinite(Number(detail.time)) || Math.abs(Number(detail.time) - expectedMs) > 10_000 ||
+        isSuspiciousTrialAudioUrl(detail.url)) return null;
+    try {
+      const url = new URL(detail.url);
+      if (url.protocol !== 'https:' || url.username || url.password) return null;
+    } catch {
+      return null;
+    }
+    return detail;
+  };
+}
+
 export function isWeakOrDataSaverNetwork(
   connection?: { saveData?: boolean; rtt?: number; effectiveType?: string; downlink?: number },
   slowWindowActive = false
@@ -3540,9 +3600,24 @@ export class PlaybackSourceCoordinator {
                   postNeutralWindow: grantPostNeutralGdWindow,
                   soleRotatingTailExtended
                 });
-                const canSkipOfficialProbe = !inherited && Boolean(cand.fromOfficial && this.isOfficialSourceStable());
+                // A standard replacement for an unavailable quality must pass the probe before
+                // playback, even if recent official links were stable. Do not hold the other slot.
+                let canSkipOfficialProbe = !inherited && Boolean(cand.fromOfficial && this.isOfficialSourceStable());
+                if (cand.strategy === 'official-standard') {
+                  canSkipOfficialProbe = await opts.probeUrl(cand.url, {
+                    expectedDurationMs,
+                    bitrateBps: cand.br,
+                    timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
+                    signal: workerCtrl.signal
+                  }).catch(() => false);
+                  if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
+                  if (!canSkipOfficialProbe) {
+                    officialAttemptedAndFailed = true;
+                    return;
+                  }
+                }
 
-                // Official stable fast-path inside max-2 race: skip Range verification completely
+                // Already verified or stable official candidate.
                 if (canSkipOfficialProbe && !optimisticClaimed) {
                   optimisticClaimed = true;
                   optimisticVerifiedAndFinishing = true;

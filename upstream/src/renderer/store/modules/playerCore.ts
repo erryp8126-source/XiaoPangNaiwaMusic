@@ -18,6 +18,8 @@ import {
   NO_AVAILABLE_SOURCE_MESSAGE,
   PLAYBACK_BUDGET_TIMEOUT_MESSAGE,
   confirmLiveAudio,
+  createOfficialStandardCheck,
+  isUndersizedOfficialAudio,
   isWeakOrDataSaverNetwork,
   waitForPlaybackNetwork,
   watchRemotePlayback,
@@ -606,6 +608,7 @@ export const usePlayerCoreStore = defineStore(
       currentQuality: string,
       options?: {
         singleSourceOverride?: { platform: ManualSourceTargetPlatform; lxScriptId?: string };
+        canCheckStandard?: () => boolean;
       }
     ) => {
       const idStr = String(originalMusic.id || '').trim();
@@ -633,6 +636,9 @@ export const usePlayerCoreStore = defineStore(
           Boolean(settingsStore.setData?.customApiPlugin);
 
       let officialFailureEvidence: OfficialFailureEvidence = null;
+      const checkStandard = options?.canCheckStandard && isNumericNetease
+        ? createOfficialStandardCheck(numericId, expectedDurationMs, currentQuality, options.canCheckStandard)
+        : null;
       const officialProvider: SourceProviderDescriptor | null =
         isNumericNetease &&
         ((singleOverride && singleOverride.platform === 'official') ||
@@ -640,9 +646,11 @@ export const usePlayerCoreStore = defineStore(
           ? {
               key: 'official',
               isOfficial: true,
-              resolve: async ({ signal, timeoutMs, temporaryDowngrade, downgradeQuality }) => {
+              resolve: async ({ signal, timeoutMs, temporaryDowngrade, downgradeQuality, forceRefresh }) => {
                 if (signal.aborted) return null;
-                const useDowngrade = Boolean(temporaryDowngrade && downgradeQuality);
+                const started = performance.now();
+                let useDowngrade = Boolean(temporaryDowngrade && downgradeQuality);
+                let standardReplacement = false;
                 let data: any;
                 try {
                   const resp = await getMusicUrl(numericId, false, expectedDurationMs, {
@@ -659,14 +667,30 @@ export const usePlayerCoreStore = defineStore(
                   throw err;
                 }
                 if (signal.aborted) return null;
-                const detail = data?.data?.[0];
-                if (!detail?.url || isRestrictedAudioPreview(detail, expectedDurationMs)) {
+                let detail = data?.data?.[0];
+                const tooSmall = checkStandard && isUndersizedOfficialAudio(detail, expectedDurationMs);
+                if (!detail?.url || isRestrictedAudioPreview(detail, expectedDurationMs) || tooSmall) {
                   officialFailureEvidence = classifyOfficialUrlResponse(
                     data,
                     expectedDurationMs,
                     isRestrictedAudioPreview
-                  );
-                  return null;
+                  ) ?? (tooSmall ? 'official-unavailable' : null);
+                  if (!checkStandard || useDowngrade || forceRefresh || !timeoutMs) return null;
+                  try {
+                    detail = await checkStandard(data, signal, timeoutMs - (performance.now() - started),
+                      async remainingMs => (await getMusicUrl(numericId, false, expectedDurationMs, {
+                        signal, timeoutMs: remainingMs, qualityOverride: 'standard'
+                      }))?.data
+                    );
+                  } catch (err) {
+                    // Preserve the original evidence. A failed optional check is not a new timeout round.
+                    if (!signal.aborted) officialFailureEvidence ??= classifyOfficialResolveError(err);
+                    return null;
+                  }
+                  if (!detail || signal.aborted) return null;
+                  standardReplacement = true;
+                  useDowngrade = true;
+                  downgradeQuality = 'standard';
                 }
                 officialFailureEvidence = null;
                 return {
@@ -681,6 +705,7 @@ export const usePlayerCoreStore = defineStore(
                   dt: detail.dt,
                   freeTrialInfo: detail.freeTrialInfo,
                   fromOfficial: true,
+                  ...(standardReplacement ? { strategy: 'official-standard' } : {}),
                   ...(useDowngrade
                     ? {
                         temporaryDowngrade: true,
@@ -1592,7 +1617,15 @@ export const usePlayerCoreStore = defineStore(
             exactQqMid,
             qqGenAtStart,
             getOfficialFailureEvidence
-          } = await buildSources(originalMusic, settingsStore, currentQuality);
+          } = await buildSources(originalMusic, settingsStore, currentQuality, {
+            // Invoked only when the coordinator resolves this foreground selection.
+            canCheckStandard: isRealAndroidEnv && !options?.manualSourceHandoff &&
+              !originalMusic.program && !originalMusic.isDownloadedTrack &&
+              !originalMusic.manualSourceNoCache && !discardPartialAudioCache &&
+              getNativeCapabilities().supportsTemporaryQualityDowngrade
+              ? () => !preserveSourceOrder && isAndroidRequestStillCurrent('standard')
+              : undefined
+          });
           if (!playbackRequestManager.isRequestValid(requestId)) return 'cancelled';
           let autoplayBlockedDuringCoord = false;
           const resolveElectronDiskUrl = async (rawUrl = '') => {
@@ -1679,13 +1712,16 @@ export const usePlayerCoreStore = defineStore(
           });
           const isExhaustedPrefetchContextStillValid = (): boolean => {
             if (!allowExhaustedPyncmdHandoff || isIOSNativeEnv()) return false;
+            return isAndroidRequestStillCurrent('prefetch');
+          };
+          const isAndroidRequestStillCurrent = (purpose: 'prefetch' | 'standard'): boolean => {
             try {
               if (
+                !isTrustedAndroidLocalMusicServerActive() ||
                 !playbackRequestManager.isRequestValid(requestId) ||
                 userPlayIntent.value !== true ||
                 String(playMusic.value?.id ?? '') !== String(originalMusic.id ?? '') ||
                 isOfflineNow() ||
-                !isTrustedAndroidLocalMusicServerActive() ||
                 playbackSourceCoordinator.getAuthContextGeneration() !== authGenAtStart ||
                 playbackSourceCoordinator.getQqBindingGeneration() !== qqGenAtStart ||
                 playbackSourceCoordinator.getCacheEpoch() !== cacheEpochAtStart
@@ -1712,7 +1748,7 @@ export const usePlayerCoreStore = defineStore(
                 liveSourcesSnapshot !== sourcesSnapshotAtStart ||
                 liveCustomApiPlugin ||
                 liveCustomApiPlugin !== customApiPluginAtStart ||
-                !pyncmdStillEnabled ||
+                (purpose === 'prefetch' && !pyncmdStillEnabled) ||
                 SongSourceConfigManager.getConfig(originalMusic.id) != null
               ) {
                 return false;
@@ -1867,6 +1903,9 @@ export const usePlayerCoreStore = defineStore(
               if (!playbackRequestManager.isRequestValid(requestId) || signal.aborted) {
                 throw new Error('Request cancelled');
               }
+              if (cand.strategy === 'official-standard' && !isAndroidRequestStillCurrent('standard')) {
+                throw new Error('Request cancelled');
+              }
               const finalPlayUrl = cand.url;
               const isTempDowngrade = Boolean(cand.temporaryDowngrade);
               const effectiveQuality = cand.effectiveQuality || cand.quality || cand.level || currentQuality;
@@ -1883,6 +1922,7 @@ export const usePlayerCoreStore = defineStore(
                     ...(isTempDowngrade
                       ? {
                           temporaryDowngrade: true,
+                          ...(cand.strategy === 'official-standard' ? { standardReplacement: true } : {}),
                           requestedQuality: cand.requestedQuality || currentQuality,
                           effectiveQuality
                         }

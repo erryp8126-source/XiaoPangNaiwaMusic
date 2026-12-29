@@ -68,6 +68,7 @@ import {
   resolvePreparedAdjacentHandoff
 } from '../src/renderer/utils/playlistIndexSync.ts';
 import {
+  createOfficialStandardCheck,
   EARLY_OFFICIAL_PENDING_READY_WINDOW_MS,
   EARLY_OFFICIAL_PENDING_TAKEOVER_DELAY_MS,
   PlaybackSourceCoordinator
@@ -1302,6 +1303,98 @@ test('播放版本差异提示严格在真实在线时长差>10秒时显示，�
     }).visible,
     true
   );
+});
+
+test('官方标准音质补查仅对当前歌曲尝试一次，空地址、短提示和试听均须拿到完整结果', async () => {
+  for (const [duration, first] of [
+    [276338, { url: null }],
+    [276338, { url: 'https://example.invalid/prompt', size: 181521 }],
+    [258866, { url: null, freeTrialInfo: { start: 0, end: 52 } }],
+    [258866, { url: 'https://example.invalid/trial', time: 52000 }]
+  ]) {
+    const check = createOfficialStandardCheck(123, duration, 'higher', () => true);
+    const signal = new AbortController().signal;
+    const initial = { code: 200, data: [{ id: 123, code: 200, ...first }] };
+    const complete = { id: '123', url: 'https://example.invalid/standard', time: duration - 100, level: 'standard' };
+    let calls = 0;
+    const request = async ms => {
+      calls++;
+      assert.equal(ms, 1200);
+      return { code: 200, data: [complete] };
+    };
+    assert.equal(await check(initial, signal, 290, request), null);
+    assert.equal(await check(initial, signal, 5000, request), complete);
+    assert.equal(await check(initial, signal, 5000, request), null);
+    assert.equal(calls, 1);
+  }
+});
+
+test('官方标准音质补查不重试权限拒绝、错歌、已可播放或已标准音质的请求', async () => {
+  const signal = new AbortController().signal;
+  const check = createOfficialStandardCheck(123, 258866, 'lossless', () => true);
+  const unexpected = async () => assert.fail('must not issue another request');
+  const empty = { id: 123, url: null };
+  for (const detail of [
+    { id: 124 }, { level: 'standard' }, { url: 'https://example.invalid/full' },
+    { freeTrialPrivilege: { cannotListenReason: 1 } }, { code: -110 }, { code: 403 }, { code: 429 }
+  ]) {
+    assert.equal(await check({ code: 200, data: [{ ...empty, ...detail }] }, signal, 800, unexpected), null);
+  }
+  for (const code of [301, 401, 403, 429, -460]) {
+    assert.equal(await check({ code, data: [empty] }, signal, 800, unexpected), null);
+  }
+  const low = createOfficialStandardCheck(123, 258866, 'standard', () => true);
+  assert.equal(await low({ code: 200, data: [empty] }, signal, 800, unexpected), null);
+});
+
+test('官方标准音质补查拒绝二次试听、时长不符、切歌、取消及账号变化后的迟到响应', async () => {
+  const first = { code: 200, data: [{ id: 123, url: null }] };
+  for (const change of [
+    { id: 999 }, { time: 0 }, { time: 52000 }, { time: 200000 }, { size: 181521 },
+    { freeTrialInfo: {} }, { code: 403 }, { freeTrialPrivilege: { cannotListenReason: 1 } },
+    { level: 'lossless' }, { url: 'file:///music.mp3' }, { url: 'https://user@example.invalid' },
+    'cancel', 'stale'
+  ]) {
+    const controller = new AbortController();
+    let current = true;
+    const check = createOfficialStandardCheck(123, 258866, 'higher', () => current);
+    const result = await check(first, controller.signal, 610.7, async ms => {
+      assert.equal(ms, 610);
+      if (change === 'cancel') controller.abort();
+      if (change === 'stale') current = false;
+      const detail = { id: 123, time: 258866, url: 'https://example.invalid/full' };
+      return { code: 200, data: [{ ...detail, ...change }] };
+    });
+    assert.equal(result, null);
+  }
+});
+
+test('官方标准音质补查先验后播，不写高音质缓存，实测码率更新后保留临时音质说明', async () => {
+  const { buildPlaybackMeta, withAndroidStreamQuality } = await import('../src/renderer/utils/playbackMeta.ts');
+  for (const allowed of [true, false]) {
+    const pc = new PlaybackSourceCoordinator();
+    const calls = [];
+    const cacheKey = 'official-standard|higher';
+    const candidate = {
+      url: 'https://example.invalid/standard.mp3', source: 'official', strategy: 'official-standard',
+      temporaryDowngrade: true, requestedQuality: 'higher', effectiveQuality: 'standard'
+    };
+    const outcome = await pc.playWithVerificationAndFallback({
+      cacheKey, expectedDurationMs: 258866, budgetMs: 2500, fallbackProviders: [],
+      officialProvider: { key: 'official', isOfficial: true, resolve: async () => candidate },
+      probeUrl: async () => { calls.push('probe'); return allowed; },
+      startPlayer: async () => { calls.push('play'); }
+    });
+    assert.deepEqual(calls, allowed ? ['probe', 'play'] : ['probe']);
+    assert.equal(Boolean(outcome.winner), allowed);
+    assert.equal(pc.getCachedVerifiedUrl(cacheKey), null);
+  }
+  const info = { br: 128000, rawSource: 'official', temporaryDowngrade: true, effectiveQuality: 'standard' };
+  assert.match(buildPlaybackMeta(info).qualityLabel, /弱网降档/);
+  const meta = buildPlaybackMeta({ ...info, standardReplacement: true });
+  const measured = withAndroidStreamQuality(meta, { instanceId: 1, songId: '123', bitrate: 128000, source: 'official' }, 1, 123);
+  assert.match(measured.qualityLabel, /临时标准音质/);
+  assert.doesNotMatch(measured.qualityLabel, /弱网/);
 });
 
 test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超时，不凭空URL猜测VIP或版权', () => {

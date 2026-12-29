@@ -23,13 +23,15 @@ export interface PlaybackAudioMeta {
   fallbackFrom?: string;
   fromDiskCache?: boolean;
   temporaryDowngrade?: boolean;
+  standardReplacement?: boolean;
   requestedQuality?: string;
   effectiveQuality?: string;
 }
 
-function appendDowngradeTag(label: string, temporaryDowngrade?: boolean): string {
-  if (!temporaryDowngrade || label.includes('弱网降档')) return label;
-  return `${label} (弱网降档)`;
+function appendDowngradeTag(label: string, temporaryDowngrade?: boolean, standardReplacement?: boolean): string {
+  if (!temporaryDowngrade) return label;
+  const tag = standardReplacement ? '临时标准音质' : '弱网降档';
+  return label.includes(tag) ? label : `${label} (${tag})`;
 }
 
 export interface QualityInput {
@@ -74,6 +76,7 @@ export function withAndroidStreamQuality(
       ...(isDowngraded
         ? {
             temporaryDowngrade: true,
+            ...(previous?.standardReplacement ? { standardReplacement: true } : {}),
             effectiveQuality,
             requestedQuality,
             level: effectiveQuality
@@ -87,7 +90,8 @@ export function withAndroidStreamQuality(
     bitrate,
     qualityLabel: appendDowngradeTag(
       formatQualityLabel({ br: bitrate, level: isDowngraded ? effectiveQuality : undefined }),
-      isDowngraded
+      isDowngraded,
+      previous?.standardReplacement
     ),
     ...(isDowngraded ? { temporaryDowngrade: true, effectiveQuality, requestedQuality } : {})
   };
@@ -179,12 +183,15 @@ export interface BuildPlaybackMetaOptions extends QualityInput {
   fromDiskCache?: boolean;
   fallbackFrom?: string;
   temporaryDowngrade?: boolean;
+  standardReplacement?: boolean;
   requestedQuality?: string;
   effectiveQuality?: string;
 }
 
 export function buildPlaybackMeta(options: BuildPlaybackMetaOptions): PlaybackAudioMeta {
-  const qualityLabel = appendDowngradeTag(formatQualityLabel(options), options.temporaryDowngrade);
+  const qualityLabel = appendDowngradeTag(
+    formatQualityLabel(options), options.temporaryDowngrade, options.standardReplacement
+  );
   const rawSource = (options.rawSource || options.strategy || options.platform || '')
     .toLowerCase()
     .trim();
@@ -239,6 +246,7 @@ export function buildPlaybackMeta(options: BuildPlaybackMetaOptions): PlaybackAu
     ...(options.temporaryDowngrade
       ? {
           temporaryDowngrade: true,
+          ...(options.standardReplacement ? { standardReplacement: true } : {}),
           requestedQuality: options.requestedQuality,
           effectiveQuality: options.effectiveQuality
         }
