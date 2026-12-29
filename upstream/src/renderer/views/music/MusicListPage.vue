@@ -266,7 +266,7 @@
         <!-- List Content -->
         <section class="song-list-section page-padding-x mt-6">
           <div
-            v-if="filteredSongs.length === 0 && (searchKeyword || onlyOfflinePlayable)"
+            v-if="filteredSongs.length === 0 && (searchTerm || onlyOfflinePlayable)"
             class="empty-state py-16 text-center text-neutral-400"
           >
             <i
@@ -319,7 +319,7 @@
             <div v-if="placeholderHeight > 0" :style="{ height: placeholderHeight + 'px' }" />
 
             <!-- 底部加载指示器 -->
-            <div v-if="loadingList" class="flex items-center justify-center py-6 gap-2">
+            <div v-if="pendingPage" class="flex items-center justify-center py-6 gap-2">
               <n-spin :size="18" />
               <span class="text-sm text-neutral-400">{{ t('common.loading') }}</span>
             </div>
@@ -328,7 +328,7 @@
                 !hasMore &&
                 renderLimit >= allFilteredSongs.length &&
                 filteredSongs.length > 0 &&
-                !searchKeyword
+                !searchTerm
               "
               class="py-6 text-center text-sm text-neutral-300 dark:text-neutral-600"
             >
@@ -345,7 +345,7 @@
 <script setup lang="ts">
 import { useMessage } from 'naive-ui';
 import PinyinMatch from 'pinyin-match';
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
@@ -398,9 +398,10 @@ const toggleOnlyOffline = () => {
 
 const loading = ref(false);
 
-const fetchData = async () => {
+const fetchData = async (isCurrent: () => boolean) => {
   const id = route.params.id;
   const type = route.query.type;
+  loading.value = false;
 
   if (!id || type === 'dailyRecommend' || type === 'custom') return;
 
@@ -418,6 +419,7 @@ const fetchData = async () => {
     let data: any;
     if (type === 'album') {
       const res = await getAlbum(Number(id));
+      if (!isCurrent()) return;
       data = res.data;
       if (data.code === 200) {
         musicStore.setCurrentMusicList(
@@ -431,6 +433,7 @@ const fetchData = async () => {
       }
     } else if (type === 'playlist') {
       const res = await getListDetail(id.toString());
+      if (!isCurrent()) return;
       data = res.data;
       if (data.code === 200) {
         const playlist = data.playlist;
@@ -445,19 +448,24 @@ const fetchData = async () => {
       }
     }
   } catch (error) {
+    if (!isCurrent()) return;
     console.error('加载列表数据失败:', error);
     if (!isOfflineQuietError(error, offlineStore.isOffline)) {
       message.error(t('common.loadFailed'));
     }
   } finally {
-    loading.value = false;
+    if (isCurrent()) loading.value = false;
   }
 };
 
 watch(
   () => route.fullPath,
-  () => {
-    fetchData();
+  (_path, _previous, onCleanup) => {
+    let active = true;
+    onCleanup(() => {
+      active = false;
+    });
+    void fetchData(() => active);
   },
   { immediate: true }
 );
@@ -493,11 +501,13 @@ const pageSize = 40;
 const initialAnimateCount = 20; // 仅前 20 项有入场动画
 const displayedSongs = ref<SongResult[]>([]);
 const renderLimit = ref(pageSize); // DOM 渲染上限，数据全部在内存
-const loadingList = ref(false);
-const loadedIds = ref(new Set<number>());
+const pendingPage = shallowRef<Promise<boolean> | null>(null);
+const loadedIds = new Set<string>();
+let listVersion = 0;
 const isPlaylistLoading = ref(false);
 const hasMore = ref(true);
 const searchKeyword = ref('');
+const searchTerm = computed(() => (searchKeyword.value || '').trim().toLowerCase());
 const isFullPlaylistLoaded = ref(false);
 
 const isSelecting = ref(false);
@@ -523,7 +533,8 @@ const getCoverImgUrl = computed(() => {
 // 全量歌曲列表（用于"播放全部"等操作）
 const baseVisibleSongs = computed(() => {
   const sourceList = isDailyRecommend.value ? songList.value : displayedSongs.value;
-  return sourceList.filter((s) => !playerStore.dislikeList.includes(s.id));
+  const hidden = new Set(playerStore.dislikeList.map(String));
+  return sourceList.filter((s) => !hidden.has(String(s.id)));
 });
 
 const offlinePlayableCount = computed(() => {
@@ -537,7 +548,7 @@ const allFilteredSongs = computed(() => {
 
 // 队列和列表共用筛选结果，首屏渲染上限只影响显示。
 const playbackSongs = computed(() => {
-  const keyword = searchKeyword.value.trim().toLowerCase();
+  const keyword = searchTerm.value;
   if (!keyword) return allFilteredSongs.value;
   return allFilteredSongs.value.filter((song) => {
     const songName = song.name?.toLowerCase() || '';
@@ -553,19 +564,22 @@ const playbackSongs = computed(() => {
 });
 
 const filteredSongs = computed(() =>
-  searchKeyword.value ? playbackSongs.value : playbackSongs.value.slice(0, renderLimit.value)
+  searchTerm.value ? playbackSongs.value : playbackSongs.value.slice(0, renderLimit.value)
 );
 
 // 未渲染项的占位高度，让滚动条从一开始就反映真实总高度
 const estimatedItemHeight = computed(() => (isCompactLayout.value ? 50 : 70));
 const placeholderHeight = computed(() => {
-  if (searchKeyword.value) return 0;
+  if (searchTerm.value) return 0;
   const unrenderedCount = allFilteredSongs.value.length - filteredSongs.value.length;
   return Math.max(0, unrenderedCount) * estimatedItemHeight.value;
 });
 
 const resetListState = () => {
-  loadedIds.value.clear();
+  listVersion++;
+  pendingPage.value = null;
+  isPlaylistLoading.value = false;
+  loadedIds.clear();
   displayedSongs.value = [];
   hasMore.value = true;
   isFullPlaylistLoaded.value = false;
@@ -591,47 +605,48 @@ const formatSong = (item: any) => {
 };
 
 const loadSongs = async (ids: number[]) => {
-  if (ids.length === 0) return;
+  if (ids.length === 0) return true;
+  const version = listVersion;
   try {
     const { data } = await getMusicDetail(ids);
-    if (data?.songs) {
-      const { songs } = data;
-      songs.forEach((song: any) => loadedIds.value.add(song.id));
-      displayedSongs.value.push(...songs);
+    if (version !== listVersion || !Array.isArray(data?.songs)) return false;
+    const incoming: SongResult[] = [];
+    for (const song of data.songs) {
+      if (song?.id == null || loadedIds.has(String(song.id))) continue;
+      loadedIds.add(String(song.id));
+      incoming.push(song);
     }
+    displayedSongs.value.push(...incoming);
+    return true;
   } catch (error) {
-    console.error('加载歌曲失败:', error);
+    if (version === listVersion) console.error('加载歌曲失败:', error);
+    return false;
   }
 };
 
 const loadFullPlaylist = async () => {
   if (isPlaylistLoading.value || isFullPlaylistLoaded.value) return;
+  const version = listVersion;
   isPlaylistLoading.value = true;
   try {
-    if (!listInfo.value?.trackIds) {
-      isFullPlaylistLoaded.value = true;
-      return;
-    }
-    const allIds = listInfo.value.trackIds.map((item) => item.id);
-    const loadedSongIds = new Set(displayedSongs.value.map((s) => s.id as number));
-    const unloadedIds = allIds.filter((id) => !loadedSongIds.has(id));
-
-    if (unloadedIds.length === 0) {
-      isFullPlaylistLoaded.value = true;
-      return;
-    }
+    // 点播时可能仍在翻页。等这一批落入当前列表后，再找出尚未加载的歌曲。
+    if (pendingPage.value && !(await pendingPage.value)) return;
+    if (version !== listVersion) return;
+    const unloadedIds = (listInfo.value?.trackIds ?? [])
+      .map((item) => item.id)
+      .filter((id) => !loadedIds.has(String(id)));
 
     const batchSize = 500;
     for (let i = 0; i < unloadedIds.length; i += batchSize) {
       const batchIds = unloadedIds.slice(i, i + batchSize);
-      await loadSongs(batchIds);
+      if (!(await loadSongs(batchIds)) || version !== listVersion) return;
     }
     isFullPlaylistLoaded.value = true;
     hasMore.value = false;
   } catch (error) {
     console.error('加载完整播放列表失败:', error);
   } finally {
-    isPlaylistLoading.value = false;
+    if (version === listVersion) isPlaylistLoading.value = false;
   }
 };
 
@@ -670,7 +685,7 @@ const handleRemoveSong = async (songId: number) => {
 
 // 根据滚动位置计算需要渲染多少项，快速滚动也不会出现空白
 const handleScroll = (e: Event) => {
-  if (searchKeyword.value) return;
+  if (searchTerm.value) return;
 
   const target = e.target as HTMLElement;
   const { scrollTop, clientHeight } = target;
@@ -693,19 +708,21 @@ const handleScroll = (e: Event) => {
   }
 
   // 内存数据全部渲染完但还有更多数据需要从 API 加载
-  if (renderLimit.value >= allCount && !loadingList.value && hasMore.value) {
+  if (renderLimit.value >= allCount && hasMore.value) {
     loadMoreSongs();
   }
 };
 
 const loadMoreSongs = async () => {
   if (
+    pendingPage.value ||
+    isPlaylistLoading.value ||
     isFullPlaylistLoaded.value ||
-    searchKeyword.value ||
+    searchTerm.value ||
     displayedSongs.value.length >= total.value
   )
     return;
-  loadingList.value = true;
+  const version = listVersion;
   try {
     const start = displayedSongs.value.length;
     const end = Math.min(start + pageSize, total.value);
@@ -713,14 +730,15 @@ const loadMoreSongs = async () => {
       const ids = listInfo.value.trackIds
         .slice(start, end)
         .map((i) => i.id)
-        .filter((id) => !loadedIds.value.has(id));
-      if (ids.length > 0) await loadSongs(ids);
+        .filter((id) => !loadedIds.has(String(id)));
+      pendingPage.value = loadSongs(ids);
+      if (!(await pendingPage.value) || version !== listVersion) return;
     }
     hasMore.value = displayedSongs.value.length < total.value;
     // 新数据加载后扩展渲染窗口
     renderLimit.value = displayedSongs.value.length;
   } finally {
-    loadingList.value = false;
+    if (version === listVersion) pendingPage.value = null;
   }
 };
 
@@ -836,7 +854,7 @@ const handleAddToPlaylist = () => {
 const currentPlayingIndex = computed(() => {
   const currentId = playerStore.playMusic?.id;
   if (!currentId) return -1;
-  return allFilteredSongs.value.findIndex((s) => s.id === currentId);
+  return playbackSongs.value.findIndex((s) => String(s.id) === String(currentId));
 });
 
 const scrollbarRef = ref<any>(null);
@@ -911,7 +929,7 @@ watch(
     renderLimit.value = pageSize; // 重置 DOM 渲染窗口
     if (newSongs.length > 0) {
       displayedSongs.value = [...newSongs];
-      newSongs.forEach((s) => loadedIds.value.add(s.id));
+      newSongs.forEach((s) => loadedIds.add(String(s.id)));
     }
     hasMore.value = displayedSongs.value.length < total.value;
     checkCollectionStatus();
