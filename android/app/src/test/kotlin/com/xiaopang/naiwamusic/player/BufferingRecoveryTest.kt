@@ -1,5 +1,6 @@
 package com.xiaopang.naiwamusic.player
 
+import androidx.media3.common.PlaybackException
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine
 import com.xiaopang.naiwamusic.server.NeteaseApiClient
 import okhttp3.Protocol
@@ -9,6 +10,52 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BufferingRecoveryTest {
+    @Test fun audioOutputRetriesOnlyTheFirstInitializationFailureOfEachPlay() {
+        val retry = MusicPlaybackService.AudioOutputRetry()
+        val attempts = mutableListOf<Int>()
+        fun start(instance: Int) = retry.tryPrepare(
+            instance, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+            0L, true, { true }, { attempts.add(instance) }
+        )
+        assertFalse(start(0))
+        assertTrue(start(5))
+        assertFalse(start(5))
+        assertTrue(start(-6))
+        assertFalse(start(-6))
+        assertEquals(listOf(5, -6), attempts)
+    }
+
+    @Test fun audioOutputRetrySkipsPauseSupersessionAndAlreadyStartedPlayback() {
+        val retry = MusicPlaybackService.AudioOutputRetry()
+        val init = PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+        assertFalse(retry.tryPrepare(7, init, 0, false, { error("paused") }, { fail() }))
+        assertFalse(retry.tryPrepare(7, init, 0, true, { false }, { fail() }))
+        assertFalse(retry.tryPrepare(7, init, 6500, true, { error("mid-track") }, { fail() }))
+        assertTrue(retry.tryPrepare(7, init, 0, true, { true }, {}))
+    }
+
+    @Test fun audioOutputRetryDoesNotMaskNetworkDecodeOrOutputWriteErrors() {
+        val retry = MusicPlaybackService.AudioOutputRetry()
+        for (code in listOf(
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+        )) {
+            assertFalse(retry.tryPrepare(5, code, 0, true, { error("unrelated failure") }, { fail() }))
+        }
+    }
+
+    @Test fun audioOutputRetryIsBoundedEvenIfPreparationThrowsOrReenters() {
+        val retry = MusicPlaybackService.AudioOutputRetry()
+        val init = PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+        assertFalse(retry.tryPrepare(9, init, 0, true, { true }) {
+            assertFalse(retry.tryPrepare(9, init, 0, true, { true }, { fail() }))
+            throw IllegalStateException("released")
+        })
+        assertFalse(retry.tryPrepare(9, init, 0, true, { true }, { fail() }))
+    }
+
     @Test fun switchPauseMatchesOnlyTheOutgoingInstanceWhileForegrounded() {
         val pending = MusicPlaybackService.SwitchPause(7, "A", "B")
         assertTrue(pending.appliesTo(7, "A", foreground = true, paused = false))

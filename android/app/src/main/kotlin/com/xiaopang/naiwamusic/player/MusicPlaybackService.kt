@@ -1582,6 +1582,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     @Volatile
     private var currentInstanceId: Int = 0
+    private val audioOutputRetry = AudioOutputRetry()
     private var nativeInstanceSeq: Int = 0
     @Volatile
     private var progress = BufferingRecovery.Progress(0, "")
@@ -1686,6 +1687,32 @@ class MusicPlaybackService : MediaSessionService() {
     )
     private var pendingPreparation: Preparation? = null
     private val prefetchGate = NextTrackPrefetchGate()
+    /** A transient failure creating AudioTrack is local to the device, even for a remote item. */
+    internal class AudioOutputRetry {
+        private var attemptedInstance: Int? = null
+
+        fun tryPrepare(
+            instanceId: Int,
+            errorCode: Int,
+            positionMs: Long,
+            playRequested: Boolean,
+            stillCurrent: () -> Boolean,
+            prepare: () -> Unit
+        ): Boolean {
+            if (errorCode != PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                instanceId == 0 || attemptedInstance == instanceId || positionMs != 0L ||
+                !playRequested || !stillCurrent()
+            ) return false
+            attemptedInstance = instanceId
+            return try {
+                prepare()
+                true
+            } catch (_: IllegalStateException) {
+                false
+            }
+        }
+    }
+
     internal data class LoadErrorTarget(
         val requestUrl: String?,
         val redirectedUrl: String?,
@@ -2392,17 +2419,34 @@ class MusicPlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                playedStreams.invalidateSong(currentSongId)
                 cancelBufferingTimeout()
                 Log.e(TAG, "ExoPlayer error: ${error.errorCodeName} - ${error.message}")
+                val resumePositionMs = seeks.position(
+                    currentInstanceId, exoPlayer.currentPosition, (cachedPositionSec * 1000).toLong()
+                )
+                // Reprepare the same item synchronously. Never force play, clear its URL or restart a paused song.
+                if (audioOutputRetry.tryPrepare(
+                        instanceId = currentInstanceId,
+                        errorCode = error.errorCode,
+                        positionMs = resumePositionMs,
+                        playRequested = !userPaused && exoPlayer.playWhenReady,
+                        stillCurrent = {
+                            exoPlayer.playerError === error && exoPlayer.playbackState == Player.STATE_IDLE &&
+                                interruptedRetryInstanceId != currentInstanceId && currentPlayUrl.isNotBlank() &&
+                                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() == currentPlayUrl
+                        },
+                        prepare = { exoPlayer.prepare() }
+                    )
+                ) {
+                    Log.i(TAG, "Retrying AudioTrack initialization once on the current item")
+                    return
+                }
+                playedStreams.invalidateSong(currentSongId)
                 val rejected = shouldInvalidateResolvedUrlOnError(error)
                 if (rejected) {
                     resolvedUrlCache.invalidateSong(currentSongId)
                     runCatching { NaiwaApp.instance.unblockEngine.invalidateExhaustedPyncmdHandoffForSong(currentSongId) }
                 }
-                val resumePositionMs = seeks.position(
-                    currentInstanceId, exoPlayer.currentPosition, (cachedPositionSec * 1000).toLong()
-                )
                 snapshotPlayerState()
                 uiHandler.removeCallbacks(progressTicker)
                 val lostTransport = !hasOnlineNetwork()
