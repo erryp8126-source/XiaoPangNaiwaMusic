@@ -269,6 +269,16 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     // MARK: - WKNavigationDelegate & WKUIDelegate
 
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        guard webView === self.webView, prompt == "naiwa.readSecret", let key = defaultText else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(jsBridge.readSecretForMainFrame(key, frame: frame))
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         needsRecoveryAfterProcessTermination = false
         injectSafeAreaCssVars()

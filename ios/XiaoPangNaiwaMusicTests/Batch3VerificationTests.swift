@@ -1099,6 +1099,8 @@ final class Batch3VerificationTests: XCTestCase {
         XCTAssertTrue(getPendingRes.0)
         let decodedPending = (try? JSONSerialization.jsonObject(with: Data(getPendingRes.1.utf8), options: [.fragmentsAllowed])) as? String
         XCTAssertEqual(decodedPending, "IOS8-K9M2-P4Q7-R5T6")
+        XCTAssertFalse(bridge.makeInjectionScript().source.contains("IOS8-K9M2-P4Q7-R5T6"),
+                       "A persistent Keychain value must not be embedded in the page bootstrap")
 
         // 2. Keychain 写入失败时：async 接口必须真实返回 "false"，不得落盘，且能安全中止后续切换
         store.testForceWriteFailure = true

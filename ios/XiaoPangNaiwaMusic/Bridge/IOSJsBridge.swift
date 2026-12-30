@@ -23,8 +23,6 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
     private let audioManager: AudioPlayerManager
     private let storageManager: LocalMusicAndDownloadManager
     private let secureStore: SecureKeychainStore
-    private let secretKeysLock = NSLock()
-    private var trackedSecretKeys: Set<String> = Set(IOSJsBridge.defaultKnownSecretKeys)
 
     private let onStatusBarStyle: (Bool) -> Void
     private let onOpenExternalUrl: (String) -> Void
@@ -102,12 +100,6 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         let audioStateJson = audioManager.getStateJson()
         let activeTrackJson = audioManager.getActiveTrackJson()
         let initialExternalAudio = isAudioOutputExternal() ? "true" : "false"
-        secretKeysLock.lock()
-        let keysSnapshot = Array(trackedSecretKeys)
-        secretKeysLock.unlock()
-        let preloadedSecrets = secureStore.preloadKnownSecrets(keysSnapshot)
-        let secretsData = (try? JSONSerialization.data(withJSONObject: preloadedSecrets)) ?? Data("{}".utf8)
-        let secretsJson = String(data: secretsData, encoding: .utf8) ?? "{}"
 
         let js = """
         (function() {
@@ -129,7 +121,9 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
           var _audioState = \(audioStateJson);
           var _activeTrack = \(activeTrackJson);
           var _audioOutputExternal = \(initialExternalAudio);
-          var _secureSecrets = \(secretsJson);
+          // Never serialize Keychain contents into a document-start script.
+          var _secureSecrets = Object.create(null);
+          var readNativeSecret = window.prompt && window.prompt.bind(window);
 
           function post(method, payload) {
             try {
@@ -274,12 +268,14 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             },
             secureGetSecret: function(key) {
               var k = String(key || '');
-              return k && Object.prototype.hasOwnProperty.call(_secureSecrets, k) ? String(_secureSecrets[k] || '') : '';
+              if (!k) return '';
+              if (Object.prototype.hasOwnProperty.call(_secureSecrets, k)) return _secureSecrets[k];
+              return readNativeSecret ? String(readNativeSecret('naiwa.readSecret', k) || '') : '';
             },
             secureRemoveSecret: function(key) {
               var k = String(key || '');
               if (!k) return false;
-              delete _secureSecrets[k];
+              _secureSecrets[k] = '';
               post('secureRemoveSecret', { key: k });
               return true;
             },
@@ -402,11 +398,12 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         case "secureSetSecret":
             let key = (payload["key"] as? String) ?? ""
             let value = (payload["value"] as? String) ?? ""
-            recordTrackedSecretKey(key)
+            guard Self.defaultKnownSecretKeys.contains(key) else { return }
             _ = secureStore.setSecret(key: key, value: value)
             notifyRefreshUserScripts()
         case "secureRemoveSecret":
             let key = (payload["key"] as? String) ?? ""
+            guard Self.defaultKnownSecretKeys.contains(key) else { return }
             _ = secureStore.removeSecret(key: key)
             notifyRefreshUserScripts()
         case "clearNeteaseCookies":
@@ -569,19 +566,18 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
             case "secure-set-secret":
                 let sKey = (payload["key"] as? String) ?? ""
                 let sVal = (payload["value"] as? String) ?? ""
-                let ok = self.secureStore.setSecret(key: sKey, value: sVal)
+                let ok = Self.defaultKnownSecretKeys.contains(sKey) && self.secureStore.setSecret(key: sKey, value: sVal)
                 if ok {
-                    self.recordTrackedSecretKey(sKey)
                     self.notifyRefreshUserScripts()
                 }
                 self.callbackDispatcher(callbackId, true, ok ? "true" : "false")
             case "secure-get-secret":
                 let sKey = (payload["key"] as? String) ?? ""
-                let sVal = self.secureStore.getSecret(key: sKey)
+                let sVal = Self.defaultKnownSecretKeys.contains(sKey) ? self.secureStore.getSecret(key: sKey) : ""
                 self.callbackDispatcher(callbackId, true, self.jsonQuote(sVal))
             case "secure-remove-secret":
                 let sKey = (payload["key"] as? String) ?? ""
-                let ok = self.secureStore.removeSecret(key: sKey)
+                let ok = Self.defaultKnownSecretKeys.contains(sKey) && self.secureStore.removeSecret(key: sKey)
                 if ok {
                     self.notifyRefreshUserScripts()
                 }
@@ -831,12 +827,12 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         callbackDispatcher(callbackId, true, jsonString(resp))
     }
 
-    private func recordTrackedSecretKey(_ key: String) {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        secretKeysLock.lock()
-        trackedSecretKeys.insert(trimmed)
-        secretKeysLock.unlock()
+    func readSecretForMainFrame(_ key: String, frame: WKFrameInfo) -> String? {
+        let origin = frame.securityOrigin
+        guard Self.defaultKnownSecretKeys.contains(key),
+              Self.isTrustedScriptMessageOrigin(isMainFrame: frame.isMainFrame, protocol: origin.protocol,
+                 host: origin.host, port: origin.port, expectedPort: httpServer.port) else { return nil }
+        return secureStore.getSecret(key: key)
     }
 
     private func notifyRefreshUserScripts() {
