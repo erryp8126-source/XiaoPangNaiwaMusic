@@ -239,6 +239,33 @@ class PlatformAuthProxy internal constructor(
             return null
         }
 
+        internal fun sanitizeBilibiliCookieHeader(rawCookie: String?): String {
+            val trimmed = rawCookie?.trim().orEmpty()
+            if (trimmed.isEmpty()) return ""
+            val rawJar = LinkedHashMap<String, String>()
+            trimmed.split(';').forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val k = part.substring(0, idx).trim()
+                    val v = part.substring(idx + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty() &&
+                        !k.contains('\r') && !k.contains('\n') &&
+                        !v.contains('\r') && !v.contains('\n')
+                    ) {
+                        rawJar[k] = v
+                    }
+                }
+            }
+            val filtered = LinkedHashMap<String, String>()
+            for (key in BILIBILI_KEYS) {
+                val matched = rawJar.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+                if (matched != null && matched.value.isNotEmpty()) {
+                    filtered[key] = matched.value
+                }
+            }
+            return formatCookieMap(filtered)
+        }
+
         internal fun computeQqPtqrToken(qrsig: String): Int {
             var e = 0
             for (ch in qrsig) {
@@ -828,7 +855,7 @@ class PlatformAuthProxy internal constructor(
     }
 
     private fun handleBilibiliNav(params: Map<String, String>): Pair<Int, String> {
-        val cookie = params["cookie"]?.trim().orEmpty()
+        val cookie = sanitizeBilibiliCookieHeader(params["cookie"])
         if (cookie.isEmpty()) {
             return 401 to gson.toJson(mapOf("code" to 401, "message" to "B 站尚未绑定"))
         }
@@ -840,7 +867,7 @@ class PlatformAuthProxy internal constructor(
     }
 
     private fun fetchBilibiliFavFolders(params: Map<String, String>): String {
-        val cookie = params["cookie"]?.trim().orEmpty()
+        val cookie = sanitizeBilibiliCookieHeader(params["cookie"])
         var uid = params["uid"]?.trim().orEmpty()
         if (uid.isEmpty() && cookie.isNotEmpty()) {
             uid = extractBilibiliCookieMap(emptyList(), null).ifEmpty {
@@ -883,7 +910,7 @@ class PlatformAuthProxy internal constructor(
         val mediaId = params["mediaId"]?.trim().orEmpty()
         val pn = params["pn"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         val ps = params["ps"]?.toIntOrNull()?.coerceIn(1, 20) ?: 20
-        val cookie = params["cookie"]?.trim().orEmpty()
+        val cookie = sanitizeBilibiliCookieHeader(params["cookie"])
         if (mediaId.isEmpty()) {
             return gson.toJson(mapOf("code" to 400, "items" to emptyList<Any>(), "message" to "缺少收藏夹 ID"))
         }
@@ -923,7 +950,7 @@ class PlatformAuthProxy internal constructor(
     private fun resolveBilibiliAudio(params: Map<String, String>): String {
         val bvid = params["bvid"]?.trim().orEmpty()
         var cid = params["cid"]?.toLongOrNull() ?: 0L
-        val cookie = params["cookie"]?.trim().orEmpty()
+        val cookie = sanitizeBilibiliCookieHeader(params["cookie"])
         if (bvid.isEmpty()) {
             return gson.toJson(mapOf("code" to 400, "message" to "缺少 bvid"))
         }

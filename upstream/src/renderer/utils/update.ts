@@ -46,16 +46,45 @@ const CACHE_EXPIRE_TIME = 1000 * 60 * 10; // 10分钟过期
 // 请求配置
 const REQUEST_TIMEOUT = 2000; // 2秒超时
 
+const PRIVATE_PROXY_HOST_RE =
+  /^(?:localhost|.*\.localhost|.*\.local|.*\.internal|\[?::1\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|\d{1,3}(?:\.\d{1,3}){3})$/i;
+
+export function sanitizeGithubProxyNodeUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
+    if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || PRIVATE_PROXY_HOST_RE.test(host)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 从缓存获取代理节点
  */
 const getCachedProxyNodes = (): { nodes: string[]; timestamp: number } | null => {
-  const cached = localStorage.getItem(CACHE_KEY);
-  if (cached) {
-    const { nodes, timestamp } = JSON.parse(cached);
-    if (Date.now() - timestamp < CACHE_EXPIRE_TIME) {
-      return { nodes, timestamp };
+  try {
+    const cached = localStorage.getItem(CACHE_KEY);
+    if (cached) {
+      const { nodes, timestamp } = JSON.parse(cached);
+      if (Array.isArray(nodes) && Date.now() - timestamp < CACHE_EXPIRE_TIME) {
+        const safeNodes = nodes
+          .map((item) => sanitizeGithubProxyNodeUrl(item))
+          .filter((item): item is string => Boolean(item));
+        if (safeNodes.length > 0) {
+          return { nodes: safeNodes, timestamp };
+        }
+      }
     }
+  } catch {
+    // ignore corrupt cache
   }
   return null;
 };
@@ -88,16 +117,18 @@ export const getProxyNodes = async (): Promise<string[]> => {
     const { data } = await axios.get<ProxyResponse>('https://api.akams.cn/github', {
       timeout: REQUEST_TIMEOUT
     });
-    if (data.code === 200) {
-      // 按速度排序并获取前10个节点
-      const nodes = data.data
-        .sort((a, b) => b.speed - a.speed)
-        .slice(0, 10)
-        .map((node) => node.url);
+    if (data.code === 200 && Array.isArray(data.data)) {
+      // 按速度排序并严格校验节点必须是公网 HTTPS 源，取前 10 个
+      const nodes = [...data.data]
+        .sort((a, b) => (Number(b.speed) || 0) - (Number(a.speed) || 0))
+        .map((node) => sanitizeGithubProxyNodeUrl(node?.url))
+        .filter((url): url is string => Boolean(url))
+        .slice(0, 10);
 
-      // 缓存节点
-      cacheProxyNodes(nodes);
-      return nodes;
+      if (nodes.length > 0) {
+        cacheProxyNodes(nodes);
+        return nodes;
+      }
     }
   } catch (error) {
     console.error('获取代理节点失败:', error);

@@ -326,4 +326,35 @@ class EmbeddedHttpServerTest {
             assertFalse("Diagnostics JSON leaked forbidden substring: $forbidden", diagJson.contains(forbidden, ignoreCase = true))
         }
     }
+
+    @Test
+    fun validateContentLengthHeaderEnforces2MbLimitAndRejectsMalformedValues() {
+        assertEquals(0, EmbeddedHttpServer.validateContentLengthHeader(null))
+        assertEquals(0, EmbeddedHttpServer.validateContentLengthHeader("  "))
+        assertEquals(1024, EmbeddedHttpServer.validateContentLengthHeader("1024"))
+        assertEquals(
+            EmbeddedHttpServer.MAX_REQUEST_BODY_BYTES,
+            EmbeddedHttpServer.validateContentLengthHeader(EmbeddedHttpServer.MAX_REQUEST_BODY_BYTES.toString())
+        )
+
+        var threwOversize = false
+        try {
+            EmbeddedHttpServer.validateContentLengthHeader((EmbeddedHttpServer.MAX_REQUEST_BODY_BYTES + 1).toString())
+        } catch (_: EmbeddedHttpServer.Companion.PayloadTooLargeException) {
+            threwOversize = true
+        }
+        assertTrue("Expected >2MB Content-Length to throw PayloadTooLargeException", threwOversize)
+
+        for (bad in listOf("-1", "abc", "12.34", "999999999999999999999999")) {
+            var threwBad = false
+            try {
+                EmbeddedHttpServer.validateContentLengthHeader(bad)
+            } catch (_: EmbeddedHttpServer.Companion.BadRequestBodyException) {
+                threwBad = true
+            } catch (_: EmbeddedHttpServer.Companion.PayloadTooLargeException) {
+                threwBad = true
+            }
+            assertTrue("Expected malformed Content-Length '$bad' to be rejected", threwBad)
+        }
+    }
 }

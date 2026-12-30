@@ -113,6 +113,7 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         (function() {
           if (!window.location) return;
           if (window.location.protocol !== 'http:' || window.location.hostname !== '127.0.0.1') return;
+          if (String(window.location.port || '') !== '\(httpServer.port)') return;
           if (window.AlgerAndroid) return;
           window.__ALGER_PLATFORM__ = 'ios';
           var _capabilities = {
@@ -315,7 +316,26 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     }
 
+    internal static func isTrustedScriptMessageOrigin(
+        isMainFrame: Bool,
+        protocol scheme: String,
+        host: String,
+        port: Int,
+        expectedPort: Int
+    ) -> Bool {
+        guard isMainFrame, expectedPort > 0 else { return false }
+        return scheme.lowercased() == "http" && host == "127.0.0.1" && port == expectedPort
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard Self.isTrustedScriptMessageOrigin(
+            isMainFrame: message.frameInfo.isMainFrame,
+            protocol: origin.protocol,
+            host: origin.host,
+            port: origin.port,
+            expectedPort: httpServer.port
+        ) else { return }
         guard let body = message.body as? [String: Any],
               let method = body["method"] as? String else { return }
         let payload = (body["payload"] as? [String: Any]) ?? [:]
@@ -766,6 +786,15 @@ final class IOSJsBridge: NSObject, WKScriptMessageHandler {
         let requestScope = (payload["scope"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isCustomLx = (requestScope == "lx")
         let isSyncRequest = (requestScope == "sync")
+        guard isCustomLx || isSyncRequest else {
+            callbackDispatcher(callbackId, true, jsonString([
+                "statusCode": 403,
+                "headers": [String: String](),
+                "body": "Blocked HTTP proxy request: explicit scope (lx or sync) is required",
+                "finalUrl": url
+            ]))
+            return
+        }
         var headers = [String: String]()
         if let rawH = payload["headers"] as? [String: Any] {
             for (k, v) in rawH where !(v is NSNull) {

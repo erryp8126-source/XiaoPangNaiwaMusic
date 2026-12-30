@@ -100,6 +100,23 @@ export const getDefaultWebApiBaseUrl = (): string => {
   return DEFAULT_CLOUD_WEB_API;
 };
 
+export function isValidCustomWebApiUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return !/[\s\r\n\0]/.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export const resolveBaseURL = () => {
   if (window.electron) {
     return desktopMusicApi?.baseURL || '';
@@ -108,7 +125,7 @@ export const resolveBaseURL = () => {
     return getAndroidApiBaseUrl();
   }
   const pwaApi = typeof localStorage !== 'undefined' ? localStorage.getItem('alger_pwa_api_url')?.trim() : '';
-  if (pwaApi) {
+  if (pwaApi && isValidCustomWebApiUrl(pwaApi)) {
     return pwaApi.replace(/\/+$/, '');
   }
   return getDefaultWebApiBaseUrl();
@@ -132,9 +149,9 @@ const shouldUseCookieHeader = (urlBase: string | undefined): boolean => {
   if (isAndroid()) return true;
   const clean = String(urlBase || '')
     .trim()
-    .toLowerCase()
     .replace(/\/+$/, '');
-  return clean === '/api' || /^https:\/\/[a-z0-9.-]+\.netlify\.app\/api$/.test(clean);
+  // W6: 所有合法 HTTPS 或同源路径均通过请求头传递凭据，避免将 MUSIC_U 拼入 GET 查询参数
+  return isValidCustomWebApiUrl(clean);
 };
 
 // 请求拦截器
@@ -156,12 +173,19 @@ request.interceptors.request.use(
     } else {
       config.baseURL = resolveBaseURL();
       if (isElectron) authorizeDesktopRequest(config);
-      // 访问本机内置回环代理时自动携带每进程随机鉴权令牌，防止同机外部网页/应用越权访问
-      if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
-        const localToken = getAndroidLocalAuthToken();
-        if (localToken) {
-          config.headers = config.headers || ({} as any);
-          (config.headers as any)['X-Alger-Token'] = localToken;
+      // 访问本机内置回环代理时严格核对精确 origin + 端口后才携带每进程随机鉴权令牌，防止被构造前缀或同机其他端口截获
+      if (isAndroid() && typeof config.baseURL === 'string') {
+        const expectedLocalOrigin = getAndroidLocalServerUrl();
+        if (
+          expectedLocalOrigin &&
+          STRICT_LOOPBACK_ORIGIN_REGEX.test(expectedLocalOrigin) &&
+          config.baseURL.replace(/\/+$/, '') === expectedLocalOrigin
+        ) {
+          const localToken = getAndroidLocalAuthToken();
+          if (localToken) {
+            config.headers = config.headers || ({} as any);
+            (config.headers as any)['X-Alger-Token'] = localToken;
+          }
         }
       }
     }

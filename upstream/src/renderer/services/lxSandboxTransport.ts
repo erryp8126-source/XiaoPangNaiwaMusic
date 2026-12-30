@@ -459,6 +459,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
   }
 
   window.addEventListener('message', async function (event) {
+    if (event.source !== window.parent) return;
     var env = event.data;
     if (!env || env.__lxSandboxToken !== sessionToken || !env.payload) return;
     var msg = env.payload;

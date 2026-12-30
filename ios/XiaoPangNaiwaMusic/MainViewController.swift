@@ -74,8 +74,14 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             onStatusBarStyle: { [weak self] isDark in
                 self?.applyStatusBarStyle(isDark: isDark)
             },
-            onOpenExternalUrl: { urlStr in
-                guard let url = URL(string: urlStr) else { return }
+            onOpenExternalUrl: { [weak self] urlStr in
+                guard let self = self,
+                      let url = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      IOSJsBridge.shouldOpenExternalBrowser(
+                          for: url,
+                          localPort: self.services.httpServer.port,
+                          isLinkOrNewWindow: true
+                      ) else { return }
                 UIApplication.shared.open(url)
             },
             onShowToast: { [weak self] msg in

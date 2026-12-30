@@ -120,6 +120,10 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
         return candidate
     }
 
+    internal static let allowedDownloadExts: Set<String> = [
+        "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus", "mp4"
+    ]
+
     func enqueueDownload(_ payload: [String: Any]) -> Bool {
         let urlStr = (payload["url"] as? String) ?? ""
         let rawName = ((payload["filename"] as? String) ?? (payload["name"] as? String) ?? "song_\(Int(Date().timeIntervalSince1970))")
@@ -129,7 +133,11 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
         let songInfo = (payload["songInfo"] as? [String: Any]) ?? [:]
         let songId = "\(songInfo["id"] ?? payload["id"] ?? finalFilename)"
 
-        guard let url = URL(string: urlStr), MusicUnblockEngine.isSafePublicHttpUrl(url) else {
+        guard !finalFilename.contains("/"),
+              !finalFilename.contains("\\"),
+              !finalFilename.contains(".."),
+              let url = URL(string: urlStr),
+              MusicUnblockEngine.isSafePublicHttpUrl(url) else {
             emitDownloadFailed(
                 songId: songId,
                 filename: finalFilename,
@@ -141,7 +149,17 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
 
         downloadQueue.async { [weak self] in
             guard let self = self else { return }
-            let destUrl = self.getDownloadDir().appendingPathComponent(finalFilename)
+            let downloadRoot = self.getDownloadDir().standardizedFileURL
+            let destUrl = downloadRoot.appendingPathComponent(finalFilename).standardizedFileURL
+            guard destUrl.deletingLastPathComponent().path == downloadRoot.path else {
+                self.emitDownloadFailed(
+                    songId: songId,
+                    filename: finalFilename,
+                    songInfo: songInfo,
+                    error: "非法的下载目标路径"
+                )
+                return
+            }
             var req = URLRequest(url: url, timeoutInterval: 60)
             req.setValue(MusicUnblockEngine.defaultUA, forHTTPHeaderField: "User-Agent")
             if urlStr.contains("bilivideo") || urlStr.contains("bilibili") {
@@ -323,7 +341,15 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
 
         do {
             let fm = FileManager.default
-            let parentDir = ctx.destUrl.deletingLastPathComponent()
+            let downloadDir = getDownloadDir().standardizedFileURL.resolvingSymlinksInPath()
+            let resolvedParent = ctx.destUrl.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            guard resolvedParent.path == downloadDir.path,
+                  Self.allowedDownloadExts.contains(ctx.destUrl.pathExtension.lowercased()) else {
+                emitDownloadFailed(songId: ctx.songId, filename: ctx.finalFilename,
+                                   songInfo: ctx.songInfo, error: "下载目标路径不合法")
+                return
+            }
+            let parentDir = downloadDir
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
             let staging = parentDir.appendingPathComponent(".\(UUID().uuidString)").appendingPathExtension(ctx.destUrl.pathExtension)
             try fm.moveItem(at: location, to: staging)
@@ -861,16 +887,34 @@ final class LocalMusicAndDownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     private func sanitizeFilename(_ name: String) -> String {
-        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r")
-        return name.components(separatedBy: illegal).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t").union(.controlCharacters)
+        var cleaned = name.components(separatedBy: illegal).joined(separator: "_")
+        while cleaned.contains("..") {
+            cleaned = cleaned.replacingOccurrences(of: "..", with: "_")
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        return cleaned.isEmpty ? "song" : String(cleaned.prefix(160))
     }
 
-    private func guessExtension(from urlStr: String, fallback: String) -> String {
+    internal func guessExtension(from urlStr: String, fallback: String) -> String {
+        if let parsedUrl = URL(string: urlStr) {
+            let pathExt = parsedUrl.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if Self.allowedDownloadExts.contains(pathExt) {
+                return pathExt
+            }
+        }
         let lower = urlStr.lowercased()
-        for ext in ["flac", "m4a", "aac", "wav", "ogg", "mp3"] {
+        for ext in ["flac", "m4a", "aac", "wav", "ogg", "opus", "mp4", "mp3"] {
             if lower.contains(".\(ext)") { return ext }
         }
-        return fallback.isEmpty ? "mp3" : fallback.lowercased()
+        let cleanedFallback = fallback
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        if Self.allowedDownloadExts.contains(cleanedFallback) {
+            return cleanedFallback
+        }
+        return "mp3"
     }
 
     private func emitEvent(_ channel: String, _ dict: [String: Any]) {

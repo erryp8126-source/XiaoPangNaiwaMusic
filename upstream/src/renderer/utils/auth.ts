@@ -8,6 +8,7 @@
 import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import {
   getNativeNeteaseCookieFromStore,
+  hasNativeSecretStore,
   isAndroid,
   nativeSecureGetSecret,
   nativeSecureRemoveSecret,
@@ -105,13 +106,13 @@ export function persistNeteaseAuthToken(token: string): void {
   if (clean !== prev) {
     playbackSourceCoordinator.bumpAuthContext();
   }
-  if (isAndroid()) {
+  if (hasNativeSecretStore()) {
     nativeSecureSetSecret(NATIVE_NETEASE_COOKIE_SECRET_KEY, clean);
   }
 }
 
 /**
- * 清理前端及 Android Keystore 中保存的登录 Token
+ * 清理前端及原生/桌面安全凭据库中保存的登录 Token
  */
 export function removeNeteaseAuthToken(): void {
   try {
@@ -120,7 +121,7 @@ export function removeNeteaseAuthToken(): void {
     // ignore
   }
   playbackSourceCoordinator.bumpAuthContext();
-  if (isAndroid()) {
+  if (hasNativeSecretStore()) {
     nativeSecureRemoveSecret(NATIVE_NETEASE_COOKIE_SECRET_KEY);
   }
 }

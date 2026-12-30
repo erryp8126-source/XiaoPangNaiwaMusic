@@ -83,9 +83,15 @@ object SafeHttpGuard {
         "netlify.app"
     )
 
-    // 自定义 LX 音源仅屏蔽本地敏感主机与云同步域，放开第三方公网解析域名（仍全量强制公网 IP + 重定向 SSRF 防护）
+    // 自定义 LX 音源屏蔽本地敏感主机、云同步域与平台托管域，放开第三方公网解析域名（仍全量强制公网 IP + 重定向 SSRF 防护）
     val CUSTOM_LX_BLOCKED_DOMAINS = setOf(
         "supabase.co",
+        "github.com",
+        "githubusercontent.com",
+        "jianguoyun.com",
+        "infini-cloud.net",
+        "teracloud.jp",
+        "netlify.app",
         "localhost",
         "local",
         "internal"
@@ -94,7 +100,7 @@ object SafeHttpGuard {
     const val MAX_PROBE_URL_LENGTH = 2048
     private val AUTHORITY_USERINFO_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*@""")
 
-    private val REDIRECT_CODES = setOf(301, 302, 307, 308)
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
     fun isAllowedDomain(host: String, allowedSuffixes: Set<String>): Boolean {
         val clean = host.lowercase().trim().trimEnd('.')
@@ -644,8 +650,11 @@ object SafeHttpGuard {
                 nextBuilder.removeHeader("Authorization")
                 nextBuilder.removeHeader("Cookie")
                 nextBuilder.removeHeader("apikey")
+                nextBuilder.removeHeader("X-Alger-Token")
+                nextBuilder.removeHeader("X-Netease-Cookie")
+                nextBuilder.removeHeader("Proxy-Authorization")
             }
-            if ((code == 301 || code == 302) &&
+            if ((code == 301 || code == 302 || code == 303) &&
                 currentReq.method != "GET" &&
                 currentReq.method != "HEAD"
             ) {

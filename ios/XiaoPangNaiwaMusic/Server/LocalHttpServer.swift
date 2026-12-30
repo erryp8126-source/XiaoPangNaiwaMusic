@@ -12,7 +12,8 @@ import CryptoKit
 /// 3. `/local-file` 与 `/local-cover` 严格校验音频扩展名与 Documents 规范化目录边界
 final class LocalHttpServer {
     internal static let maxHeaderBytes = 16 * 1024
-    internal static let maxBodyBytes = 16 * 1024 * 1024
+    internal static let maxBodyBytes = 2 * 1024 * 1024
+    internal static let maxConcurrentConnections = 32
     internal static let connectionReceiveTimeoutSec: TimeInterval = 15.0
     private static let fileStreamChunkBytes = 256 * 1024
     private static let allowedAudioExts: Set<String> = [
@@ -71,6 +72,8 @@ final class LocalHttpServer {
     private let lifecycleQueue = DispatchQueue(label: "com.xiaopang.naiwamusic.httpserver.lifecycle")
     private let stateLock = NSLock()
     private let lifecycleLock = NSLock()
+    private let activeConnectionsLock = NSLock()
+    private var activeConnections: Int = 0
 
     let authToken: String
     private var _listener: NWListener?
@@ -384,27 +387,87 @@ final class LocalHttpServer {
         return .partial(start: start, end: end)
     }
 
+    private func acquireConnectionSlot() -> Bool {
+        activeConnectionsLock.lock()
+        defer { activeConnectionsLock.unlock() }
+        guard activeConnections < Self.maxConcurrentConnections else { return false }
+        activeConnections += 1
+        return true
+    }
+
+    private func releaseConnectionSlot() {
+        activeConnectionsLock.lock()
+        if activeConnections > 0 { activeConnections -= 1 }
+        activeConnectionsLock.unlock()
+    }
+
     private func handleConnection(_ conn: NWConnection) {
+        guard acquireConnectionSlot() else {
+            conn.cancel()
+            return
+        }
+        let slotReleased = ConnectionReceiveGuard()
+        let releaseSlot: () -> Void = { [weak self] in
+            if slotReleased.markFinished() {
+                self?.releaseConnectionSlot()
+            }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                releaseSlot()
+            default:
+                break
+            }
+        }
         let receiveGuard = ConnectionReceiveGuard()
         let timeoutWork = DispatchWorkItem { [weak conn] in
             if receiveGuard.markFinished() {
                 conn?.cancel()
+                releaseSlot()
             }
         }
         receiveGuard.attachTimeout(timeoutWork)
         connectionQueue.asyncAfter(deadline: .now() + Self.connectionReceiveTimeoutSec, execute: timeoutWork)
         conn.start(queue: connectionQueue)
-        receiveFullRequest(conn: conn, accumulated: Data(), receiveGuard: receiveGuard)
+        receiveFullRequest(conn: conn, accumulated: Data(), receiveGuard: receiveGuard, releaseSlot: releaseSlot)
     }
 
-    private func receiveFullRequest(conn: NWConnection, accumulated: Data, receiveGuard: ConnectionReceiveGuard) {
+    private func preflightHeaderAccessCheck(buffer: Data) -> HttpResponse? {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = buffer.range(of: sep) else { return nil }
+        let headerOnly = Data(buffer[..<range.upperBound])
+        guard let req = parseHttpRequest(headerOnly) else { return nil }
+        if let origin = req.headers["origin"], !isTrustedOrigin(origin) {
+            return jsonResponse(status: 403, obj: ["code": 403, "msg": "Forbidden Origin"])
+        }
+        if req.method == "OPTIONS" { return nil }
+        let isStaticAppAsset = req.path == "/__app" || req.path == "/__app/" || req.path.hasPrefix("/__app/")
+        if !isStaticAppAsset && !isAuthorized(req) {
+            return jsonResponse(status: 401, obj: ["code": 401, "msg": "Unauthorized"])
+        }
+        return nil
+    }
+
+    private func receiveFullRequest(
+        conn: NWConnection,
+        accumulated: Data,
+        receiveGuard: ConnectionReceiveGuard,
+        releaseSlot: @escaping () -> Void
+    ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
-                if receiveGuard.markFinished() { conn.cancel() }
+                if receiveGuard.markFinished() {
+                    conn.cancel()
+                    releaseSlot()
+                }
                 return
             }
             if error != nil {
-                if receiveGuard.markFinished() { conn.cancel() }
+                if receiveGuard.markFinished() {
+                    conn.cancel()
+                    releaseSlot()
+                }
                 return
             }
 
@@ -416,7 +479,7 @@ final class LocalHttpServer {
             if buf.count > Self.maxHeaderBytes + 4 + Self.maxBodyBytes {
                 if receiveGuard.markFinished() {
                     let resp = self.jsonResponse(status: 413, obj: ["code": 413, "msg": "Payload Too Large"])
-                    self.sendHttpResponse(resp, conn: conn)
+                    self.sendHttpResponse(resp, conn: conn, onComplete: releaseSlot)
                 }
                 return
             }
@@ -425,28 +488,45 @@ final class LocalHttpServer {
             case .reject(let status, let message):
                 if receiveGuard.markFinished() {
                     let resp = self.jsonResponse(status: status, obj: ["code": status, "msg": message])
-                    self.sendHttpResponse(resp, conn: conn)
+                    self.sendHttpResponse(resp, conn: conn, onComplete: releaseSlot)
                 }
                 return
             case .complete(let expectedTotal):
                 if receiveGuard.markFinished() {
                     let exact = Data(buf.prefix(expectedTotal))
-                    self.processHttpBuffer(exact, conn: conn)
+                    self.processHttpBuffer(exact, conn: conn, onComplete: releaseSlot)
                 }
                 return
-            case .needMoreHeaders, .needMoreBody:
+            case .needMoreBody:
+                // 鉴权/来源校验提前到读取请求体之前，避免未授权请求占满内存缓冲
+                if let earlyReject = self.preflightHeaderAccessCheck(buffer: buf) {
+                    if receiveGuard.markFinished() {
+                        self.sendHttpResponse(earlyReject, conn: conn, onComplete: releaseSlot)
+                    }
+                    return
+                }
+                if isComplete {
+                    if receiveGuard.markFinished() {
+                        let resp = self.jsonResponse(status: 400, obj: ["code": 400, "msg": "Incomplete HTTP Request"])
+                        self.sendHttpResponse(resp, conn: conn, onComplete: releaseSlot)
+                    }
+                    return
+                }
+                self.receiveFullRequest(conn: conn, accumulated: buf, receiveGuard: receiveGuard, releaseSlot: releaseSlot)
+            case .needMoreHeaders:
                 if isComplete {
                     if receiveGuard.markFinished() {
                         if buf.isEmpty {
                             conn.cancel()
+                            releaseSlot()
                         } else {
                             let resp = self.jsonResponse(status: 400, obj: ["code": 400, "msg": "Incomplete HTTP Request"])
-                            self.sendHttpResponse(resp, conn: conn)
+                            self.sendHttpResponse(resp, conn: conn, onComplete: releaseSlot)
                         }
                     }
                     return
                 }
-                self.receiveFullRequest(conn: conn, accumulated: buf, receiveGuard: receiveGuard)
+                self.receiveFullRequest(conn: conn, accumulated: buf, receiveGuard: receiveGuard, releaseSlot: releaseSlot)
             }
         }
     }
@@ -458,39 +538,51 @@ final class LocalHttpServer {
         return normalized == "http://127.0.0.1:\(port)" || normalized == "http://localhost:\(port)"
     }
 
-    private func isAuthorized(_ req: HttpRequest) -> Bool {
-        guard !authToken.isEmpty else { return false }
-        let candidate = (req.headers["x-alger-token"] ?? req.query["token"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty, candidate.count == authToken.count else { return false }
+    internal static func constantTimeTokenEquals(_ candidate: String, _ expected: String) -> Bool {
+        let candBytes = Array(candidate.utf8)
+        let expectedBytes = Array(expected.utf8)
+        guard !candBytes.isEmpty, candBytes.count == expectedBytes.count else { return false }
         var diff: UInt8 = 0
-        for (a, b) in zip(candidate.utf8, authToken.utf8) {
+        for (a, b) in zip(candBytes, expectedBytes) {
             diff |= (a ^ b)
         }
         return diff == 0
     }
 
-    private func isAllowedAudioFile(_ fileUrl: URL) -> Bool {
-        let ext = fileUrl.pathExtension.lowercased()
+    private func isAuthorized(_ req: HttpRequest) -> Bool {
+        guard !authToken.isEmpty else { return false }
+        let candidate = (req.headers["x-alger-token"] ?? req.query["token"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.constantTimeTokenEquals(candidate, authToken)
+    }
+
+    internal func isAllowedAudioFile(_ fileUrl: URL) -> Bool {
+        if let resourceVals = try? fileUrl.resourceValues(forKeys: [.isSymbolicLinkKey]),
+           resourceVals.isSymbolicLink == true {
+            return false
+        }
+        let resolvedUrl = fileUrl.standardizedFileURL.resolvingSymlinksInPath()
+        let ext = resolvedUrl.pathExtension.lowercased()
         guard Self.allowedAudioExts.contains(ext) else { return false }
         guard let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return false
         }
         let docsRoot = docsDir.standardizedFileURL.resolvingSymlinksInPath().path
-        let targetPath = fileUrl.standardizedFileURL.resolvingSymlinksInPath().path
+        let targetPath = resolvedUrl.path
         return targetPath.hasPrefix(docsRoot + "/")
     }
 
-    private func processHttpBuffer(_ raw: Data, conn: NWConnection) {
+    private func processHttpBuffer(_ raw: Data, conn: NWConnection, onComplete: @escaping () -> Void) {
         guard let req = parseHttpRequest(raw) else {
             conn.cancel()
+            onComplete()
             return
         }
 
         let origin = req.headers["origin"]
         if let origin = origin, !isTrustedOrigin(origin) {
             let forbidden = jsonResponse(status: 403, obj: ["code": 403, "msg": "Forbidden Origin"])
-            sendHttpResponse(forbidden, conn: conn)
+            sendHttpResponse(forbidden, conn: conn, onComplete: onComplete)
             return
         }
 
@@ -517,7 +609,7 @@ final class LocalHttpServer {
             resp.headers["Cache-Control"] = "no-store"
         }
 
-        sendHttpResponse(resp, conn: conn)
+        sendHttpResponse(resp, conn: conn, onComplete: onComplete)
     }
 
     private func parseHttpRequest(_ data: Data) -> HttpRequest? {
@@ -554,7 +646,7 @@ final class LocalHttpServer {
         return HttpRequest(method: method, path: path, query: query, headers: headers, body: body)
     }
 
-    private func sendHttpResponse(_ resp: HttpResponse, conn: NWConnection) {
+    private func sendHttpResponse(_ resp: HttpResponse, conn: NWConnection, onComplete: @escaping () -> Void = {}) {
         if let stream = resp.streamFile {
             let fh: FileHandle
             do {
@@ -571,7 +663,7 @@ final class LocalHttpServer {
                     contentType: "text/plain",
                     body: Data("File not found".utf8)
                 )
-                sendHttpResponse(notFound, conn: conn)
+                sendHttpResponse(notFound, conn: conn, onComplete: onComplete)
                 return
             }
 
@@ -592,9 +684,10 @@ final class LocalHttpServer {
                 guard err == nil, let self = self else {
                     try? fh.close()
                     conn.cancel()
+                    onComplete()
                     return
                 }
-                self.streamFileChunks(fh: fh, remaining: stream.length, conn: conn)
+                self.streamFileChunks(fh: fh, remaining: stream.length, conn: conn, onComplete: onComplete)
             })
             return
         }
@@ -616,13 +709,15 @@ final class LocalHttpServer {
 
         conn.send(content: out, completion: .contentProcessed { _ in
             conn.cancel()
+            onComplete()
         })
     }
 
-    private func streamFileChunks(fh: FileHandle, remaining: Int64, conn: NWConnection) {
+    private func streamFileChunks(fh: FileHandle, remaining: Int64, conn: NWConnection, onComplete: @escaping () -> Void = {}) {
         guard remaining > 0 else {
             try? fh.close()
             conn.cancel()
+            onComplete()
             return
         }
         let chunkSize = Int(min(Int64(Self.fileStreamChunkBytes), remaining))
@@ -637,6 +732,7 @@ final class LocalHttpServer {
         guard !chunk.isEmpty else {
             try? fh.close()
             conn.cancel()
+            onComplete()
             return
         }
         let nextRemaining = remaining - Int64(chunk.count)
@@ -649,9 +745,10 @@ final class LocalHttpServer {
                     try? fh.close()
                 }
                 conn.cancel()
+                onComplete()
                 return
             }
-            self.streamFileChunks(fh: fh, remaining: nextRemaining, conn: conn)
+            self.streamFileChunks(fh: fh, remaining: nextRemaining, conn: conn, onComplete: onComplete)
         })
     }
 
@@ -1017,11 +1114,12 @@ final class LocalHttpServer {
         guard isAllowedAudioFile(fileUrl) else {
             return HttpResponse(status: 403, statusText: httpStatusText(403), contentType: "text/plain", body: Data("Forbidden path".utf8))
         }
-        guard FileManager.default.fileExists(atPath: fileUrl.path) else {
+        let canonicalUrl = fileUrl.standardizedFileURL.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: canonicalUrl.path) else {
             return HttpResponse(status: 404, statusText: httpStatusText(404), contentType: "text/plain", body: Data("No cover".utf8))
         }
 
-        let asset = AVURLAsset(url: fileUrl)
+        let asset = AVURLAsset(url: canonicalUrl)
         for item in asset.commonMetadata where item.commonKey == .commonKeyArtwork {
             if let imgData = item.dataValue, !imgData.isEmpty {
                 if let img = UIImage(data: imgData), let jpg = img.jpegData(compressionQuality: 0.82) {

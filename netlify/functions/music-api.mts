@@ -49,7 +49,10 @@ export const SERVICE_VERSION = resolveServiceVersion();
 const DEFAULT_CN_IP = "116.25.146.177";
 const MAX_BODY_BYTES = 64 * 1024; // 限制单次请求体最大 64 KB，防资源滥用
 const MAX_OUTBOUND_REDIRECTS = 3;
-const REDIRECT_STATUS_CODES = new Set([301, 302, 307, 308]);
+const MAX_MEMORY_RATE_LIMIT_ENTRIES = 2000;
+const MAX_BIND_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_BIND_QR_IMAGE_BYTES = 1 * 1024 * 1024;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 /** 服务端外发音频解灰请求域名后缀白名单 */
 export const OUTBOUND_AUDIO_ALLOWED_DOMAINS = new Set([
@@ -470,7 +473,7 @@ export async function validateOutboundUrl(
 }
 
 /**
- * 服务端安全外发 fetch：关闭自动跳转，逐跳校验域名白名单与全部 DNS 解析 IP（最多 3 跳），跨域名剥离敏感头
+ * 服务端安全外发 fetch：关闭自动跳转，逐跳校验域名白名单与全部 DNS 解析 IP（最多 3 跳），跨域名剥离敏感头并保底超时
  */
 export async function safeFetchWithRedirects(
   rawUrl: string,
@@ -482,11 +485,17 @@ export async function safeFetchWithRedirects(
 
   let currentUrl = (await validateOutboundUrl(rawUrl, options)).toString();
   let currentHeaders = new Headers(init.headers);
+  let currentMethod = (init.method || "GET").toUpperCase();
+  let currentBody = init.body;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    const hopSignal = init.signal ?? AbortSignal.timeout(15_000);
     const resp = await fetchFn(currentUrl, {
       ...init,
+      method: currentMethod,
+      body: currentBody,
       headers: currentHeaders,
+      signal: hopSignal,
       redirect: "manual",
     });
     const currentParsed = new URL(currentUrl);
@@ -516,6 +525,21 @@ export async function safeFetchWithRedirects(
       currentHeaders = new Headers(currentHeaders);
       currentHeaders.delete("authorization");
       currentHeaders.delete("cookie");
+      currentHeaders.delete("apikey");
+      currentHeaders.delete("x-alger-token");
+      currentHeaders.delete("x-netease-cookie");
+      currentHeaders.delete("proxy-authorization");
+    }
+    if (
+      (resp.status === 301 || resp.status === 302 || resp.status === 303) &&
+      currentMethod !== "GET" &&
+      currentMethod !== "HEAD"
+    ) {
+      currentMethod = "GET";
+      currentBody = undefined;
+      currentHeaders = new Headers(currentHeaders);
+      currentHeaders.delete("content-length");
+      currentHeaders.delete("content-type");
     }
     currentUrl = validatedNext.toString();
   }
@@ -776,12 +800,15 @@ export async function incrementBlobsRateLimitCas(
         };
       }
       const nextCount = currentCount + 1;
+      if (!existing.etag) {
+        throw new Error("Missing ETag for CAS rate-limit entry");
+      }
       const writeRes = await store.setJSON(
         key,
         { count: nextCount, windowBucket, updatedAt: Date.now() },
-        existing.etag ? { onlyIfMatch: existing.etag } : undefined
+        { onlyIfMatch: existing.etag }
       );
-      if (!existing.etag || writeRes?.modified) {
+      if (writeRes?.modified) {
         return {
           allowed: nextCount <= maxReq,
           tier,
@@ -804,6 +831,30 @@ export async function incrementBlobsRateLimitCas(
     remaining: 0,
     retryAfterSec,
   };
+}
+
+export function recordBoundedMemoryRateLimit(
+  map: Map<string, { count: number; expiresAt: number }>,
+  key: string,
+  nowMs: number,
+  windowSec: number,
+  maxEntries: number = MAX_MEMORY_RATE_LIMIT_ENTRIES
+): number {
+  if (map.size >= maxEntries && !map.has(key)) {
+    for (const [k, entry] of map.entries()) {
+      if (entry.expiresAt <= nowMs) map.delete(k);
+    }
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+  const current = map.get(key);
+  const nextCount = current && current.expiresAt > nowMs ? current.count + 1 : 1;
+  map.delete(key);
+  map.set(key, { count: nextCount, expiresAt: nowMs + windowSec * 1000 });
+  return nextCount;
 }
 
 /**
@@ -870,14 +921,13 @@ async function checkIpRateLimit(clientIp: string, apiPath: string = "/"): Promis
   }
 
   const nowMs = Date.now();
-  if (memoryRateLimitMap.size > 2000) {
-    for (const [k, entry] of memoryRateLimitMap.entries()) {
-      if (entry.expiresAt <= nowMs) memoryRateLimitMap.delete(k);
-    }
-  }
-  const current = memoryRateLimitMap.get(key);
-  const nextCount = current && current.expiresAt > nowMs ? current.count + 1 : 1;
-  memoryRateLimitMap.set(key, { count: nextCount, expiresAt: nowMs + windowSec * 1000 });
+  const nextCount = recordBoundedMemoryRateLimit(
+    memoryRateLimitMap,
+    key,
+    nowMs,
+    windowSec,
+    MAX_MEMORY_RATE_LIMIT_ENTRIES
+  );
   return {
     allowed: nextCount <= maxReq,
     tier,
@@ -933,7 +983,7 @@ export function selectReleaseApkMirror(
 
 export function selectReleaseApkAssetUrl(
   version: string,
-  assets: { name?: unknown; browser_download_url?: unknown }[],
+  assets: { name?: unknown; browser_download_url?: unknown; digest?: unknown }[],
 ): string | null {
   const candidates = assets
     .filter((asset) => typeof asset?.name === "string" && /\.apk$/i.test(asset.name))
@@ -949,6 +999,17 @@ export function selectReleaseApkAssetUrl(
     candidates.find((c) => !/debug|-[0-9a-f]{7,}\.apk$/i.test(c.name))?.url ||
     candidates[0].url
   );
+}
+
+function extractReleaseApkSha256(
+  apkUrl: string | null,
+  assets: { name?: unknown; browser_download_url?: unknown; digest?: unknown }[],
+): string | null {
+  if (!apkUrl) return null;
+  const matched = assets.find((asset) => releaseLink(asset?.browser_download_url, "download") === apkUrl);
+  const rawDigest = typeof matched?.digest === "string" ? matched.digest.trim() : "";
+  const m = /^sha256:([a-f0-9]{64})$/i.exec(rawDigest);
+  return m ? m[1].toLowerCase() : null;
 }
 
 async function loadLatestRelease() {
@@ -971,12 +1032,14 @@ async function loadLatestRelease() {
   if (!/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) throw new Error("Invalid release version");
   const assets = Array.isArray(data.assets) ? data.assets : [];
   const apkUrl = selectReleaseApkAssetUrl(version, assets);
+  const apkSha256 = extractReleaseApkSha256(apkUrl, assets);
   return {
     version,
     publishedAt: releaseText(data.published_at, 40),
     notes: releaseText(data.body, 12_000),
     apkUrl,
     apkMirrorUrl: selectReleaseApkMirror(version, assets, process.env.APP_APK_MIRROR_JSON),
+    ...(apkSha256 ? { apkSha256 } : {}),
     releaseUrl: releaseLink(data.html_url, "tag") || `${RELEASE_PAGE}/latest`,
   };
 }
@@ -3173,15 +3236,63 @@ function computeBindQqPtqrToken(qrsig: string): number {
   return e & 2147483647;
 }
 
-function parseBindQqPtuiCB(rawText: string): {
+export function sanitizeBilibiliCookie(raw: unknown): string {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const cleaned = text.replace(/[\r\n]/g, "");
+  const jar = filterJarByKeys(parseRawCookiesIntoJar([], cleaned), BILIBILI_WHITELIST_KEYS);
+  return formatJarCookie(jar);
+}
+
+function extractBindPtuiCbArgs(rawText: string): string[] | null {
+  const text = String(rawText || "");
+  const startIdx = text.indexOf("ptuiCB(");
+  if (startIdx < 0) return null;
+  let i = startIdx + "ptuiCB(".length;
+  const args: string[] = [];
+  let inQuote = false;
+  let escaped = false;
+  let current = "";
+  let sawQuote = false;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (inQuote) {
+      if (escaped) {
+        current += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "'") {
+        inQuote = false;
+        args.push(current);
+        current = "";
+      } else {
+        current += ch;
+      }
+    } else {
+      if (ch === "'") {
+        inQuote = true;
+        sawQuote = true;
+        current = "";
+      } else if (ch === ")") {
+        return sawQuote ? args : null;
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+export function parseBindQqPtuiCB(rawText: string): {
   status: string;
   code: string;
   redirectUrl: string;
   nickname: string;
   message: string;
 } {
-  const match = /ptuiCB\(([^)]*)\)/.exec(rawText || "");
-  if (!match) {
+  const args = extractBindPtuiCbArgs(rawText);
+  if (!args) {
     return {
       status: "risk_control",
       code: "invalid",
@@ -3189,12 +3300,6 @@ function parseBindQqPtuiCB(rawText: string): {
       nickname: "",
       message: "QQ 安全校验暂未放行扫码，建议使用下方「手动粘贴 QQ 音乐 Cookie」完成绑定",
     };
-  }
-  const args: string[] = [];
-  const tokenRe = /'((?:\\.|[^'\\])*)'/g;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(match[1])) !== null) {
-    args.push(m[1].replace(/\\'/g, "'"));
   }
   const code = String(args[0] || "").trim();
   const redirectUrl = String(args[2] || "").trim();
@@ -3233,29 +3338,82 @@ async function renderQrPngDataUrl(text: string): Promise<string> {
   }
 }
 
+async function readBoundedJsonResponse(
+  resp: Response,
+  maxBytes: number = MAX_BIND_RESPONSE_BYTES
+): Promise<any> {
+  const text = await readBoundedTextResponse(resp, maxBytes);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
+async function readBoundedBinaryResponse(
+  resp: Response,
+  maxBytes: number = MAX_BIND_QR_IMAGE_BYTES
+): Promise<Buffer> {
+  if (!resp.body) {
+    const ab = await resp.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error("Response exceeded maximum allowed size");
+    }
+    return Buffer.from(ab);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error("Response exceeded maximum allowed size");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+}
+
 async function fetchBilibiliAuthSafe(
   rawUrl: string,
   init: RequestInit = {}
 ): Promise<Response> {
-  return safeFetchWithRedirects(rawUrl, init, {
-    allowedSuffixes: BILIBILI_AUTH_ALLOWED_DOMAINS,
-    requireHttps: true,
-    maxRedirects: 3,
-  });
+  return safeFetchWithRedirects(
+    rawUrl,
+    { ...init, signal: init.signal ?? AbortSignal.timeout(12_000) },
+    {
+      allowedSuffixes: BILIBILI_AUTH_ALLOWED_DOMAINS,
+      requireHttps: true,
+      maxRedirects: 3,
+    }
+  );
 }
 
 async function fetchQqAuthSafe(
   rawUrl: string,
   init: RequestInit = {}
 ): Promise<Response> {
-  return safeFetchWithRedirects(rawUrl, init, {
-    allowedSuffixes: QQ_AUTH_ALLOWED_DOMAINS,
-    requireHttps: true,
-    maxRedirects: 3,
-  });
+  return safeFetchWithRedirects(
+    rawUrl,
+    { ...init, signal: init.signal ?? AbortSignal.timeout(12_000) },
+    {
+      allowedSuffixes: QQ_AUTH_ALLOWED_DOMAINS,
+      requireHttps: true,
+      maxRedirects: 3,
+    }
+  );
 }
 
+const BIND_CREDENTIAL_QUERY_KEYS = ["cookie", "qrsig", "qrcode_key"] as const;
+
 async function handlePlatformBind(
+  req: Request,
   apiPath: string,
   params: Record<string, any>,
   rateHeaders: Record<string, string>
@@ -3264,13 +3422,22 @@ async function handlePlatformBind(
     ...rateHeaders,
     "Cache-Control": "no-store",
   };
+  const reqUrl = new URL(req.url);
+  for (const key of BIND_CREDENTIAL_QUERY_KEYS) {
+    if (reqUrl.searchParams.has(key)) {
+      return Response.json(
+        { code: 400, message: "敏感绑定凭据必须通过 POST 请求体提交，禁止放在 URL 查询参数中" },
+        { status: 400, headers: noStoreHeaders }
+      );
+    }
+  }
   try {
     if (apiPath === "/bind/bilibili/qr/generate") {
       const resp = await fetchBilibiliAuthSafe(
         "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
         { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/" } }
       );
-      const json: any = await resp.json();
+      const json: any = await readBoundedJsonResponse(resp);
       const qrKey = json?.data?.qrcode_key || "";
       const qrUrl = json?.data?.url || "";
       if (!qrKey || !qrUrl) {
@@ -3299,7 +3466,7 @@ async function handlePlatformBind(
         { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/" } }
       );
       const setCookies = getSetCookieHeaders(resp.headers);
-      const json: any = await resp.json();
+      const json: any = await readBoundedJsonResponse(resp);
       const inner = json?.data || json || {};
       const pollCode = Number(inner.code);
       if (pollCode === 86101) {
@@ -3344,7 +3511,7 @@ async function handlePlatformBind(
         const navResp = await fetchBilibiliAuthSafe("https://api.bilibili.com/x/web-interface/nav", {
           headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", Cookie: cookieStr },
         });
-        const navJson: any = await navResp.json().catch(() => ({}));
+        const navJson: any = await readBoundedJsonResponse(navResp);
         const d = navJson?.data || {};
         const profile = {
           isLogin: Boolean(d.isLogin),
@@ -3365,14 +3532,14 @@ async function handlePlatformBind(
     }
 
     if (apiPath === "/bind/bilibili/nav") {
-      const cookie = String(params.cookie || "").trim();
+      const cookie = sanitizeBilibiliCookie(params.cookie);
       if (!cookie) {
         return Response.json({ code: 401, message: "B 站尚未绑定" }, { status: 401, headers: noStoreHeaders });
       }
       const navResp = await fetchBilibiliAuthSafe("https://api.bilibili.com/x/web-interface/nav", {
         headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", Cookie: cookie },
       });
-      const navJson: any = await navResp.json().catch(() => ({}));
+      const navJson: any = await readBoundedJsonResponse(navResp);
       const d = navJson?.data || {};
       if (!d.isLogin) {
         return Response.json(
@@ -3396,7 +3563,7 @@ async function handlePlatformBind(
     }
 
     if (apiPath === "/bind/bilibili/fav/folders") {
-      const cookie = String(params.cookie || "").trim();
+      const cookie = sanitizeBilibiliCookie(params.cookie);
       const uid = String(params.uid || "").trim();
       if (!uid) {
         return Response.json(
@@ -3406,9 +3573,9 @@ async function handlePlatformBind(
       }
       const resp = await fetchBilibiliAuthSafe(
         `https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(uid)}&type=2`,
-        { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", Cookie: cookie } }
+        { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", ...(cookie ? { Cookie: cookie } : {}) } }
       );
-      const json: any = await resp.json().catch(() => ({}));
+      const json: any = await readBoundedJsonResponse(resp);
       const rawList = Array.isArray(json?.data?.list) ? json.data.list : [];
       const folders = rawList.map((o: any) => ({
         id: Number(o?.id || 0),
@@ -3422,7 +3589,7 @@ async function handlePlatformBind(
       const mediaId = String(params.mediaId || "").trim();
       const pn = Math.max(1, Number(params.pn || 1) || 1);
       const ps = Math.min(20, Math.max(1, Number(params.ps || 20) || 20));
-      const cookie = String(params.cookie || "").trim();
+      const cookie = sanitizeBilibiliCookie(params.cookie);
       if (!mediaId) {
         return Response.json(
           { code: 400, items: [], message: "缺少收藏夹 ID" },
@@ -3431,9 +3598,9 @@ async function handlePlatformBind(
       }
       const resp = await fetchBilibiliAuthSafe(
         `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(mediaId)}&pn=${pn}&ps=${ps}&platform=web`,
-        { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", Cookie: cookie } }
+        { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://www.bilibili.com/", ...(cookie ? { Cookie: cookie } : {}) } }
       );
-      const json: any = await resp.json().catch(() => ({}));
+      const json: any = await readBoundedJsonResponse(resp);
       const medias = Array.isArray(json?.data?.medias) ? json.data.medias : [];
       const items = medias
         .filter((o: any) => Boolean(o?.bvid))
@@ -3455,7 +3622,7 @@ async function handlePlatformBind(
     if (apiPath === "/bind/bilibili/audio/resolve") {
       const bvid = String(params.bvid || "").trim();
       let cid = Number(params.cid || 0) || 0;
-      const cookie = String(params.cookie || "").trim();
+      const cookie = sanitizeBilibiliCookie(params.cookie);
       if (!bvid) {
         return Response.json({ code: 400, message: "缺少 bvid" }, { status: 400, headers: noStoreHeaders });
       }
@@ -3469,7 +3636,7 @@ async function handlePlatformBind(
           `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`,
           { headers: reqHeaders }
         );
-        const viewJson: any = await viewResp.json().catch(() => ({}));
+        const viewJson: any = await readBoundedJsonResponse(viewResp);
         cid = Number(viewJson?.data?.cid || viewJson?.data?.pages?.[0]?.cid || 0);
       }
       if (cid <= 0) {
@@ -3479,7 +3646,7 @@ async function handlePlatformBind(
         `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=80&fnval=16&fourk=1`,
         { headers: reqHeaders }
       );
-      const playJson: any = await playResp.json().catch(() => ({}));
+      const playJson: any = await readBoundedJsonResponse(playResp);
       const dashAudio = Array.isArray(playJson?.data?.dash?.audio) ? playJson.data.dash.audio : [];
       let bestUrl = "";
       let bestBw = 0;
@@ -3515,7 +3682,7 @@ async function handlePlatformBind(
       const setCookies = getSetCookieHeaders(resp.headers);
       const jar = parseRawCookiesIntoJar(setCookies);
       const qrsig = jar.qrsig || "";
-      const buf = Buffer.from(await resp.arrayBuffer());
+      const buf = await readBoundedBinaryResponse(resp, MAX_BIND_QR_IMAGE_BYTES);
       if (!qrsig || buf.length === 0) {
         return Response.json(
           { code: 502, message: "获取 QQ 二维码失败，建议使用手动粘贴 Cookie" },
@@ -3549,7 +3716,7 @@ async function handlePlatformBind(
         }
       );
       const collected: string[] = [...getSetCookieHeaders(pollResp.headers)];
-      const bodyText = await pollResp.text();
+      const bodyText = await readBoundedTextResponse(pollResp, MAX_BIND_RESPONSE_BYTES);
       const parsed = parseBindQqPtuiCB(bodyText);
       if (parsed.status !== "confirmed") {
         return Response.json(
@@ -3569,6 +3736,7 @@ async function handlePlatformBind(
           parsed.redirectUrl,
           {
             method: "GET",
+            signal: AbortSignal.timeout(12_000),
             headers: {
               "User-Agent": BIND_BROWSER_UA,
               Referer: "https://y.qq.com/",
@@ -3633,7 +3801,7 @@ async function handlePlatformBind(
           `https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=${encodeURIComponent(uid)}&reqfrom=1&format=json&inCharset=utf8&outCharset=utf-8`,
           { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://y.qq.com/", Cookie: normalizedCookie } }
         );
-        const json: any = await resp.json().catch(() => ({}));
+        const json: any = await readBoundedJsonResponse(resp);
         if (json?.code === 1000 || json?.code === 400001) {
           return Response.json(
             { code: 401, message: "QQ 音乐 Cookie 已失效，请更新 Cookie 或重新扫码" },
@@ -3667,7 +3835,7 @@ async function handlePlatformBind(
         `https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=${encodeURIComponent(uid)}&sin=0&size=50&r=${Date.now()}&g_tk=5381&loginUin=${encodeURIComponent(uid)}&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`,
         { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://y.qq.com/", Cookie: normalizedCookie } }
       );
-      const json: any = await resp.json().catch(() => ({}));
+      const json: any = await readBoundedJsonResponse(resp);
       const rawList = Array.isArray(json?.data?.disslist) ? json.data.disslist : [];
       const playlists = rawList
         .filter((o: any) => Number(o?.tid) > 0 && o?.diss_name)
@@ -3692,7 +3860,7 @@ async function handlePlatformBind(
         `https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=${encodeURIComponent(tid)}&g_tk=5381&loginUin=${encodeURIComponent(uid)}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`,
         { headers: { "User-Agent": BIND_BROWSER_UA, Referer: "https://y.qq.com/", Cookie: normalizedCookie } }
       );
-      const json: any = await resp.json().catch(() => ({}));
+      const json: any = await readBoundedJsonResponse(resp);
       const cd = Array.isArray(json?.cdlist) ? json.cdlist[0] : null;
       if (!cd) {
         return Response.json({ code: 404, message: "未找到 QQ 音乐歌单详情" }, { status: 200, headers: noStoreHeaders });
@@ -3751,7 +3919,7 @@ async function handlePlatformBind(
           },
         }),
       });
-      const searchJson: any = await searchResp.json().catch(() => ({}));
+      const searchJson: any = await readBoundedJsonResponse(searchResp);
       const firstMid = searchJson?.req_0?.data?.body?.song?.list?.[0]?.mid;
       if (!firstMid) {
         return Response.json({ code: 404, message: "QQ 音乐未匹配到可用曲目" }, { status: 200, headers: noStoreHeaders });
@@ -3781,7 +3949,7 @@ async function handlePlatformBind(
           },
         }),
       });
-      const vkeyJson: any = await vkeyResp.json().catch(() => ({}));
+      const vkeyJson: any = await readBoundedJsonResponse(vkeyResp);
       const vkeyData = vkeyJson?.req_vkey?.data;
       const purl = String(vkeyData?.midurlinfo?.[0]?.purl || "");
       if (!purl) {
@@ -4698,6 +4866,51 @@ export default async (req: Request, context: Context): Promise<Response> => {
   return dispatchMusicApiRequest(req, apiPath, rateHeaders);
 };
 
+export async function readBoundedRequestText(
+  req: Request,
+  maxBytes: number = MAX_BODY_BYTES
+): Promise<{ text: string; tooLarge: boolean }> {
+  if (!req.body) {
+    const raw = await req.text();
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+      return { text: "", tooLarge: true };
+    }
+    return { text: raw, tooLarge: false };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        return { text: "", tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder("utf-8", { fatal: false }).decode(merged), tooLarge: false };
+}
+
+export function isNoCookieFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "1";
+  }
+  return false;
+}
+
 // The cloud function and authenticated Electron loopback server share the same
 // music handlers. Only the desktop main process supplies local network settings.
 export async function dispatchMusicApiRequest(
@@ -4727,8 +4940,8 @@ export async function dispatchMusicApiRequest(
   if (req.method === "POST") {
     const contentType = req.headers.get("content-type") || "";
     try {
-      const rawText = await req.text();
-      if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
+      const { text: rawText, tooLarge } = await readBoundedRequestText(req, MAX_BODY_BYTES);
+      if (tooLarge) {
         return Response.json(
           { code: 413, msg: "Payload Too Large" },
           { status: 413, headers: rateHeaders }
@@ -4777,7 +4990,7 @@ export async function dispatchMusicApiRequest(
   }
 
   if (PLATFORM_BIND_ROUTES.has(apiPath)) {
-    return handlePlatformBind(apiPath, params, rateHeaders);
+    return handlePlatformBind(req, apiPath, params, rateHeaders);
   }
 
   if (EXTERNAL_PLAYLIST_ROUTES.has(apiPath)) {
@@ -4808,7 +5021,8 @@ export async function dispatchMusicApiRequest(
   }
 
   const headerCookies = parseCookieHeader(req.headers.get("cookie"));
-  const allowUserCookieHeader = params.noCookie !== true && params.noCookie !== "true";
+  const noCookieEnabled = isNoCookieFlag(params.noCookie);
+  const allowUserCookieHeader = !noCookieEnabled;
   const neteaseHeaderCookie = allowUserCookieHeader
     ? req.headers.get("x-netease-cookie")?.trim()
     : undefined;
@@ -4867,7 +5081,7 @@ export async function dispatchMusicApiRequest(
 
     // 仅在登录/登出认证类路由上按需回写 Set-Cookie，避免普通浏览接口不必要地透传 Cookie
     const setCookies: string[] = Array.isArray(result?.cookie) ? result.cookie : [];
-    if (AUTH_COOKIE_ROUTES.has(apiPath) && !params.noCookie && setCookies.length > 0) {
+    if (AUTH_COOKIE_ROUTES.has(apiPath) && !noCookieEnabled && setCookies.length > 0) {
       for (const rawCookie of setCookies) {
         if (typeof rawCookie === "string" && rawCookie.trim()) {
           const patched = rawCookie.includes("SameSite=")

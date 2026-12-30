@@ -317,4 +317,92 @@ class SafeHttpGuardTest {
         assertFalse("removed-stale.example" in newCustomPlan.confirmedHosts)
         assertFalse("sync.my-nas.example" in newCustomPlan.confirmedHosts)
     }
+
+    @Test
+    fun round4BlocksBuiltinSyncDomainsForLxHandles303AndStripsExtraAuthHeadersAndRequiresProxyScope() {
+        val publicResolver: (String) -> List<InetAddress> = { listOf(InetAddress.getByName("93.184.216.34")) }
+
+        // Custom LX must block built-in sync and platform hosting domains
+        for (blockedUrl in listOf(
+            "https://api.github.com/gists",
+            "https://gist.githubusercontent.com/u/1/raw/sync.json",
+            "https://dav.jianguoyun.com/dav/",
+            "https://xiaopang-naiwa-music.netlify.app/api/health"
+        )) {
+            assertTrue(
+                "Expected LX syntax guard to block $blockedUrl",
+                SafeHttpGuard.validateCustomLxUrlSyntax(blockedUrl) == null
+            )
+        }
+
+        // HTTP 303 redirect converts POST -> GET and strips extended sensitive headers cross-origin
+        val seen = mutableListOf<okhttp3.Request>()
+        val mockClient = okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seen.add(req)
+                if (req.url.host == "sync.my-nas.example") {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(303)
+                        .message("See Other")
+                        .header("Location", "https://my-supabase.example/after-303")
+                        .body(okhttp3.ResponseBody.create(null, ""))
+                        .build()
+                } else {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(okhttp3.ResponseBody.create(null, "{}"))
+                        .build()
+                }
+            }
+            .build()
+
+        val savedHosts = setOf("sync.my-nas.example", "my-supabase.example")
+        val postReq = okhttp3.Request.Builder()
+            .url("https://sync.my-nas.example/upload")
+            .post(okhttp3.RequestBody.create(null, "{}"))
+            .header("Authorization", "Bearer secret")
+            .header("Cookie", "sid=1")
+            .header("apikey", "k")
+            .header("X-Alger-Token", "tok")
+            .header("X-Netease-Cookie", "MUSIC_U=abc")
+            .header("Proxy-Authorization", "Basic p")
+            .build()
+        SafeHttpGuard.executeSyncWithSafeRedirects(mockClient, postReq, savedHosts, dnsResolver = publicResolver).use { resp ->
+            assertTrue(resp.code == 200)
+        }
+        assertTrue(seen.size == 2)
+        assertTrue(seen[1].method == "GET")
+        for (h in listOf("Authorization", "Cookie", "apikey", "X-Alger-Token", "X-Netease-Cookie", "Proxy-Authorization")) {
+            assertTrue("Expected cross-origin 303 redirect to strip $h", seen[1].header(h) == null)
+        }
+
+        // MusicUnblockEngine.proxyHttpRequest fails closed when scope (isCustomLx/isSyncRequest) is omitted
+        val engine = MusicUnblockEngine()
+        var threwNoScope = false
+        try {
+            engine.proxyHttpRequest(url = "https://api.github.com/gists", isCustomLx = false, isSyncRequest = false)
+        } catch (_: SecurityException) {
+            threwNoScope = true
+        }
+        assertTrue("Expected proxyHttpRequest without scope to fail closed", threwNoScope)
+
+        // PlatformAuthProxy.sanitizeBilibiliCookieHeader whitelists only Bilibili auth keys
+        val sanitized = PlatformAuthProxy.sanitizeBilibiliCookieHeader(
+            "SESSDATA=abc123; evil=1; MUSIC_U=leak; DedeUserID=42; bili_jct=csrf9\r\nX-Injected: 1"
+        )
+        assertTrue(sanitized.contains("SESSDATA=abc123"))
+        assertTrue(sanitized.contains("DedeUserID=42"))
+        assertFalse(sanitized.contains("MUSIC_U"))
+        assertFalse(sanitized.contains("evil="))
+        assertFalse(sanitized.contains("\r"))
+        assertFalse(sanitized.contains("\n"))
+    }
 }

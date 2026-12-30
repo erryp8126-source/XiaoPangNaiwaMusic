@@ -6,7 +6,10 @@ export const ALLOWED_CLOUD_SYNC_SECRET_KEYS = new Set<string>([
   'cloud_sync_github_token',
   'cloud_sync_webdav_password',
   'cloud_sync_quick_code',
-  'cloud_sync_pending_migration_code'
+  'cloud_sync_pending_migration_code',
+  'bilibili_auth_cookie',
+  'qqmusic_auth_cookie',
+  'netease_auth_cookie'
 ]);
 
 export const MAX_SECRET_VALUE_LENGTH = 4096;

@@ -220,7 +220,10 @@ final class NeteaseApiClient {
             let uri = normalized == "/toplist/detail" ? "/api/toplist/detail" : "/api/toplist"
             return ncmRequest(uri, rawData: [:], queryParams: params, defaultCrypto: "eapi")
         case "/album":
-            return ncmRequest("/api/v1/album/\(params["id"] ?? "")", rawData: [:], queryParams: params, defaultCrypto: "weapi")
+            guard let albumId = Self.sanitizeNumericId(params["id"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid album id\"}", cookies: [])
+            }
+            return ncmRequest("/api/v1/album/\(albumId)", rawData: [:], queryParams: params, defaultCrypto: "weapi")
         case "/album/newest":
             return ncmRequest("/api/discovery/newAlbum", rawData: [:], queryParams: params, defaultCrypto: "weapi")
         case "/album/new":
@@ -269,7 +272,10 @@ final class NeteaseApiClient {
                 "limit": intParam(params, "limit", 100)
             ], queryParams: params, defaultCrypto: "eapi")
         case "/artist/album":
-            return ncmRequest("/api/artist/albums/\(params["id"] ?? "")", rawData: [
+            guard let artistId = Self.sanitizeNumericId(params["id"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid artist id\"}", cookies: [])
+            }
+            return ncmRequest("/api/artist/albums/\(artistId)", rawData: [
                 "limit": intParam(params, "limit", 30),
                 "offset": intParam(params, "offset", 0),
                 "total": true
@@ -282,9 +288,13 @@ final class NeteaseApiClient {
 
         // MARK: - 歌曲 / 歌词 / 喜欢 / 心动模式
         case "/song/url/v1":
+            let validIds = Self.sanitizeNumericIdList(params["id"])
+            guard !validIds.isEmpty else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid song id\"}", cookies: [])
+            }
             let level = params["level"] ?? "higher"
             var data: [String: Any] = [
-                "ids": "[\(params["id"] ?? "")]",
+                "ids": "[\(validIds.joined(separator: ","))]",
                 "level": level,
                 "encodeType": params["encodeType"] ?? "flac"
             ]
@@ -297,7 +307,7 @@ final class NeteaseApiClient {
                 "level": params["level"] ?? "higher"
             ], queryParams: params, defaultCrypto: "eapi")
         case "/song/detail":
-            let ids = (params["ids"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let ids = Self.sanitizeNumericIdList(params["ids"])
             let c = "[" + ids.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
             return ncmRequest("/api/v3/song/detail", rawData: ["c": c], queryParams: params, defaultCrypto: "weapi")
         case "/song/music/detail":
@@ -401,7 +411,9 @@ final class NeteaseApiClient {
                 "offset": intParam(params, "offset", 0)
             ], queryParams: params, defaultCrypto: "weapi")
         case "/comment/dj":
-            let id = params["id"] ?? ""
+            guard let id = Self.sanitizeNumericId(params["id"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid dj id\"}", cookies: [])
+            }
             return ncmRequest("/api/v1/resource/comments/A_DJ_1_\(id)", rawData: [
                 "rid": id,
                 "limit": intParam(params, "limit", 20),
@@ -413,7 +425,10 @@ final class NeteaseApiClient {
         case "/user/account":
             return ncmRequest("/api/nuser/account/get", rawData: [:], queryParams: params, defaultCrypto: "weapi")
         case "/user/detail":
-            let res = ncmRequest("/api/v1/user/detail/\(params["uid"] ?? "")", rawData: [:], queryParams: params, defaultCrypto: "weapi")
+            guard let uid = Self.sanitizeNumericId(params["uid"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid uid\"}", cookies: [])
+            }
+            let res = ncmRequest("/api/v1/user/detail/\(uid)", rawData: [:], queryParams: params, defaultCrypto: "weapi")
             return NcmApiResponse(status: res.status, body: res.body.replacingOccurrences(of: "avatarImgId_str", with: "avatarImgIdStr"), cookies: res.cookies)
         case "/user/playlist":
             return ncmRequest("/api/user/playlist", rawData: [
@@ -458,14 +473,20 @@ final class NeteaseApiClient {
             ]]
             return ncmRequest("/api/feedback/weblog", rawData: ["logs": jsonString(logEntry)], queryParams: params, defaultCrypto: "weapi")
         case "/user/follows":
-            return ncmRequest("/api/user/getfollows/\(params["uid"] ?? "")", rawData: [
+            guard let uid = Self.sanitizeNumericId(params["uid"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid uid\"}", cookies: [])
+            }
+            return ncmRequest("/api/user/getfollows/\(uid)", rawData: [
                 "offset": intParam(params, "offset", 0),
                 "limit": intParam(params, "limit", 30),
                 "order": true
             ], queryParams: params, defaultCrypto: "weapi")
         case "/user/followeds":
-            return ncmRequest("/api/user/getfolloweds/\(params["uid"] ?? "")", rawData: [
-                "userId": params["uid"] ?? "",
+            guard let uid = Self.sanitizeNumericId(params["uid"]) else {
+                return NcmApiResponse(status: 400, body: "{\"code\":400,\"msg\":\"Invalid uid\"}", cookies: [])
+            }
+            return ncmRequest("/api/user/getfolloweds/\(uid)", rawData: [
+                "userId": uid,
                 "time": "0",
                 "limit": intParam(params, "limit", 30),
                 "offset": intParam(params, "offset", 0),
@@ -848,14 +869,56 @@ final class NeteaseApiClient {
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
-    private func intParam(_ params: [String: String], _ key: String, _ defaultVal: Int) -> Int {
-        guard let s = params[key], let d = Double(s) else { return defaultVal }
+    internal static func sanitizeNumericId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 24,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    internal static func sanitizeNumericIdList(_ raw: String?) -> [String] {
+        guard let raw = raw else { return [] }
+        return raw.split(separator: ",")
+            .compactMap { sanitizeNumericId(String($0)) }
+    }
+
+    internal static func safeIntFromString(_ raw: String?, defaultVal: Int) -> Int {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return defaultVal
+        }
+        if let exact = Int(s) { return exact }
+        guard let d = Double(s),
+              d.isFinite,
+              d >= Double(Int32.min),
+              d <= Double(Int32.max) else {
+            return defaultVal
+        }
         return Int(d)
     }
 
-    private func int64Param(_ params: [String: String], _ key: String, _ defaultVal: Int64) -> Int64 {
-        guard let s = params[key], let d = Double(s) else { return defaultVal }
+    internal static func safeInt64FromString(_ raw: String?, defaultVal: Int64) -> Int64 {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return defaultVal
+        }
+        if let exact = Int64(s) { return exact }
+        guard let d = Double(s),
+              d.isFinite,
+              d >= -9223372036854775808.0,
+              d < 9223372036854775808.0 else {
+            return defaultVal
+        }
         return Int64(d)
+    }
+
+    private func intParam(_ params: [String: String], _ key: String, _ defaultVal: Int) -> Int {
+        return Self.safeIntFromString(params[key], defaultVal: defaultVal)
+    }
+
+    private func int64Param(_ params: [String: String], _ key: String, _ defaultVal: Int64) -> Int64 {
+        return Self.safeInt64FromString(params[key], defaultVal: defaultVal)
     }
 
     private func nonBlankParam(_ params: [String: String], _ key: String, fallback: String) -> String {

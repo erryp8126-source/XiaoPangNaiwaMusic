@@ -423,8 +423,9 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     return false
                 }
-                // 外链（如 GitHub、会员页、文档）仅放行合法 http/https 链接交由系统浏览器打开
-                if (url != null &&
+                // 外链（如 GitHub、会员页、文档）仅主 Frame 放行合法 http/https 链接交由系统浏览器打开
+                if (request.isForMainFrame &&
+                    url != null &&
                     url.scheme?.lowercase() in EXTERNAL_BROWSER_SCHEMES &&
                     isAllowedExternalBrowserUrl(rawUrl)
                 ) {

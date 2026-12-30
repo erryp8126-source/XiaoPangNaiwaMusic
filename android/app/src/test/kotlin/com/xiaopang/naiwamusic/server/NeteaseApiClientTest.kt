@@ -134,4 +134,27 @@ class NeteaseApiClientTest {
         assertEquals("223.5.5.5", headersExplicit["X-Real-IP"])
         assertEquals("223.5.5.5", headersExplicit["X-Forwarded-For"])
     }
+
+    @Test
+    fun sanitizeNumericIdRejectsPathTraversalAndJsonInjectionPayloads() {
+        assertEquals("123456", NeteaseApiClient.sanitizeNumericId(" 123456 "))
+        for (bad in listOf(
+            null,
+            "",
+            "   ",
+            "../admin",
+            "123/foo",
+            "123?x=1",
+            "1},{\"id\":2",
+            "1234567890123456789012345",
+            "-42",
+            "abc"
+        )) {
+            assertEquals("Expected '$bad' to be rejected", null, NeteaseApiClient.sanitizeNumericId(bad))
+        }
+        assertEquals(
+            listOf("101", "202"),
+            NeteaseApiClient.sanitizeNumericIdList("101, bad, ../x, 202, 1},{\"id\":3")
+        )
+    }
 }

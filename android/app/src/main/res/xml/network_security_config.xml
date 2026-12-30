@@ -1,10 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!-- 保留全局明文兼容以支持第三方音源音频流（如酷狗/酷我/自建局域网音频 CDN），
+         同时对核心云同步、平台鉴权与托管域强制禁止明文 HTTP 降级 -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">supabase.co</domain>
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">jianguoyun.com</domain>
+        <domain includeSubdomains="true">infini-cloud.net</domain>
+        <domain includeSubdomains="true">teracloud.jp</domain>
+        <domain includeSubdomains="true">netlify.app</domain>
+        <domain includeSubdomains="true">passport.bilibili.com</domain>
+        <domain includeSubdomains="true">api.bilibili.com</domain>
+        <domain includeSubdomains="true">ptlogin2.qq.com</domain>
+        <domain includeSubdomains="true">graph.qq.com</domain>
+    </domain-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">127.0.0.1</domain>
         <domain includeSubdomains="true">localhost</domain>

@@ -63,9 +63,15 @@ enum SafeHttpGuard {
         "netlify.app"
     ]
 
-    /// 自定义 LX 音源仅屏蔽云同步域与本地敏感主机，放开公网第三方解析域名（仍全量强制公网 IP + 重定向 SSRF 防护）
+    /// 自定义 LX 音源仅屏蔽云同步域、平台托管域与本地敏感主机，放开公网第三方解析域名（仍全量强制公网 IP + 重定向 SSRF 防护）
     static let customLxBlockedDomains: Set<String> = [
         "supabase.co",
+        "github.com",
+        "githubusercontent.com",
+        "jianguoyun.com",
+        "infini-cloud.net",
+        "teracloud.jp",
+        "netlify.app",
         "localhost",
         "local",
         "internal"
@@ -452,9 +458,9 @@ enum SafeHttpGuard {
     }
 }
 
-/// URLSession 逐跳重定向安全拦截代理（拦截 301/302/307/308，超 3 跳或目标域名/IP 不合规直接取消跳转）
+/// URLSession 逐跳重定向安全拦截代理（拦截 301/302/303/307/308，超 3 跳或目标域名/IP 不合规直接取消跳转）
 final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
-    private static let allowedRedirectCodes: Set<Int> = [301, 302, 307, 308]
+    private static let allowedRedirectCodes: Set<Int> = [301, 302, 303, 307, 308]
 
     private struct HeaderProbeEntry {
         var response: HTTPURLResponse?
@@ -562,6 +568,9 @@ final class SafeRedirectSessionDelegate: NSObject, URLSessionDataDelegate {
                 sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
                 sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
                 sanitized.setValue(nil, forHTTPHeaderField: "apikey")
+                sanitized.setValue(nil, forHTTPHeaderField: "X-Alger-Token")
+                sanitized.setValue(nil, forHTTPHeaderField: "X-Netease-Cookie")
+                sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             }
         }
         completionHandler(sanitized)

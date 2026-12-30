@@ -537,6 +537,9 @@ class AndroidJsBridge(
         val requestScope = payload.get("scope")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase()
         val isCustomLx = requestScope == "lx"
         val isSyncRequest = requestScope == "sync"
+        if (!isCustomLx && !isSyncRequest) {
+            throw SecurityException("Blocked HTTP proxy request: explicit scope (lx or sync) is required")
+        }
         val headers = LinkedHashMap<String, String>()
         payload.getAsJsonObject("headers")?.entrySet()?.forEach { (k, v) ->
             if (!v.isJsonNull) headers[k] = v.asString

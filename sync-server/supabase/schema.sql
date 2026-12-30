@@ -102,10 +102,15 @@ begin
     updated_at = excluded.updated_at
   returning req_count into v_count;
 
-  -- 低频清理超过 1 小时的过期限流桶，避免内部表无限增长
-  if v_count = 1 and random() < 0.05 then
+  -- 每次开启新限流窗口时确定性分批清理超过 1 小时的过期 IP 桶（单次最多 200 条，避免全表锁与明文 IP 长期滞留）
+  if v_count = 1 then
     delete from public.sync_rate_limits
-    where updated_at < (v_now_ms - 3600000);
+    where ctid in (
+      select ctid
+      from public.sync_rate_limits
+      where updated_at < (v_now_ms - 3600000)
+      limit 200
+    );
   end if;
 
   if v_count > p_max_requests then
@@ -190,6 +195,11 @@ begin
 
   if octet_length(p_payload) > 524288 then
     return jsonb_build_object('ok', false, 'error', 'payload_too_large');
+  end if;
+
+  -- 单 IP 每日最多创建 30 个全新 sync_id，防止随机 sync_id × 512KB 刷爆免费库容量（不影响已有 sync_id 正常更新）
+  if not exists (select 1 from public.sync_blobs where sync_id = p_sync_id) then
+    perform public.check_sync_rate_limit('put:new:ip:' || v_client_ip, 86400, 30);
   end if;
 
   -- 1. 旧版客户端未传 p_expected_updated_at（NULL）：保持兼容原直接覆盖行为

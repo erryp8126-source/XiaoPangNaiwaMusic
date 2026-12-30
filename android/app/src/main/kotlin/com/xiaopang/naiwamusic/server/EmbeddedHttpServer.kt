@@ -20,7 +20,14 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 手机内置回环 HTTP 服务器 (127.0.0.1:30488)
@@ -40,12 +47,31 @@ class EmbeddedHttpServer(
     companion object {
         private const val TAG = "EmbeddedHttpServer"
         private const val ALLOWED_WEBVIEW_ORIGIN = "https://appassets.androidplatform.net"
+        internal const val MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+        internal const val MAX_CONCURRENT_CONNECTIONS = 32
         private val ALLOWED_AUDIO_EXTS = setOf(
             ".mp3", ".flac", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"
         )
         private val CONTENT_AUDIO_MEDIA_REGEX = Regex("^content://media/external/audio/media/\\d+$")
         private val CONTENT_ALBUM_ART_REGEX = Regex("^content://media/external/audio/albumart(?:/\\d+)?$")
         private val DIAGNOSTIC_SOURCES = listOf("pyncmd", "gdmusic", "kuwo", "migu", "kugou")
+
+        internal class PayloadTooLargeException(message: String) : RuntimeException(message)
+        internal class BadRequestBodyException(message: String) : RuntimeException(message)
+        internal class UnsupportedTransferEncodingException(message: String) : RuntimeException(message)
+
+        internal fun validateContentLengthHeader(
+            rawHeader: String?,
+            maxBytes: Int = MAX_REQUEST_BODY_BYTES
+        ): Int {
+            val trimmed = rawHeader?.trim().orEmpty()
+            if (trimmed.isEmpty()) return 0
+            val parsed = trimmed.toLongOrNull()
+                ?: throw BadRequestBodyException("Invalid Content-Length")
+            if (parsed < 0L) throw BadRequestBodyException("Invalid Content-Length")
+            if (parsed > maxBytes.toLong()) throw PayloadTooLargeException("Payload Too Large")
+            return parsed.toInt()
+        }
 
         internal fun buildPlaybackDiagnosticsJson(
             unblockEngine: MusicUnblockEngine,
@@ -212,7 +238,7 @@ class EmbeddedHttpServer(
         internal fun readUtf8BodyBytes(
             input: InputStream,
             contentLength: Int,
-            maxBytes: Int = 2 * 1024 * 1024
+            maxBytes: Int = MAX_REQUEST_BODY_BYTES
         ): String? {
             if (contentLength <= 0 || contentLength > maxBytes) return null
             val buffer = ByteArray(minOf(contentLength, 8192))
@@ -227,6 +253,58 @@ class EmbeddedHttpServer(
             }
             return String(out.toByteArray(), Charsets.UTF_8)
         }
+    }
+
+    private class BoundedAsyncRunner(maxConcurrent: Int = MAX_CONCURRENT_CONNECTIONS) : AsyncRunner {
+        private val threadSeq = AtomicInteger(1)
+        private val running: MutableList<ClientHandler> = Collections.synchronizedList(ArrayList())
+        private val executor = ThreadPoolExecutor(
+            4,
+            maxConcurrent,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            ThreadFactory { r ->
+                Thread(r, "EmbeddedHttpServer-${threadSeq.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            }
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+
+        override fun closeAll() {
+            val snapshot = synchronized(running) { ArrayList(running) }
+            for (handler in snapshot) {
+                runCatching { handler.close() }
+            }
+            executor.shutdownNow()
+        }
+
+        override fun closed(clientHandler: ClientHandler) {
+            running.remove(clientHandler)
+        }
+
+        override fun exec(code: ClientHandler) {
+            running.add(code)
+            try {
+                executor.execute(code)
+            } catch (_: RejectedExecutionException) {
+                running.remove(code)
+                runCatching { code.close() }
+            }
+        }
+    }
+
+    private val boundedRunner = BoundedAsyncRunner(MAX_CONCURRENT_CONNECTIONS)
+
+    init {
+        setAsyncRunner(boundedRunner)
+    }
+
+    override fun stop() {
+        super.stop()
+        runCatching { boundedRunner.closeAll() }
     }
 
     private val gson = Gson()
@@ -280,6 +358,24 @@ class EmbeddedHttpServer(
                 else -> handleNeteaseApi(session, uri)
             }
             addCorsHeaders(response, origin)
+        } catch (e: PayloadTooLargeException) {
+            val errJson = gson.toJson(mapOf("code" to 413, "msg" to (e.message ?: "Payload Too Large")))
+            addCorsHeaders(
+                newFixedLengthResponse(resolveHttpStatus(413), "application/json; charset=utf-8", errJson),
+                origin
+            )
+        } catch (e: BadRequestBodyException) {
+            val errJson = gson.toJson(mapOf("code" to 400, "msg" to (e.message ?: "Bad Request")))
+            addCorsHeaders(
+                newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json; charset=utf-8", errJson),
+                origin
+            )
+        } catch (e: UnsupportedTransferEncodingException) {
+            val errJson = gson.toJson(mapOf("code" to 501, "msg" to (e.message ?: "Transfer-Encoding Not Supported")))
+            addCorsHeaders(
+                newFixedLengthResponse(resolveHttpStatus(501), "application/json; charset=utf-8", errJson),
+                origin
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Error handling $uri: ${e.message}", e)
             val errJson = gson.toJson(mapOf("code" to 500, "msg" to (e.message ?: "Internal Server Error")))
@@ -850,13 +946,19 @@ class EmbeddedHttpServer(
         }
 
         if (session.method == Method.POST || session.method == Method.PUT) {
-            val contentType = session.headers["content-type"].orEmpty().lowercase()
-            val contentLength = session.headers["content-length"]?.trim()?.toIntOrNull() ?: 0
-            var postData: String? = null
-            if (!contentType.startsWith("multipart/") && contentLength > 0) {
-                postData = runCatching { readUtf8BodyBytes(session.inputStream, contentLength) }.getOrNull()
+            val transferEncoding = session.headers["transfer-encoding"]?.trim().orEmpty()
+            if (transferEncoding.isNotEmpty()) {
+                throw UnsupportedTransferEncodingException("Transfer-Encoding Not Supported")
             }
-            if (postData == null) {
+            val contentType = session.headers["content-type"].orEmpty().lowercase()
+            val contentLength = validateContentLengthHeader(session.headers["content-length"], MAX_REQUEST_BODY_BYTES)
+            var postData: String? = null
+            if (!contentType.startsWith("multipart/")) {
+                if (contentLength > 0) {
+                    postData = readUtf8BodyBytes(session.inputStream, contentLength, MAX_REQUEST_BODY_BYTES)
+                        ?: throw PayloadTooLargeException("Payload Too Large")
+                }
+            } else if (contentLength > 0) {
                 val bodyMap = HashMap<String, String>()
                 runCatching { session.parseBody(bodyMap) }
                 postData = bodyMap["postData"]

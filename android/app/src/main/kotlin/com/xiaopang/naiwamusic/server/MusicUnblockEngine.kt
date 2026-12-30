@@ -6455,19 +6455,20 @@ class MusicUnblockEngine internal constructor(
         isCustomLx: Boolean = false,
         isSyncRequest: Boolean = false
     ): JsonObject {
+        if (!isCustomLx && !isSyncRequest) {
+            throw SecurityException("Blocked HTTP proxy request: explicit scope (lx or sync) is required")
+        }
         val savedSyncHosts = syncHostsProvider()
         val lxBlockedDomains = SafeHttpGuard.CUSTOM_LX_BLOCKED_DOMAINS + savedSyncHosts
         val allowed = when {
             isCustomLx -> SafeHttpGuard.validateCustomLxUrlAndResolve(url, lxBlockedDomains)
-            isSyncRequest -> SafeHttpGuard.validateSyncUrlAndResolve(url, savedSyncHosts)
-            else -> SafeHttpGuard.validateUrlAndResolve(url, SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
+            else -> SafeHttpGuard.validateSyncUrlAndResolve(url, savedSyncHosts)
         }
         if (!allowed) {
             throw SecurityException(
                 when {
                     isCustomLx -> "Blocked unsafe or restricted LX proxy URL"
-                    isSyncRequest -> "Blocked non-allowlisted or non-HTTPS sync URL"
-                    else -> "Blocked non-allowlisted or unsafe proxy URL"
+                    else -> "Blocked non-allowlisted or non-HTTPS sync URL"
                 }
             )
         }
@@ -6481,8 +6482,7 @@ class MusicUnblockEngine internal constructor(
             .dns(
                 when {
                     isCustomLx -> SafeHttpGuard.createCustomLxSafeDns(lxBlockedDomains)
-                    isSyncRequest -> SafeHttpGuard.createSyncSafeDns(savedSyncHosts)
-                    else -> SafeHttpGuard.createSafeDns(SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS)
+                    else -> SafeHttpGuard.createSyncSafeDns(savedSyncHosts)
                 }
             )
             .build()
@@ -6520,12 +6520,7 @@ class MusicUnblockEngine internal constructor(
 
         val respBlock = when {
             isCustomLx -> SafeHttpGuard.executeCustomLxWithSafeRedirects(customClient, reqBuilder.build(), lxBlockedDomains)
-            isSyncRequest -> SafeHttpGuard.executeSyncWithSafeRedirects(customClient, reqBuilder.build(), savedSyncHosts)
-            else -> SafeHttpGuard.executeWithSafeRedirects(
-                customClient,
-                reqBuilder.build(),
-                SafeHttpGuard.AUDIO_AND_PROXY_ALLOWED_DOMAINS
-            )
+            else -> SafeHttpGuard.executeSyncWithSafeRedirects(customClient, reqBuilder.build(), savedSyncHosts)
         }
         respBlock.use { resp ->
             val rawText = readBoundedResponseText(resp, MAX_PROXY_RESPONSE_BYTES, throwOnOverflow = true)

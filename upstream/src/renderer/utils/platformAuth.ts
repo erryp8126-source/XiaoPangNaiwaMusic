@@ -350,9 +350,50 @@ export function computeQqPtqrToken(qrsig: string): number {
   return e & 2147483647;
 }
 
+function extractPtuiCbArgs(rawText: string): string[] | null {
+  const text = String(rawText || '');
+  const markerIdx = text.indexOf('ptuiCB(');
+  if (markerIdx < 0) return null;
+  let i = markerIdx + 'ptuiCB('.length;
+  const args: string[] = [];
+  let inQuote = false;
+  let quoteChar = '';
+  let escaped = false;
+  let current = '';
+  let foundClosing = false;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (inQuote) {
+      if (escaped) {
+        current += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quoteChar) {
+        args.push(current);
+        current = '';
+        inQuote = false;
+      } else {
+        current += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      inQuote = true;
+      quoteChar = ch;
+      current = '';
+    } else if (ch === ')') {
+      foundClosing = true;
+      break;
+    }
+    i += 1;
+  }
+
+  return foundClosing ? args : null;
+}
+
 export function parseQqPtuiCB(rawText: string): QqPtuiCbResult {
-  const match = /ptuiCB\(([^)]*)\)/.exec(String(rawText || ''));
-  if (!match) {
+  const args = extractPtuiCbArgs(rawText);
+  if (!args) {
     return {
       status: 'risk_control',
       code: 'invalid',
@@ -360,14 +401,6 @@ export function parseQqPtuiCB(rawText: string): QqPtuiCbResult {
       nickname: '',
       message: 'QQ 安全校验暂未放行扫码，建议展开下方「手动粘贴 QQ 音乐 Cookie」完成绑定'
     };
-  }
-
-  const rawArgs = match[1];
-  const args: string[] = [];
-  const tokenRe = /'((?:\\.|[^'\\])*)'/g;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(rawArgs)) !== null) {
-    args.push(m[1].replace(/\\'/g, "'"));
   }
 
   const code = String(args[0] || '').trim();

@@ -20,6 +20,17 @@ import java.util.concurrent.TimeUnit
  */
 class NeteaseApiClient(private val prefs: AppPrefs) {
     companion object {
+        internal fun sanitizeNumericId(raw: String?): String? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.length > 24 || !trimmed.all { it in '0'..'9' }) return null
+            return trimmed
+        }
+
+        internal fun sanitizeNumericIdList(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw.split(",").mapNotNull { sanitizeNumericId(it) }
+        }
+
         internal fun isTruncatedAudioDuration(actualMs: Long, expectedMs: Long): Boolean =
             actualMs > 0L && expectedMs >= 90_000L &&
                 actualMs.toDouble() * 100 < expectedMs.toDouble() * 55
@@ -359,7 +370,11 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                 val uri = if (normalized == "/toplist/detail") "/api/toplist/detail" else "/api/toplist"
                 ncmRequest(uri, emptyMap(), params, "eapi")
             }
-            "/album" -> ncmRequest("/api/v1/album/${params["id"] ?: ""}", emptyMap(), params, "weapi")
+            "/album" -> {
+                val albumId = sanitizeNumericId(params["id"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid album id"}""")
+                ncmRequest("/api/v1/album/$albumId", emptyMap(), params, "weapi")
+            }
             "/album/newest" -> ncmRequest("/api/discovery/newAlbum", emptyMap(), params, "weapi")
             "/album/new" -> ncmRequest(
                 "/api/album/new",
@@ -433,16 +448,20 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                 params,
                 "eapi"
             )
-            "/artist/album" -> ncmRequest(
-                "/api/artist/albums/${params["id"] ?: ""}",
-                mapOf(
-                    "limit" to intParam(params, "limit", 30),
-                    "offset" to intParam(params, "offset", 0),
-                    "total" to true
-                ),
-                params,
-                "weapi"
-            )
+            "/artist/album" -> {
+                val artistId = sanitizeNumericId(params["id"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid artist id"}""")
+                ncmRequest(
+                    "/api/artist/albums/$artistId",
+                    mapOf(
+                        "limit" to intParam(params, "limit", 30),
+                        "offset" to intParam(params, "offset", 0),
+                        "total" to true
+                    ),
+                    params,
+                    "weapi"
+                )
+            }
             "/artist/new/song" -> ncmRequest(
                 "/api/sub/artist/new/works/song/list",
                 mapOf(
@@ -455,16 +474,20 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
 
             // ==================== 歌曲 / 歌词 / 喜欢 / 心动模式 ====================
             "/song/url/v1" -> {
+                val validIds = sanitizeNumericIdList(params["id"])
+                if (validIds.isEmpty()) {
+                    return ApiResponse(400, """{"code":400,"msg":"Invalid song id"}""")
+                }
                 val level = params["level"] ?: "higher"
                 val data = mutableMapOf<String, Any>(
-                    "ids" to "[${params["id"] ?: ""}]",
+                    "ids" to "[${validIds.joinToString(",")}]",
                     "level" to level,
                     "encodeType" to (params["encodeType"] ?: "flac")
                 )
                 if (level == "sky") data["immerseType"] = "c51"
                 rejectRestrictedSongUrls(
                     ncmRequest("/api/song/enhance/player/url/v1", data, params, "eapi"),
-                    requestedSongId = params["id"]?.toLongOrNull(),
+                    requestedSongId = validIds.first().toLongOrNull(),
                     expectedMs = params["expectedDurationMs"]?.toLongOrNull() ?: 0L
                 )
             }
@@ -479,10 +502,7 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                 "eapi"
             )
             "/song/detail" -> {
-                val ids = (params["ids"] ?: "")
-                    .split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
+                val ids = sanitizeNumericIdList(params["ids"])
                 val c = "[" + ids.joinToString(",") { "{\"id\":$it}" } + "]"
                 ncmRequest("/api/v3/song/detail", mapOf("c" to c), params, "weapi")
             }
@@ -661,7 +681,8 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                 "weapi"
             )
             "/comment/dj" -> {
-                val id = params["id"] ?: ""
+                val id = sanitizeNumericId(params["id"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid dj id"}""")
                 ncmRequest(
                     "/api/v1/resource/comments/A_DJ_1_$id",
                     mapOf(
@@ -678,7 +699,9 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
             // ==================== 用户与播放记录 ====================
             "/user/account" -> ncmRequest("/api/nuser/account/get", emptyMap(), params, "weapi")
             "/user/detail" -> {
-                val res = ncmRequest("/api/v1/user/detail/${params["uid"] ?: ""}", emptyMap(), params, "weapi")
+                val uid = sanitizeNumericId(params["uid"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid uid"}""")
+                val res = ncmRequest("/api/v1/user/detail/$uid", emptyMap(), params, "weapi")
                 res.copy(body = res.body.replace("avatarImgId_str", "avatarImgIdStr"))
             }
             "/user/playlist" -> ncmRequest(
@@ -748,28 +771,36 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
                     "weapi"
                 )
             }
-            "/user/follows" -> ncmRequest(
-                "/api/user/getfollows/${params["uid"] ?: ""}",
-                mapOf(
-                    "offset" to intParam(params, "offset", 0),
-                    "limit" to intParam(params, "limit", 30),
-                    "order" to true
-                ),
-                params,
-                "weapi"
-            )
-            "/user/followeds" -> ncmRequest(
-                "/api/user/getfolloweds/${params["uid"] ?: ""}",
-                mapOf(
-                    "userId" to (params["uid"] ?: ""),
-                    "time" to "0",
-                    "limit" to intParam(params, "limit", 30),
-                    "offset" to intParam(params, "offset", 0),
-                    "getcounts" to "true"
-                ),
-                params,
-                "eapi"
-            )
+            "/user/follows" -> {
+                val uid = sanitizeNumericId(params["uid"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid uid"}""")
+                ncmRequest(
+                    "/api/user/getfollows/$uid",
+                    mapOf(
+                        "offset" to intParam(params, "offset", 0),
+                        "limit" to intParam(params, "limit", 30),
+                        "order" to true
+                    ),
+                    params,
+                    "weapi"
+                )
+            }
+            "/user/followeds" -> {
+                val uid = sanitizeNumericId(params["uid"])
+                    ?: return ApiResponse(400, """{"code":400,"msg":"Invalid uid"}""")
+                ncmRequest(
+                    "/api/user/getfolloweds/$uid",
+                    mapOf(
+                        "userId" to uid,
+                        "time" to "0",
+                        "limit" to intParam(params, "limit", 30),
+                        "offset" to intParam(params, "offset", 0),
+                        "getcounts" to "true"
+                    ),
+                    params,
+                    "eapi"
+                )
+            }
 
             else -> ApiResponse(404, """{"code":404,"msg":"Unknown endpoint: $normalized"}""")
         }
@@ -1128,11 +1159,19 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
     }
 
     private fun intParam(params: Map<String, String>, key: String, default: Int): Int {
-        return params[key]?.toDoubleOrNull()?.toInt() ?: default
+        val raw = params[key]?.trim() ?: return default
+        raw.toIntOrNull()?.let { return it }
+        val d = raw.toDoubleOrNull() ?: return default
+        if (!d.isFinite() || d < Int.MIN_VALUE.toDouble() || d > Int.MAX_VALUE.toDouble()) return default
+        return d.toInt()
     }
 
     private fun longParam(params: Map<String, String>, key: String, default: Long): Long {
-        return params[key]?.toDoubleOrNull()?.toLong() ?: default
+        val raw = params[key]?.trim() ?: return default
+        raw.toLongOrNull()?.let { return it }
+        val d = raw.toDoubleOrNull() ?: return default
+        if (!d.isFinite() || d < -9223372036854775808.0 || d >= 9223372036854775808.0) return default
+        return d.toLong()
     }
 
     private data class Quad(val a: String, val b: String, val c: String, val d: String)

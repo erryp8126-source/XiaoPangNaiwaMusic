@@ -22829,3 +22829,171 @@ test("R192 cached start failure transfers a pending check to the same fallback s
   assert.equal(pinned.res.winner?.source, "custom");
   assert.equal(pinned.res.maxObservedConcurrency, 2);
 });
+
+test("Round 4 [S1, I1-I3, N1]: bounded streaming body, ptuiCB parens, Bilibili cookie filter, noCookie=false, rate-limit caps, iOS/Android/Supabase guards", async () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+  // 1. Streaming chunked POST body cap without Content-Length stops reading immediately on overflow
+  let pulls = 0;
+  const hugeStream = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new Uint8Array(32 * 1024).fill(65));
+      if (pulls >= 100) controller.close();
+    },
+  });
+  const chunkedReq = new Request("https://xiaopang-naiwa-music.netlify.app/api/search/default", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: hugeStream,
+    duplex: "half",
+  });
+  const bounded = await musicApiMod.readBoundedRequestText(chunkedReq, 64 * 1024);
+  assert.equal(bounded.tooLarge, true);
+  assert.ok(pulls <= 5, `expected bounded stream reader to abort early, pulled ${pulls} chunks`);
+
+  // 2. parseBindQqPtuiCB handles ')' inside nickname
+  const parsedBind = musicApiMod.parseBindQqPtuiCB(
+    "ptuiCB('0','0','https://ssl.ptlogin2.qq.com/check_sig?ptsig=123','0','登录成功！','小庞(VIP版)');"
+  );
+  assert.equal(parsedBind.status, "confirmed");
+  assert.equal(parsedBind.nickname, "小庞(VIP版)");
+
+  // 3. sanitizeBilibiliCookie filters strictly to allowlisted keys and removes CRLF
+  const biliCookie = musicApiMod.sanitizeBilibiliCookie(
+    "SESSDATA=s1; MUSIC_U=secret; DedeUserID=99; evil=bad\r\nX-Test: 1; bili_jct=csrf"
+  );
+  assert.match(biliCookie, /SESSDATA=s1/);
+  assert.match(biliCookie, /DedeUserID=99/);
+  assert.doesNotMatch(biliCookie, /MUSIC_U|evil|X-Test|[\r\n]/);
+
+  // 4. isNoCookieFlag fixes string "false" truthiness bug
+  assert.equal(musicApiMod.isNoCookieFlag("false"), false);
+  assert.equal(musicApiMod.isNoCookieFlag(false), false);
+  assert.equal(musicApiMod.isNoCookieFlag(""), false);
+  assert.equal(musicApiMod.isNoCookieFlag("true"), true);
+  assert.equal(musicApiMod.isNoCookieFlag(true), true);
+  assert.equal(musicApiMod.isNoCookieFlag("1"), true);
+
+  // 5. /bind/* rejects sensitive credentials in GET URL query string
+  const bindQueryResp = await musicApiMod.dispatchMusicApiRequest(
+    new Request("https://xiaopang-naiwa-music.netlify.app/api/bind/bilibili/nav?cookie=SESSDATA=leak", {
+      method: "GET",
+    }),
+    "/bind/bilibili/nav",
+    {}
+  );
+  assert.equal(bindQueryResp.status, 400);
+
+  // 6. recordBoundedMemoryRateLimit hard-caps active-window entries
+  const rateMap = new Map();
+  const baseNow = 1_700_000_000_000;
+  for (let i = 0; i < 60; i++) {
+    musicApiMod.recordBoundedMemoryRateLimit(rateMap, `ip_${i}`, baseNow, 60, 25);
+  }
+  assert.equal(rateMap.size, 25, "memory rate limit map must never exceed maxEntries");
+
+  // 7. incrementBlobsRateLimitCas rejects missing ETag instead of silently degrading to non-CAS write
+  await assert.rejects(
+    () =>
+      musicApiMod.incrementBlobsRateLimitCas(
+        {
+          async getWithMetadata() {
+            return { data: { count: 1 } }; // missing etag
+          },
+          async setJSON() {
+            return { modified: true };
+          },
+        },
+        "rl_missing_etag",
+        { maxReq: 10, windowBucket: 1, tier: "write", retryAfterSec: 60 }
+      ),
+    /Missing ETag/
+  );
+
+  // 8. safeFetchWithRedirects handles 303 (POST -> GET), strips sensitive headers cross-origin, and supplies default timeout signal
+  const seenCalls = [];
+  const redirectResp = await musicApiMod.safeFetchWithRedirects(
+    "https://passport.bilibili.com/start",
+    {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok",
+        Cookie: "SESSDATA=abc",
+        apikey: "k",
+        "X-Alger-Token": "local",
+        "X-Netease-Cookie": "MUSIC_U=1",
+        "Proxy-Authorization": "Basic p",
+      },
+      body: "x=1",
+    },
+    {
+      allowedSuffixes: musicApiMod.BILIBILI_AUTH_ALLOWED_DOMAINS,
+      requireHttps: true,
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (url, init) => {
+        seenCalls.push({ url, init });
+        if (seenCalls.length === 1) {
+          return new Response("", {
+            status: 303,
+            headers: { Location: "https://api.bilibili.com/done" },
+          });
+        }
+        return new Response('{"ok":true}', { status: 200 });
+      },
+    }
+  );
+  assert.equal(redirectResp.status, 200);
+  assert.equal(seenCalls.length, 2);
+  assert.ok(seenCalls[0].init.signal, "safeFetchWithRedirects must attach a default timeout signal");
+  assert.equal(seenCalls[1].init.method, "GET");
+  assert.equal(seenCalls[1].init.body, undefined);
+  for (const h of ["authorization", "cookie", "apikey", "x-alger-token", "x-netease-cookie", "proxy-authorization"]) {
+    assert.equal(seenCalls[1].init.headers.get(h), null, `cross-origin 303 must strip ${h}`);
+  }
+
+  // 9. iOS I1-I3 invariants
+  const iosDl = read("ios/XiaoPangNaiwaMusic/Storage/LocalMusicAndDownloadManager.swift");
+  assert.match(iosDl, /allowedDownloadExts/);
+  assert.match(iosDl, /resolvedParent\.path == downloadDir\.path/);
+
+  const iosServer = read("ios/XiaoPangNaiwaMusic/Server/LocalHttpServer.swift");
+  assert.match(iosServer, /candBytes\.count == expectedBytes\.count/);
+  assert.match(iosServer, /isSymbolicLinkKey/);
+  assert.match(iosServer, /maxConcurrentConnections/);
+  assert.match(iosServer, /preflightHeaderAccessCheck/);
+
+  const iosBridge = read("ios/XiaoPangNaiwaMusic/Bridge/IOSJsBridge.swift");
+  assert.match(iosBridge, /isTrustedScriptMessageOrigin/);
+  assert.match(iosBridge, /String\(window\.location\.port \|\| ''\) !== '\\\(httpServer\.port\)'/);
+  assert.match(iosBridge, /guard isCustomLx \|\| isSyncRequest else/);
+
+  const iosMainVc = read("ios/XiaoPangNaiwaMusic/MainViewController.swift");
+  assert.match(
+    iosMainVc.slice(iosMainVc.indexOf("onOpenExternalUrl:"), iosMainVc.indexOf("onShowToast:")),
+    /IOSJsBridge\.shouldOpenExternalBrowser/
+  );
+
+  const iosNcm = read("ios/XiaoPangNaiwaMusic/Server/NeteaseApiClient.swift");
+  assert.match(iosNcm, /safeIntFromString/);
+  assert.match(iosNcm, /sanitizeNumericId/);
+
+  const iosProxy = read("ios/XiaoPangNaiwaMusic/Server/PlatformAuthProxy.swift");
+  assert.match(iosProxy, /extractPtuiCbArgs/);
+  assert.match(iosProxy, /sanitizeBilibiliCookieHeader/);
+
+  // 10. Android N1 & Supabase S1 invariants
+  const androidServer = read("android/app/src/main/kotlin/com/xiaopang/naiwamusic/server/EmbeddedHttpServer.kt");
+  assert.match(androidServer, /BoundedAsyncRunner/);
+  assert.match(androidServer, /validateContentLengthHeader/);
+  assert.match(androidServer, /PayloadTooLargeException/);
+
+  const netSecXml = read("android/app/src/main/res/xml/network_security_config.xml");
+  assert.match(netSecXml, /cleartextTrafficPermitted="false"/);
+  assert.match(netSecXml, /supabase\.co/);
+
+  const schemaSql = read("sync-server/supabase/schema.sql");
+  assert.doesNotMatch(schemaSql, /random\(\)/);
+  assert.match(schemaSql, /limit 200/);
+  assert.match(schemaSql, /'put:new:ip:' \|\| v_client_ip,\s*86400,\s*30/);
+});

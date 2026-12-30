@@ -560,6 +560,13 @@ export const assertSafeLxRequestUrl = (rawUrl: string): string => {
     bareHost.endsWith('.localhost') ||
     bareHost === 'supabase.co' ||
     bareHost.endsWith('.supabase.co') ||
+    bareHost === 'github.com' ||
+    bareHost.endsWith('.github.com') ||
+    bareHost === 'gist.githubusercontent.com' ||
+    bareHost === 'jianguoyun.com' ||
+    bareHost.endsWith('.jianguoyun.com') ||
+    bareHost === 'netlify.app' ||
+    bareHost.endsWith('.netlify.app') ||
     bareHost === 'appassets.androidplatform.net' ||
     bareHost.endsWith('.local') ||
     bareHost.endsWith('.internal')
@@ -1217,7 +1224,8 @@ export class LxMusicSourceRunner {
       },
       signal: controller.signal,
       mode: 'cors',
-      credentials: 'omit'
+      credentials: 'omit',
+      redirect: 'manual'
     };
 
     if (options.body) {
@@ -1254,6 +1262,10 @@ export class LxMusicSourceRunner {
     fetch(safeUrl, fetchOptions)
       .then(async (response) => {
         clearTimeout(timeoutId);
+        if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+          callback(new Error('Blocked unverified HTTP redirect in LX browser fallback fetch'), null, null);
+          return;
+        }
         const rawBody = await response.text();
 
         let parsedBody: any = rawBody;
@@ -1404,7 +1416,16 @@ export class LxMusicSourceRunner {
           musicInfo
         }
       });
-      return typeof result === 'string' ? result : null;
+      if (typeof result !== 'string') return null;
+      const trimmed = result.trim();
+      if (!trimmed) return null;
+      try {
+        assertSafeLxRequestUrl(trimmed);
+        return trimmed;
+      } catch {
+        console.warn('[LxMusicRunner] 拦截非法或受限封面地址');
+        return null;
+      }
     } catch (error) {
       console.error('[LxMusicRunner] 获取封面失败:', error);
       return null;

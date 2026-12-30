@@ -376,11 +376,14 @@ final class MusicUnblockEngine {
     }
 
     static func parseDurationToMs(_ raw: Any?) -> Int64 {
+        let maxSafeDurationMs = 86_400_000_000.0
         guard let raw = raw else { return 0 }
         if let num = raw as? NSNumber {
             let v = num.doubleValue
-            if !v.isFinite || v <= 0 { return 0 }
-            return v < 10_000 ? Int64(v * 1000.0) : Int64(v)
+            if !v.isFinite || v <= 0 || v > maxSafeDurationMs { return 0 }
+            let ms = v < 10_000 ? v * 1000.0 : v
+            if !ms.isFinite || ms <= 0 || ms > maxSafeDurationMs { return 0 }
+            return Int64(ms)
         }
         let trimmed = "\(raw)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return 0 }
@@ -389,14 +392,17 @@ final class MusicUnblockEngine {
            let r1 = Range(match.range(at: 1), in: trimmed),
            let r2 = Range(match.range(at: 2), in: trimmed),
            let p1 = Int64(trimmed[r1]),
-           let p2 = Int64(trimmed[r2]) {
-            if match.numberOfRanges > 3, let r3 = Range(match.range(at: 3), in: trimmed), let p3 = Int64(trimmed[r3]) {
+           let p2 = Int64(trimmed[r2]),
+           p1 >= 0, p1 <= 1_000_000, p2 >= 0, p2 <= 59 {
+            if match.numberOfRanges > 3, let r3 = Range(match.range(at: 3), in: trimmed), let p3 = Int64(trimmed[r3]), p3 >= 0, p3 <= 59 {
                 return (p1 * 3600 + p2 * 60 + p3) * 1000
             }
             return (p1 * 60 + p2) * 1000
         }
-        if let v = Double(trimmed), v.isFinite, v > 0 {
-            return v < 10_000 ? Int64(v * 1000.0) : Int64(v)
+        if let v = Double(trimmed), v.isFinite, v > 0, v <= maxSafeDurationMs {
+            let ms = v < 10_000 ? v * 1000.0 : v
+            if !ms.isFinite || ms <= 0 || ms > maxSafeDurationMs { return 0 }
+            return Int64(ms)
         }
         return 0
     }
@@ -1397,6 +1403,14 @@ final class MusicUnblockEngine {
         isCustomLx: Bool = false,
         isSyncRequest: Bool = false
     ) -> [String: Any] {
+        guard isCustomLx || isSyncRequest else {
+            return [
+                "statusCode": 403,
+                "headers": [:],
+                "body": "Blocked HTTP proxy request: explicit scope (lx or sync) is required",
+                "finalUrl": url
+            ]
+        }
         guard let nsUrl = URL(string: url) else {
             return ["statusCode": 403, "headers": [:], "body": "Blocked non-allowlisted or unsafe URL", "finalUrl": url]
         }
@@ -1405,10 +1419,8 @@ final class MusicUnblockEngine {
         let isAllowed: Bool
         if isCustomLx {
             isAllowed = SafeHttpGuard.validateCustomLxUrlAndResolve(nsUrl, blockedSuffixes: lxBlocked)
-        } else if isSyncRequest {
-            isAllowed = SafeHttpGuard.validateSyncUrlAndResolve(nsUrl, allowedSyncHosts: savedSyncHosts)
         } else {
-            isAllowed = Self.isSafePublicHttpUrl(nsUrl)
+            isAllowed = SafeHttpGuard.validateSyncUrlAndResolve(nsUrl, allowedSyncHosts: savedSyncHosts)
         }
         guard isAllowed else {
             return [
@@ -1416,19 +1428,18 @@ final class MusicUnblockEngine {
                 "headers": [:],
                 "body": isCustomLx
                     ? "Blocked unsafe or restricted LX URL"
-                    : isSyncRequest
-                        ? "Blocked non-allowlisted or non-HTTPS sync URL"
-                        : "Blocked non-allowlisted or unsafe URL",
+                    : "Blocked non-allowlisted or non-HTTPS sync URL",
                 "finalUrl": url
             ]
         }
 
+        let safeTimeoutSec = timeoutMs.isFinite ? min(30.0, max(3.0, timeoutMs / 1000.0)) : 15.0
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = max(3.0, timeoutMs / 1000.0)
-        cfg.timeoutIntervalForResource = max(5.0, timeoutMs / 1000.0 + 2.0)
+        cfg.timeoutIntervalForRequest = safeTimeoutSec
+        cfg.timeoutIntervalForResource = safeTimeoutSec + 2.0
         cfg.httpShouldSetCookies = false
 
-        var req = URLRequest(url: nsUrl, timeoutInterval: max(3.0, timeoutMs / 1000.0))
+        var req = URLRequest(url: nsUrl, timeoutInterval: safeTimeoutSec)
         let upper = method.uppercased()
         req.httpMethod = upper
 
@@ -1491,9 +1502,19 @@ final class MusicUnblockEngine {
             sem.signal()
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + max(5.0, timeoutMs / 1000.0 + 2.0))
+        _ = sem.wait(timeout: .now() + safeTimeoutSec + 2.0)
         if isCustomLx || isSyncRequest {
             targetSession.finishTasksAndInvalidate()
+        }
+
+        let maxProxyBytes = 4 * 1024 * 1024
+        if let data = respData, data.count > maxProxyBytes {
+            return [
+                "statusCode": 502,
+                "headers": [:],
+                "body": "Proxy response exceeded size limit",
+                "finalUrl": finalUrl
+            ]
         }
 
         let rawText = respData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
@@ -1599,22 +1620,23 @@ final class MusicUnblockEngine {
             : minValidAudioBytes
         if totalBytes < minValid { return false }
         if expectedDurationMs >= 90_000 {
-            let normalizedBps: Int64
+            let safeDurationMs = Double(min(expectedDurationMs, 86_400_000))
+            let normalizedBps: Double
             if bitrateBps > 0 && bitrateBps < 2000 {
-                normalizedBps = Int64(bitrateBps) * 1000
+                normalizedBps = Double(bitrateBps) * 1000.0
             } else if bitrateBps >= 2000 {
-                normalizedBps = Int64(bitrateBps)
+                normalizedBps = Double(bitrateBps)
             } else {
                 normalizedBps = 0
             }
             if normalizedBps > 0 {
-                let estimatedMs = (totalBytes * 8 * 1000) / normalizedBps
-                if estimatedMs * 100 < expectedDurationMs * 38 {
+                let estimatedMs = (Double(totalBytes) * 8000.0) / normalizedBps
+                if estimatedMs < safeDurationMs * 0.38 {
                     return false
                 }
             } else {
-                let minDurationBytes = (expectedDurationMs / 1000) * 4400
-                if totalBytes < minDurationBytes {
+                let minDurationBytes = (safeDurationMs / 1000.0) * 4400.0
+                if Double(totalBytes) < minDurationBytes {
                     return false
                 }
             }

@@ -144,9 +144,46 @@ final class PlatformAuthProxy {
         return true
     }
 
+    private static func extractPtuiCbArgs(_ rawText: String) -> [String]? {
+        guard let startRange = rawText.range(of: "ptuiCB(") else { return nil }
+        var idx = startRange.upperBound
+        var args = [String]()
+        var inSingleQuote = false
+        var escaped = false
+        var current = ""
+        var sawQuote = false
+
+        while idx < rawText.endIndex {
+            let ch = rawText[idx]
+            if inSingleQuote {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "'" {
+                    inSingleQuote = false
+                    args.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                if ch == "'" {
+                    inSingleQuote = true
+                    sawQuote = true
+                    current = ""
+                } else if ch == ")" {
+                    return sawQuote ? args : nil
+                }
+            }
+            idx = rawText.index(after: idx)
+        }
+        return nil
+    }
+
     internal static func parseQqPtuiCB(_ rawText: String) -> QqPtuiResult {
-        guard let outerRegex = try? NSRegularExpression(pattern: #"ptuiCB\(([^)]*)\)"#),
-              let argRegex = try? NSRegularExpression(pattern: #"'((?:\\.|[^'\\])*)'"#) else {
+        guard let args = extractPtuiCbArgs(rawText) else {
             return QqPtuiResult(
                 status: "risk_control",
                 code: "invalid",
@@ -154,26 +191,6 @@ final class PlatformAuthProxy {
                 nickname: "",
                 message: "QQ 安全校验暂未放行扫码，建议使用下方「手动粘贴 QQ 音乐 Cookie」完成绑定"
             )
-        }
-
-        let nsRaw = rawText as NSString
-        guard let match = outerRegex.firstMatch(in: rawText, range: NSRange(location: 0, length: nsRaw.length)),
-              match.numberOfRanges > 1 else {
-            return QqPtuiResult(
-                status: "risk_control",
-                code: "invalid",
-                redirectUrl: "",
-                nickname: "",
-                message: "QQ 安全校验暂未放行扫码，建议使用下方「手动粘贴 QQ 音乐 Cookie」完成绑定"
-            )
-        }
-
-        let innerStr = nsRaw.substring(with: match.range(at: 1))
-        let nsInner = innerStr as NSString
-        let argMatches = argRegex.matches(in: innerStr, range: NSRange(location: 0, length: nsInner.length))
-        let args = argMatches.map { m -> String in
-            let rawArg = m.numberOfRanges > 1 ? nsInner.substring(with: m.range(at: 1)) : ""
-            return rawArg.replacingOccurrences(of: "\\'", with: "'")
         }
 
         let code = (args.indices.contains(0) ? args[0] : "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -552,8 +569,32 @@ final class PlatformAuthProxy {
         ]
     }
 
+    internal static func sanitizeBilibiliCookieHeader(_ rawCookie: String?) -> String {
+        guard let raw = rawCookie, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ""
+        }
+        var rawJar = [String: String]()
+        for part in raw.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "="), eq > trimmed.startIndex else { continue }
+            let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty && !k.contains("\r") && !k.contains("\n") && !v.contains("\r") && !v.contains("\n") {
+                rawJar[k] = v
+            }
+        }
+        var filtered = [String: String]()
+        for key in bilibiliKeys {
+            if let matched = rawJar.first(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }),
+               !matched.value.isEmpty {
+                filtered[key] = matched.value
+            }
+        }
+        return formatCookieMap(filtered, orderedKeys: bilibiliKeys)
+    }
+
     private func handleBilibiliNav(_ params: [String: String]) throws -> (Int, String) {
-        let cookie = (params["cookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = Self.sanitizeBilibiliCookieHeader(params["cookie"])
         if cookie.isEmpty {
             return (401, jsonString(["code": 401, "message": "B 站尚未绑定"]))
         }
@@ -565,7 +606,7 @@ final class PlatformAuthProxy {
     }
 
     private func fetchBilibiliFavFolders(_ params: [String: String]) throws -> String {
-        let cookie = (params["cookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = Self.sanitizeBilibiliCookieHeader(params["cookie"])
         var uid = (params["uid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if uid.isEmpty && !cookie.isEmpty {
             for part in cookie.split(separator: ";") {
@@ -606,7 +647,7 @@ final class PlatformAuthProxy {
         let pn = max(1, Int((params["pn"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1)
         let psRaw = Int((params["ps"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 20
         let ps = min(20, max(1, psRaw))
-        let cookie = (params["cookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = Self.sanitizeBilibiliCookieHeader(params["cookie"])
         if mediaId.isEmpty {
             return jsonString(["code": 400, "items": [Any](), "message": "缺少收藏夹 ID"])
         }
@@ -644,7 +685,7 @@ final class PlatformAuthProxy {
     private func resolveBilibiliAudio(_ params: [String: String]) throws -> String {
         let bvid = (params["bvid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var cid = Int64((params["cid"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        let cookie = (params["cookie"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = Self.sanitizeBilibiliCookieHeader(params["cookie"])
         if bvid.isEmpty {
             return jsonString(["code": 400, "message": "缺少 bvid"])
         }

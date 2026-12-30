@@ -1,7 +1,7 @@
 import { ref, shallowRef } from 'vue';
 
 const REPO = 'https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/';
-const API = import.meta.env.VITE_RELEASE_API_URL ||
+const API = import.meta.env?.VITE_RELEASE_API_URL ||
   'https://xiaopang-naiwa-music.netlify.app/api/app/latest-release';
 
 export interface RemoteNotice {
@@ -10,12 +10,33 @@ export interface RemoteNotice {
   content: string;
 }
 
+const PRIVATE_OR_LOCAL_HOST_RE =
+  /^(?:localhost|.*\.localhost|.*\.local|.*\.internal|\[?::1\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|\d{1,3}(?:\.\d{1,3}){3})$/i;
+
+export function isTrustedApkMirrorUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  try {
+    const mirror = new URL(trimmed);
+    if (mirror.protocol !== 'https:' || mirror.username || mirror.password || mirror.hash) {
+      return false;
+    }
+    const host = mirror.hostname.toLowerCase();
+    if (!host || PRIVATE_OR_LOCAL_HOST_RE.test(host)) return false;
+    return /\.apk$/i.test(mirror.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export interface RemoteRelease {
   version: string;
   publishedAt: string;
   notes: string;
   apkUrl: string | null;
   apkMirrorUrl?: string | null;
+  apkSha256?: string | null;
   releaseUrl: string;
   notice?: RemoteNotice;
 }
@@ -34,16 +55,10 @@ export function fetchRemoteRelease(): Promise<RemoteRelease | null> {
     const string = (value: unknown, max: number) =>
       typeof value === 'string' ? value.slice(0, max).trim() : '';
     const apk = string(data.apkUrl, 2048);
-    let apkMirrorUrl: string | null = null;
-    try {
-      const mirror = new URL(string(data.apkMirrorUrl, 2048));
-      if (mirror.protocol === 'https:' && !mirror.username && !mirror.password &&
-          !mirror.hash && /\.apk$/i.test(mirror.pathname)) {
-        apkMirrorUrl = mirror.href;
-      }
-    } catch {
-      // An unavailable mirror leaves the original APK as fallback.
-    }
+    const rawMirror = string(data.apkMirrorUrl, 2048);
+    const apkMirrorUrl = isTrustedApkMirrorUrl(rawMirror) ? new URL(rawMirror).href : null;
+    const rawSha = string(data.apkSha256, 128).toLowerCase();
+    const apkSha256 = /^[a-f0-9]{64}$/.test(rawSha) ? rawSha : null;
     const release = string(data.releaseUrl, 2048);
     const id = string(data.notice?.id, 100);
     const title = string(data.notice?.title, 160);
@@ -57,6 +72,7 @@ export function fetchRemoteRelease(): Promise<RemoteRelease | null> {
       notes: string(data.notes, 12000),
       apkUrl: apk.startsWith(REPO + 'download/') && /\.apk$/i.test(apk) ? apk : null,
       apkMirrorUrl,
+      apkSha256,
       releaseUrl: release.startsWith(REPO + 'tag/') ? release : REPO + 'latest',
       notice
     };

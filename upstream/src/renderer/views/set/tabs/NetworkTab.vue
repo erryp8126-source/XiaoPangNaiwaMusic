@@ -268,9 +268,24 @@ const defaultWebApiUrl = getDefaultWebApiBaseUrl();
 const pwaApiUrl = ref<string>(localStorage.getItem('alger_pwa_api_url') || '');
 const pwaMusicApiUrl = ref<string>(localStorage.getItem('alger_pwa_music_api_url') || '');
 
+const isSafePwaCustomApiUrl = (raw: string): boolean => {
+  if (!raw) return true;
+  if (raw.startsWith('/') && !raw.startsWith('//')) return !/[\s\r\n\0]/.test(raw);
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
 const savePwaApiConfig = () => {
   const apiVal = pwaApiUrl.value.trim().replace(/\/+$/, '');
   const musicVal = pwaMusicApiUrl.value.trim().replace(/\/+$/, '');
+  if (!isSafePwaCustomApiUrl(apiVal) || !isSafePwaCustomApiUrl(musicVal)) {
+    message.error('自定义 API 地址仅支持 HTTPS 或同源相对路径，禁止明文 HTTP 或内嵌凭据');
+    return;
+  }
   if (apiVal) localStorage.setItem('alger_pwa_api_url', apiVal);
   else localStorage.removeItem('alger_pwa_api_url');
   if (musicVal) localStorage.setItem('alger_pwa_music_api_url', musicVal);

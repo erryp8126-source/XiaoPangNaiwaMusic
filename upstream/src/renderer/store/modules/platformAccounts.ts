@@ -8,6 +8,7 @@ import {
   getAndroidLocalAuthToken,
   getAndroidLocalServerUrl,
   getAndroidServerConfig,
+  hasNativeSecretStore,
   isAndroid,
   isIOSNativeEnv,
   nativeSecureGetSecret,
@@ -180,7 +181,7 @@ function writeStoredProfiles(meta: StoredPlatformMeta): boolean {
 
 function readNativeOrSessionSecret(key: string, memoryFallback: string): string {
   if (memoryFallback) return memoryFallback;
-  if (isAndroid()) {
+  if (hasNativeSecretStore()) {
     const nativeSecret = nativeSecureGetSecret(key);
     if (nativeSecret) return nativeSecret;
   }
@@ -251,7 +252,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
 
   const qqHasStoredSecret = ref<boolean>(
     !qqManuallyUnbound.value &&
-      Boolean(isAndroid() && String(nativeSecureGetSecret(QQMUSIC_SECRET_KEY) || '').trim())
+      Boolean(hasNativeSecretStore() && String(nativeSecureGetSecret(QQMUSIC_SECRET_KEY) || '').trim())
   );
   const qqProfilePersisted = ref<boolean>(Boolean(initialProfiles.qq?.uid));
   const qqRecoveryStatus = ref<QqRecoveryStatus>(
@@ -283,14 +284,17 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
   const getQqCookie = (): string => {
     if (qqManuallyUnbound.value) return '';
     const secret = readNativeOrSessionSecret(QQMUSIC_SECRET_KEY, qqSessionCookie.value);
-    if (isAndroid() && Boolean(secret) !== qqHasStoredSecret.value) {
+    if (hasNativeSecretStore() && Boolean(secret) !== qqHasStoredSecret.value) {
       qqHasStoredSecret.value = Boolean(secret);
     }
     return secret;
   };
 
   const isBilibiliBound = computed(() =>
-    Boolean(bilibiliProfile.value?.uid && (isAndroid() || bilibiliSessionCookie.value || getBilibiliCookie()))
+    Boolean(
+      bilibiliProfile.value?.uid &&
+        (hasNativeSecretStore() || bilibiliSessionCookie.value || getBilibiliCookie())
+    )
   );
 
   const isQqBound = computed(() => {
@@ -299,7 +303,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     if (isAndroidNativeOnly()) {
       return Boolean(qqHasStoredSecret.value || readRawAndroidQqSecret());
     }
-    return Boolean(isAndroid() || getQqCookie());
+    return Boolean(hasNativeSecretStore() ? qqHasStoredSecret.value || getQqCookie() : getQqCookie());
   });
 
   const qqRecoveryRetryable = computed(
@@ -317,7 +321,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     const cleanCookie = String(cookie || '').trim();
     if (!cleanCookie) return;
     bilibiliSessionCookie.value = cleanCookie;
-    if (isAndroid()) {
+    if (hasNativeSecretStore()) {
       nativeSecureSetSecret(BILIBILI_SECRET_KEY, cleanCookie);
     }
     bilibiliProfile.value = {
@@ -332,7 +336,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
 
   const unbindBilibili = () => {
     bilibiliSessionCookie.value = '';
-    if (isAndroid()) {
+    if (hasNativeSecretStore()) {
       nativeSecureRemoveSecret(BILIBILI_SECRET_KEY);
     }
     bilibiliProfile.value = null;
@@ -360,7 +364,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     const normalizedCookie = parsedCookie.normalizedCookie;
 
     let secureStored = false;
-    if (isAndroid()) {
+    if (hasNativeSecretStore()) {
       secureStored = Boolean(nativeSecureSetSecret(QQMUSIC_SECRET_KEY, normalizedCookie));
       if (!secureStored && isAndroidNativeOnly()) {
         // 严禁回退明文持久化，也不得假装绑定成功
@@ -405,7 +409,7 @@ export const usePlatformAccountsStore = defineStore('platformAccounts', () => {
     qqProfilePersisted.value = false;
     qqManuallyUnbound.value = true;
     let secretRemoved = true;
-    if (isAndroid()) {
+    if (hasNativeSecretStore()) {
       secretRemoved = Boolean(nativeSecureRemoveSecret(QQMUSIC_SECRET_KEY));
       qqHasStoredSecret.value = secretRemoved
         ? false
