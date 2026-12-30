@@ -3726,7 +3726,7 @@ test('R51 真实生产 NativeHowl + AudioService + Coordinator：接管取消不
     'utf8'
   );
   const nativeHowlJs = stripTypeScriptTypes(
-    nativeHowlSrc.replace("import { isAndroid } from './core';", 'const isAndroid = () => true;')
+    nativeHowlSrc.replace("import { isAndroid, isIOSNativeEnv } from './core';", 'const isAndroid = () => true, isIOSNativeEnv = () => false;')
   );
   const { NativeHowl, getActiveNativeHowl } = await import(
     'data:text/javascript;base64,' + Buffer.from(nativeHowlJs).toString('base64')
@@ -4024,7 +4024,7 @@ test('R89 显式 stop 与按实例取消语义：兼容新旧桥、挂起/已载
     'utf8'
   );
   const nativeHowlJs = stripTypeScriptTypes(
-    nativeHowlSrc.replace("import { isAndroid } from './core';", 'const isAndroid = () => true;')
+    nativeHowlSrc.replace("import { isAndroid, isIOSNativeEnv } from './core';", 'const isAndroid = () => true, isIOSNativeEnv = () => false;')
   );
   const { NativeHowl, getActiveNativeHowl } = await import(
     'data:text/javascript;base64,' + Buffer.from(nativeHowlJs).toString('base64')
