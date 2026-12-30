@@ -106,8 +106,19 @@ async function runCli() {
       const res = await fetch(healthUrl, {
         method: 'GET',
         headers,
+        redirect: 'manual',
         signal: AbortSignal.timeout(15000)
       });
+      if (res.status >= 300 && res.status < 400) {
+        lastReason = `Unexpected redirect HTTP ${res.status} (redirects are disabled to protect X-App-Api-Key)`;
+        console.log(
+          `[netlify-health-gate] Attempt ${attempt}/${maxAttempts} failed (${lastReason})`
+        );
+        if (attempt < maxAttempts) {
+          await sleep(retryDelayMs);
+        }
+        continue;
+      }
       const text = await res.text();
       if (!res.ok) {
         lastReason = `HTTP ${res.status}: ${text.slice(0, 200)}`;

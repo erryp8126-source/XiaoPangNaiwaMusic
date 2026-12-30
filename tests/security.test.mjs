@@ -22997,3 +22997,39 @@ test("Round 4 [S1, I1-I3, N1]: bounded streaming body, ptuiCB parens, Bilibili c
   assert.match(schemaSql, /limit 200/);
   assert.match(schemaSql, /'put:new:ip:' \|\| v_client_ip,\s*86400,\s*30/);
 });
+
+test("Round 5 [CI, scripts, docs]: signing fallback alignment, minimal workflow permissions, no-redirect health check, and updated docs", () => {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+
+  const buildApkPs1 = read("build_apk.ps1");
+  assert.match(buildApkPs1, /\[switch\]\$AllowDebugSigning/);
+  assert.match(buildApkPs1, /-PallowDebugSigning=true/);
+
+  const dualWorkflow = read(".github/workflows/build-dual-platform.yml");
+  assert.match(dualWorkflow, /GRADLE_SIGNING_FLAGS=-PallowDebugSigning=true/);
+  assert.match(dualWorkflow, /tests\/verify_webkit_opaque_iframe\.swift/);
+  assert.doesNotMatch(dualWorkflow, /--auth="\$NETLIFY_AUTH_TOKEN"/);
+
+  const keepAlive = read(".github/workflows/keep-sync-alive.yml");
+  assert.match(keepAlive, /^permissions:\s*\{\}$/m);
+
+  const dependabot = read(".github/dependabot.yml");
+  assert.match(dependabot, /package-ecosystem:\s*"gradle"/);
+  assert.match(dependabot, /directory:\s*"\/android"/);
+
+  const healthScript = read("scripts/verify-netlify-health.mjs");
+  assert.match(healthScript, /redirect:\s*'manual'/);
+
+  const devDoc = read("docs/DEVELOPMENT.md");
+  assert.doesNotMatch(devDoc, /com\/alger\/musicplayer/);
+  assert.doesNotMatch(devDoc, /AlgerApp\.kt/);
+  assert.doesNotMatch(devDoc, /v5\.1\.1/);
+  assert.match(devDoc, /com\/xiaopang\/naiwamusic/);
+  assert.match(devDoc, /NaiwaApp\.kt/);
+  assert.match(devDoc, /-PallowDebugSigning=true/);
+
+  const supaDoc = read("sync-server/supabase/README.md");
+  assert.match(supaDoc, /PBKDF2/);
+  assert.match(supaDoc, /200/);
+  assert.match(supaDoc, /30/);
+});

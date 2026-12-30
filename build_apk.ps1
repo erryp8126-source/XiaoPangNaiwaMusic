@@ -1,7 +1,13 @@
 ﻿<#
 .SYNOPSIS
     一键构建 小庞奶娃音乐 Android 版 APK
+.PARAMETER AllowDebugSigning
+    未配置正式签名密钥时，显式允许使用 Debug 测试签名构建（仅限本地验证，不可用于公开发布）
 #>
+param(
+    [switch]$AllowDebugSigning
+)
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -14,10 +20,21 @@ $PkgJson = Get-Content (Join-Path $UpstreamDir "package.json") -Raw -Encoding UT
 $Version = if ($PkgJson.version) { $PkgJson.version } else { "1.0.0" }
 
 $KeystoreProps = Join-Path $AndroidDir "keystore.properties"
-if (Test-Path $KeystoreProps) {
-    Write-Host "[签名] 检测到 android\keystore.properties，将使用正式发布签名。" -ForegroundColor Green
+$HasKeystore = (Test-Path $KeystoreProps) -or (
+    -not [string]::IsNullOrWhiteSpace($env:ANDROID_KEYSTORE_PATH) -and
+    -not [string]::IsNullOrWhiteSpace($env:ANDROID_KEYSTORE_PASSWORD) -and
+    -not [string]::IsNullOrWhiteSpace($env:ANDROID_KEY_ALIAS) -and
+    -not [string]::IsNullOrWhiteSpace($env:ANDROID_KEY_PASSWORD) -and
+    (Test-Path $env:ANDROID_KEYSTORE_PATH)
+)
+$GradleSigningArgs = @()
+if ($HasKeystore) {
+    Write-Host "[签名] 检测到正式发布签名配置，将使用正式发布签名。" -ForegroundColor Green
+} elseif ($AllowDebugSigning) {
+    Write-Host "[警告] 未检测到正式签名配置，已启用 -AllowDebugSigning，本次产物将使用 Debug 测试签名（仅限本地验证，无法覆盖正式版）！" -ForegroundColor Yellow
+    $GradleSigningArgs += "-PallowDebugSigning=true"
 } else {
-    Write-Host "[警告] 未检测到 android\keystore.properties，本次产物将回退为 Debug 测试签名（无法直接覆盖安装正式版）！" -ForegroundColor Yellow
+    throw "未检测到 android\keystore.properties 或 ANDROID_KEYSTORE_* 环境变量，Release 构建已按安全策略中止。如需仅在本地编译测试签名包，请显式传入 -AllowDebugSigning。"
 }
 
 Write-Host "[1/3] 构建 小庞奶娃音乐 v$Version Vue 3 移动端前端资源..." -ForegroundColor Cyan
@@ -48,7 +65,7 @@ try {
         $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
         $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
     }
-    .\gradlew.bat assembleRelease --no-daemon
+    & .\gradlew.bat assembleRelease @GradleSigningArgs --no-daemon
     if ($LASTEXITCODE -ne 0) { throw "Gradle assembleRelease 编译失败 (exit=$LASTEXITCODE)" }
 } finally {
     Pop-Location

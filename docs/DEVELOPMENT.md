@@ -1,6 +1,6 @@
 # 小庞奶娃音乐 · 开发者技术文档（DEVELOPMENT）
 
-本文档面向参与二次开发、调试与打包维护的开发者，系统梳理 **小庞奶娃音乐（Android / iOS / Safari PWA 三端同源）** 的架构设计、JS ↔ 原生桥接协议、内置本地回环服务、后台无缝连播音频引擎、UI 主题规范以及双端自动化 CI/CD 流水线。
+本文档面向参与二次开发、调试与打包维护的开发者，系统梳理 **小庞奶娃音乐（Android / iOS / Windows 桌面 / Safari PWA 四端同源）** 的架构设计、JS ↔ 原生桥接协议、内置本地回环服务、后台无缝连播音频引擎、UI 主题规范以及自动化 CI/CD 流水线。
 
 ---
 
@@ -72,8 +72,8 @@ XiaoPangNaiwaMusic/
 ├── android/                                   # Android 原生工程（Gradle + Kotlin, compileSdk=35, minSdk=26）
 │   └── app/
 │       ├── build.gradle.kts                   # 应用配置、versionCode、Media3 / OkHttp / NanoHTTPD 依赖
-│       └── src/main/kotlin/com/alger/musicplayer/
-│           ├── AlgerApp.kt                    # Application 入口：启动本地 HTTP 服务 + 预热匿名 Cookie
+│       └── src/main/kotlin/com/xiaopang/naiwamusic/
+│           ├── NaiwaApp.kt                    # Application 入口：启动本地 HTTP 服务 + 预热匿名 Cookie
 │           ├── MainActivity.kt                # Edge-to-Edge WebView、安全区注入、onNewIntent/onResume 状态同步
 │           ├── bridge/AndroidJsBridge.kt      # window.AlgerAndroid 原生接口实现
 │           ├── player/MusicPlaybackService.kt # 前台播放服务（ExoPlayer 多曲预排队列、锁屏控制、均衡器）
@@ -181,7 +181,7 @@ XiaoPangNaiwaMusic/
 
 为解决移动端无独立后端服务器与跨域（CORS）问题，Android 与 iOS 原生壳在 App 启动时均会在本机回环地址自动拉起轻量级 HTTP 服务（优先监听 `30488`，被占用时自动递增探测至 `30498`）：
 
-- **Android**：`AlgerApp.onCreate()` 启动 `EmbeddedHttpServer`（基于 `NanoHTTPD`），同时异步预热匿名 `MUSIC_A` Cookie。
+- **Android**：`NaiwaApp.onCreate()` 启动 `EmbeddedHttpServer`（基于 `NanoHTTPD`），同时异步预热匿名 `MUSIC_A` Cookie。
 - **iOS**：`AppDelegate` 启动 `LocalHttpServer`（基于 Apple 原生 `Network.NWListener`，零第三方依赖），除 API 路由外同时托管 `/__app/*` 静态前端文件。
 
 ### 核心路由表
@@ -206,7 +206,7 @@ XiaoPangNaiwaMusic/
 
 ### 5.2 双端原生无缝后台队列
 
-- **Android（[MusicPlaybackService.kt](../android/app/src/main/kotlin/com/alger/musicplayer/player/MusicPlaybackService.kt)）**：
+- **Android（[MusicPlaybackService.kt](../android/app/src/main/kotlin/com/xiaopang/naiwamusic/player/MusicPlaybackService.kt)）**：
   1. 以 `Media3 ExoPlayer + MediaSession` 作为前台服务常驻，配置 `WakeLock` 防止切歌过渡期间 CPU 休眠。
   2. 收到 `audioSyncQueue` 后在原生侧维护完整队列与播放模式；单曲循环直接设置 `Player.REPEAT_MODE_ONE`。
   3. 当前歌曲开始播放后，原生端在后台预先解析下一首可用音频链接并调用 `exoPlayer.addMediaItem(...)` 追加进 ExoPlayer 内部无缝队列；当前曲播完时由 ExoPlayer 原生自动切换至下一首（`onMediaItemTransition(REASON_AUTO)`），**全程不依赖 WebView 存活**。
@@ -277,7 +277,7 @@ $env:ELECTRON_SKIP_BINARY_DOWNLOAD = "1"
 npm install --ignore-scripts --legacy-peer-deps
 npm run dev
 
-# 2. Windows 一键编译 Android Release APK（输出至 releases/小庞奶娃音乐-v5.1.0.apk）
+# 2. Windows 一键编译 Android Release APK（输出至 releases/小庞奶娃音乐-v1.1.5.apk；无正式签名时需显式传入 -AllowDebugSigning）
 .\build_apk.ps1
 
 # 3. Windows 一键构建 Safari PWA 静态包（输出至 releases/pwa 与 zip）
@@ -298,19 +298,20 @@ open XiaoPangNaiwaMusic.xcodeproj
 
 ### 7.3 版本号同步清单（每次发版递增）
 
-每次发布功能/修复更新，请同步递增以下 4 处版本号/构建号（当前为 `v5.1.1` / `51102`）：
-1. [upstream/package.json](../upstream/package.json) → `version`（供应用内「设置 → 关于 → 检查更新」与 GitHub Releases 最新 Tag 对比）
-2. [android/app/build.gradle.kts](../android/app/build.gradle.kts) → `versionCode` / `versionName`
-3. [ios/project.yml](../ios/project.yml) → `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`
-4. [ios/XiaoPangNaiwaMusic/Info.plist](../ios/XiaoPangNaiwaMusic/Info.plist) → `CFBundleShortVersionString` / `CFBundleVersion`
+每次发布功能/修复更新，请同步递增以下 5 处版本号/构建号（当前为 `v1.1.5` / `10105`）：
+1. [package.json](../package.json) → `version`（根目录 Serverless API 与 `/api/health` 版本号）
+2. [upstream/package.json](../upstream/package.json) → `version`（供桌面端、应用内「设置 → 关于 → 检查更新」与 GitHub Releases 最新 Tag 对比）
+3. [android/app/build.gradle.kts](../android/app/build.gradle.kts) → `versionCode` / `versionName`
+4. [ios/project.yml](../ios/project.yml) → `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`
+5. [ios/XiaoPangNaiwaMusic/Info.plist](../ios/XiaoPangNaiwaMusic/Info.plist) → `CFBundleShortVersionString` / `CFBundleVersion`
 
 ---
 
-## 8. GitHub Actions 双端 CI/CD 流水线
+## 8. GitHub Actions 多端 CI/CD 流水线
 
 工作流文件位于 [.github/workflows/build-dual-platform.yml](../.github/workflows/build-dual-platform.yml)，支持以下两种触发方式：
-1. **手动触发（`workflow_dispatch`）**：在 GitHub Actions 页面运行 `Build & Release Android + iOS + PWA`，可指定 `release_tag`（默认 `v5.1.1`）。
-2. **标签推送（`push: tags: ['v*']`）**：推送 `v*` 标签自动全量构建、部署 GitHub Pages 并发布 Release。
+1. **手动触发（`workflow_dispatch`）**：在 GitHub Actions 页面运行 `Build & Release Android + iOS + PWA`，可指定 `release_tag`（留空则仅生成 Actions 测试构件）。
+2. **标签推送（`push: tags: ['v*']`）**：推送 `v*` 标签自动全量构建、部署 GitHub Pages 与 Netlify 并发布 Release。
 
 ### 流水线 5 个阶段
 
@@ -331,8 +332,9 @@ open XiaoPangNaiwaMusic.xcodeproj
    - **正确做法**：命令行始终传入**绝对路径**（例如 PowerShell 中使用 `Join-Path`，Linux/macOS/CI 中使用 `"${{ github.workspace }}/..."` 或 `"$(pwd)/..."`），并在构建后校验目标目录下确实存在 `index.html`。
 2. **安装前端依赖时卡在下载 Electron 二进制**
    - 移动端无需 Electron，执行 `npm install` 前务必设置环境变量 `ELECTRON_SKIP_BINARY_DOWNLOAD=1`，并附加 `--ignore-scripts --legacy-peer-deps`。
-3. **Android 固定正式签名配置**
-   - `android/app/build.gradle.kts` 优先读取环境变量（CI 通过 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` Secrets 注入）或本地被 `.gitignore` 忽略的 `android/keystore.properties`，确保本地构建与云端 Release APK 签名永久一致，可直接覆盖升级；若第三方克隆仓库未配置 keystore，则优雅回退为 `debug` 签名。
+3. **Android 固定正式签名配置（Fail-Closed）**
+   - `android/app/build.gradle.kts` 优先读取环境变量（CI 通过 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD` Secrets 注入）或本地被 `.gitignore` 忽略的 `android/keystore.properties`，确保本地构建与云端 Release APK 签名永久一致，可直接覆盖升级。
+   - 若未配置正式签名密钥，Gradle Release 构建默认直接中止（防止意外发布 Debug 签名包）；本地验证需显式传入 `-PallowDebugSigning=true`（或运行 `.\build_apk.ps1 -AllowDebugSigning`）。
 4. **iOS 侧载与真机调试**
    - CI 产出的 `.ipa` 为无签名（unsigned）arm64 包，需通过 **Sideloadly / AltStore / SideStore / 爱思助手**（免费 Apple ID 7 天续签）或 **TrollStore**（永久免签）安装到真机。
 5. **本地回环服务端口冲突**

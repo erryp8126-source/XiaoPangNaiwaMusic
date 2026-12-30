@@ -1,7 +1,7 @@
 # 小庞奶娃音乐 · 「一键同步口令」Supabase 免费部署指南（2 分钟完成）
 
-> 完全免费、免买域名、国内直连可用、支持 Android / iOS / Safari 网页版三端零跨域同步。
-> 用户数据在手机端使用同步口令进行 **AES-256-GCM 端到端加密**，Supabase 仅保存哈希 ID 与密文。
+> 完全免费、免买域名、国内直连可用、支持 Android / iOS / Windows 桌面 / Safari 网页版四端零跨域同步。
+> 用户数据在客户端使用同步口令进行 **PBKDF2 (600,000 次迭代) + HKDF + AES-256-GCM 端到端加密（v3）**，Supabase 仅保存 64 位十六进制哈希 `sync_id`、单条不超过 512 KiB 的密文与更新时间戳（支持基于 `p_expected_updated_at` 的原子乐观锁 CAS，并兼容旧客户端缺省参数）。
 
 ## 第 1 步：创建免费项目
 1. 打开 [https://supabase.com](https://supabase.com)，点击 **Start your project** → 使用 **GitHub 账号一键登录**（无需绑定银行卡）。
@@ -16,6 +16,11 @@
 1. 在左侧菜单点击 **SQL Editor** → **New query**。
 2. 复制本目录下 [schema.sql](./schema.sql) 的全部 SQL 内容粘贴进去，点击右下角 **Run**。
 3. 看到 `Success. No rows returned` 即初始化成功。
+
+> **内置安全与限流说明**：
+> - `sync_blobs` 与 `sync_rate_limits` 均开启 RLS 并收回 `anon` / `authenticated` 直接表权限，仅暴露 `get_sync_blob`、`put_sync_blob`、`ping_sync` 三个 `security definer` RPC。
+> - 限流策略：读取 `30 次/分·IP`、`20 次/分·sync_id`；写入 `20 次/分·IP`、`12 次/分·sync_id`；单 IP 每日最多新建 `30` 个全新 `sync_id`（不影响已有 `sync_id` 正常更新），防止免费库容量被随机刷满。
+> - 过期 IP 限流桶在每次开启新窗口时自动确定性分批清理（超过 1 小时、单次最多清理 200 条），避免明文 IP 长期驻留。
 
 ## 第 3 步：获取项目 URL 和公开 Key
 1. 在左侧菜单点击 **Project Settings（齿轮图标）** → **API**（或新版界面 **Data API** / **API Keys**）。
