@@ -244,6 +244,45 @@ class PlatformAuthProxyTest {
     }
 
     @Test
+    fun strictPageSkipsMalformedRowsAndFindsRecordingBeyondEight() {
+        val base = com.google.gson.JsonParser.parseString(
+            """{"mid":"001CorrectQQAA","name":"泡沫","singer":[{"name":"邓紫棋"}],"interval":259}"""
+        ).asJsonObject
+        val rows = com.google.gson.JsonArray()
+        for (field in listOf("mid", "name", "subtitle", "singer", "interval", "pay")) {
+            rows.add(base.deepCopy().apply { add(field, com.google.gson.JsonPrimitive(false)) })
+        }
+        rows.add(base.deepCopy().apply { addProperty("interval", "oops") })
+        rows.add(base.deepCopy().apply { addProperty("subtitle", "G.E.M.重生版") })
+        rows.add(base.deepCopy().apply { addProperty("name", "泡沫 (Live)") })
+        rows.add(base.deepCopy().apply { addProperty("interval", 52) })
+        rows.add(base.deepCopy().apply { addProperty("interval", 280) })
+        rows.add(base.deepCopy().apply { addProperty("interval", "9999999999999999999") })
+        rows.add(base.deepCopy().apply { add("pay", com.google.gson.JsonParser.parseString("""{"payplay":[]}""")) })
+        fun select() = PlatformAuthProxy.selectQqBoundCandidates(rows, "泡沫", "邓紫棋", 258866L, true)
+        assertTrue(select().isEmpty())
+        while (rows.size() < 19) rows.add(com.google.gson.JsonNull.INSTANCE)
+        rows.add(base.deepCopy().apply { addProperty("name", ""); addProperty("title", "泡沫"); addProperty("interval", "259") })
+        rows.add(base)
+        assertEquals(listOf(19), select().map { row -> (0 until rows.size()).first { rows[it] === row } })
+    }
+
+    @Test
+    fun missingTargetDurationDoesNotAdmitShortClipsOrOtherRecordings() {
+        val rows = com.google.gson.JsonParser.parseString("""
+          [
+            {"mid":"short","name":"晴天","singer":[{"name":"周杰伦"}],"interval":30},
+            {"mid":"wrong","name":"晴天","singer":[{"name":"其他人"}],"interval":269},
+            {"mid":"live","name":"晴天","subtitle":"Live","singer":[{"name":"周杰伦"}],"interval":269},
+            {"mid":"same","name":"晴天","singer":[{"name":"周杰伦"}],"interval":269}
+          ]
+        """).asJsonArray
+        assertEquals(listOf("same"), PlatformAuthProxy.selectQqBoundCandidates(
+            rows, "晴天", "周杰伦", 0L, true
+        ).map { it.get("mid").asString })
+    }
+
+    @Test
     fun failedExactMidFallsBackToStrictSearchDedupsAndCapsVkeyAtThree() {
         val fakeCookie = "uin=o12345678; qm_keyst=fake_key_beta"
         var searchCalls = 0
@@ -253,6 +292,8 @@ class PlatformAuthProxyTest {
                 when (extractMethod(body)) {
                     "DoSearchForQQMusicDesktop" -> {
                         searchCalls++
+                        val request = com.google.gson.JsonParser.parseString(body).asJsonObject
+                        assertEquals(20, request.getAsJsonObject("req_0").getAsJsonObject("param").get("num_per_page").asInt)
                         """
                         {
                           "code": 0,

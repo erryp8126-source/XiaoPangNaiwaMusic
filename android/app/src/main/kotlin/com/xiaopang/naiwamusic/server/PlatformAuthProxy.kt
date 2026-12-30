@@ -89,6 +89,8 @@ class PlatformAuthProxy internal constructor(
         private const val QQ_PTLOGIN_REFERER = "https://xui.ptlogin2.qq.com/"
         private const val MAX_QQ_SIG_HOPS = 5
         private const val MAX_QQ_VKEY_ATTEMPTS = 3
+        // Rank one bounded metadata page. This does not increase the playback request budget.
+        private const val QQ_BOUND_SEARCH_LIMIT = 20
         private const val QQ_DEFAULT_SIP = "https://ws.stream.qqmusic.qq.com/"
 
         private val QQ_SONG_MID_REGEX = Regex("^[A-Za-z0-9]{6,32}$")
@@ -329,22 +331,41 @@ class PlatformAuthProxy internal constructor(
         ): List<JsonObject> {
             if (songList == null || songList.size() == 0) return emptyList()
             val hasTargetArtists = targetArtists.isNotBlank()
-            val rawItems = (0 until minOf(8, songList.size())).mapNotNull { idx ->
-                val obj = runCatching { songList[idx].asJsonObject }.getOrNull() ?: return@mapNotNull null
-                val singerNames = obj.getAsJsonArray("singer")?.mapNotNull { s ->
-                    runCatching { s.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim() }.getOrNull()
-                }?.filter { it.isNotEmpty() }.orEmpty()
-                val realSingers = singerNames.filterNot { it.lowercase(Locale.ROOT) in QQ_UNKNOWN_ARTIST_NAMES }
-                if (hasTargetArtists && realSingers.isEmpty()) return@mapNotNull null
-                val intervalSec = obj.get("interval")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+            val rawItems = (0 until minOf(QQ_BOUND_SEARCH_LIMIT, songList.size())).mapNotNull { idx ->
+                // A malformed entry must not discard the rest of the page.
+                val obj = songList[idx].takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+                if (listOf("name", "title", "subtitle", "mid").any { key ->
+                        val value = obj.get(key)
+                        value != null && !value.isJsonNull && (!value.isJsonPrimitive || !value.asJsonPrimitive.isString)
+                    }) return@mapNotNull null
+                val baseTitle = obj.get("name")?.takeUnless { it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: obj.get("title")?.takeUnless { it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val subtitle = obj.get("subtitle")?.takeUnless { it.isJsonNull }?.asString?.trim().orEmpty()
+                val title = if (subtitle.isNotEmpty() && !baseTitle.contains(subtitle, ignoreCase = true)) {
+                    "$baseTitle ($subtitle)"
+                } else baseTitle
+                val singerNames = obj.get("singer")?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull { s ->
+                    s.takeIf { it.isJsonObject }?.asJsonObject?.get("name")
+                        ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim()
+                        ?.takeIf { it.isNotEmpty() && it.lowercase(Locale.ROOT) !in QQ_UNKNOWN_ARTIST_NAMES }
+                }.orEmpty()
+                if (hasTargetArtists && singerNames.isEmpty()) return@mapNotNull null
+                val interval = obj.get("interval")?.takeUnless { it.isJsonNull }
+                val intervalSec = if (interval == null) 0L else interval.takeIf { it.isJsonPrimitive }
+                    ?.asString?.toLongOrNull()?.takeIf { it in 0L..86_400L } ?: return@mapNotNull null
                 if (strictSameRecording) {
                     if (expectedDurationMs >= 90_000L && intervalSec <= 0L) return@mapNotNull null
-                    val payPlay = obj.getAsJsonObject("pay")?.get("payplay")?.takeIf { !it.isJsonNull }?.asInt ?: 0
+                    val pay = obj.get("pay")?.takeUnless { it.isJsonNull }
+                    if (pay != null && !pay.isJsonObject) return@mapNotNull null
+                    val flag = pay?.asJsonObject?.get("payplay")?.takeUnless { it.isJsonNull }
+                    val payPlay = if (flag == null) 0 else flag.takeIf { it.isJsonPrimitive }
+                        ?.asString?.toIntOrNull() ?: return@mapNotNull null
                     if (expectedDurationMs >= 90_000L && payPlay > 0 && intervalSec in 1L..59L) {
                         return@mapNotNull null
                     }
                 }
-                obj
+                obj to MusicUnblockEngine.TrackCandidate(title, singerNames.joinToString(" "), intervalSec * 1000L)
             }
             return MusicUnblockEngine.rankCandidatesWithDiagnostics(
                 items = rawItems,
@@ -352,24 +373,9 @@ class PlatformAuthProxy internal constructor(
                 targetArtists = targetArtists,
                 expectedDurationMs = expectedDurationMs,
                 allowVersionFallback = !strictSameRecording,
-                strictSecondaryMatch = strictSameRecording
-            ) { obj ->
-                val baseTitle = obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                    ?: obj.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                    ?: ""
-                val subtitle = obj.get("subtitle")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-                val title = if (subtitle.isNotEmpty() && !baseTitle.contains(subtitle, ignoreCase = true)) {
-                    "$baseTitle ($subtitle)".trim()
-                } else {
-                    baseTitle
-                }
-                val artists = obj.getAsJsonArray("singer")?.mapNotNull { s ->
-                    runCatching { s.asJsonObject.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim() }.getOrNull()
-                }?.filter { it.isNotEmpty() }?.joinToString(" ").orEmpty()
-                val intervalSec = obj.get("interval")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
-                val durationMs = if (intervalSec > 0L) intervalSec * 1000L else 0L
-                MusicUnblockEngine.TrackCandidate(title = title, artists = artists, durationMs = durationMs)
-            }.ranked.map { it.item }
+                strictSecondaryMatch = strictSameRecording,
+                requireSameRecording = strictSameRecording
+            ) { it.second }.ranked.map { it.item.first }
         }
 
         internal fun inferQqBitrateFromPurl(purl: String): Int {
@@ -2239,7 +2245,7 @@ class PlatformAuthProxy internal constructor(
                         "param" to mapOf(
                             "query" to keyword,
                             "page_num" to 1,
-                            "num_per_page" to 8,
+                            "num_per_page" to QQ_BOUND_SEARCH_LIMIT,
                             "search_type" to 0
                         )
                     )
