@@ -1586,6 +1586,7 @@ class MusicPlaybackService : MediaSessionService() {
     // A failed candidate is still owned by the foreground coordinator until it
     // starts its replacement or settles this exact pending load.
     private var startupHandoff: StartupHandoff? = null
+    private val sessionErrors = SessionErrors()
     private val endAbandonedHandoff = Runnable {
         startupHandoff?.let { finishStartupHandoff(it.ticket) }
     }
@@ -1738,6 +1739,17 @@ class MusicPlaybackService : MediaSessionService() {
     internal class StartupHandoff(val ticket: PendingLoads.Ticket, private val failure: Throwable) {
         fun matches(instanceId: Int, songId: String, error: Throwable?): Boolean =
             ticket.instanceId == instanceId && ticket.song == songId && error === failure
+    }
+
+    // stop() and setMediaItem() can still expose the previous exception until
+    // prepare(). Only that exact exception is obsolete for the new selection.
+    internal class SessionErrors {
+        private var superseded: Throwable? = null
+        fun supersede(error: Throwable?) { superseded = error }
+        fun isSuperseded(error: Throwable?) = error != null && error === superseded
+        fun onErrorChanged(error: Throwable?) {
+            if (error !== superseded) superseded = null
+        }
     }
 
     internal data class LoadErrorTarget(
@@ -2547,6 +2559,8 @@ class MusicPlaybackService : MediaSessionService() {
                 if (!playWhenReady) {
                     cancelBufferingTimeout()
                     if (awaitingStartupReplacement()) {
+                        // The user cancelled the retry. Exhaustion clears the handoff before pause().
+                        sessionErrors.supersede(exoPlayer.playerError)
                         clearStartupHandoff()
                         emitAudioEvent("pause")
                     }
@@ -2578,6 +2592,10 @@ class MusicPlaybackService : MediaSessionService() {
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
                 bluetoothResumeGuard.isAudioFocusSuppressed =
                     playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            }
+
+            override fun onPlayerErrorChanged(error: PlaybackException?) {
+                sessionErrors.onErrorChanged(error)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -2672,12 +2690,18 @@ class MusicPlaybackService : MediaSessionService() {
         // 包装 ForwardingPlayer，确保系统通知栏/锁屏/蓝牙始终显示并响应「上一首 / 下一首」
         wrappedPlayer = object : ForwardingPlayer(exoPlayer) {
             // Legacy MediaSession prioritizes playerError over STATE_BUFFERING.
-            // Only project an in-flight retry. The real exception still reaches the coordinator.
+            // Never attribute the old item's exception to its replacement. New errors
+            // still reach the coordinator and terminal errors remain visible.
             override fun getPlayerError(): PlaybackException? =
-                if (retryingFailedItem()) null else super.getPlayerError()
+                super.getPlayerError()?.takeUnless { sessionErrors.isSuperseded(it) || retryingFailedItem() }
 
-            override fun getPlaybackState(): Int =
-                if (retryingFailedItem()) Player.STATE_BUFFERING else super.getPlaybackState()
+            override fun getPlaybackState(): Int {
+                val state = super.getPlaybackState()
+                val replacing = state == Player.STATE_IDLE && !userPaused &&
+                    activePendingLoadTicket?.active?.get() == true &&
+                    sessionErrors.isSuperseded(super.getPlayerError())
+                return if (replacing || retryingFailedItem()) Player.STATE_BUFFERING else state
+            }
 
             override fun getAvailableCommands(): Player.Commands {
                 return super.getAvailableCommands().buildUpon()
@@ -5160,6 +5184,7 @@ class MusicPlaybackService : MediaSessionService() {
                     return@post
                 }
 
+                sessionErrors.supersede(exoPlayer.playerError)
                 currentInstanceId = payload.get("instanceId")
                     ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
                     ?.asInt

@@ -9,6 +9,24 @@ import org.junit.Test
 
 class StartupConfirmationGateTest {
     @Test
+    fun staleErrorIsIgnoredOnlyBetweenSelectionAndTheNextPlayerErrorChange() {
+        val errors = MusicPlaybackService.SessionErrors()
+        val previous = IllegalStateException("decoder")
+        val fresh = IllegalStateException("decoder")
+        assertFalse(errors.isSuperseded(previous)) // terminal failure, no new selection
+        errors.supersede(previous)
+        assertTrue(errors.isSuperseded(previous)) // stop() still reports the old item
+        assertFalse(errors.isSuperseded(null))
+        assertFalse(errors.isSuperseded(fresh))
+        errors.onErrorChanged(null) // prepare() cleared the error
+        assertFalse(errors.isSuperseded(previous))
+        errors.supersede(previous)
+        errors.onErrorChanged(fresh)
+        assertFalse(errors.isSuperseded(fresh))
+        assertFalse(errors.isSuperseded(previous))
+    }
+
+    @Test
     fun handoffIsScopedToOnlyTheOriginalErrorAndSelection() {
         val error = IllegalStateException("first decoder")
         val ticket = MusicPlaybackService.PendingLoads.Ticket("1607", 7)

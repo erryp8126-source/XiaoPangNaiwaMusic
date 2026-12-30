@@ -24,6 +24,7 @@ globalThis.window = {
       pendingCancels.push({ instanceId, songId });
     },
     audioStop() {},
+    audioSeek() {},
     audioPause() {},
     audioPlay() {}
   }
@@ -125,6 +126,7 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
   const events = [];
   let ownsAt85msError = null;
   let standbyAborted = false;
+  let currentSound;
 
   const result = await coordinator.playWithVerificationAndFallback({
     cacheKey: 'synth:3001:higher',
@@ -153,6 +155,7 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
       }
     ],
     probeUrl: async () => true,
+    getPlayerPositionSec: () => Number(currentSound?.seek() ?? 0),
     startPlayer: async (candidate, seekTime, signal) => {
       await new Promise((resolve, reject) => {
         const howl = new NativeHowl({
@@ -170,6 +173,7 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
           events.push({ url: candidate.url, type: 'loaderror' });
           reject(new Error(String(err)));
         });
+        currentSound = howl;
         howl.activateAndLoad(true);
 
         if (candidate.url === url1) {
@@ -215,6 +219,8 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
   assert.equal(standbyAborted, false, 'standby fallback was preserved rather than aborted');
   assert.equal(result.outcome, 'playing');
   assert.equal(result.winner?.url, url2);
+  assert.ok(audioLoads.every((request) => request.seekTime === 0));
+  assert.equal(currentSound.seek(), 0.2);
   assert.equal(coordinator.getCachedVerifiedUrl('synth:3001:higher')?.url, url2);
   const url1Events = events.filter((e) => e.url === url1);
   const url2Events = events.filter((e) => e.url === url2);
@@ -233,6 +239,26 @@ test('85ms gated failure rejects startup load under coordinator ownership and pr
   );
   assert.ok(audioLoads.length >= 2);
   assert.ok(audioLoads.every((payload) => payload.confirmStartup === true));
+});
+
+test('unconfirmed progress cannot seed a resume, but an explicit seek is preserved during handoff', () => {
+  for (const via of ['app', 'media-session']) {
+    const sound = new NativeHowl({
+      src: ['https://synthetic-cdn.invalid/unconfirmed.mp3'],
+      track: { id: '3010', dt: 240_000 },
+      autoplay: true,
+      deferLoad: true,
+      coordinatedStartup: true
+    });
+    sound.activateAndLoad(true);
+    sound.handleNativeEvent({ type: 'timeupdate', position: 0.08 });
+    assert.equal(sound.seek(), 0);
+    if (via === 'app') sound.seek(31);
+    else sound.handleNativeEvent({ type: 'seek', position: 31 });
+    sound.handleNativeEvent({ type: 'loaderror', position: 0.085, awaitingReplacement: true });
+    assert.equal(sound.seek(), 31, via);
+    sound.finishFailedStartup();
+  }
 });
 
 test('cancelPendingLoad remains effective while native startup confirmation is pending', () => {

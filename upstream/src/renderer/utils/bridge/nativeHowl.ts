@@ -74,6 +74,7 @@ export class NativeHowl {
   private _initialSeekTime = 0;
   private _seekGuardUntil = 0;
   private pendingSeekSeconds: number | null = null;
+  private startupSeekSeconds = 0;
   private listeners: Map<string, Set<Function>> = new Map();
   private onceListeners: Map<string, Set<Function>> = new Map();
   private loadedEmitted = false;
@@ -222,6 +223,7 @@ export class NativeHowl {
     activeNativeHowl = this;
     this._state = 'loading';
     this.loadedEmitted = false;
+    this.startupSeekSeconds = this._initialSeekTime;
 
     if (!this.url) {
       this.handleNativeEvent({ type: 'loaderror', error: 'Empty audio URL' });
@@ -387,6 +389,7 @@ export class NativeHowl {
         }
         break;
       case 'seek':
+        this.startupSeekSeconds = this._position;
         this._emit('seek', this.instanceId);
         break;
       case 'seek-ready':
@@ -577,11 +580,15 @@ export class NativeHowl {
         return this;
       }
       this._position = clamped;
+      this.startupSeekSeconds = clamped;
       this.pendingSeekSeconds = clamped;
       this._seekGuardUntil = Date.now() + 750;
       window.AlgerAndroid?.audioSeek(this._position);
       return this;
     }
+    // The coordinator retains the maximum position it sees. A few decoded frames
+    // before confirmation must not turn the next candidate into a resumed load.
+    if (this.confirmStartup && !this.loadedEmitted) return this.startupSeekSeconds;
     return this._position;
   }
 
