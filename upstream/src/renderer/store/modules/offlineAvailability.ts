@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
+import { playbackSourceCoordinator } from '@/services/playbackSourceCoordinator';
 import {
   fetchNativeOfflinePlayableIds,
   getNativeIpc,
@@ -64,6 +65,9 @@ export const useOfflineAvailabilityStore = defineStore('offlineAvailability', ()
     if (isAndroid()) {
       onAndroidEvent('network-status-changed', (_, payload: any) => {
         if (typeof payload?.online === 'boolean') {
+          if (payload.online) {
+            playbackSourceCoordinator.updatePlaybackRoute(payload.profile, payload.generation);
+          }
           setOnlineStatus(payload.online);
         } else if (typeof payload === 'boolean') {
           setOnlineStatus(payload);

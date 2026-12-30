@@ -170,6 +170,8 @@ class NeteaseApiClient(private val prefs: AppPrefs) {
         val cookies: List<String> = emptyList()
     )
 
+    internal fun evictIdleConnections() = client.connectionPool.evictAll()
+
     fun hasAnonymousToken(): Boolean = anonymousToken.isNotBlank()
 
     /**

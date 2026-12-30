@@ -1040,7 +1040,37 @@ export class PlaybackSourceCoordinator {
     return this.earlyOfficialPendingTakeoverWins;
   }
   // 仅保存本次运行中各来源最近的表现。取消、切歌、未获胜的并行请求不计失败。
-  private readonly health = new Map<string, { score: number; at: number }>();
+  private routeProfile = 'other';
+  private routeGeneration = 0;
+  private readonly profiles = new Map<string, Map<string, {
+    score: number; at: number; recent: (number | null)[]
+  }>>();
+
+  public updatePlaybackRoute(profile: string, generation: number): void {
+    if (!['vpn', 'proxy', 'wifi', 'cellular', 'other'].includes(profile) ||
+        !Number.isSafeInteger(generation) || generation <= this.routeGeneration) return;
+    if (this.routeGeneration || this.routeProfile !== profile) {
+      this.clearAllCache();
+      this.slowUntil = this.officialUnstableUntilMs = 0;
+      // GD throttling applies across networks. Keep its shared backoff intact.
+    }
+    this.routeGeneration = generation;
+    this.routeProfile = profile;
+  }
+
+  public getRouteStats() {
+    return Array.from(this.profiles, ([profile, sources]) =>
+      Array.from(sources, ([source, { recent }]) => {
+        const successes = recent.filter((ms): ms is number => ms !== null);
+        return {
+          profile, source, attempts: recent.length, successes: successes.length,
+          meanMs: successes.length
+            ? Math.round(successes.reduce((sum, ms) => sum + ms, 0) / successes.length)
+            : null
+        };
+      })
+    ).flat();
+  }
 
   // Both routes call GD Studio. Learn from real requests rather than periodic probes.
   private gdFailures = 0;
@@ -1066,14 +1096,22 @@ export class PlaybackSourceCoordinator {
   }
 
   private sourceScore(key: string): number {
-    const previous = this.health.get(key);
+    const previous = this.profiles.get(this.routeProfile)?.get(key);
     if (!previous) return 0;
     return previous.score * Math.max(0, 1 - (this.nowFn() - previous.at) / 300000);
   }
 
-  private observe(key: string, ok: boolean, elapsed: number): void {
+  private observe(key: string, ok: boolean, elapsed: number, epoch: number): void {
+    if (epoch !== this.cacheEpoch) return;
+    this.recordService(key, ok);
+    let health = this.profiles.get(this.routeProfile);
+    if (!health) this.profiles.set(this.routeProfile, health = new Map());
+    if (!health.has(key) && health.size >= 64) health.delete(health.keys().next().value!);
+    const recent = health.get(key)?.recent ?? [];
+    recent.push(ok ? Math.max(0, elapsed) : null);
+    if (recent.length > 20) recent.shift();
     const sample = ok ? 1 - Math.min(0.8, elapsed / 10000) : -1;
-    this.health.set(key, { score: this.sourceScore(key) * 0.6 + sample * 0.4, at: this.nowFn() });
+    health.set(key, { score: this.sourceScore(key) * 0.6 + sample * 0.4, at: this.nowFn(), recent });
   }
 
   private searchBudget(): number {
@@ -1308,6 +1346,7 @@ export class PlaybackSourceCoordinator {
       timedOutServices: new Set<string>(),
       rotatedKeys: new Set<string>()
     };
+    const firstEpoch = this.cacheEpoch;
     const first = await this.playAttempt({
       ...opts,
       budgetMs: opts.budgetMs ?? (opts.canRetryTimeout ? this.searchBudget() : undefined),
@@ -1315,7 +1354,7 @@ export class PlaybackSourceCoordinator {
         if (state.status !== 'timeout') opts.onStateChange?.(state);
       }
     }, timing, attemptState, false, mayRetry);
-    if (!first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
+    if (firstEpoch === this.cacheEpoch && !first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
       this.slowUntil = this.nowFn() + 90000;
     }
     if (first.outcome !== 'timeout') return finish(first);
@@ -2023,14 +2062,13 @@ export class PlaybackSourceCoordinator {
                     !opts.externalSignal?.aborted &&
                     !replacementCtrl.signal.aborted
                   ) {
-                    this.observe(chosen.providerKey, true, this.nowFn() - chosen.startedAt);
-                    this.recordService(chosen.providerKey, true);
+                    this.observe(chosen.providerKey, true, this.nowFn() - chosen.startedAt, startEpoch);
                     const finalWinner: ResolvedCandidateAudio = {
                       ...chosen.candidate,
                       verified: true
                     };
                     if (finalWinner.fromOfficial) {
-                      this.recordOfficialSuccess();
+                      if (this.cacheEpoch === startEpoch) this.recordOfficialSuccess();
                     }
                     if (!finalWinner.temporaryDowngrade) {
                       this.setCachedVerifiedUrl(
@@ -2075,7 +2113,7 @@ export class PlaybackSourceCoordinator {
                     replacementCtrl.abort();
                   }
                   if (chosen.candidate.fromOfficial) {
-                    this.recordOfficialFailure();
+                    if (this.cacheEpoch === startEpoch) this.recordOfficialFailure();
                   } else {
                     opts.onProviderFailure?.(chosen.providerKey);
                   }
@@ -2545,8 +2583,7 @@ export class PlaybackSourceCoordinator {
               this.earlyOfficialPendingTakeoverWins += 1;
             }
             if (!source.skipHealthObserve) {
-              this.observe(source.key, true, this.nowFn() - source.at);
-              this.recordService(source.key, true);
+              this.observe(source.key, true, this.nowFn() - source.at, startEpoch);
             }
           }
           abortOtherWorkers(keepCtrl);
@@ -2557,7 +2594,7 @@ export class PlaybackSourceCoordinator {
               !winner.fromOfficial && officialAttemptedAndFailed ? 'official' : winner.fallbackFrom
           };
           if (finalWinner.fromOfficial) {
-            this.recordOfficialSuccess();
+            if (this.cacheEpoch === startEpoch) this.recordOfficialSuccess();
           }
           if (!finalWinner.temporaryDowngrade) {
             this.setCachedVerifiedUrl(opts.cacheKey, finalWinner, VERIFIED_PLAYBACK_URL_TTL_MS, false, startEpoch);
@@ -2598,8 +2635,7 @@ export class PlaybackSourceCoordinator {
                 attemptState.officialResolveTimedOut = true;
               }
               if (!info.isOfficial && elapsed >= BUDGET_STALL_GLOBAL_FAULT_MS) {
-                this.observe(info.key, false, elapsed);
-                this.recordService(info.key, false);
+                this.observe(info.key, false, elapsed, startEpoch);
               }
             }
           }
@@ -3670,7 +3706,7 @@ export class PlaybackSourceCoordinator {
                     if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) {
                       return;
                     }
-                    this.recordOfficialFailure();
+                    if (this.cacheEpoch === startEpoch) this.recordOfficialFailure();
                     officialAttemptedAndFailed = true;
                     optimisticVerifiedAndFinishing = false;
                     captureCurrentPosition();
@@ -3844,8 +3880,7 @@ export class PlaybackSourceCoordinator {
                   } else if (serviceError) {
                     attemptState.timedOutKeys.add(key);
                     attemptState.timedOutServices.add(service);
-                    this.observe(key, false, this.nowFn() - at);
-                    this.recordService(key, false);
+                    this.observe(key, false, this.nowFn() - at, startEpoch);
                     if (!optimisticClaimed && (nextIdx < fallbackList.length || inFlight > 1)) {
                       opts.onPhase?.('switching');
                     }

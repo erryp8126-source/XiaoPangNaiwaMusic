@@ -1,9 +1,12 @@
 package com.xiaopang.naiwamusic
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import com.xiaopang.naiwamusic.config.AppPrefs
 import com.xiaopang.naiwamusic.config.CrashLogManager
+import com.xiaopang.naiwamusic.player.MusicPlaybackService
 import com.xiaopang.naiwamusic.server.CrossPlatformTrackIdStore
 import com.xiaopang.naiwamusic.server.EmbeddedHttpServer
 import com.xiaopang.naiwamusic.server.MusicUnblockEngine
@@ -47,6 +50,36 @@ class NaiwaApp : Application() {
     @Volatile
     var localServerPort: Int = 30488
         private set
+
+    internal data class Route(val profile: String, val generation: Long)
+    private var route: Route? = null
+    private var networkHandle: Long? = null
+
+    // Both the background player and the WebView receive network callbacks. Read the
+    // current default once under the same lock and never expose the handle or proxy host.
+    @Synchronized
+    internal fun refreshPlaybackRoute(): Route? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        val network = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(network) ?: return null
+        val profile = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            cm.defaultProxy != null -> "proxy"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            else -> "other"
+        }
+        val previous = route
+        if (previous?.profile == profile && networkHandle == network.networkHandle) return previous
+        networkHandle = network.networkHandle
+        route = Route(profile, (previous?.generation ?: 0L) + 1L)
+        if (previous != null) {
+            unblockEngine.onPlaybackRouteChanged()
+            ncmClient.evictIdleConnections()
+            MusicPlaybackService.instance?.onPlaybackRouteChanged()
+        }
+        return route
+    }
 
     override fun onCreate() {
         super.onCreate()

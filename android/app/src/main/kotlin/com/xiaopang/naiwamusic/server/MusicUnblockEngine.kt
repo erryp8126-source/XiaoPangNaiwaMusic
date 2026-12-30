@@ -2771,9 +2771,22 @@ class MusicUnblockEngine internal constructor(
         }
     }
 
-    internal fun clearVerifiedCache() {
+    private val verifiedEpoch = AtomicLong()
+
+    internal fun onPlaybackRouteChanged() {
+        invalidateRouteUrls()
+        client.connectionPool.evictAll()
+    }
+
+    @Synchronized
+    private fun invalidateRouteUrls() {
+        verifiedEpoch.incrementAndGet()
         verifiedUrlCache.clear()
         invalidateSpeculativePrefetchHandoff()
+    }
+
+    internal fun clearVerifiedCache() {
+        invalidateRouteUrls()
         resetKugouPrefetchYieldState()
         synchronized(recentStrictProbes) { recentStrictProbes.clear() }
         clearKuwoRetryDemotions()
@@ -2788,8 +2801,9 @@ class MusicUnblockEngine internal constructor(
         return entry.result.copy(fromCache = true)
     }
 
-    private fun putCachedVerifiedResult(cacheKey: String, result: UnblockResult) {
-        if (!result.verified) return
+    @Synchronized
+    private fun putCachedVerifiedResult(cacheKey: String, result: UnblockResult, epoch: Long) {
+        if (!result.verified || epoch != verifiedEpoch.get()) return
         if (verifiedUrlCache.size >= MAX_VERIFIED_CACHE_ENTRIES) {
             verifiedUrlCache.keys.firstOrNull()?.let { verifiedUrlCache.remove(it) }
         }
@@ -2822,6 +2836,7 @@ class MusicUnblockEngine internal constructor(
         if (keyword.isBlank() && songId.isBlank()) return null
         if (isCancelled?.invoke() == true) return null
 
+        val requestEpoch = verifiedEpoch.get()
         val configured = if (enabledSources.isEmpty()) DEFAULT_ENABLED_SOURCES else enabledSources
         // The renderer races individual sources. Expanding each request here duplicates
         // upstream calls and can return the same failing URL for every provider.
@@ -3050,7 +3065,7 @@ class MusicUnblockEngine internal constructor(
                 if (isCancelled?.invoke() == true) return null
                 if (racedWinner != null && racedWinner.url.startsWith("http")) {
                     if (!skipProbe) {
-                        putCachedVerifiedResult(cacheKey, racedWinner)
+                        putCachedVerifiedResult(cacheKey, racedWinner, requestEpoch)
                         if (effectiveHandoffEpoch != null) {
                             recordSpeculativePrefetchHandoffIfEpochMatches(
                                 expectedEpoch = effectiveHandoffEpoch,
@@ -3141,7 +3156,7 @@ class MusicUnblockEngine internal constructor(
                 if (isCancelled?.invoke() == true) return null
                 if (fallbackWinner != null && fallbackWinner.url.startsWith("http")) {
                     if (!skipProbe) {
-                        putCachedVerifiedResult(cacheKey, fallbackWinner)
+                        putCachedVerifiedResult(cacheKey, fallbackWinner, requestEpoch)
                         if (effectiveHandoffEpoch != null) {
                             recordSpeculativePrefetchHandoffIfEpochMatches(
                                 expectedEpoch = effectiveHandoffEpoch,

@@ -520,8 +520,11 @@ class MainActivity : AppCompatActivity() {
             if (isDestroyed) return@runOnUiThread
             runCatching { webView.setNetworkAvailable(online) }
             if (isWebViewReady) {
-                val payload = JSONObject().put("online", online).toString()
-                pushEventToJs("network-status-changed", payload)
+                val payload = JSONObject().put("online", online)
+                runCatching { NaiwaApp.instance.refreshPlaybackRoute() }.getOrNull()?.let {
+                    payload.put("profile", it.profile).put("generation", it.generation)
+                }
+                pushEventToJs("network-status-changed", payload.toString())
             }
         }
     }
@@ -533,6 +536,9 @@ class MainActivity : AppCompatActivity() {
         val cm = connectivityManager ?: return
         syncNetworkStatusToWebView()
         val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                syncNetworkStatusToWebView()
+            }
             override fun onAvailable(network: Network) {
                 val hasInternet = runCatching {
                     cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

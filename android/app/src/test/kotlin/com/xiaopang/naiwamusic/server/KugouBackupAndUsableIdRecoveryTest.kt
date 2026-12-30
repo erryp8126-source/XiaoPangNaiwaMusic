@@ -979,6 +979,12 @@ class KugouBackupAndUsableIdRecoveryTest {
         assertTrue(optInCached!!.fromCache)
         assertEquals("https://cdn.example.org/kg_opt_128.mp3", optInCached.url)
         assertTrue(reqHashes.isEmpty())
+        engine.onPlaybackRouteChanged()
+        assertFalse("a new route must drop the old verified link", engine.unblock(
+            "108134", "学不会", "林俊杰", listOf("kugou"), 229_500L,
+            allowKugouStdHashDowngrade = true
+        )!!.fromCache)
+        assertEquals(listOf("h320_opt", "h128_opt"), reqHashes.toList())
 
         // forceRefresh invalidates BOTH base and downgraded cache partitions
         reqHashes.clear()
@@ -1587,6 +1593,8 @@ class KugouBackupAndUsableIdRecoveryTest {
         assertNull(engine.unblock("3001", "学不会", "林俊杰", listOf("kugou"), 229_500L))
         assertNull(engine.unblock("3002", "学不会", "林俊杰", listOf("kugou"), 229_500L))
         assertTrue(engine.isKugouPrefetchYieldActive())
+        engine.onPlaybackRouteChanged()
+        assertTrue("switching routes must preserve backoff", engine.isKugouPrefetchYieldActive())
         engine.clearVerifiedCache()
         assertFalse("clearVerifiedCache must immediately reset prefetch yield state", engine.isKugouPrefetchYieldActive())
 

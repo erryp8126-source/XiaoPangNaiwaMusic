@@ -84,6 +84,46 @@ test("unblock timeout is distinct from empty results and cancels the resolver", 
   assert.equal((await empty.json()).code, 404);
 });
 
+test("network changes isolate provider performance and invalidate only retired links", async () => {
+  const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
+  let now = 1000;
+  const pc = new PlaybackSourceCoordinator({ nowFn: () => now });
+  const audio = { url: "https://example.org/mock.mp3", source: "kuwo", verified: true };
+  const run = (resolve) => pc.playWithVerificationAndFallback({
+    cacheKey: "song", forceRefresh: true,
+    fallbackProviders: [{ key: "kuwo", resolve }],
+    startPlayer: async () => { now += 200; }, probeUrl: async () => true
+  });
+  pc.updatePlaybackRoute("vpn", 1);
+  await run(async () => audio);
+  assert.deepEqual(pc.getRouteStats(), [
+    { profile: "vpn", source: "kuwo", attempts: 1, successes: 1, meanMs: 200 }
+  ]);
+  pc.setCachedVerifiedUrl("link", audio);
+  pc.recordOfficialFailure();
+  const epoch = pc.getCacheEpoch();
+  pc.updatePlaybackRoute("vpn", 1);
+  pc.updatePlaybackRoute("invalid", 99);
+  assert.ok(pc.getCachedVerifiedUrl("link"));
+  assert.equal(pc.isOfficialSourceStable(), false);
+  await run(async () => {
+    pc.updatePlaybackRoute("cellular", 2);
+    throw new Error("network timeout");
+  });
+  assert.equal(pc.getRouteStats().length, 1);
+  assert.equal(pc.getRouteStats()[0].attempts, 1);
+  assert.equal(pc.isOfficialSourceStable(), true);
+  pc.setCachedVerifiedUrl("link", audio, 60000, false, epoch);
+  assert.ok(!pc.getCachedVerifiedUrl("link"));
+  pc.updatePlaybackRoute("vpn", 1);
+  await run(async () => { throw new Error("network timeout"); });
+  assert.deepEqual(pc.getRouteStats()[1],
+    { profile: "cellular", source: "kuwo", attempts: 1, successes: 0, meanMs: null });
+  pc.setCachedVerifiedUrl("link", audio);
+  pc.updatePlaybackRoute("cellular", 3);
+  assert.ok(!pc.getCachedVerifiedUrl("link"));
+});
+
 test("GD routes share a cooldown, keep independent slots, and can recover", async () => {
   const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
   let now = 1000;
@@ -101,7 +141,9 @@ test("GD routes share a cooldown, keep independent slots, and can recover", asyn
     });
     return calls;
   };
+  pc.updatePlaybackRoute("vpn", 1);
   for (let i = 0; i < 3; i++) await run(["pyncmd"]);
+  pc.updatePlaybackRoute("wifi", 2);
   const list = ["gdmusic", "pyncmd", "migu", "kuwo"];
   assert.deepEqual((await run(list)).slice(0, 2), ["migu", "kuwo"]);
   assert.deepEqual((await run(list, true)).slice(0, 2), ["gdmusic", "pyncmd"]);

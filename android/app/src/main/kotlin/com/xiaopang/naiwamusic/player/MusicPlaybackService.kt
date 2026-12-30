@@ -3427,6 +3427,7 @@ class MusicPlaybackService : MediaSessionService() {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return@runCatching
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    runCatching { NaiwaApp.instance.refreshPlaybackRoute() }
                     defaultNetworkGeneration.incrementAndGet()
                     schedulePreloadEnvironmentCheck()
                 }
@@ -3437,7 +3438,11 @@ class MusicPlaybackService : MediaSessionService() {
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    runCatching { NaiwaApp.instance.refreshPlaybackRoute() }
                     schedulePreloadEnvironmentCheck()
+                }
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                    runCatching { NaiwaApp.instance.refreshPlaybackRoute() }
                 }
             }
             cm.registerDefaultNetworkCallback(callback)
@@ -5741,6 +5746,12 @@ class MusicPlaybackService : MediaSessionService() {
             finishStartupHandoff(ticket)
             cancelPendingLoadOnMainThread(ticket)
         }
+    }
+
+    internal fun onPlaybackRouteChanged() {
+        resolvedUrlCache.clear()
+        backgroundPrefetchFailureCache.clear()
+        httpClient.connectionPool.evictAll()
     }
 
     fun onPlaybackCacheCleared() {
