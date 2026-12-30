@@ -12,6 +12,7 @@ import {
   createDefaultAppUpdateState
 } from '../../shared/appUpdate';
 
+import { isTrustedMainFrame } from './ipcTrust';
 import { findWindowsFeed } from './windowsRelease';
 
 const { autoUpdater } = electronUpdater;
@@ -280,24 +281,29 @@ export function setupUpdateHandlers(mainWindow: BrowserWindow) {
     });
   });
 
-  ipcMain.handle('app-update:get-state', async () => {
+  ipcMain.handle('app-update:get-state', async (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     return updateState;
   });
 
-  ipcMain.handle('app-update:check', async (_event, options?: CheckUpdateOptions) => {
+  ipcMain.handle('app-update:check', async (event, options?: CheckUpdateOptions) => {
+    if (!isTrustedMainFrame(event)) return updateState;
     return await checkForUpdates(options);
   });
 
-  ipcMain.handle('app-update:download', async () => {
+  ipcMain.handle('app-update:download', async (event) => {
+    if (!isTrustedMainFrame(event)) return updateState;
     return await downloadUpdate();
   });
 
-  ipcMain.handle('app-update:quit-and-install', async () => {
+  ipcMain.handle('app-update:quit-and-install', async (event) => {
+    if (!isTrustedMainFrame(event)) return false;
     autoUpdater.quitAndInstall(false, true);
     return true;
   });
 
-  ipcMain.handle('app-update:open-release-page', async () => {
+  ipcMain.handle('app-update:open-release-page', async (event) => {
+    if (!isTrustedMainFrame(event)) return false;
     return await openReleasePage();
   });
 

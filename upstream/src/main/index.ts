@@ -7,8 +7,14 @@ import i18n from '../i18n/main';
 import { loadLyricWindow } from './lyric';
 import { initializeCacheManager } from './modules/cache';
 import { getStore, initializeConfig } from './modules/config';
+import { buildDesktopCspHeader } from './modules/desktopCsp';
 import { initializeFileManager } from './modules/fileManager';
 import { initializeFonts } from './modules/fonts';
+import {
+  getTrustedLyricWindow,
+  isTrustedAppFrame,
+  isTrustedMainFrame
+} from './modules/ipcTrust';
 import { initializeLocalMusicScanner } from './modules/localMusicScanner';
 import { initializeLoginWindow } from './modules/loginWindow';
 import { initLxMusicHttp } from './modules/lxMusicHttp';
@@ -66,20 +72,43 @@ function configureDesktopSession() {
   // Only the player's media requests to music CDNs can receive this header.
   const hosts = ['music.126.net', 'music.163.com', 'music.126.com', 'qq.com', 'kuwo.cn',
     'kugou.com', 'migu.cn', 'miguvideo.com', 'bilivideo.com', 'bilivideo.cn', 'joox.com'];
-  currentSession.webRequest.onHeadersReceived(
-    { urls: hosts.map((host) => `*://*.${host}/*`) },
-    (details, callback) => {
-      if (details.resourceType !== 'media' || !isPlayer(details.webContents ?? null)) {
-        return callback({});
-      }
+  const devOrigin = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+    ? new URL(process.env.ELECTRON_RENDERER_URL).origin
+    : undefined;
+  const desktopCsp = buildDesktopCspHeader({ devOrigin });
+  const isAppWindow = (contents: Electron.WebContents | null) => {
+    if (isPlayer(contents)) return true;
+    const lyricWin = getTrustedLyricWindow();
+    return Boolean(lyricWin && !lyricWin.isDestroyed() && contents === lyricWin.webContents);
+  };
+
+  currentSession.webRequest.onHeadersReceived((details, callback) => {
+    const contents = details.webContents ?? null;
+    if (details.resourceType === 'mainFrame' && isAppWindow(contents)) {
       const headers = { ...details.responseHeaders };
       for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'access-control-allow-origin') delete headers[key];
+        if (key.toLowerCase() === 'content-security-policy') delete headers[key];
       }
-      headers['Access-Control-Allow-Origin'] = ['*'];
-      callback({ responseHeaders: headers });
+      headers['Content-Security-Policy'] = [desktopCsp];
+      return callback({ responseHeaders: headers });
     }
-  );
+    if (details.resourceType === 'media' && isPlayer(contents)) {
+      try {
+        const mediaHost = new URL(details.url).hostname.toLowerCase();
+        if (hosts.some((host) => mediaHost === host || mediaHost.endsWith(`.${host}`))) {
+          const headers = { ...details.responseHeaders };
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'access-control-allow-origin') delete headers[key];
+          }
+          headers['Access-Control-Allow-Origin'] = ['*'];
+          return callback({ responseHeaders: headers });
+        }
+      } catch {
+        // ignore invalid media URL
+      }
+    }
+    callback({});
+  });
 }
 
 // 初始化应用
@@ -198,7 +227,8 @@ if (!isSingleInstance) {
   });
 
   // 监听语言切换
-  ipcMain.on('change-language', (_, locale: Language) => {
+  ipcMain.on('change-language', (event, locale: Language) => {
+    if (!isTrustedMainFrame(event)) return;
     // 更新主进程的语言设置
     i18n.global.locale = locale;
     // 更新托盘菜单
@@ -208,12 +238,14 @@ if (!isSingleInstance) {
   });
 
   // 监听播放状态变化
-  ipcMain.on('update-play-state', (_, playing: boolean) => {
-    updatePlayState(playing);
+  ipcMain.on('update-play-state', (event, playing: boolean) => {
+    if (!isTrustedMainFrame(event)) return;
+    updatePlayState(Boolean(playing));
   });
 
   // 监听当前歌曲变化
-  ipcMain.on('update-current-song', (_, song: any) => {
+  ipcMain.on('update-current-song', (event, song: any) => {
+    if (!isTrustedMainFrame(event)) return;
     updateCurrentSong(song);
   });
 
@@ -231,13 +263,14 @@ if (!isSingleInstance) {
   });
 
   // 重启应用
-  ipcMain.on('restart', () => {
+  ipcMain.on('restart', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     app.relaunch();
     app.exit(0);
   });
 
   // 获取系统架构信息
   ipcMain.on('get-arch', (event) => {
-    event.returnValue = process.arch;
+    event.returnValue = isTrustedAppFrame(event) ? process.arch : '';
   });
 }

@@ -2,6 +2,12 @@ import { BrowserWindow, IpcMain, screen } from 'electron';
 import Store from 'electron-store';
 import { join } from 'path';
 
+import {
+  isTrustedAppFrame,
+  isTrustedMainFrame,
+  registerTrustedLyricWindow
+} from './modules/ipcTrust';
+
 const store = new Store();
 let lyricWindow: BrowserWindow | null = null;
 
@@ -91,11 +97,13 @@ const createWin = () => {
     roundedCorners: false,
     titleBarStyle: 'hidden',
     titleBarOverlay: false,
-    // 添加跨屏幕支持选项
+    // 添加跨屏幕支持选项（E7：启用沙箱隔离）
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      contextIsolation: true
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true
     },
     backgroundColor: '#00000000'
   });
@@ -135,7 +143,8 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
     return false;
   };
 
-  ipcMain.on('open-lyric', () => {
+  ipcMain.on('open-lyric', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     console.log('Received open-lyric request');
 
     if (showLyricWindow()) {
@@ -150,11 +159,15 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
       return;
     }
 
+    registerTrustedLyricWindow(win);
     win.setMinimumSize(600, 200);
     win.setSkipTaskbar(true);
 
     win.once('closed', () => {
-      if (lyricWindow === win) lyricWindow = null;
+      if (lyricWindow === win) {
+        lyricWindow = null;
+        registerTrustedLyricWindow(null);
+      }
       isDragging = false;
       if (!mainWin.isDestroyed()) {
         mainWin.webContents.send('lyric-control-back', 'close');
@@ -177,13 +190,15 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   });
 
   // 歌词窗口 Vue 应用加载完成，通知主窗口发送完整歌词数据
-  ipcMain.on('lyric-ready', () => {
+  ipcMain.on('lyric-ready', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     if (mainWin && !mainWin.isDestroyed()) {
       mainWin.webContents.send('lyric-window-ready');
     }
   });
 
-  ipcMain.on('send-lyric', (_, data) => {
+  ipcMain.on('send-lyric', (event, data) => {
+    if (!isTrustedMainFrame(event)) return;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       try {
         lyricWindow.webContents.send('receive-lyric', data);
@@ -193,13 +208,15 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
     }
   });
 
-  ipcMain.on('top-lyric', (_, data) => {
+  ipcMain.on('top-lyric', (event, data) => {
+    if (!isTrustedAppFrame(event)) return;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
-      lyricWindow.setAlwaysOnTop(data);
+      lyricWindow.setAlwaysOnTop(Boolean(data));
     }
   });
 
-  ipcMain.on('close-lyric', () => {
+  ipcMain.on('close-lyric', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       lyricWindow.webContents.send('lyric-window-close');
       lyricWindow.destroy();
@@ -207,20 +224,23 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   });
 
   // 处理鼠标事件
-  ipcMain.on('mouseenter-lyric', () => {
+  ipcMain.on('mouseenter-lyric', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       lyricWindow.setIgnoreMouseEvents(true);
     }
   });
 
-  ipcMain.on('mouseleave-lyric', () => {
+  ipcMain.on('mouseleave-lyric', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       lyricWindow.setIgnoreMouseEvents(false);
     }
   });
 
   // 开始拖动时设置标志
-  ipcMain.on('lyric-drag-start', () => {
+  ipcMain.on('lyric-drag-start', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     isDragging = true;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
       // 记录原始窗口大小
@@ -230,7 +250,8 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   });
 
   // 结束拖动时清除标志
-  ipcMain.on('lyric-drag-end', () => {
+  ipcMain.on('lyric-drag-end', (event) => {
+    if (!isTrustedAppFrame(event)) return;
     if (!isDragging) return;
     isDragging = false;
     if (lyricWindow && !lyricWindow.isDestroyed()) {
@@ -240,7 +261,10 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   });
 
   // 处理拖动移动
-  ipcMain.on('lyric-drag-move', (_, { deltaX, deltaY }) => {
+  ipcMain.on('lyric-drag-move', (event, payload) => {
+    if (!isTrustedAppFrame(event) || !payload || typeof payload !== 'object') return;
+    const { deltaX, deltaY } = payload as { deltaX: number; deltaY: number };
+    if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) return;
     if (!lyricWindow || lyricWindow.isDestroyed() || !isDragging) return;
 
     const [currentX, currentY] = lyricWindow.getPosition();
@@ -286,17 +310,18 @@ export const loadLyricWindow = (ipcMain: IpcMain, mainWin: BrowserWindow): void 
   });
 
   // 添加鼠标穿透事件处理
-  ipcMain.on('set-ignore-mouse', (_, shouldIgnore) => {
+  ipcMain.on('set-ignore-mouse', (event, shouldIgnore) => {
+    if (!isTrustedAppFrame(event)) return;
     if (!lyricWindow || lyricWindow.isDestroyed()) return;
 
-    lyricWindow.setIgnoreMouseEvents(shouldIgnore, { forward: true });
+    lyricWindow.setIgnoreMouseEvents(Boolean(shouldIgnore), { forward: true });
   });
 
   // 添加播放控制处理
-  ipcMain.on('control-back', (_, command) => {
-    console.log('command', command);
+  ipcMain.on('control-back', (event, command) => {
+    if (!isTrustedAppFrame(event)) return;
+    if (!['playpause', 'prev', 'next', 'close'].includes(String(command))) return;
     if (mainWin && !mainWin.isDestroyed()) {
-      console.log('Sending control-back command:', command);
       mainWin.webContents.send('lyric-control-back', command);
     }
   });

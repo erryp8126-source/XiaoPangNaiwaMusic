@@ -8,6 +8,8 @@ import * as path from 'path';
 import { pipeline } from 'stream/promises';
 
 import { getStore } from './config';
+import { isSafeLocalPath } from './filePathSafety';
+import { isTrustedMainFrame } from './ipcTrust';
 import { detectAudioExtension, isAudioExtension } from './localAudio';
 import { MusicCacheQueue } from './musicCacheQueue';
 
@@ -1028,40 +1030,54 @@ export function initializeCacheManager(): void {
   const CLEAR_LYRIC_CHANNELS = ['clear-lyric-cache', 'clear-lyrics-cache'] as const;
   cacheManager.initialize();
 
-  ipcMain.handle('cache-lyric', async (_, id: number, lyricData: unknown) => {
+  ipcMain.handle('cache-lyric', async (event, id: number, lyricData: unknown) => {
+    if (!isTrustedMainFrame(event)) return false;
     return await cacheManager.cacheLyric(id, lyricData);
   });
 
-  ipcMain.handle('get-cached-lyric', async (_, id: number) => {
+  ipcMain.handle('get-cached-lyric', async (event, id: number) => {
+    if (!isTrustedMainFrame(event)) return null;
     return await cacheManager.getCachedLyric(id);
   });
 
-  ipcMain.handle('resolve-cached-music-url', async (_, payload: ResolveMusicUrlPayload) => {
+  ipcMain.handle('resolve-cached-music-url', async (event, payload: ResolveMusicUrlPayload) => {
+    if (!isTrustedMainFrame(event)) return { url: payload?.url || '', cached: false, queued: false };
     return await cacheManager.resolveMusicUrl(payload);
   });
 
-  ipcMain.handle('get-disk-cache-config', async () => {
+  ipcMain.handle('get-disk-cache-config', async (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     return cacheManager.getCacheConfig();
   });
 
-  ipcMain.handle('set-disk-cache-config', async (_, partial: Partial<DiskCacheConfig>) => {
+  ipcMain.handle('set-disk-cache-config', async (event, partial: Partial<DiskCacheConfig>) => {
+    if (!isTrustedMainFrame(event)) return null;
+    if (partial?.directory !== undefined && !isSafeLocalPath(partial.directory)) {
+      throw new Error('非法的缓存目录路径');
+    }
     return await cacheManager.updateCacheConfig(partial);
   });
 
-  ipcMain.handle('switch-disk-cache-directory', async (_, payload: SwitchCacheDirectoryPayload) => {
+  ipcMain.handle('switch-disk-cache-directory', async (event, payload: SwitchCacheDirectoryPayload) => {
+    if (!isTrustedMainFrame(event) || !isSafeLocalPath(payload?.directory)) {
+      throw new Error('非法的缓存目录路径');
+    }
     return await cacheManager.switchCacheDirectory(payload);
   });
 
-  ipcMain.handle('get-disk-cache-stats', async () => {
+  ipcMain.handle('get-disk-cache-stats', async (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     return await cacheManager.getCacheStats();
   });
 
-  ipcMain.handle('clear-disk-cache', async (_, scope: CacheScope = 'all') => {
+  ipcMain.handle('clear-disk-cache', async (event, scope: CacheScope = 'all') => {
+    if (!isTrustedMainFrame(event)) return false;
     return await cacheManager.clearCache(scope);
   });
 
   for (const channel of CLEAR_LYRIC_CHANNELS) {
-    ipcMain.handle(channel, async () => {
+    ipcMain.handle(channel, async (event) => {
+      if (!isTrustedMainFrame(event)) return false;
       return await cacheManager.clearLyricCache();
     });
   }

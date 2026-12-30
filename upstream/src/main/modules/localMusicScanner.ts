@@ -7,6 +7,10 @@ import * as mm from 'music-metadata';
 import * as os from 'os';
 import * as path from 'path';
 
+import { registerAllowedLocalAudioDir } from './fileManager';
+import { isSafeLocalPath } from './filePathSafety';
+import { isTrustedMainFrame } from './ipcTrust';
+
 /** 支持的音频文件格式 */
 const SUPPORTED_AUDIO_FORMATS = ['.mp3', '.flac', '.wav', '.ogg', '.m4a', '.aac'] as const;
 const METADATA_PARSE_CONCURRENCY = Math.min(8, Math.max(2, os.cpus().length));
@@ -114,15 +118,20 @@ function extractLyrics(lyrics: mm.ILyricsTag[] | undefined): string | null {
 async function scanMusicFiles(folderPath: string): Promise<string[]> {
   const results: string[] = [];
 
+  if (!isSafeLocalPath(folderPath)) {
+    throw new Error('非法的本地音乐文件夹路径');
+  }
+  const safeRoot = path.resolve(folderPath.trim());
+
   // 检查文件夹是否存在
-  if (!fs.existsSync(folderPath)) {
-    throw new Error(`文件夹不存在: ${folderPath}`);
+  if (!fs.existsSync(safeRoot)) {
+    throw new Error(`文件夹不存在: ${safeRoot}`);
   }
 
-  // 检查是否为目录
-  const stat = await fs.promises.stat(folderPath);
-  if (!stat.isDirectory()) {
-    throw new Error(`路径不是文件夹: ${folderPath}`);
+  // 检查是否为目录（拒绝符号链接）
+  const stat = await fs.promises.lstat(safeRoot);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`路径不是合法文件夹: ${safeRoot}`);
   }
 
   /**
@@ -134,6 +143,7 @@ async function scanMusicFiles(folderPath: string): Promise<string[]> {
       const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
 
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const fullPath = path.join(dirPath, entry.name);
 
         if (entry.isDirectory()) {
@@ -153,7 +163,7 @@ async function scanMusicFiles(folderPath: string): Promise<string[]> {
     }
   }
 
-  await walkDirectory(folderPath);
+  await walkDirectory(safeRoot);
   return results;
 }
 
@@ -165,13 +175,18 @@ async function scanMusicFiles(folderPath: string): Promise<string[]> {
 async function scanMusicFilesWithStats(folderPath: string): Promise<ScannedMusicFile[]> {
   const results: ScannedMusicFile[] = [];
 
-  if (!fs.existsSync(folderPath)) {
-    throw new Error(`文件夹不存在: ${folderPath}`);
+  if (!isSafeLocalPath(folderPath)) {
+    throw new Error('非法的本地音乐文件夹路径');
+  }
+  const safeRoot = path.resolve(folderPath.trim());
+
+  if (!fs.existsSync(safeRoot)) {
+    throw new Error(`文件夹不存在: ${safeRoot}`);
   }
 
-  const stat = await fs.promises.stat(folderPath);
-  if (!stat.isDirectory()) {
-    throw new Error(`路径不是文件夹: ${folderPath}`);
+  const stat = await fs.promises.lstat(safeRoot);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`路径不是合法文件夹: ${safeRoot}`);
   }
 
   async function walkDirectory(dirPath: string): Promise<void> {
@@ -179,6 +194,7 @@ async function scanMusicFilesWithStats(folderPath: string): Promise<ScannedMusic
       const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
 
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const fullPath = path.join(dirPath, entry.name);
 
         if (entry.isDirectory()) {
@@ -205,7 +221,7 @@ async function scanMusicFilesWithStats(folderPath: string): Promise<ScannedMusic
     }
   }
 
-  await walkDirectory(folderPath);
+  await walkDirectory(safeRoot);
   return results;
 }
 
@@ -295,9 +311,11 @@ async function batchParseMetadata(filePaths: string[]): Promise<LocalMusicMeta[]
  */
 export function initializeLocalMusicScanner(): void {
   // 扫描指定文件夹中的音乐文件
-  ipcMain.handle('scan-local-music', async (_, folderPath: string) => {
+  ipcMain.handle('scan-local-music', async (event, folderPath: string) => {
+    if (!isTrustedMainFrame(event)) return { error: '未授权请求' };
     try {
       const files = await scanMusicFiles(folderPath);
+      registerAllowedLocalAudioDir(folderPath);
       return { files, count: files.length };
     } catch (error: any) {
       console.error('扫描本地音乐失败:', error);
@@ -306,9 +324,11 @@ export function initializeLocalMusicScanner(): void {
   });
 
   // 扫描指定文件夹中的音乐文件（包含修改时间）
-  ipcMain.handle('scan-local-music-with-stats', async (_, folderPath: string) => {
+  ipcMain.handle('scan-local-music-with-stats', async (event, folderPath: string) => {
+    if (!isTrustedMainFrame(event)) return { error: '未授权请求' };
     try {
       const files = await scanMusicFilesWithStats(folderPath);
+      registerAllowedLocalAudioDir(folderPath);
       return { files, count: files.length };
     } catch (error: any) {
       console.error('扫描本地音乐(含文件信息)失败:', error);
@@ -317,9 +337,13 @@ export function initializeLocalMusicScanner(): void {
   });
 
   // 批量解析音乐文件元数据
-  ipcMain.handle('parse-local-music-metadata', async (_, filePaths: string[]) => {
+  ipcMain.handle('parse-local-music-metadata', async (event, filePaths: string[]) => {
+    if (!isTrustedMainFrame(event) || !Array.isArray(filePaths)) return [];
+    const safePaths = filePaths.filter(
+      (fp) => isSafeLocalPath(fp) && isSupportedFormat(path.extname(fp))
+    );
     try {
-      const metadataList = await batchParseMetadata(filePaths);
+      const metadataList = await batchParseMetadata(safePaths);
       return metadataList;
     } catch (error: any) {
       console.error('解析本地音乐元数据失败:', error);

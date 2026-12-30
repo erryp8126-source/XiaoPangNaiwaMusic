@@ -28,3 +28,16 @@ app.use(pinia);
 app.use(router);
 app.use(i18n as any);
 app.mount('#app');
+
+if (
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  !(window as any).AlgerAndroid &&
+  !(window as any).electron &&
+  location.protocol.startsWith('http') &&
+  location.hostname !== '127.0.0.1'
+) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}

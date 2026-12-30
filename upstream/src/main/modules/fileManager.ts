@@ -14,7 +14,86 @@ import {
   downloadFileState, downloadKey, DownloadQueue, existingDownloadResult, findDownloadedSong
 } from './downloadQueue';
 import { downloadCover, downloadResource, MAX_AUDIO_BYTES, MAX_COVER_BYTES } from './downloadResource';
-import { detectAudioExtension, serveLocalAudio } from './localAudio';
+import {
+  isPathWithinDirectory,
+  isSafeLocalPath,
+  isUncOrDevicePath,
+  resolveSafeChildPath,
+  sanitizeFilename
+} from './filePathSafety';
+import { isTrustedMainFrame } from './ipcTrust';
+import { detectAudioExtension, isAudioExtension, serveLocalAudio } from './localAudio';
+
+const MAX_LYRIC_FILE_BYTES = 2 * 1024 * 1024;
+
+export function registerAllowedLocalAudioDir(dirPath: string): void {
+  if (!isSafeLocalPath(dirPath)) return;
+  try {
+    const store = getStore() as any;
+    if (!store) return;
+    const normalized = path.resolve(dirPath.trim());
+    const existing = store.get('allowedLocalAudioDirs', []) as unknown;
+    const list = Array.isArray(existing)
+      ? existing.filter((item): item is string => typeof item === 'string' && isSafeLocalPath(item))
+      : [];
+    const exists = list.some((item) =>
+      process.platform === 'win32'
+        ? path.resolve(item).toLowerCase() === normalized.toLowerCase()
+        : path.resolve(item) === normalized
+    );
+    if (!exists) {
+      list.push(normalized);
+      store.set('allowedLocalAudioDirs', list.slice(-64));
+    }
+  } catch {
+    // ignore store write failures
+  }
+}
+
+export function getAllowedLocalAudioRoots(): string[] {
+  const roots = new Set<string>();
+  const addRoot = (candidate: unknown) => {
+    if (typeof candidate === 'string' && isSafeLocalPath(candidate)) {
+      roots.add(path.resolve(candidate.trim()));
+    }
+  };
+  try {
+    addRoot(app.getPath('downloads'));
+    const userData = app.getPath('userData');
+    addRoot(path.join(userData, 'cache'));
+    addRoot(path.join(userData, 'AudioCache'));
+  } catch {
+    // ignore
+  }
+  try {
+    const store = getStore() as any;
+    if (store) {
+      addRoot(store.get('set.downloadPath'));
+      addRoot(store.get('set.diskCacheDir'));
+      const savedDirs = store.get('allowedLocalAudioDirs', []) as unknown;
+      if (Array.isArray(savedDirs)) {
+        for (const dir of savedDirs) addRoot(dir);
+      }
+      const downloaded = store.get('downloadedSongs', {}) as Record<string, any>;
+      if (downloaded && typeof downloaded === 'object') {
+        for (const key of Object.keys(downloaded)) {
+          if (isSafeLocalPath(key)) {
+            addRoot(path.dirname(key));
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(roots);
+}
+
+function isPathInAllowedRoots(targetPath: string): boolean {
+  if (!isSafeLocalPath(targetPath)) return false;
+  const resolved = path.resolve(targetPath);
+  return getAllowedLocalAudioRoots().some((root) => isPathWithinDirectory(resolved, root));
+}
 
 const downloadQueue = new DownloadQueue(3);
 
@@ -41,16 +120,20 @@ const sentNotifications = new Map();
  * 初始化文件管理相关的IPC监听
  */
 export function initializeFileManager() {
-  // 注册本地文件协议
+  // 注册本地文件协议（E5：限制为非符号链接音频且位于主进程受控目录白名单内）
   const devOrigin = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
     ? new URL(process.env.ELECTRON_RENDERER_URL).origin
     : undefined;
-  protocol.handle('local', (request) => serveLocalAudio(request, devOrigin));
+  protocol.handle('local', (request) =>
+    serveLocalAudio(request, devOrigin, getAllowedLocalAudioRoots)
+  );
 
-  // 检查文件是否存在
-  ipcMain.handle('check-file-exists', (_, filePath) => {
+  // 检查文件是否存在（E6：禁止 UNC/设备路径与白名单外任意路径探测）
+  ipcMain.handle('check-file-exists', (event, filePath) => {
+    if (!isTrustedMainFrame(event)) return false;
+    if (!isSafeLocalPath(filePath) || !isPathInAllowedRoots(filePath)) return false;
     try {
-      return fs.existsSync(filePath);
+      return fs.existsSync(path.resolve(filePath));
     } catch (error) {
       console.error('Error checking if file exists:', error);
       return false;
@@ -58,7 +141,8 @@ export function initializeFileManager() {
   });
 
   // 获取支持的音频格式列表
-  ipcMain.handle('get-supported-audio-formats', () => {
+  ipcMain.handle('get-supported-audio-formats', (event) => {
+    if (!isTrustedMainFrame(event)) return { formats: [], default: 'mp3' };
     return {
       formats: [
         { ext: 'mp3', name: 'MP3' },
@@ -73,29 +157,39 @@ export function initializeFileManager() {
   });
 
   // 通用的选择目录处理
-  ipcMain.handle('select-directory', async () => {
+  ipcMain.handle('select-directory', async (event) => {
+    if (!isTrustedMainFrame(event)) return { canceled: true, filePaths: [] };
     const result = await dialog.showOpenDialog({
       properties: ['openDirectory'],
       title: '选择目录'
     });
+    if (!result.canceled && result.filePaths.length > 0) {
+      for (const selected of result.filePaths) {
+        registerAllowedLocalAudioDir(selected);
+      }
+    }
     return result;
   });
 
-  // 通用的打开目录处理
-  ipcMain.on('open-directory', (_, filePath) => {
+  // 通用的打开目录处理（E6：阻断 UNC/SMB 外连与任意可执行文件打开，仅允许受控目录/已下载文件）
+  ipcMain.on('open-directory', (event, filePath) => {
+    if (!isTrustedMainFrame(event)) return;
     try {
-      // 验证文件路径
-      if (!filePath) {
-        console.error('无效的文件路径: 路径为空');
+      if (!isSafeLocalPath(filePath) || !isPathInAllowedRoots(filePath)) {
+        console.warn('拒绝打开未授权或非法路径');
         return;
       }
 
-      // 统一处理路径分隔符
-      const normalizedPath = path.normalize(filePath);
+      const normalizedPath = path.resolve(filePath);
+      const lstat = fs.lstatSync(normalizedPath);
+      if (lstat.isSymbolicLink()) {
+        console.warn('拒绝打开符号链接路径');
+        return;
+      }
 
-      if (fs.statSync(normalizedPath).isDirectory()) {
-        shell.openPath(normalizedPath);
-      } else {
+      if (lstat.isDirectory()) {
+        void shell.openPath(normalizedPath);
+      } else if (lstat.isFile()) {
         shell.showItemInFolder(normalizedPath);
       }
     } catch (error) {
@@ -104,28 +198,37 @@ export function initializeFileManager() {
   });
 
   // 获取默认下载路径
-  ipcMain.handle('get-downloads-path', () => {
+  ipcMain.handle('get-downloads-path', (event) => {
+    if (!isTrustedMainFrame(event)) return '';
     return app.getPath('downloads');
   });
 
   // 下载音乐处理
   ipcMain.on('download-music', handleDownloadRequest);
 
-  // 检查文件是否已下载
-  ipcMain.handle('check-music-downloaded', (_, filename: string) => {
-    const store = new Store();
+  // 检查文件是否已下载（E6：防 ../ 路径穿越）
+  ipcMain.handle('check-music-downloaded', (event, filename: string) => {
+    if (!isTrustedMainFrame(event) || typeof filename !== 'string') return false;
+    const store = getStore();
     const downloadPath = (store.get('set.downloadPath') as string) || app.getPath('downloads');
-    const filePath = path.join(downloadPath, `${filename}.mp3`);
+    const safeName = sanitizeFilename(filename);
+    const filePath = resolveSafeChildPath(downloadPath, `${safeName}.mp3`);
+    if (!filePath) return false;
     return fs.existsSync(filePath);
   });
 
-  // 删除已下载的音乐
-  ipcMain.handle('delete-downloaded-music', async (_, filePath: string) => {
+  // 删除已下载的音乐（E1/E6：校验发送方、主进程自有下载索引、非符号链接与音频后缀）
+  ipcMain.handle('delete-downloaded-music', async (event, filePath: string) => {
+    if (!isTrustedMainFrame(event) || !isSafeLocalPath(filePath)) return false;
     try {
-      const store = getStore();
+      const store = getStore() as any;
       const songs = store.get('downloadedSongs', {}) as Record<string, any>;
-      if (!Object.hasOwn(songs, filePath) || songs[filePath].path !== filePath) return false;
-      await fs.promises.unlink(filePath);
+      if (!Object.hasOwn(songs, filePath) || songs[filePath]?.path !== filePath) return false;
+      const lstat = await fs.promises.lstat(filePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) return false;
+      const realPath = await fs.promises.realpath(filePath);
+      if (!isAudioExtension(path.extname(realPath))) return false;
+      await fs.promises.unlink(realPath);
       const latest = store.get('downloadedSongs', {}) as Record<string, any>;
       delete latest[filePath];
       store.set('downloadedSongs', latest);
@@ -137,9 +240,10 @@ export function initializeFileManager() {
   });
 
   // 获取已下载音乐列表
-  ipcMain.handle('get-downloaded-music', async () => {
+  ipcMain.handle('get-downloaded-music', async (event) => {
+    if (!isTrustedMainFrame(event)) return [];
     try {
-      const store = new Store();
+      const store = getStore() as any;
       const songInfos = store.get('downloadedSongs', {}) as Record<string, any>;
 
       // 异步处理文件存在性检查
@@ -187,7 +291,10 @@ export function initializeFileManager() {
   });
 
   // 检查歌曲是否已下载并返回本地路径
-  ipcMain.handle('check-song-downloaded', (_, songId: number | string) => {
+  ipcMain.handle('check-song-downloaded', (event, songId: number | string) => {
+    if (!isTrustedMainFrame(event)) {
+      return { isDownloaded: false, localPath: '', songInfo: null };
+    }
     const match = lookupDownload(songId);
     return {
       isDownloaded: Boolean(match),
@@ -199,18 +306,25 @@ export function initializeFileManager() {
   // 保存歌词文件
   ipcMain.handle(
     'save-lyric-file',
-    async (_, { filename, lrcContent }: { filename: string; lrcContent: string }) => {
+    async (event, { filename, lrcContent }: { filename: string; lrcContent: string }) => {
+      if (!isTrustedMainFrame(event)) return { success: false, error: '未授权请求' };
       try {
+        if (typeof lrcContent !== 'string' || Buffer.byteLength(lrcContent, 'utf8') > MAX_LYRIC_FILE_BYTES) {
+          return { success: false, error: '歌词内容无效或超过大小限制' };
+        }
         const configStore = getStore();
         const downloadPath =
           (configStore.get('set.downloadPath') as string) || app.getPath('downloads');
         const sanitizedName = sanitizeFilename(filename);
-        let filePath = path.join(downloadPath, `${sanitizedName}.lrc`);
+        let filePath = resolveSafeChildPath(downloadPath, `${sanitizedName}.lrc`);
+        if (!filePath) return { success: false, error: '无效的保存路径' };
 
         // 文件已存在时添加序号
         let counter = 1;
         while (fs.existsSync(filePath)) {
-          filePath = path.join(downloadPath, `${sanitizedName} (${counter}).lrc`);
+          const nextPath = resolveSafeChildPath(downloadPath, `${sanitizedName} (${counter}).lrc`);
+          if (!nextPath) return { success: false, error: '无效的保存路径' };
+          filePath = nextPath;
           counter++;
         }
 
@@ -224,19 +338,22 @@ export function initializeFileManager() {
   );
 
   // 添加清除下载历史的处理函数
-  ipcMain.on('clear-downloads-history', () => {
+  ipcMain.on('clear-downloads-history', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     downloadStore.set('history', []);
   });
 
   // 添加清除已下载音乐记录的处理函数
-  ipcMain.handle('clear-downloaded-music', () => {
-    const store = new Store();
+  ipcMain.handle('clear-downloaded-music', (event) => {
+    if (!isTrustedMainFrame(event)) return false;
+    const store = getStore() as any;
     store.set('downloadedSongs', {});
     return true;
   });
 
   // 添加清除音频缓存的处理函数
-  ipcMain.on('clear-audio-cache', () => {
+  ipcMain.on('clear-audio-cache', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     audioCacheStore.set('cache', {});
     // 清除临时音频文件目录
     const tempDir = path.join(app.getPath('userData'), 'AudioCache');
@@ -255,7 +372,8 @@ export function initializeFileManager() {
   });
 
   // 处理导入自定义API插件的请求
-  ipcMain.handle('import-custom-api-plugin', async () => {
+  ipcMain.handle('import-custom-api-plugin', async (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     const result = await dialog.showOpenDialog({
       title: '选择自定义音源配置文件',
       filters: [{ name: 'JSON Files', extensions: ['json'] }],
@@ -288,7 +406,8 @@ export function initializeFileManager() {
   });
 
   // 处理导入落雪音源脚本的请求
-  ipcMain.handle('import-lx-music-script', async () => {
+  ipcMain.handle('import-lx-music-script', async (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     const result = await dialog.showOpenDialog({
       title: '选择落雪音源脚本文件',
       filters: [{ name: 'JavaScript Files', extensions: ['js'] }],
@@ -344,6 +463,7 @@ function lookupDownload(id: unknown) {
 }
 
 function handleDownloadRequest(event: Electron.IpcMainEvent, request: DownloadRequest) {
+  if (!isTrustedMainFrame(event)) return;
   const { filename, requestId, songInfo } = request;
   // 排队中的任务保留各自发起窗口的回复通道。窗口关闭不能导致已写好的文件被回滚。
   const reply = (channel: string, data: Record<string, unknown>) => {
@@ -373,17 +493,6 @@ function handleDownloadRequest(event: Electron.IpcMainEvent, request: DownloadRe
   } catch (error) {
     fail(error);
   }
-}
-
-/**
- * 清理文件名中的非法字符
- */
-function sanitizeFilename(filename: string): string {
-  // 替换 Windows 和 Unix 系统中的非法字符
-  return filename
-    .replace(/[<>:"/\\|?*]/g, '_') // 替换特殊字符为下划线
-    .replace(/\s+/g, ' ') // 将多个空格替换为单个空格
-    .trim(); // 移除首尾空格
 }
 
 /**
@@ -462,8 +571,11 @@ async function downloadMusic(
       songInfo?.isPodcast ? 0 : Number(songInfo?.dt || songInfo?.duration || songInfo?.song?.duration || 0)
     );
 
-    // 使用检测到的文件扩展名创建最终文件路径
-    const filePath = path.join(downloadPath, `${sanitizedFilename}${fileExtension}`);
+    // 使用检测到的文件扩展名创建最终文件路径（确保落在下载目录内）
+    const filePath = resolveSafeChildPath(downloadPath, `${sanitizedFilename}${fileExtension}`);
+    if (!filePath || isUncOrDevicePath(downloadPath)) {
+      throw new Error('非法的下载保存路径');
+    }
 
     // 检查文件是否已存在，如果存在则添加序号
     let candidate = filePath;
@@ -475,7 +587,12 @@ async function downloadMusic(
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        candidate = path.join(downloadPath, `${sanitizedFilename} (${counter++})${fileExtension}`);
+        const nextCandidate = resolveSafeChildPath(
+          downloadPath,
+          `${sanitizedFilename} (${counter++})${fileExtension}`
+        );
+        if (!nextCandidate) throw new Error('非法的下载保存路径');
+        candidate = nextCandidate;
       }
     }
     fs.unlinkSync(tempFilePath); // 删除临时文件

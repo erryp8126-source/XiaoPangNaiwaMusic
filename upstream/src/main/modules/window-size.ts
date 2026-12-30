@@ -1,5 +1,7 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import Store from 'electron-store';
+
+import { isTrustedMainFrame } from './ipcTrust';
 import { saveOptionalPreference } from './startupPreferences';
 
 const store = new Store();
@@ -556,14 +558,18 @@ class WindowSizeManager {
 
     // 注册新的处理程序
     ipcMain.on('set-content-zoom', (event, zoomFactor) => {
+      if (!isTrustedMainFrame(event)) return;
+      const numericZoom = Number(zoomFactor);
+      if (!Number.isFinite(numericZoom) || numericZoom < 0.5 || numericZoom > 2) return;
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) {
-        win.webContents.setZoomFactor(zoomFactor);
-        this.store.set('set.contentZoomFactor', zoomFactor);
+        win.webContents.setZoomFactor(numericZoom);
+        this.store.set('set.contentZoomFactor', numericZoom);
       }
     });
 
     ipcMain.handle('get-content-zoom', (event) => {
+      if (!isTrustedMainFrame(event)) return 1;
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) {
         return win.webContents.getZoomFactor();
@@ -571,8 +577,8 @@ class WindowSizeManager {
       return 1;
     });
 
-    ipcMain.handle('get-system-scale-factor', () => {
-      if (!app.isReady()) {
+    ipcMain.handle('get-system-scale-factor', (event) => {
+      if (!isTrustedMainFrame(event) || !app.isReady()) {
         return 1;
       }
 
@@ -585,6 +591,7 @@ class WindowSizeManager {
     });
 
     ipcMain.on('reset-content-zoom', (event) => {
+      if (!isTrustedMainFrame(event)) return;
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) {
         this.store.delete('set.contentZoomFactor');
@@ -593,13 +600,15 @@ class WindowSizeManager {
     });
 
     ipcMain.on('resize-window', (event, width, height) => {
+      if (!isTrustedMainFrame(event)) return;
+      if (!Number.isFinite(width) || !Number.isFinite(height)) return;
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) {
         console.log(`接收到调整窗口大小请求: ${width}x${height}`);
 
         // 确保尺寸不小于最小值
-        const adjustedWidth = Math.max(width, MIN_WIDTH);
-        const adjustedHeight = Math.max(height, MIN_HEIGHT);
+        const adjustedWidth = Math.max(Math.round(width), MIN_WIDTH);
+        const adjustedHeight = Math.max(Math.round(height), MIN_HEIGHT);
 
         // 设置窗口的大小
         win.setSize(adjustedWidth, adjustedHeight);
@@ -611,6 +620,7 @@ class WindowSizeManager {
     });
 
     ipcMain.on('resize-mini-window', (event, showPlaylist) => {
+      if (!isTrustedMainFrame(event)) return;
       const win = BrowserWindow.fromWebContents(event.sender);
       if (inMiniMode && win && win === this.mainWindow && !win.isDestroyed()) {
         if (showPlaylist) {

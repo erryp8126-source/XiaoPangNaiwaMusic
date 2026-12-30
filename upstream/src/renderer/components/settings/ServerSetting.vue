@@ -23,6 +23,38 @@
             />
           </n-form-item>
 
+          <n-form-item label="允许局域网访问">
+            <n-space align="center">
+              <n-switch
+                v-model:value="remoteControlConfig.allowLan"
+                :disabled="!remoteControlConfig.enabled"
+              />
+              <n-text depth="3" size="small">
+                默认仅监听本机 127.0.0.1，开启后需配合配对令牌访问
+              </n-text>
+            </n-space>
+          </n-form-item>
+
+          <n-form-item v-if="remoteControlConfig.token" label="配对令牌">
+            <n-space align="center">
+              <n-input
+                :value="remoteControlConfig.token"
+                type="password"
+                show-password-on="click"
+                readonly
+                style="width: 280px"
+              />
+              <n-button
+                secondary
+                size="small"
+                :disabled="!remoteControlConfig.enabled"
+                @click="regenerateToken"
+              >
+                重新生成
+              </n-button>
+            </n-space>
+          </n-form-item>
+
           <n-form-item :label="t('settings.remoteControl.allowedIps')">
             <div class="allowed-ips-container">
               <div
@@ -82,11 +114,22 @@
                 </template>
                 <p>{{ t('settings.remoteControl.accessInfo') }}</p>
                 <div class="access-url">
-                  <n-tag type="success"> http://localhost:{{ remoteControlConfig.port }}/ </n-tag>
+                  <n-tag type="success">
+                    http://127.0.0.1:{{ remoteControlConfig.port }}/#token={{
+                      remoteControlConfig.token
+                    }}
+                  </n-tag>
                 </div>
-                <div v-if="localIpAddresses.length" class="local-ips">
+                <div
+                  v-if="remoteControlConfig.allowLan && localIpAddresses.length"
+                  class="local-ips"
+                >
                   <div v-for="ip in localIpAddresses" :key="ip" class="ip-address">
-                    <n-tag type="info"> http://{{ ip }}:{{ remoteControlConfig.port }}/ </n-tag>
+                    <n-tag type="info">
+                      http://{{ ip }}:{{ remoteControlConfig.port }}/#token={{
+                        remoteControlConfig.token
+                      }}
+                    </n-tag>
                   </div>
                 </div>
               </n-alert>
@@ -114,15 +157,27 @@ const visible = defineModel('visible', { default: false });
 const defaultConfig: {
   enabled: boolean;
   port: number;
+  allowLan: boolean;
   allowedIps: string[];
+  token: string;
 } = {
   enabled: false,
   port: 31888,
-  allowedIps: []
+  allowLan: false,
+  allowedIps: [],
+  token: ''
 };
 
 // 远程控制配置
 const remoteControlConfig = ref({ ...defaultConfig });
+
+const regenerateToken = () => {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  remoteControlConfig.value.token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+    ''
+  );
+};
 
 // 本地IP地址列表
 const localIpAddresses = ref<string[]>([]);
@@ -158,6 +213,12 @@ const saveConfig = () => {
       'update-remote-control-config',
       cloneDeep(remoteControlConfig.value)
     );
+    void window.electron.ipcRenderer
+      .invoke('get-remote-control-config')
+      .then((updated) => {
+        if (updated) remoteControlConfig.value = { ...defaultConfig, ...updated };
+      })
+      .catch(() => {});
     message.success(t('settings.remoteControl.saveSuccess'));
   }
 };

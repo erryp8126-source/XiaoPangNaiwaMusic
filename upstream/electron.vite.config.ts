@@ -5,6 +5,8 @@ import AutoImport from 'unplugin-auto-import/vite';
 import { NaiveUiResolver } from 'unplugin-vue-components/resolvers';
 import Components from 'unplugin-vue-components/vite';
 
+import { buildDesktopCspHeader } from './src/main/modules/desktopCsp';
+
 export default defineConfig({
   main: {},
   preload: {},
@@ -18,6 +20,17 @@ export default defineConfig({
     },
     plugins: [
       vue(),
+      {
+        name: 'inject-desktop-csp-meta',
+        apply: 'build',
+        transformIndexHtml(html) {
+          const csp = buildDesktopCspHeader();
+          return html.replace(
+            '<meta charset="UTF-8" />',
+            `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${csp}" />`
+          );
+        }
+      },
       AutoImport({
         imports: [
           'vue',

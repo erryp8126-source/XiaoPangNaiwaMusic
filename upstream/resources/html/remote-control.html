@@ -278,6 +278,29 @@
     </div>
 
     <div class="container">
+      <div class="card" id="authCard" style="display: none">
+        <div style="display: flex; flex-direction: column; gap: 10px">
+          <strong style="font-size: 15px">需要配对令牌</strong>
+          <p style="font-size: 13px; color: var(--text-secondary)">
+            请在桌面端「远程控制设置」复制带配对令牌的访问链接，或粘贴配对令牌：
+          </p>
+          <input
+            id="tokenInput"
+            type="password"
+            placeholder="输入配对令牌"
+            style="
+              padding: 10px 12px;
+              border-radius: 8px;
+              border: 1px solid var(--medium-gray);
+              background: var(--light-gray);
+              color: var(--text-color);
+              font-size: 14px;
+            "
+          />
+          <button id="saveTokenBtn" class="btn" style="padding: 10px 0">确认配对</button>
+        </div>
+      </div>
+
       <div class="card" id="songInfoCard">
         <div class="song-info">
           <img
@@ -380,6 +403,43 @@
         const volumeDownBtn = document.getElementById('volumeDownBtn');
         const refreshBtn = document.getElementById('refreshBtn');
         const status = document.getElementById('status');
+        const authCard = document.getElementById('authCard');
+        const tokenInput = document.getElementById('tokenInput');
+        const saveTokenBtn = document.getElementById('saveTokenBtn');
+
+        const TOKEN_STORAGE_KEY = 'alger_remote_control_token';
+        let remoteToken = '';
+        try {
+          const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+          const hashToken = (hashParams.get('token') || '').trim();
+          if (hashToken) {
+            remoteToken = hashToken;
+            sessionStorage.setItem(TOKEN_STORAGE_KEY, hashToken);
+            history.replaceState(null, '', window.location.pathname);
+          } else {
+            remoteToken = (sessionStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
+          }
+        } catch (e) {
+          remoteToken = '';
+        }
+
+        function setAuthRequired(required) {
+          if (authCard) authCard.style.display = required ? 'block' : 'none';
+        }
+
+        if (saveTokenBtn && tokenInput) {
+          saveTokenBtn.addEventListener('click', () => {
+            const val = String(tokenInput.value || '').trim();
+            if (!val) return;
+            remoteToken = val;
+            try {
+              sessionStorage.setItem(TOKEN_STORAGE_KEY, val);
+            } catch (e) {}
+            tokenInput.value = '';
+            setAuthRequired(false);
+            updateStatus();
+          });
+        }
 
         let isPlaying = false;
 
@@ -406,14 +466,27 @@
 
         // 更新状态的函数
         async function updateStatus() {
+          if (!remoteToken) {
+            setAuthRequired(true);
+            showStatus('请先输入配对令牌', false);
+            return;
+          }
           try {
             showStatus('获取播放状态...', false);
 
-            const response = await fetch('/api/status');
+            const response = await fetch('/api/status', {
+              headers: { 'X-Remote-Token': remoteToken }
+            });
+            if (response.status === 401 || response.status === 403) {
+              setAuthRequired(true);
+              showStatus('配对令牌无效或未授权', false);
+              return;
+            }
+            setAuthRequired(false);
             const data = await response.json();
 
             // 更新播放状态
-            isPlaying = data.isPlaying;
+            isPlaying = Boolean(data.isPlaying);
             updatePlayIcon();
 
             // 更新UI
@@ -451,9 +524,22 @@
 
         // 发送命令的函数
         async function sendCommand(endpoint) {
+          if (!remoteToken) {
+            setAuthRequired(true);
+            showStatus('请先输入配对令牌', false);
+            return;
+          }
           try {
             showStatus('发送命令中...', false);
-            const response = await fetch('/api/' + endpoint, { method: 'POST' });
+            const response = await fetch('/api/' + endpoint, {
+              method: 'POST',
+              headers: { 'X-Remote-Token': remoteToken }
+            });
+            if (response.status === 401 || response.status === 403) {
+              setAuthRequired(true);
+              showStatus('配对令牌无效或未授权', false);
+              return;
+            }
             const data = await response.json();
 
             showStatus(data.message || '命令已发送');

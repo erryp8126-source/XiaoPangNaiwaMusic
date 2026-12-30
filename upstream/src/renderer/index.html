@@ -48,18 +48,5 @@
   <body>
     <div id="app"></div>
     <script type="module" src="./main.ts"></script>
-    <script>
-      if (
-        'serviceWorker' in navigator &&
-        !window.AlgerAndroid &&
-        !window.electron &&
-        location.protocol.startsWith('http') &&
-        location.hostname !== '127.0.0.1'
-      ) {
-        window.addEventListener('load', function () {
-          navigator.serviceWorker.register('./sw.js').catch(function () {});
-        });
-      }
-    </script>
   </body>
 </html>

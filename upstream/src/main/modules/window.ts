@@ -14,6 +14,7 @@ import Store from 'electron-store';
 import { join } from 'path';
 
 import i18n from '../../i18n/main';
+import { isTrustedMainFrame, registerTrustedMainWindow } from './ipcTrust';
 import {
   applyContentZoom,
   applyInitialState,
@@ -118,6 +119,7 @@ export function initializeWindowManager() {
   initializeProxy();
 
   ipcMain.on('minimize-window', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) {
       win.minimize();
@@ -125,6 +127,7 @@ export function initializeWindowManager() {
   });
 
   ipcMain.on('maximize-window', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) {
       if (win.isMaximized()) {
@@ -137,6 +140,7 @@ export function initializeWindowManager() {
   });
 
   ipcMain.on('close-window', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) {
       // 在 macOS 上，关闭窗口不应该退出应用，而是隐藏窗口
@@ -149,12 +153,14 @@ export function initializeWindowManager() {
   });
 
   // 强制退出应用（用于免责声明拒绝等场景）
-  ipcMain.on('quit-app', () => {
+  ipcMain.on('quit-app', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     setAppQuitting(true);
     app.quit();
   });
 
   ipcMain.on('mini-tray', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) {
       win.hide();
@@ -162,6 +168,7 @@ export function initializeWindowManager() {
   });
 
   ipcMain.on('mini-window', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win && win === mainWindowInstance && !inMiniMode) {
       // 保存当前窗口状态，以便之后恢复
@@ -198,6 +205,7 @@ export function initializeWindowManager() {
 
   // 恢复窗口
   ipcMain.on('restore-window', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win && win === mainWindowInstance && inMiniMode) {
       // 恢复窗口的大小调整功能
@@ -257,8 +265,9 @@ export function initializeWindowManager() {
     }
   });
 
-  ipcMain.on('update-play-state', (_, playing: boolean) => {
-    isPlaying = playing;
+  ipcMain.on('update-play-state', (event, playing: boolean) => {
+    if (!isTrustedMainFrame(event)) return;
+    isPlaying = Boolean(playing);
     if (mainWindowInstance) {
       setThumbarButtons(mainWindowInstance);
     }
@@ -290,12 +299,13 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
   // 获取窗口创建选项
   const options = getWindowOptions();
 
-  // 添加图标和预加载脚本
+  // 添加图标和预加载脚本（E7：启用沙箱隔离）
   options.icon = icon;
   options.webPreferences = {
     preload: join(__dirname, '../preload/index.js'),
-    sandbox: false,
+    sandbox: true,
     contextIsolation: true,
+    nodeIntegration: false,
     webSecurity: true
   };
 
@@ -459,8 +469,15 @@ export function createMainWindow(icon: Electron.NativeImage): BrowserWindow {
 
   initWindowSizeHandlers(mainWindow);
 
-  // 保存主窗口引用
+  // 保存主窗口引用并注册受信任主窗口
   mainWindowInstance = mainWindow;
+  registerTrustedMainWindow(mainWindow);
+  mainWindow.once('closed', () => {
+    if (mainWindowInstance === mainWindow) {
+      mainWindowInstance = null;
+      registerTrustedMainWindow(null);
+    }
+  });
 
   return mainWindow;
 }

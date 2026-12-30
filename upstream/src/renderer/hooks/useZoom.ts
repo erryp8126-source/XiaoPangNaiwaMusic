@@ -16,8 +16,10 @@ export function useZoom() {
   // 初始化获取当前缩放比例
   const initZoomFactor = async () => {
     try {
-      const currentZoom = await window.ipcRenderer.invoke('get-content-zoom');
-      zoomFactor.value = currentZoom;
+      const currentZoom = await window.electron?.ipcRenderer?.invoke('get-content-zoom');
+      if (typeof currentZoom === 'number' && Number.isFinite(currentZoom)) {
+        zoomFactor.value = currentZoom;
+      }
     } catch (error) {
       console.error('获取缩放比例失败:', error);
     }
@@ -67,7 +69,7 @@ export function useZoom() {
 
   // 设置缩放比例
   const setZoomFactor = (zoom: number) => {
-    window.ipcRenderer.send('set-content-zoom', zoom);
+    window.electron?.ipcRenderer?.send('set-content-zoom', zoom);
     zoomFactor.value = zoom;
   };
 

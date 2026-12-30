@@ -1,10 +1,11 @@
 import { fileTypeFromFile } from 'file-type';
 import { createReadStream, promises as fs } from 'fs';
+import { extname, isAbsolute, normalize, resolve } from 'path';
 import { parseFile } from 'music-metadata';
-import { extname, isAbsolute, normalize } from 'path';
 import { Readable } from 'stream';
 
 import { isTruncatedAudioDuration } from '../../renderer/utils/audioPreview.ts';
+import { isPathWithinDirectory, isUncOrDevicePath } from './filePathSafety.ts';
 
 const audioTypes: Record<string, string> = {
   '.mp3': 'audio/mpeg',
@@ -51,8 +52,37 @@ function getByteRange(header: string, size: number) {
   return { start, end };
 }
 
+async function isRealPathAllowed(
+  realFilePath: string,
+  allowedRootsProvider?: readonly string[] | (() => readonly string[])
+): Promise<boolean> {
+  if (!allowedRootsProvider) return true;
+  const rawRoots =
+    typeof allowedRootsProvider === 'function' ? allowedRootsProvider() : allowedRootsProvider;
+  if (!Array.isArray(rawRoots) || rawRoots.length === 0) return false;
+
+  for (const rawRoot of rawRoots) {
+    if (typeof rawRoot !== 'string' || !rawRoot.trim() || isUncOrDevicePath(rawRoot)) continue;
+    let resolvedRoot: string;
+    try {
+      resolvedRoot = await fs.realpath(rawRoot);
+    } catch {
+      resolvedRoot = resolve(rawRoot);
+    }
+    if (isPathWithinDirectory(realFilePath, resolvedRoot)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // HTMLMediaElement 会在加载元数据和拖动进度条时按字节读取文件。
-export async function serveLocalAudio(request: Request, allowedOrigin = 'null'): Promise<Response> {
+// E5: 先拒绝符号链接与 UNC/设备路径，解析 realpath 后二次校验音频后缀与允许目录白名单。
+export async function serveLocalAudio(
+  request: Request,
+  allowedOrigin = 'null',
+  allowedRootsProvider?: readonly string[] | (() => readonly string[])
+): Promise<Response> {
   const origin = request.headers.get('origin');
   if (origin && origin !== allowedOrigin) return new Response(null, { status: 403 });
   const headers = new Headers({
@@ -67,13 +97,39 @@ export async function serveLocalAudio(request: Request, allowedOrigin = 'null'):
   try {
     // 早期下载记录使用 local://C:\...，新记录对绝对路径整体编码。
     const raw = request.url.replace(/^local:\/\/\/?/i, '');
-    const filePath = normalize(decodeURIComponent(raw).replace(/^\/([a-zA-Z]:[\\/])/, '$1'));
-    const type = audioTypes[extname(filePath).toLowerCase()];
-    if (!isAbsolute(filePath) || !type ||
-        (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(filePath))) {
+    const decoded = decodeURIComponent(raw).replace(/^\/([a-zA-Z]:[\\/])/, '$1');
+    if (isUncOrDevicePath(decoded)) {
       return new Response(null, { status: 403, headers });
     }
-    const stat = await fs.stat(filePath);
+    const filePath = normalize(decoded);
+    const extType = audioTypes[extname(filePath).toLowerCase()];
+    if (
+      !isAbsolute(filePath) ||
+      !extType ||
+      (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(filePath))
+    ) {
+      return new Response(null, { status: 403, headers });
+    }
+
+    // 拒绝符号链接（防止 song.mp3 -> 私钥/密钥文件 绕过后缀校验）
+    const lstat = await fs.lstat(filePath);
+    if (lstat.isSymbolicLink()) {
+      return new Response(null, { status: 403, headers });
+    }
+    if (!lstat.isFile()) {
+      return new Response(null, { status: 404, headers });
+    }
+
+    const realPath = await fs.realpath(filePath);
+    const realType = audioTypes[extname(realPath).toLowerCase()];
+    if (!realType) {
+      return new Response(null, { status: 403, headers });
+    }
+    if (!(await isRealPathAllowed(realPath, allowedRootsProvider))) {
+      return new Response(null, { status: 403, headers });
+    }
+
+    const stat = await fs.stat(realPath);
     if (!stat.isFile()) return new Response(null, { status: 404, headers });
     const range = request.headers.get('range');
     const segment = range ? getByteRange(range, stat.size) : undefined;
@@ -81,14 +137,13 @@ export async function serveLocalAudio(request: Request, allowedOrigin = 'null'):
       headers.set('Content-Range', `bytes */${stat.size}`);
       return new Response(null, { status: 416, headers });
     }
-    headers.set('Content-Type', type);
+    headers.set('Content-Type', realType);
     headers.set('Content-Length', String(segment ? segment.end - segment.start + 1 : stat.size));
     if (segment) {
       headers.set('Content-Range', `bytes ${segment.start}-${segment.end}/${stat.size}`);
     }
-    const body = request.method === 'HEAD'
-      ? null
-      : Readable.toWeb(createReadStream(filePath, segment));
+    const body =
+      request.method === 'HEAD' ? null : Readable.toWeb(createReadStream(realPath, segment));
     return new Response(body as BodyInit | null, { status: segment ? 206 : 200, headers });
   } catch {
     return new Response(null, { status: 404, headers });

@@ -1,23 +1,26 @@
 import axios from 'axios';
 import { ipcMain } from 'electron';
 
+import { isTrustedMainFrame } from './ipcTrust';
+
 /**
  * 初始化其他杂项 API（如搜索建议等）
  */
 export function initializeOtherApi() {
   // 搜索建议
-  ipcMain.handle('get-search-suggestions', async (_, keyword: string) => {
-    if (!keyword || !keyword.trim()) {
+  ipcMain.handle('get-search-suggestions', async (event, keyword: string) => {
+    if (!isTrustedMainFrame(event)) return [];
+    if (typeof keyword !== 'string' || !keyword.trim()) {
       return [];
     }
     try {
-      console.log(`[Main Process Proxy] Forwarding suggestion request for: ${keyword}`);
-      const response = await axios.get('http://msearchcdn.kugou.com/new/app/i/search.php', {
+      const response = await axios.get('https://msearchcdn.kugou.com/new/app/i/search.php', {
         params: {
           cmd: 302,
-          keyword: keyword
+          keyword: keyword.slice(0, 128)
         },
-        timeout: 5000
+        timeout: 5000,
+        maxRedirects: 0
       });
       return response.data;
     } catch (error: any) {

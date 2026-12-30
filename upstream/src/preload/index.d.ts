@@ -1,6 +1,12 @@
-import { ElectronAPI } from '@electron-toolkit/preload';
-
 import type { AppUpdateState } from '../shared/appUpdate';
+import type { RestrictedIpcRenderer } from '../shared/ipcChannels';
+
+interface SafeElectronBridge {
+  readonly ipcRenderer: RestrictedIpcRenderer;
+  readonly process: {
+    readonly platform: NodeJS.Platform;
+  };
+}
 
 interface API {
   minimize: () => void;
@@ -53,19 +59,10 @@ interface API {
   secureRemoveSecret: (key: string) => Promise<boolean>;
 }
 
-// 自定义IPC渲染进程通信接口
-interface IpcRenderer {
-  send: (channel: string, ...args: any[]) => void;
-  invoke: (channel: string, ...args: any[]) => Promise<any>;
-  on: (channel: string, listener: (...args: any[]) => void) => () => void;
-  removeAllListeners: (channel: string) => void;
-}
-
 declare global {
   interface Window {
-    electron: ElectronAPI;
+    electron: SafeElectronBridge;
     api: API;
-    ipcRenderer: IpcRenderer;
     $message: any;
   }
 }

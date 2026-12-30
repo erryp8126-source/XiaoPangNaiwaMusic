@@ -4,6 +4,8 @@ import * as path from 'path';
 
 import { createDefaultShortcuts, type ShortcutsConfig } from '../../shared/shortcuts';
 import set from '../set.json';
+import { isAllowedStoreReadKey, sanitizeStoreWrite } from './filePathSafety';
+import { isTrustedAppFrame, isTrustedMainFrame } from './ipcTrust';
 import { saveOptionalPreference } from './startupPreferences';
 
 type SetConfig = {
@@ -64,19 +66,39 @@ export function initializeConfig() {
     if (Object.keys(patch).length) store.set(patch);
   });
 
-  // 定义ipcRenderer监听事件
-  ipcMain.on('set-store-value', (_, key, value) => {
-    store.set(key, value);
+  // 定义受控 ipcRenderer 监听事件（E1：严格校验发送方与键白名单/Schema，禁止篡改 downloadedSongs/remoteControl）
+  ipcMain.on('set-store-value', (event, key, value) => {
+    if (!isTrustedMainFrame(event)) return;
+    const existingSet = store.get('set') as unknown as Record<string, unknown> | undefined;
+    const checked = sanitizeStoreWrite(key, value, existingSet);
+    if (!checked.ok) {
+      console.warn('[Config] 拒绝未授权或非法配置写入:', checked.reason);
+      return;
+    }
+    store.set(checked.key as any, checked.value as any);
   });
 
   ipcMain.on('get-store-value', (event, key) => {
-    event.returnValue = store.get(key) ?? '';
+    const trusted = key === 'set' ? isTrustedAppFrame(event) : isTrustedMainFrame(event);
+    if (!trusted || !isAllowedStoreReadKey(key)) {
+      event.returnValue = '';
+      return;
+    }
+    event.returnValue = store.get(key as any) ?? '';
   });
-  ipcMain.handle('get-store-value', (_, key) => store.get(key));
+
+  ipcMain.handle('get-store-value', (event, key) => {
+    const trusted = key === 'set' ? isTrustedAppFrame(event) : isTrustedMainFrame(event);
+    if (!trusted || !isAllowedStoreReadKey(key)) {
+      return undefined;
+    }
+    return store.get(key as any);
+  });
 
   // GPU加速设置更新处理
   // 注意：GPU加速设置必须在应用启动时在app.ready之前设置才能生效
   ipcMain.on('update-gpu-acceleration', (event, enabled: boolean) => {
+    if (!isTrustedMainFrame(event) || typeof enabled !== 'boolean') return;
     try {
       console.log('GPU加速设置更新:', enabled);
       store.set('set.enableGpuAcceleration', enabled);

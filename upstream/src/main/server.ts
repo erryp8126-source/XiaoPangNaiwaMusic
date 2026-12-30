@@ -3,9 +3,13 @@ import { isIP } from 'node:net';
 
 import { listenForMusicRequests } from './desktopMusicServer';
 import { getStore } from './modules/config';
+import { isTrustedMainFrame } from './modules/ipcTrust';
 import { type Platform, unblockMusic } from './unblockMusic';
 
-ipcMain.handle('unblock-music', async (_event, id, songData, enabledSources) => {
+ipcMain.handle('unblock-music', async (event, id, songData, enabledSources) => {
+  if (!isTrustedMainFrame(event)) {
+    return { error: '未授权的 IPC 调用来源' };
+  }
   try {
     return await unblockMusic(id, songData, 1, enabledSources as Platform[]);
   } catch (error) {
@@ -20,30 +24,34 @@ export function getDesktopMusicApi() {
   return musicApi;
 }
 
-const devOrigin = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
-  ? new URL(process.env.ELECTRON_RENDERER_URL).origin
-  : undefined;
+const devOrigin =
+  !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+    ? new URL(process.env.ELECTRON_RENDERER_URL).origin
+    : undefined;
 
 ipcMain.on('desktop-music-api', (event) => {
-  const frame = event.senderFrame;
-  const trusted = frame && frame === event.sender.mainFrame &&
-    (frame.url.startsWith('file:') || (devOrigin && new URL(frame.url).origin === devOrigin));
-  event.returnValue = trusted ? musicApi || null : null;
+  // E7: 严格校验主窗口主框架且匹配本应用 renderer/index.html（禁止放行任意 file://）
+  event.returnValue = isTrustedMainFrame(event) ? musicApi || null : null;
 });
 
 function readNetworkSettings() {
   const { proxyConfig, enableRealIP, realIP } = getStore().get('set');
   const { protocol, host, port, enable } = proxyConfig || {};
-  const proxy = enable && ['http', 'https'].includes(protocol) && host && port
-    ? `${protocol}://${host}:${port}`
-    : undefined;
+  const proxy =
+    enable && ['http', 'https'].includes(protocol) && host && port
+      ? `${protocol}://${host}:${port}`
+      : undefined;
   return { proxy, realIP: enableRealIP && isIP(realIP) ? realIP : undefined };
 }
 
 export async function startMusicApi() {
   if (musicApi) return;
   const port = Number(getStore().get('set.musicApiPort'));
-  const { baseURL, token, server } = await listenForMusicRequests(port, readNetworkSettings, devOrigin);
+  const { baseURL, token, server } = await listenForMusicRequests(
+    port,
+    readNetworkSettings,
+    devOrigin
+  );
   musicApi = { baseURL, token };
   app.once('will-quit', () => server.close());
 }

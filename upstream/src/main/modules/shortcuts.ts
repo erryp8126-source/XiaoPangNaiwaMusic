@@ -15,6 +15,7 @@ import {
   type ShortcutScope
 } from '../../shared/shortcuts';
 import { getStore } from './config';
+import { isTrustedAppFrame, isTrustedMainFrame } from './ipcTrust';
 import { saveOptionalPreference } from './startupPreferences';
 
 type ShortcutRegistrationFailureReason = 'invalid' | 'occupied';
@@ -343,33 +344,39 @@ function setupShortcutIpcHandlers() {
   shortcutIpcReady = true;
 
   ipcMain.on('get-platform', (event) => {
-    event.returnValue = process.platform;
+    event.returnValue = isTrustedAppFrame(event) ? process.platform : '';
   });
 
-  ipcMain.on('disable-shortcuts', () => {
+  ipcMain.on('disable-shortcuts', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     shortcutsEnabled = false;
     unregisterManagedGlobalShortcuts();
   });
 
-  ipcMain.on('enable-shortcuts', () => {
+  ipcMain.on('enable-shortcuts', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     shortcutsEnabled = true;
     const shortcuts = getStoredShortcuts();
     applyShortcuts(shortcuts);
   });
 
-  ipcMain.on('update-shortcuts', (_, shortcutsConfig: unknown) => {
+  ipcMain.on('update-shortcuts', (event, shortcutsConfig: unknown) => {
+    if (!isTrustedMainFrame(event)) return;
     saveShortcuts(shortcutsConfig);
   });
 
-  ipcMain.handle('shortcuts:get-config', () => {
+  ipcMain.handle('shortcuts:get-config', (event) => {
+    if (!isTrustedMainFrame(event)) return null;
     return getStoredShortcuts();
   });
 
-  ipcMain.handle('shortcuts:validate', (_, shortcutsConfig: unknown) => {
+  ipcMain.handle('shortcuts:validate', (event, shortcutsConfig: unknown) => {
+    if (!isTrustedMainFrame(event)) return { valid: false, errors: ['未授权请求'] };
     return validateShortcuts(shortcutsConfig);
   });
 
-  ipcMain.handle('shortcuts:save', (_, shortcutsConfig: unknown) => {
+  ipcMain.handle('shortcuts:save', (event, shortcutsConfig: unknown) => {
+    if (!isTrustedMainFrame(event)) return { success: false, failed: [] };
     return saveShortcuts(shortcutsConfig);
   });
 }

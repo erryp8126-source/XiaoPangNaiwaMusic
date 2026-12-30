@@ -1,30 +1,47 @@
 import { BrowserWindow, ipcMain, session } from 'electron';
 
 import i18n from '../../i18n/main';
+import { isTrustedMainFrame } from './ipcTrust';
 
 let loginWindow: BrowserWindow | null = null;
 
 const loginUrl = 'https://music.163.com/#/login/';
 const loginTitle = i18n.global.t('login.qrTitle');
 
+const ALLOWED_LOGIN_HOST_SUFFIXES = ['163.com', '126.net', 'netease.com', '127.net'];
+
+export function isAllowedNeteaseLoginUrl(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_LOGIN_HOST_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 打开登录窗口获取Cookie
  */
 const openLoginWindow = async (mainWin: BrowserWindow) => {
-  let loginTimer: NodeJS.Timeout;
+  let loginTimer: NodeJS.Timeout | undefined;
 
-  // 如果登录窗口已存在，则聚焦并返回
   if (loginWindow && !loginWindow.isDestroyed()) {
     loginWindow.focus();
     return;
   }
 
   const loginSession = session.fromPartition('persist:login');
+  const clearLoginPartition = () =>
+    loginSession
+      .clearStorageData({ storages: ['cookies', 'localstorage'] })
+      .catch(() => {});
 
-  // 清除 Cookie
-  await loginSession.clearStorageData({
-    storages: ['cookies', 'localstorage']
-  });
+  // 启动前清理上次残留凭据
+  await clearLoginPartition();
 
   loginWindow = new BrowserWindow({
     parent: mainWin,
@@ -44,16 +61,20 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
 
   const win = loginWindow;
   win.on('closed', () => {
-    clearInterval(loginTimer);
+    if (loginTimer) clearInterval(loginTimer);
     if (loginWindow === win) loginWindow = null;
+    // 关闭后立即清理 persist:login 分区，避免 Cookie 残留磁盘
+    void clearLoginPartition();
   });
 
-  // 阻止新窗口创建
-  loginWindow.webContents.setWindowOpenHandler(() => {
-    return { action: 'deny' };
+  // 阻止新窗口创建与跳出受信任网易云登录域名
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedNeteaseLoginUrl(targetUrl)) {
+      event.preventDefault();
+    }
   });
 
-  // 检查是否登录
   const checkLogin = async () => {
     try {
       if (win.isDestroyed() || mainWin.isDestroyed()) {
@@ -70,9 +91,8 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
         if (loginTimer) clearInterval(loginTimer);
         const value = `MUSIC_U=${MUSIC_U[0].value};`;
 
-        mainWin?.webContents.send('send-cookies', value);
-
-        // 关闭登录窗口
+        mainWin.webContents.send('send-cookies', value);
+        await clearLoginPartition();
         win.destroy();
       }
     } catch (error) {
@@ -80,7 +100,6 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
     }
   };
 
-  // 循环检查登录状态
   win.webContents.once('did-finish-load', () => {
     win.show();
     loginTimer = setInterval(checkLogin, 500);
@@ -91,14 +110,12 @@ const openLoginWindow = async (mainWin: BrowserWindow) => {
   });
 };
 
-/**
- * 初始化登录窗口相关的IPC监听
- */
 export function initializeLoginWindow() {
   ipcMain.on('open-login', (event) => {
+    if (!isTrustedMainFrame(event)) return;
     const mainWin = BrowserWindow.fromWebContents(event.sender);
     if (mainWin) {
-      openLoginWindow(mainWin);
+      void openLoginWindow(mainWin);
     }
   });
 }

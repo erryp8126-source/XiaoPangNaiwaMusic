@@ -1,6 +1,8 @@
 import { ipcMain } from 'electron';
 import { getFonts } from 'font-list';
 
+import { isTrustedMainFrame } from './ipcTrust';
+
 /**
  * 清理字体名称
  * @param fontName 原始字体名称
@@ -36,7 +38,8 @@ async function getSystemFonts(): Promise<string[]> {
  */
 export function initializeFonts() {
   // 添加获取系统字体的 IPC 处理
-  ipcMain.handle('get-system-fonts', async () => {
+  ipcMain.handle('get-system-fonts', async (event) => {
+    if (!isTrustedMainFrame(event)) return ['system-ui'];
     return await getSystemFonts();
   });
 }
