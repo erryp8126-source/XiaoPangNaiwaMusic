@@ -1176,7 +1176,6 @@ class MusicPlaybackService : MediaSessionService() {
             }
         }
 
-        private const val AUDIO_BUFFER_TIMEOUT_MS = 10_000L
         // Cover full foreground weak-network retry budgets (~36s) before abandoning a torn-down WebView handoff.
         internal const val STARTUP_HANDOFF_TIMEOUT_MS = 40_000L
 
@@ -3231,11 +3230,14 @@ class MusicPlaybackService : MediaSessionService() {
                 // Only the foreground renderer has its own bounded cold-start retry.
                 recoverRemoteAudio(currentExpectedDurationMs, resumeMs, forceAlternate = false)
             } else {
-                recoverInterruptedAudio(resumeMs)
+                recoverInterruptedAudio(resumeMs, bufferTimedOut = true)
             }
         }
         bufferingTimeout = timeout
-        uiHandler.postDelayed(timeout, AUDIO_BUFFER_TIMEOUT_MS)
+        uiHandler.postDelayed(timeout, BufferingRecovery.timeoutMs(
+            hasNotifiedLoaded, exoPlayer.currentPosition, interruptedRetryInstanceId == instanceId,
+            isRemoteCacheableHttpUrl(currentPlayUrl)
+        ))
         if (hasNotifiedLoaded && interruptedRetryInstanceId != instanceId) {
             val check = Runnable { tryEconomyStream(timeout) }
             economyCheck = check
@@ -3304,7 +3306,10 @@ class MusicPlaybackService : MediaSessionService() {
         return true
     }
 
-    private fun recoverInterruptedAudio(positionMs: Long = exoPlayer.currentPosition, rejected: Boolean = false): Boolean {
+    private fun recoverInterruptedAudio(
+        positionMs: Long = exoPlayer.currentPosition, rejected: Boolean = false,
+        bufferTimedOut: Boolean = false
+    ): Boolean {
         val config = exoPlayer.currentMediaItem?.localConfiguration
         val position = interruptedAudioResumePosition(
             positionMs,
@@ -3312,7 +3317,8 @@ class MusicPlaybackService : MediaSessionService() {
             !userPaused
         ) ?: return false
         interruptedRetryInstanceId = currentInstanceId
-        recoverRemoteAudio(currentExpectedDurationMs, position, forceAlternate = false, rejectPrevious = rejected)
+        recoverRemoteAudio(currentExpectedDurationMs, position, forceAlternate = false,
+            rejectPrevious = rejected, bufferTimedOut = bufferTimedOut)
         return true
     }
 
@@ -3520,7 +3526,8 @@ class MusicPlaybackService : MediaSessionService() {
         expectedDurationMs: Long, resumePosMs: Long, forceAlternate: Boolean,
         reconnect: Boolean = !forceAlternate && !hasOnlineNetwork(),
         prepared: BufferingRecovery.Candidate? = null,
-        rejectPrevious: Boolean = forceAlternate
+        rejectPrevious: Boolean = forceAlternate,
+        bufferTimedOut: Boolean = false
     ) {
         val previousUrl = currentPlayUrl
         val snapshotInstanceId = currentInstanceId
@@ -3606,11 +3613,16 @@ class MusicPlaybackService : MediaSessionService() {
             if (!current()) return@launch
             val replacement = BufferingRecovery.ReplacementCheck(::hasOnlineNetwork, current)
             // 在 IO 协程中完成残缺缓存驱逐，避免主线程竞争 SimpleCache 锁。
-            val retryUrl = if (reuseStream) freshUrl else resolveBeforeCacheEviction(
-                cacheKey,
-                { AudioCacheManager.evictCacheKey(this@MusicPlaybackService, it, replacement::canEvict) },
-                { freshUrl }
-            )
+            val retryUrl = if (reuseStream) freshUrl else BufferingRecovery.resolveStall(
+                freshUrl, previousUrl, originalCacheKey, resumePosMs,
+                bufferTimedOut && !rejectPrevious && !forceAlternate && prepared == null
+            ) {
+                resolveBeforeCacheEviction(
+                    cacheKey,
+                    { AudioCacheManager.evictCacheKey(this@MusicPlaybackService, it, replacement::canEvict) },
+                    { freshUrl }
+                )
+            }
 
             uiHandler.post {
                 if (!::exoPlayer.isInitialized) return@post

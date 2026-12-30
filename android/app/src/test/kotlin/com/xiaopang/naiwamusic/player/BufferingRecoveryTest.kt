@@ -10,6 +10,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BufferingRecoveryTest {
+    @Test fun shortenOnlyFirstMidstreamRemoteStall() {
+        assertEquals(8_000L, BufferingRecovery.timeoutMs(true, 3000, false, true))
+        assertEquals(10_000L, BufferingRecovery.timeoutMs(false, 3000, false, true))
+        assertEquals(10_000L, BufferingRecovery.timeoutMs(true, 0, false, true))
+        assertEquals(10_000L, BufferingRecovery.timeoutMs(true, 3000, true, true))
+        assertEquals(10_000L, BufferingRecovery.timeoutMs(true, 3000, false, false))
+    }
+
+    @Test fun timedOutReadReopensOriginalOnceWithoutDiscardingPrefix() {
+        val url = "https://cdn.example.org/file.wav"
+        val key = "song_42_higher"
+        for (fresh in listOf(null, "", url)) {
+            assertEquals(url, BufferingRecovery.resolveStall(fresh, url, key, 3000, true) {
+                error("must keep the existing cache")
+            })
+        }
+        assertFalse(BufferingRecovery.shouldRefresh(false, key, true))
+        var evictions = 0
+        val replacement = url + "?fresh=1"
+        fun replace(evictionOk: Boolean) = BufferingRecovery.resolveStall(replacement, url, key, 3000, true) {
+            MusicPlaybackService.resolveBeforeCacheEviction(key, { evictions++; evictionOk }) { replacement }
+        }
+        assertEquals(replacement, replace(true))
+        assertNull(replace(false))
+        assertEquals(2, evictions)
+    }
+
+    @Test fun stallFallbackExcludesRejectedStartupAndSpecialCacheCases() {
+        fun attempt(allowed: Boolean = true, pos: Long = 3000L, key: String = "song_42_higher",
+                    url: String = "https://cdn.example.org/file.wav") =
+            BufferingRecovery.resolveStall(null, url, key, pos, allowed) { null }
+        assertNull(attempt(allowed = false))
+        assertNull(attempt(pos = 0))
+        assertNull(attempt(key = ""))
+        assertNull(attempt(key = "song_42_higher_economy"))
+        assertNull(attempt(key = AudioCacheManager.buildTemporaryDowngradeNoCacheKey("42", "standard")))
+        assertNull(attempt(url = "file:///music.wav"))
+        assertNull(attempt(url = "http://127.0.0.1/audio.wav"))
+    }
+
     @Test fun audioOutputRetriesOnlyTheFirstInitializationFailureOfEachPlay() {
         val retry = MusicPlaybackService.AudioOutputRetry()
         val attempts = mutableListOf<Int>()

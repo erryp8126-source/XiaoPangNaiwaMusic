@@ -8,6 +8,9 @@ internal object BufferingRecovery {
     const val PROBE_AFTER_MS = 2_500L
     const val CACHE_SUFFIX = "_economy"
 
+    fun timeoutMs(loaded: Boolean, positionMs: Long, retried: Boolean, remote: Boolean): Long =
+        if (loaded && positionMs > 0 && !retried && remote) 8_000L else 10_000L
+
     data class Candidate(val url: String, val bitrate: Int, val source: String)
 
     /** Read on the WebView bridge thread while Media3 changes songs on the main thread. */
@@ -170,6 +173,20 @@ internal object BufferingRecovery {
     // A temporary downgrade, manual source switch, or reconnect on the old URL isn't a fresh resolution.
     fun shouldRefresh(reused: Boolean, cacheKey: String?, networkError: Boolean): Boolean =
         networkError && (reused || cacheKey?.endsWith(CACHE_SUFFIX) == true || AudioCacheManager.isNoCacheKey(cacheKey))
+
+    // A stalled read alone does not invalidate the URL. Reopen the same stream at the
+    // pending position if there is no replacement. The service keeps its retry marker
+    // set until stable progress, so a second stall terminates instead of looping.
+    fun resolveStall(
+        fresh: String?, previous: String, key: String, resumeMs: Long,
+        allowReopen: Boolean, replace: () -> String?
+    ): String? {
+        if (allowReopen && resumeMs > 0 && (fresh.isNullOrBlank() || fresh == previous) &&
+            key.isNotBlank() && !key.endsWith(CACHE_SUFFIX) && !AudioCacheManager.isNoCacheKey(key) &&
+            MusicPlaybackService.isRemoteCacheableHttpUrl(previous)
+        ) return previous
+        return replace()
+    }
 
     fun recoveryKey(original: String, economy: Boolean, reuse: Boolean): String = when {
         reuse -> original
