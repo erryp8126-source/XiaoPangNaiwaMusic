@@ -645,7 +645,11 @@ export const usePlayerCoreStore = defineStore(
       let officialFailureEvidence: OfficialFailureEvidence = null;
       let firstOfficialLookup = true;
       const checkStandard = options?.canCheckStandard && isNumericNetease
-        ? createOfficialStandardCheck(numericId, expectedDurationMs, currentQuality, options.canCheckStandard)
+        ? createOfficialStandardCheck(numericId, expectedDurationMs, currentQuality, options.canCheckStandard,
+            response => {
+              const evidence = classifyOfficialUrlResponse(response, expectedDurationMs, isRestrictedAudioPreview);
+              if (evidence) officialFailureEvidence = evidence;
+            })
         : null;
       const officialProvider: SourceProviderDescriptor | null =
         isNumericNetease &&
@@ -694,8 +698,9 @@ export const usePlayerCoreStore = defineStore(
                       { forceRefresh, storedAudio }
                     );
                   } catch (err) {
-                    // Preserve the original evidence. A failed optional check is not a new timeout round.
-                    if (!signal.aborted) officialFailureEvidence ??= classifyOfficialResolveError(err);
+                    if (!signal.aborted && options?.canCheckStandard?.()) {
+                      officialFailureEvidence = classifyOfficialResolveError(err) ?? officialFailureEvidence;
+                    }
                     return null;
                   }
                   if (!detail || signal.aborted) return null;
@@ -2188,12 +2193,12 @@ export const usePlayerCoreStore = defineStore(
             }
           };
 
-          if (coordResult.outcome === 'timeout') {
-            const terminalFailure = resolveTerminalPlaybackFailure({
-              outcome: 'timeout',
-              officialEvidence: getOfficialFailureEvidence(),
-              translate: translateFailure
-            });
+          const terminalFailure = resolveTerminalPlaybackFailure({
+            outcome: coordResult.outcome === 'timeout' ? 'timeout' : 'no-source',
+            officialEvidence: getOfficialFailureEvidence(),
+            translate: translateFailure
+          });
+          if (terminalFailure.status === 'timeout') {
             playMusicUrl.value = '';
             music.playMusicUrl = undefined;
             lastFailureCode.value = 'timeout';
@@ -2243,11 +2248,6 @@ export const usePlayerCoreStore = defineStore(
           }
 
           // All sources failed ('no-source')
-          const terminalFailure = resolveTerminalPlaybackFailure({
-            outcome: 'no-source',
-            officialEvidence: getOfficialFailureEvidence(),
-            translate: translateFailure
-          });
           lastFailureCode.value = 'no-source';
           lastPlaybackError.value = terminalFailure.message;
           playbackStatusBanner.value = {

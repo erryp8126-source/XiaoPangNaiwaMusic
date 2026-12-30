@@ -6,6 +6,7 @@ const DEFAULT_NO_SOURCE_MESSAGE = '这首歌暂无可用音源';
 const DEFAULT_TIMEOUT_MESSAGE = '播放加载超时，请点击重试';
 
 export type OfficialFailureEvidence =
+  | 'timeout'
   | 'official-trial'
   | 'account-restricted'
   | 'login-expired'
@@ -26,6 +27,13 @@ export interface TerminalPlaybackFailureResolution {
 }
 
 const LOGIN_EXPIRED_CODES = new Set([301, 401]);
+
+function classifyStatus(code: number, detailCode: number): OfficialFailureEvidence {
+  if (LOGIN_EXPIRED_CODES.has(code) || LOGIN_EXPIRED_CODES.has(detailCode)) return 'login-expired';
+  if (code === 403 || detailCode === 403) return 'official-unavailable';
+  if (code === 408 || code === 504 || detailCode === 408 || detailCode === 504) return 'timeout';
+  return null;
+}
 
 function defaultIsRestrictedAudioPreview(
   audio: { freeTrialInfo?: unknown; time?: unknown; dt?: unknown } | null | undefined,
@@ -53,49 +61,42 @@ export function classifyOfficialUrlResponse(
   ) => boolean = defaultIsRestrictedAudioPreview
 ): OfficialFailureEvidence {
   const detail = Array.isArray(responseData?.data) ? responseData.data[0] : responseData?.data;
-  if (detail?.url && !isRestrictedPreview(detail, expectedDurationMs)) {
-    return null;
-  }
-  if (detail && isRestrictedPreview(detail, expectedDurationMs)) {
-    return 'official-trial';
-  }
   const respCode = Number(responseData?.code);
   const detailCode = Number(detail?.code);
-  if (LOGIN_EXPIRED_CODES.has(respCode) || LOGIN_EXPIRED_CODES.has(detailCode)) {
-    return 'login-expired';
-  }
+  // A rejected request can still include preview metadata. Prefer explicit
+  // status codes over inferring a reason from a short clip.
+  const status = classifyStatus(respCode, detailCode);
+  if (status) return status;
+  const preview = detail && isRestrictedPreview(detail, expectedDurationMs);
+  if (detail?.url && !preview) return null;
   const rawCannotListen = detail?.freeTrialPrivilege?.cannotListenReason;
   const hasCannotListenReason =
     typeof rawCannotListen === 'number' &&
     Number.isInteger(rawCannotListen) &&
     rawCannotListen > 0;
-  const hasExplicitRestrictedDetailCode = !detail?.url && detailCode === -110;
-  if (hasCannotListenReason || hasExplicitRestrictedDetailCode) {
+  if (hasCannotListenReason || detailCode === -110) {
     return 'account-restricted';
   }
-  if (respCode === 403 || detailCode === 403) {
-    return 'official-unavailable';
-  }
-  return null;
+  return preview ? 'official-trial' : null;
 }
 
 export function classifyOfficialResolveError(error: unknown): OfficialFailureEvidence {
   if (!error || typeof error !== 'object') return null;
   const err = error as {
+    code?: unknown;
+    name?: unknown;
     response?: {
       status?: unknown;
       data?: { code?: unknown };
     };
   };
+  if (err.code === 'ERR_CANCELED' || err.name === 'AbortError' || err.name === 'CanceledError') {
+    return null;
+  }
   const httpStatus = Number(err.response?.status);
   const bodyCode = Number(err.response?.data?.code);
-  if (LOGIN_EXPIRED_CODES.has(httpStatus) || LOGIN_EXPIRED_CODES.has(bodyCode)) {
-    return 'login-expired';
-  }
-  if (httpStatus === 403 || bodyCode === 403) {
-    return 'official-unavailable';
-  }
-  return null;
+  return classifyStatus(httpStatus, bodyCode) ??
+    (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' ? 'timeout' : null);
 }
 
 function resolveLocalized(
@@ -117,7 +118,7 @@ export function resolveTerminalPlaybackFailure(params: {
   officialEvidence: OfficialFailureEvidence;
   translate?: (key: string) => string;
 }): TerminalPlaybackFailureResolution {
-  if (params.outcome === 'timeout') {
+  if (params.outcome === 'timeout' || params.officialEvidence === 'timeout') {
     return {
       status: 'timeout',
       reason: 'timeout',

@@ -1440,6 +1440,53 @@ test('官方标准音质补查先验后播，不写高音质缓存，实测码�
   assert.doesNotMatch(measured.qualityLabel, /弱网/);
 });
 
+test('同曲标准音质查询反馈明确拒绝或试听，错歌、切歌、取消的结果不得更新提示', async () => {
+  const first = { code: 200, data: [{ id: 123, url: null, time: 52000, freeTrialInfo: {} }] };
+  for (const [response, expected, stop] of [
+    [first, 'official-trial'],
+    [{ code: 301 }, 'login-expired'],
+    [{ code: 403, data: [] }, 'official-unavailable'],
+    [{ code: 200, data: [{ id: '123', code: -110 }] }, 'account-restricted'],
+    [{ code: 200, data: [{ id: 456, code: -110 }] }, null],
+    [{ code: 200, data: [{ id: 123, code: -110 }, { id: 456 }] }, null],
+    [{ code: 401 }, null, 'abort'],
+    [{ code: 401 }, null, 'switch']
+  ]) {
+    const controller = new AbortController();
+    let current = true;
+    const notices = [];
+    const check = createOfficialStandardCheck(123, 276338, 'higher', () => current,
+      data => notices.push(classifyOfficialUrlResponse(data, 276338)));
+    const result = await check(first, controller.signal, 3100, async () => {
+      if (stop === 'abort') controller.abort();
+      if (stop === 'switch') current = false;
+      return response;
+    });
+    assert.equal(result, null);
+    assert.deepEqual(notices, expected ? [expected] : []);
+  }
+});
+
+test('状态码优先于附带的试听片段，超时提供重试，取消不冒充超时', () => {
+  const trial = { url: null, freeTrialInfo: { start: 0, end: 52 } };
+  for (const [code, reason] of [[301, 'login-expired'], [401, 'login-expired'],
+    [403, 'official-unavailable'], [408, 'timeout'], [504, 'timeout']]) {
+    assert.equal(classifyOfficialUrlResponse({ code, data: [trial] }), reason);
+    assert.equal(classifyOfficialResolveError({ response: { status: code } }), reason);
+  }
+  assert.equal(classifyOfficialUrlResponse({ code: 200, data: [{ ...trial, code: -110 }] }), 'account-restricted');
+  assert.equal(classifyOfficialResolveError({ code: 'ERR_CANCELED' }), null);
+  assert.equal(classifyOfficialResolveError({ name: 'AbortError', code: 'ECONNABORTED' }), null);
+  for (const code of ['ECONNABORTED', 'ETIMEDOUT']) {
+    const evidence = classifyOfficialResolveError({ code });
+    const banner = resolveTerminalPlaybackFailure({ outcome: 'no-source', officialEvidence: evidence });
+    const notice = resolvePlaybackNoticeModel({ trackId: 123, isBuffering: false, playLoading: false, banner });
+    assert.equal(banner.status, 'timeout');
+    assert.equal(notice.showRetry, true);
+    assert.match(notice.message, /超时/);
+  }
+});
+
 test('终态播放失败分类仅凭确切证据区分试听/权限/无源/超时，不凭空URL猜测VIP或版权', () => {
   assert.equal(
     classifyOfficialUrlResponse({ code: 200, data: [{ url: 'https://m8.music.126.net/full.mp3', time: 220000 }] }, 220000),

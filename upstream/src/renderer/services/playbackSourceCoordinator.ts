@@ -170,9 +170,14 @@ interface OfficialQualityResponse {
   }>;
 }
 
-function sameAuthorizedTrack(response: OfficialQualityResponse, id: number) {
+function sameOfficialTrack(response: OfficialQualityResponse, id: number) {
   const detail = Array.isArray(response?.data) && response.data.length === 1 ? response.data[0] : null;
-  if (response?.code !== 200 || !detail || String(detail.id) !== String(id) ||
+  return detail && String(detail.id) === String(id) ? detail : null;
+}
+
+function sameAuthorizedTrack(response: OfficialQualityResponse, id: number) {
+  const detail = sameOfficialTrack(response, id);
+  if (response?.code !== 200 || !detail ||
       (detail.code != null && detail.code !== 200) ||
       Number(detail.freeTrialPrivilege?.cannotListenReason) > 0) return null;
   return detail;
@@ -181,7 +186,8 @@ function sameAuthorizedTrack(response: OfficialQualityResponse, id: number) {
 /** One check per foreground selection. Share the original account, worker,
  * cancellation and deadline. Never turn a permission error into a retry. */
 export function createOfficialStandardCheck(
-  id: number, expectedMs: number, requested: string, isCurrent: () => boolean
+  id: number, expectedMs: number, requested: string, isCurrent: () => boolean,
+  onResponse?: (response: OfficialQualityResponse) => void
 ) {
   let attempted = false;
   return async (
@@ -206,8 +212,17 @@ export function createOfficialStandardCheck(
     // A preview cannot start playback. Let the same-account standard lookup use
     // more of this worker's existing budget, without extending the race or retrying.
     const timeoutMs = Math.min(preview ? 2000 : 1200, Math.floor(remainingMs));
-    const detail = sameAuthorizedTrack(await request(timeoutMs), id);
-    if (signal.aborted || !isCurrent() || !detail?.url || (detail.level && detail.level !== 'standard') ||
+    const response = await request(timeoutMs);
+    if (signal.aborted || !isCurrent()) return null;
+    // An account error can arrive without a track. A different song's
+    // permissions or trial metadata must never affect the current banner.
+    const rows = response?.data;
+    const noRows = rows == null || (Array.isArray(rows) && rows.length === 0);
+    if (response && (noRows || sameOfficialTrack(response, id))) {
+      onResponse?.(response);
+    }
+    const detail = sameAuthorizedTrack(response, id);
+    if (!detail?.url || (detail.level && detail.level !== 'standard') ||
         isRestrictedAudioPreview(detail, expectedMs) || isUndersizedOfficialAudio(detail, expectedMs) ||
         !Number.isFinite(Number(detail.time)) || Math.abs(Number(detail.time) - expectedMs) > 10_000 ||
         isSuspiciousTrialAudioUrl(detail.url)) return null;
