@@ -8,6 +8,11 @@ on:
         required: false
         default: ''
         type: string
+      deploy_pages:
+        description: '仅更新 GitHub Pages 线上网页版（不发布/覆盖 GitHub Release）'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
@@ -237,7 +242,7 @@ jobs:
 
   deploy-pages:
     name: Deploy Safari PWA to GitHub Pages
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.deploy_pages))
     needs: [security-tests, build-pwa]
     runs-on: ubuntu-latest
     permissions:
