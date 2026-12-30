@@ -106,6 +106,15 @@ test('W2: WebDAV HTTP 200 non-JSON / HTML response aborts sync instead of overwr
 
   // HTTP 200 valid JSON object succeeds and returns snapshot.
   const validSnapshot = { schema: 'xiaopang-music-sync-v1', revision: 3, favoriteList: [101] };
+  for (const provider of ['webdav', 'github']) {
+    for (const bad of [{}, { error: 'busy' }, { ...validSnapshot, error: 'login' },
+      { ...validSnapshot, schema: 'future' }, { ...validSnapshot, revision: -1 },
+      { ...validSnapshot, customPlaylists: [{}] }, { ...validSnapshot, favoriteList: 'broken' }]) {
+      for (const body of [bad, JSON.stringify(bad)]) {
+        assert.equal(parseRemoteSyncJsonSnapshotResponse({ provider, statusCode: 200, body }).ok, false);
+      }
+    }
+  }
   const okFromString = parseRemoteSyncJsonSnapshotResponse({
     provider: 'webdav',
     statusCode: 200,
@@ -206,6 +215,11 @@ test('W3: duplicate custom playlists missing updatedAt do not resurrect deleted 
     tombstones: { customPlaylists: { 'pl-legacy': deletedAt } }
   };
   const merged = smartMergeCloudSnapshots(baseSnap, remoteSnap, nowMs);
+  const first = smartMergeCloudSnapshots(baseSnap, baseSnap, nowMs);
+  const delayed = smartMergeCloudSnapshots(JSON.parse(JSON.stringify(first)),
+    { ...remoteSnap, customPlaylists: [] }, nowMs + 1000);
+  assert.deepEqual(delayed.customPlaylists, []);
+  assert.equal(delayed.tombstones.customPlaylists['pl-legacy'], deletedAt);
   assert.deepEqual(merged.customPlaylists, []);
   assert.equal(merged.tombstones?.customPlaylists?.['pl-legacy'], deletedAt);
 

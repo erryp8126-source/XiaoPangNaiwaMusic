@@ -422,7 +422,8 @@ function mergeCustomPlaylistsWithTombstones(params: {
     playlists.push({
       ...cleanPl,
       tracks: trackMerge.items,
-      updatedAt: Number(cleanPl.updatedAt) || plAddedAt || nowMs
+      // Merging a legacy copy is not a user edit. A deletion may arrive on the next sync.
+      updatedAt: plAddedAt > 0 ? plAddedAt : undefined
     });
     if (plAddedAt > 0) {
       nextAddedPlaylists[key] = plAddedAt;

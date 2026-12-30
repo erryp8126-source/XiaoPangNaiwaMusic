@@ -61,6 +61,26 @@ function isPlainJsonObject(value: unknown): value is Record<string, any> {
   );
 }
 
+function isSyncBackup(value: unknown): value is Record<string, any> {
+  if (!isPlainJsonObject(value) || value.schema !== 'xiaopang-music-sync-v1' ||
+      !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      ['error', 'errors', 'errorCode'].some(key => key in value)) return false;
+  const isId = (id: unknown) => typeof id === 'number' ? Number.isSafeInteger(id)
+    : typeof id === 'string' && id.trim() !== '';
+  for (const key of ['favoriteList', 'dislikeList']) {
+    if (key in value && (!Array.isArray(value[key]) || !value[key].every(isId))) return false;
+  }
+  if ('customPlaylists' in value && (!Array.isArray(value.customPlaylists) ||
+      !value.customPlaylists.every((list: unknown) => isPlainJsonObject(list) &&
+        isId(list.id) && Array.isArray(list.tracks)))) return false;
+  const blocks = ['playHistory', 'favoriteTrackSnapshots', 'listeningStats', 'preferences',
+    'tombstones', 'itemTimestamps'];
+  if (blocks.some(key => key in value && !isPlainJsonObject(value[key]))) return false;
+  if (value.playHistory && Object.entries(value.playHistory).some(([name, items]) =>
+      name.endsWith('History') && !Array.isArray(items))) return false;
+  return [...blocks, 'favoriteList', 'dislikeList', 'customPlaylists'].some(key => key in value);
+}
+
 export function parseRemoteSyncJsonSnapshotResponse(params: {
   provider: 'webdav' | 'github';
   statusCode: number;
@@ -112,11 +132,11 @@ export function parseRemoteSyncJsonSnapshotResponse(params: {
     parsed = body;
   }
 
-  if (!isPlainJsonObject(parsed)) {
+  if (!isSyncBackup(parsed)) {
     return {
       ok: false,
       errorCode: 'unknown',
-      rawMessage: `${label} 返回的同步数据格式异常（非有效 JSON 对象），已中止同步以保护云端备份`
+      rawMessage: `${label} 返回的内容不是有效的同步备份，已中止同步以保护云端数据`
     };
   }
 

@@ -102,13 +102,14 @@ begin
     updated_at = excluded.updated_at
   returning req_count into v_count;
 
-  -- 每次开启新限流窗口时确定性分批清理超过 1 小时的过期 IP 桶（单次最多 200 条，避免全表锁与明文 IP 长期滞留）
+  -- 清理前保留最长计数窗口，日配额不能被分钟窗口的清理任务提前清空。
   if v_count = 1 then
     delete from public.sync_rate_limits
     where ctid in (
       select ctid
       from public.sync_rate_limits
       where updated_at < (v_now_ms - 3600000)
+        and (bucket_key not like 'put:new:ip:%' or window_start + 86400 <= v_now_sec)
       limit 200
     );
   end if;

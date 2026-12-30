@@ -22998,6 +22998,22 @@ test("Round 4 [S1, I1-I3, N1]: bounded streaming body, ptuiCB parens, Bilibili c
   assert.match(schemaSql, /'put:new:ip:' \|\| v_client_ip,\s*86400,\s*30/);
 });
 
+test("Sync cleanup retains active daily quotas across hourly cleanup", async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const sql = fs.readFileSync(path.join(repoRoot, 'sync-server/supabase/schema.sql'), 'utf8');
+    const predicate = sql.match(/from public\.sync_rate_limits\s+where (updated_at <[\s\S]*?)\s+limit 200/i)[1];
+    db.exec("create table buckets(bucket_key text, updated_at integer, window_start integer)");
+    db.exec("insert into buckets values ('put:new:ip:active', 87000000, 86400), ('put:new:ip:old', 1000, 0), ('get:id:old', 87000000, 87000)");
+    const result = db.prepare('select bucket_key from buckets where ' +
+      predicate.replaceAll('v_now_ms', '95000000').replaceAll('v_now_sec', '95000')).all();
+    assert.deepEqual(result.map(row => row.bucket_key).sort(), ['get:id:old', 'put:new:ip:old']);
+  } finally {
+    db.close();
+  }
+});
+
 test("Round 5 [CI, scripts, docs]: signing fallback alignment, minimal workflow permissions, no-redirect health check, and updated docs", () => {
   const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
 
