@@ -95,6 +95,19 @@ class MiguGuestPlaybackAlignmentTest {
         }
 
     @Test
+    fun catalogDistinguishesGuestRestrictionFromMissingDuration() {
+        val rows = listOf(
+            """{"copyrightId":"60054701923","contentId":"901","name":"曲目一","vipType":"1","chargeAuditions":"1"}""",
+            """{"copyrightId":"60054701924","contentId":"902","name":"曲目二","vipType":"0"}""",
+            """{"copyrightId":"60054701925","contentId":"903","name":"曲目三","vipType":{}}"""
+        ).joinToString(",")
+        val root = com.google.gson.JsonParser.parseString("""{"songResultData":{"result":[$rows]}}""").asJsonObject
+        val songs = MusicUnblockEngine().parseMiguCatalogPage(root, 20).songs
+        assertEquals(listOf(true, false, false), songs.map { it["guestRestricted"] })
+        assertTrue(songs.all { it["dt"] == 0L })
+    }
+
+    @Test
     fun wrongShowOrDuetCannotConsumeTheDetailLookupBeforeTheSameRecording() {
         val lookedUp = CopyOnWriteArrayList<String>()
         fun entry(id: String, name: String, artist: String = "林俊杰") =

@@ -650,6 +650,7 @@ export const usePlayerCoreStore = defineStore(
           Boolean(settingsStore.setData?.customApiPlugin);
 
       let officialFailureEvidence: OfficialFailureEvidence = null;
+      let qqLoginExpired = false;
       let firstOfficialLookup = true;
       const checkStandard = options?.canCheckStandard && isNumericNetease
         ? createOfficialStandardCheck(numericId, expectedDurationMs, currentQuality, options.canCheckStandard,
@@ -658,6 +659,7 @@ export const usePlayerCoreStore = defineStore(
               if (evidence) officialFailureEvidence = evidence;
             })
         : null;
+      let primaryResponse: Parameters<ReturnType<typeof createOfficialStandardCheck>>[0] | undefined;
       const officialProvider: SourceProviderDescriptor | null =
         isNumericNetease &&
         ((singleOverride && singleOverride.platform === 'official') ||
@@ -665,6 +667,21 @@ export const usePlayerCoreStore = defineStore(
           ? {
               key: 'official',
               isOfficial: true,
+              recoverStandard: checkStandard ? async (failedUrl, signal, remainingMs) => {
+                if (!primaryResponse || signal.aborted) return null;
+                const detail = await checkStandard(primaryResponse, signal, remainingMs,
+                  async timeoutMs => (await getMusicUrl(numericId, false, expectedDurationMs, {
+                    signal, timeoutMs, qualityOverride: 'standard'
+                  }))?.data, { failedUrl }
+                );
+                if (!detail?.url || signal.aborted) return null;
+                return {
+                  url: detail.url, source: 'official', fromOfficial: true, strategy: 'official-standard',
+                  br: detail.br, type: detail.type, encodeType: detail.encodeType, time: detail.time,
+                  dt: detail.dt, level: 'standard', quality: 'standard', temporaryDowngrade: true,
+                  requestedQuality: currentQuality, effectiveQuality: 'standard'
+                };
+              } : undefined,
               resolve: async ({ signal, timeoutMs, temporaryDowngrade, downgradeQuality, forceRefresh }) => {
                 if (signal.aborted) return null;
                 const storedAudio = firstOfficialLookup ? options?.storedAudio : undefined;
@@ -715,6 +732,7 @@ export const usePlayerCoreStore = defineStore(
                   useDowngrade = true;
                   downgradeQuality = 'standard';
                 }
+                if (checkStandard && !useDowngrade && !forceRefresh) primaryResponse = data;
                 officialFailureEvidence = null;
                 return {
                   url: String(detail.url),
@@ -887,12 +905,14 @@ export const usePlayerCoreStore = defineStore(
                   err?.response?.data?.authExpired ||
                   err?.response?.data?.code === 401
                 ) {
+                  qqLoginExpired = true;
                   return null;
                 }
                 throw err;
               }
               if (!stillSameQq()) return null;
               if (qqRes?.data?.authExpired || qqRes?.data?.code === 401) {
+                qqLoginExpired = true;
                 return null;
               }
               const qData = qqRes?.data?.data;
@@ -1033,7 +1053,9 @@ export const usePlayerCoreStore = defineStore(
         preferredFallbackKey,
         exactQqMid,
         qqGenAtStart,
-        getOfficialFailureEvidence: () => officialFailureEvidence
+        getOfficialFailureEvidence: () => officialFailureEvidence,
+        hasExpiredQqLogin: () => qqLoginExpired &&
+          playbackSourceCoordinator.getQqBindingGeneration() === qqGenAtStart
       };
     };
 
@@ -1639,7 +1661,8 @@ export const usePlayerCoreStore = defineStore(
             preferredFallbackKey,
             exactQqMid,
             qqGenAtStart,
-            getOfficialFailureEvidence
+            getOfficialFailureEvidence,
+            hasExpiredQqLogin
           } = await buildSources(originalMusic, settingsStore, currentQuality, {
             storedAudio: discardPartialAudioCache ? 'partial' : expiredUrl ? 'expired' : undefined,
             // Invoked only when the coordinator resolves this foreground selection.
@@ -2217,6 +2240,10 @@ export const usePlayerCoreStore = defineStore(
           const terminalFailure = resolveTerminalPlaybackFailure({
             outcome: coordResult.outcome === 'timeout' ? 'timeout' : 'no-source',
             officialEvidence: getOfficialFailureEvidence(),
+            qqLoginExpired: hasExpiredQqLogin(),
+            miguGuestRestricted: isExtTrack && !hasSongCustomConfig && !useCustomApi &&
+              originalMusic.externalTrack?.provider === 'migu' &&
+              originalMusic.externalTrack.guestRestricted === true,
             translate: translateFailure
           });
           if (terminalFailure.status === 'timeout') {

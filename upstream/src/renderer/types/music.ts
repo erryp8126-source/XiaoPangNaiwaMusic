@@ -79,6 +79,7 @@ export interface SongResult {
   };
   externalTrack?: {
     provider: 'joox' | 'migu' | 'qq' | 'generic';
+    guestRestricted?: boolean;
     trackId: string;
     picId?: string;
     lyricId?: string;

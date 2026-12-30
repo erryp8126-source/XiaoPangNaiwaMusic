@@ -4,6 +4,7 @@ export type ExternalTrackProvider = 'joox' | 'migu' | 'qq' | 'generic';
 
 export interface ExternalTrackMeta {
   provider: ExternalTrackProvider;
+  guestRestricted?: boolean;
   trackId: string;
   picId?: string;
   lyricId?: string;
@@ -486,6 +487,7 @@ export function toExternalSongResult(raw: any): any {
     externalTrack: {
       provider,
       trackId: trackId || decodeExternalTrackId(id)?.rawId || '',
+      ...(provider === 'migu' && raw?.guestRestricted === true ? { guestRestricted: true } : {}),
       ...(picId ? { picId } : {}),
       ...(lyricId ? { lyricId } : {})
     },

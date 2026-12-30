@@ -37,6 +37,8 @@ export default {
     versionDiffHint: '버전이 다를 수 있으며 가사를 미세 조정할 수 있습니다'
   },
   playbackFailure: {
+    qqLoginExpired: 'QQ 뮤직 인증이 만료되었습니다. 계정을 다시 연결해 주세요.',
+    miguGuestRestricted: '미구에서 재생이 제한된 버전입니다. 다른 버전을 선택하거나 로컬 파일을 가져오세요.',
     officialTrial: '공식 음원은 미리듣기만 제공되며 대체 음원도 사용할 수 없습니다',
     accountRestricted: '현재 계정에 전체 재생 권한이 없으며 대체 음원도 사용할 수 없습니다',
     loginExpired: '공식 계정 로그인이 만료되었을 수 있습니다. 계정 상태를 확인해 주세요. 대체 음원도 사용할 수 없습니다',

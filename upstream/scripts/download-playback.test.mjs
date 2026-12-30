@@ -1412,6 +1412,52 @@ test('官方标准音质补查拒绝二次试听、时长不符、切歌、取�
   }
 });
 
+test('Android 高音质地址起播失败后同账号仅补查一次，标准地址先验后播且不污染缓存', async () => {
+  for (const mode of ['ok', 'decoder', 'probe', 'repeat', 'preview', 'denied', 'manual', 'abort', 'route', 'stall']) {
+    const pc = new PlaybackSourceCoordinator();
+    if (mode === 'probe') pc.recordOfficialFailure();
+    const primary = { id: 123, level: 'higher', time: 258866, url: 'https://example.invalid/high' };
+    const standard = { ...primary, level: 'standard', url: 'https://example.invalid/standard' };
+    const check = createOfficialStandardCheck(123, primary.time, 'higher', () => true);
+    const calls = [];
+    const ctl = new AbortController();
+    const outcome = await pc.playWithVerificationAndFallback({
+      cacheKey: 'load', externalSignal: ctl.signal, expectedDurationMs: primary.time, budgetMs: mode === 'stall' ? 8000 : 2400,
+      canReplacePendingStart: url => mode === 'stall' && url === primary.url,
+      preserveSourceOrder: mode === 'manual', fallbackProviders: [],
+      officialProvider: {
+        key: 'official', isOfficial: true,
+        resolve: async () => ({ ...primary, source: 'official' }),
+        recoverStandard: async (failedUrl, signal, left) => {
+          calls.push('recover');
+          assert.equal(failedUrl, primary.url);
+          const detail = await check({ code: 200, data: [primary] }, signal, left, async () => {
+            const change = mode === 'repeat' ? { url: primary.url } : mode === 'preview'
+              ? { freeTrialInfo: {} } : mode === 'denied' ? { code: -110 } : {};
+            return { code: 200, data: [{ ...standard, ...change }] };
+          }, { failedUrl });
+          return detail && { ...detail, source: 'official', strategy: 'official-standard',
+            temporaryDowngrade: true, effectiveQuality: 'standard' };
+        }
+      },
+      probeUrl: async url => { calls.push('probe-' + url.split('/').pop()); return url === standard.url; },
+      startPlayer: async cand => {
+        calls.push('play-' + cand.level);
+        if (cand.level !== 'higher' || mode === 'ok' || mode === 'probe') return;
+        if (mode === 'stall') return new Promise(() => {});
+        if (mode === 'abort') ctl.abort();
+        if (mode === 'route') pc.updatePlaybackRoute('vpn', 2);
+        throw new Error('decoder unavailable');
+      }
+    });
+    const rescued = ['decoder', 'probe', 'stall'].includes(mode);
+    assert.equal(outcome.outcome === 'playing', rescued || mode === 'ok', mode + ' ' + calls);
+    assert.equal(calls.filter(c => c === 'recover').length, ['ok', 'manual', 'abort', 'route'].includes(mode) ? 0 : 1);
+    if (rescued) assert.deepEqual(calls.slice(-2), ['probe-standard', 'play-standard']);
+    if (mode !== 'ok') assert.equal(pc.getCachedVerifiedUrl('load'), null);
+  }
+});
+
 test('官方标准音质补查先验后播，不写高音质缓存，实测码率更新后保留临时音质说明', async () => {
   const { buildPlaybackMeta, withAndroidStreamQuality } = await import('../src/renderer/utils/playbackMeta.ts');
   for (const allowed of [true, false]) {

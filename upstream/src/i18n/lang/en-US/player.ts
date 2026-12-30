@@ -37,6 +37,8 @@ export default {
     versionDiffHint: 'Version may differ; lyrics can be adjusted'
   },
   playbackFailure: {
+    qqLoginExpired: 'QQ Music authorization expired. Link your account again.',
+    miguGuestRestricted: 'Migu lists playback restrictions for this version. Try another version or import a local file.',
     officialTrial: 'Official source only provides a preview, and fallback sources are unavailable',
     accountRestricted: 'This account cannot play the full track, and fallback sources are unavailable',
     loginExpired: 'Official account session may have expired; please check your account status. Fallback sources are unavailable',

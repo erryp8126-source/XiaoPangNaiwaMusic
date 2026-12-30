@@ -13,6 +13,8 @@ export type OfficialFailureEvidence =
   | 'official-unavailable'
   | null;
 export type TerminalPlaybackFailureReason =
+  | 'migu-guest-restricted'
+  | 'qq-login-expired'
   | 'official-trial'
   | 'account-restricted'
   | 'login-expired'
@@ -116,6 +118,8 @@ function resolveLocalized(
 export function resolveTerminalPlaybackFailure(params: {
   outcome: 'no-source' | 'timeout';
   officialEvidence: OfficialFailureEvidence;
+  miguGuestRestricted?: boolean;
+  qqLoginExpired?: boolean;
   translate?: (key: string) => string;
 }): TerminalPlaybackFailureResolution {
   if (params.outcome === 'timeout' || params.officialEvidence === 'timeout') {
@@ -127,6 +131,22 @@ export function resolveTerminalPlaybackFailure(params: {
         'player.playbackFailure.timeout',
         DEFAULT_TIMEOUT_MESSAGE
       )
+    };
+  }
+  if (params.qqLoginExpired) {
+    return {
+      status: 'no-source',
+      reason: 'qq-login-expired',
+      message: resolveLocalized(params.translate, 'player.playbackFailure.qqLoginExpired',
+        'QQ 音乐授权已失效，请重新绑定后再试')
+    };
+  }
+  if (!params.officialEvidence && params.miguGuestRestricted) {
+    return {
+      status: 'no-source',
+      reason: 'migu-guest-restricted',
+      message: resolveLocalized(params.translate, 'player.playbackFailure.miguGuestRestricted',
+        '咪咕标记此版本有播放限制，可尝试其他版本或导入本地文件')
     };
   }
   if (params.officialEvidence === 'official-trial') {

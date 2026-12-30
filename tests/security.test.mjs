@@ -84,6 +84,23 @@ test("unblock timeout is distinct from empty results and cancels the resolver", 
   assert.equal((await empty.json()).code, 404);
 });
 
+test("guest restrictions are source-specific hints and cannot obscure a timeout or an expired QQ session", async () => {
+  const { toExternalSongResult } = await import("../upstream/src/renderer/utils/externalTrack.ts");
+  const { resolveTerminalPlaybackFailure } = await import("../upstream/src/renderer/utils/playbackFailureReason.ts");
+  const result = (provider, guestRestricted) => toExternalSongResult({
+    name: "曲目", trackId: "60054701923", provider, guestRestricted, dt: 0
+  }).externalTrack.guestRestricted;
+  assert.equal(result("migu", true), true);
+  assert.equal(result("migu", false), undefined);
+  assert.equal(result("migu", "false"), undefined);
+  assert.equal(result("joox", true), undefined);
+  const opts = { outcome: "no-source", officialEvidence: null, miguGuestRestricted: true };
+  assert.equal(resolveTerminalPlaybackFailure(opts).reason, "migu-guest-restricted");
+  assert.equal(resolveTerminalPlaybackFailure({ ...opts, qqLoginExpired: true }).reason, "qq-login-expired");
+  assert.equal(resolveTerminalPlaybackFailure({ ...opts, outcome: "timeout" }).reason, "timeout");
+  assert.equal(resolveTerminalPlaybackFailure({ ...opts, officialEvidence: "login-expired" }).reason, "login-expired");
+});
+
 test("network changes isolate provider performance and invalidate only retired links", async () => {
   const { PlaybackSourceCoordinator } = await import("../upstream/src/renderer/services/playbackSourceCoordinator.ts");
   let now = 1000;

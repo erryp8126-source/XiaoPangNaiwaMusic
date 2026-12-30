@@ -195,7 +195,7 @@ export function createOfficialStandardCheck(
     signal: AbortSignal,
     remainingMs: number,
     request: (timeoutMs: number) => Promise<OfficialQualityResponse>,
-    refresh?: { forceRefresh?: boolean; storedAudio?: 'partial' | 'expired' }
+    refresh?: { forceRefresh?: boolean; storedAudio?: 'partial' | 'expired'; failedUrl?: string }
   ) => {
     // An expired link or partial cache makes the *first* lookup skip stored URLs.
     // It has not used its quality check yet. Keep forced retries excluded.
@@ -206,7 +206,8 @@ export function createOfficialStandardCheck(
     const first = sameAuthorizedTrack(primary, id);
     if (!first || first.level === 'standard') return null;
     const preview = isRestrictedAudioPreview(first, expectedMs);
-    if ((first.url && !preview && !isUndersizedOfficialAudio(first, expectedMs)) || !isCurrent()) return null;
+    if (refresh?.failedUrl && first.url !== refresh.failedUrl) return null;
+    if ((first.url && !refresh?.failedUrl && !preview && !isUndersizedOfficialAudio(first, expectedMs)) || !isCurrent()) return null;
 
     attempted = true;
     // A preview cannot start playback. Let the same-account standard lookup use
@@ -222,7 +223,7 @@ export function createOfficialStandardCheck(
       onResponse?.(response);
     }
     const detail = sameAuthorizedTrack(response, id);
-    if (!detail?.url || (detail.level && detail.level !== 'standard') ||
+    if (!detail?.url || detail.url === refresh?.failedUrl || (detail.level && detail.level !== 'standard') ||
         isRestrictedAudioPreview(detail, expectedMs) || isUndersizedOfficialAudio(detail, expectedMs) ||
         !Number.isFinite(Number(detail.time)) || Math.abs(Number(detail.time) - expectedMs) > 10_000 ||
         isSuspiciousTrialAudioUrl(detail.url)) return null;
@@ -465,6 +466,8 @@ export function shouldEnableAndroidEarlyOfficialPendingTakeover(
 export interface SourceProviderDescriptor {
   key: string;
   isOfficial?: boolean;
+  /** Only the foreground Android provider can recheck the same authorised track. */
+  recoverStandard?: (failedUrl: string, signal: AbortSignal, remainingMs: number) => Promise<ResolvedCandidateAudio | null>;
   resolve: (ctx: {
     signal: AbortSignal;
     skipProbe: boolean;
@@ -2251,6 +2254,7 @@ export class PlaybackSourceCoordinator {
             skipHealthObserve?: boolean;
             earlyPrefetch?: boolean;
             earlyOfficialPendingTakeoverTarget?: boolean;
+            queueStandardStandby?: () => number | undefined;
           }
         >();
         const resolvingWorkers = new Map<
@@ -2439,7 +2443,12 @@ export class PlaybackSourceCoordinator {
             if (liveRemainingBudgetMs < MIN_REMAINING_BUDGET_AFTER_SOLE_TAIL_MS) {
               return;
             }
-            const backfillIdx = findPendingStandbyBackfillIndex(currentService);
+            let backfillIdx = findPendingStandbyBackfillIndex(currentService);
+            // Only fill an otherwise idle slot. A stalled decoder may not report
+            // a failure until after the entire source-selection budget expires.
+            if (backfillIdx < nextIdx) {
+              backfillIdx = currentSource?.queueStandardStandby?.() ?? -1;
+            }
             if (backfillIdx < nextIdx) {
               return;
             }
@@ -3235,6 +3244,7 @@ export class PlaybackSourceCoordinator {
           })();
         };
 
+        let standardQueued = false;
         const pumpWorkers = (allowSinglePendingStandbyBackfill = false) => {
           if (settled || masterAbort.signal.aborted) return;
           let backfillDispatched = false;
@@ -3447,6 +3457,25 @@ export class PlaybackSourceCoordinator {
               let candidate: ResolvedCandidateAudio | undefined;
               let neutralSkipped = false;
               const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
+              const queueStandardRecovery = (failed: ResolvedCandidateAudio, error?: unknown) => {
+                const recover = provider.recoverStandard;
+                if (!recover || !provider.isOfficial || retry || standardQueued || opts.preserveSourceOrder ||
+                    failed.temporaryDowngrade || failed.strategy === 'official-standard' ||
+                    failed.level === 'standard' || settled || workerCtrl.signal.aborted ||
+                    masterAbort.signal.aborted || startEpoch !== this.cacheEpoch ||
+                    timing.autoplayBlocked || isCancelError(error)) return;
+                standardQueued = true;
+                // Use a regular worker slot. Don't outlive the selection or extend the race.
+                return fallbackList.push({
+                  key: provider.key, isOfficial: true,
+                  resolve: ({ signal, timeoutMs }) => {
+                    const left = Math.min(timeoutMs ?? budgetMs, startedAt + budgetMs - this.nowFn());
+                    return signal.aborted || left < 350 || startEpoch !== this.cacheEpoch
+                      ? Promise.resolve(null)
+                      : recover(failed.url, signal, left);
+                  }
+                }) - 1;
+              };
               const enqueueServerVerifiedRetry = () => {
                 if (
                   isPendingStandbyBackfill ||
@@ -3662,6 +3691,7 @@ export class PlaybackSourceCoordinator {
                 sourceStarts.set(cand, {
                   key,
                   at: inherited?.startedAt ?? at,
+                  queueStandardStandby: provider.recoverStandard ? () => queueStandardRecovery(cand) : undefined,
                   postNeutralWindow: grantPostNeutralGdWindow,
                   soleRotatingTailExtended
                 });
@@ -3702,10 +3732,11 @@ export class PlaybackSourceCoordinator {
                       finishWithWinner(cand, workerCtrl, false, canSkipOfficialProbe);
                       return;
                     }
-                  } catch {
+                  } catch (error) {
                     if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) {
                       return;
                     }
+                    queueStandardRecovery(cand, error);
                     if (this.cacheEpoch === startEpoch) this.recordOfficialFailure();
                     officialAttemptedAndFailed = true;
                     optimisticVerifiedAndFinishing = false;
@@ -3783,9 +3814,10 @@ export class PlaybackSourceCoordinator {
                         finishWithWinner(cand, workerCtrl, Boolean(inherited));
                         return;
                       }
-                    } catch {
+                    } catch (error) {
                       // Player failed after probe passed -> switch to standby/remaining sources!
                       optimisticVerifiedAndFinishing = false;
+                      queueStandardRecovery(cand, error);
                       enqueueServerVerifiedRetry();
                       captureCurrentPosition();
                       optimisticFailed = true;
@@ -3793,6 +3825,7 @@ export class PlaybackSourceCoordinator {
                     }
                   } else {
                     // Verification failed (e.g. 404, non-audio, short trial, or 1.8s probe timeout)
+                    queueStandardRecovery(cand);
                     enqueueServerVerifiedRetry();
                     captureCurrentPosition();
                     if (!workerCtrl.signal.aborted) {
@@ -3820,6 +3853,7 @@ export class PlaybackSourceCoordinator {
                       .catch(() => false);
 
                 if (!probePassed) {
+                  queueStandardRecovery(cand);
                   enqueueServerVerifiedRetry();
                   return;
                 }

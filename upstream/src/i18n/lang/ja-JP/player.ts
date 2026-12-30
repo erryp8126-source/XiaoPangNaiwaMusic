@@ -37,6 +37,8 @@ export default {
     versionDiffHint: 'バージョンが異なる可能性があり、歌詞を調整できます'
   },
   playbackFailure: {
+    qqLoginExpired: 'QQ Music の認証が切れました。再連携してください。',
+    miguGuestRestricted: 'Migu で再生制限があります。別のバージョンを試すか、ローカルファイルを読み込んでください。',
     officialTrial: '公式ソースは試聴のみで、代替音源も利用できません',
     accountRestricted: 'このアカウントではフル再生の権限がなく、代替音源も利用できません',
     loginExpired: '公式アカウントのログイン期限が切れた可能性があります。アカウント状態を確認してください。代替音源も利用できません',

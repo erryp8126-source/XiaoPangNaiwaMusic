@@ -36,6 +36,8 @@ export default {
     versionDiffHint: '版本可能不同，歌词可微调'
   },
   playbackFailure: {
+    qqLoginExpired: 'QQ 音乐授权已失效，请重新绑定后再试',
+    miguGuestRestricted: '咪咕标记此版本有播放限制，可尝试其他版本或导入本地文件',
     officialTrial: '官方源仅提供试听，备用音源暂不可用',
     accountRestricted: '当前账号暂无该曲完整播放权限，备用音源暂不可用',
     loginExpired: '官方账号登录可能已失效，请检查账号状态；备用音源暂不可用',

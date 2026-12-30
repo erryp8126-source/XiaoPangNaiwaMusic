@@ -5513,6 +5513,10 @@ class MusicUnblockEngine internal constructor(
             strict = true
         ) ?: throw IllegalStateException("Invalid catalog response")
         val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: throw IllegalStateException("Invalid catalog response")
+        return parseMiguCatalogPage(root, effectiveLimit)
+    }
+
+    internal fun parseMiguCatalogPage(root: JsonObject, effectiveLimit: Int): CatalogPage {
         val list = root.getAsJsonObject("songResultData")?.getAsJsonArray("result") ?: throw IllegalStateException("Invalid catalog response")
         val out = ArrayList<Map<String, Any?>>(list.size())
         for (el in list) {
@@ -5545,6 +5549,9 @@ class MusicUnblockEngine internal constructor(
             out.add(
                 mapOf(
                     "provider" to "migu",
+                    // A hint for the terminal error only. Never infer permission from duration
+                    // or block a verified download / a different authorised provider.
+                    "guestRestricted" to (MiguGuestPlanner.inspectSearchItem(s) === MiguGuestPlanner.SearchItemCheck.Restricted),
                     "trackId" to trackId,
                     "picUrl" to picUrl,
                     "name" to name,
