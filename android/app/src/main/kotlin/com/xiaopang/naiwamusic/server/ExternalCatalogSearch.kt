@@ -4,13 +4,18 @@ import java.io.InterruptedIOException
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal typealias CatalogSong = Map<String, Any?>
 internal data class CatalogPage(val songs: List<CatalogSong>, val full: Boolean)
 
 internal class ExternalCatalogSearch(
     private val now: () -> Long = System::currentTimeMillis,
-    private val pause: (Long) -> Unit = Thread::sleep
+    private val pause: (Long) -> Unit = Thread::sleep,
+    private val partialWaitMs: Long = 3_500,
+    private val totalWaitMs: Long = 9_000
 ) {
     private data class Key(val provider: String, val query: String, val page: Int, val limit: Int, val account: String)
     private data class Cached(val value: CatalogPage, val expires: Long)
@@ -19,24 +24,26 @@ internal class ExternalCatalogSearch(
 
     fun search(query: String, page: Int, limit: Int, pages: Map<String, Int>?, account: String,
         loaders: Map<String, (Int) -> CatalogPage>): Map<String, Any> {
+        val started = System.nanoTime()
+        val closed = AtomicBoolean()
+        val useful = CompletableFuture<Unit>()
         val jobs = listOf("qq", "joox", "migu").mapNotNull { provider ->
             val loader = loaders[provider] ?: return@mapNotNull null
             val current = if (pages == null) page else pages[provider] ?: 0
             if (current !in 1..10) return@mapNotNull null
-            CompletableFuture.supplyAsync {
-                val key = Key(provider, query, current, limit, if (provider == "qq") account else "")
-                val cached = synchronized(cache) { cache[key]?.takeIf { it.expires > now() } }
+            val key = Key(provider, query, current, limit, if (provider == "qq") account else "")
+            val cached = synchronized(cache) { cache[key]?.takeIf { it.expires > now() } }
+            val timeout = Result(provider, "timeout", emptyList(), current)
+            val job = CompletableFuture.supplyAsync {
                 try {
+                    if (closed.get()) return@supplyAsync timeout
                     val result = cached?.value ?: try {
                         loader(current)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        if (e is InterruptedException || closed.get()) return@supplyAsync timeout
                         pause(450)
+                        if (closed.get()) return@supplyAsync timeout
                         loader(current)
-                    }
-                    if (cached == null) synchronized(cache) {
-                        cache.remove(key)
-                        cache[key] = Cached(result, now() + 300_000)
-                        if (cache.size > 256) cache.remove(cache.keys.first())
                     }
                     Result(provider, "ok", result.songs, if (result.full && current < 10) current + 1 else 0)
                 } catch (e: Exception) {
@@ -47,8 +54,36 @@ internal class ExternalCatalogSearch(
                     Result(provider, if (timedOut) "timeout" else "error", emptyList(), current)
                 }
             }
+            job.thenAccept { if (it.songs.isNotEmpty()) useful.complete(Unit) }
+            Triple(key, cached == null, job)
         }
-        val results = jobs.map { it.join() }
+        // A single stalled catalog must not hide ready songs. Empty pages alone
+        // do not shorten the waiting period for the first usable result.
+        val all = CompletableFuture.allOf(*jobs.map { it.third }.toTypedArray())
+        fun awaitUntil(future: CompletableFuture<*>, budgetMs: Long) {
+            val left = TimeUnit.MILLISECONDS.toNanos(budgetMs) - (System.nanoTime() - started)
+            if (left > 0) try {
+                future.get(left, TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                // Incomplete providers keep their own cursors below.
+            }
+        }
+        try {
+            awaitUntil(all, minOf(partialWaitMs, totalWaitMs))
+            if (!all.isDone && !useful.isDone) awaitUntil(CompletableFuture.anyOf(all, useful), totalWaitMs)
+        } finally {
+            closed.set(true)
+        }
+        val results = jobs.map { (key, fresh, job) ->
+            val result = job.getNow(Result(key.provider, "timeout", emptyList(), key.page))
+            // Publish only results included in this response, never a late completion.
+            if (fresh && result.status == "ok") synchronized(cache) {
+                cache.remove(key)
+                cache[key] = Cached(CatalogPage(result.songs, result.next > 0), now() + 300_000)
+                if (cache.size > 256) cache.remove(cache.keys.first())
+            }
+            result
+        }
         return mapOf(
             "songs" to rank(results.flatMap { it.songs }, query),
             "providers" to results.associate { it.provider to it.status },

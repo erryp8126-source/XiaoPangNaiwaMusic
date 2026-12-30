@@ -6,6 +6,52 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalCatalogSearchTest {
+    @Test(timeout = 5000)
+    fun slowCatalogKeepsItsCursorAndCannotPoisonRetry() {
+        val engine = ExternalCatalogSearch(partialWaitMs = 250, totalWaitMs = 2000)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(1)
+        val page = CatalogPage(listOf(mapOf("name" to "ready", "provider" to "joox")), true)
+        val start = System.nanoTime()
+        val response = try {
+            engine.search("a", 2, 20, null, "", mapOf(
+                "joox" to { page },
+                "migu" to {
+                    try { release.await(); CatalogPage(emptyList(), false) } finally { done.countDown() }
+                }
+            ))
+        } finally {
+            release.countDown()
+        }
+        assertTrue((System.nanoTime() - start) / 1_000_000 < 1600)
+        assertEquals(mapOf("joox" to "ok", "migu" to "timeout"), response["providers"])
+        assertEquals(mapOf("joox" to 3, "migu" to 2), response["nextPages"])
+        assertEquals(1, (response["songs"] as List<*>).size)
+        assertTrue(done.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        val retry = engine.search("a", 2, 20, null, "", mapOf(
+            "joox" to { error("ready page must remain cached") },
+            "migu" to { CatalogPage(listOf(mapOf("name" to "second", "provider" to "migu")), false) }
+        ))
+        assertEquals(2, (retry["songs"] as List<*>).size)
+    }
+
+    @Test(timeout = 4000)
+    fun emptyPageWaitsForUsefulResultsButTotalBudgetIsBounded() {
+        val engine = ExternalCatalogSearch(partialWaitMs = 40, totalWaitMs = 400)
+        val page = CatalogPage(emptyList(), false)
+        val later = engine.search("b", 1, 20, null, "", mapOf(
+            "joox" to { page },
+            "migu" to { Thread.sleep(100); CatalogPage(listOf(mapOf("name" to "found")), false) }
+        ))
+        assertEquals(1, (later["songs"] as List<*>).size)
+        val stop = java.util.concurrent.CountDownLatch(1)
+        try {
+            val stalled = engine.search("c", 1, 20, null, "", mapOf("joox" to { stop.await(); page }))
+            assertEquals(mapOf("joox" to "timeout"), stalled["providers"])
+            assertEquals(mapOf("joox" to 1), stalled["nextPages"])
+        } finally { stop.countDown() }
+    }
+
     @Test
     fun partialFailuresRetryAndKeepIndependentCursors() {
         var time = 0L
