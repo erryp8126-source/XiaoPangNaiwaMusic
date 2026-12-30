@@ -49,9 +49,12 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install root dependencies, audit & run runtime security tests
+      - name: Install root & upstream dependencies, audit & run runtime security tests
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: |
           npm ci --no-audit --no-fund
+          npm --prefix upstream ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund
           npm audit --omit=dev --audit-level=high
           npm --prefix upstream audit --omit=dev --audit-level=high
           npm run test:security
