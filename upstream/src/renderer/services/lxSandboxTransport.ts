@@ -28,6 +28,7 @@ const IFRAME_SANDBOX_BOOTSTRAP_HTML = `<!doctype html>
 <script>
 (function () {
   var sessionToken = __SESSION_TOKEN__;
+  if (window.parent === window || !sessionToken) return;
   var BLOCKED_GLOBALS = [
     'fetch',
     'XMLHttpRequest',
@@ -552,10 +553,16 @@ export function createOpaqueIframeSandboxTransport(): Worker {
   iframe.setAttribute('aria-hidden', 'true');
   iframe.tabIndex = -1;
   iframe.style.cssText = 'position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;';
-  iframe.srcdoc = IFRAME_SANDBOX_BOOTSTRAP_HTML.replace(
-    '__SESSION_TOKEN__',
-    JSON.stringify(sessionToken)
-  );
+  if (window.electron) {
+    // srcdoc inherits the main page CSP. A separate sandboxed document keeps
+    // the main page free of inline scripts and eval. Never put the token in a request.
+    iframe.src = new URL('./lx-sandbox.html#' + sessionToken, document.baseURI).href;
+  } else {
+    iframe.srcdoc = IFRAME_SANDBOX_BOOTSTRAP_HTML.replace(
+      '__SESSION_TOKEN__',
+      JSON.stringify(sessionToken)
+    );
+  }
 
   let ready = false;
   let terminated = false;
