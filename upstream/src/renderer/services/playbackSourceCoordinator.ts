@@ -49,6 +49,18 @@ function isServiceFaultError(error: unknown): boolean {
   return /timeout|timed out|ECONN|ENOTFOUND|network|status code (429|5\d\d)/i.test(msg);
 }
 
+// Only explicit transport failures. A failed authorization, empty catalog or
+// rejected preview must never become a network retry through its message text.
+function isTransientResolveFailure(error: unknown): boolean {
+  if (!error || isCancelError(error)) return false;
+  const e = error as { code?: string; response?: { status?: number; data?: { code?: number } }; status?: number };
+  const status = Number(e.response?.status ?? e.status);
+  const business = Number(e.response?.data?.code);
+  if (business && ![502, 503].includes(business)) return false;
+  if (status) return status === 502 || status === 503;
+  return ['ECONNRESET', 'EAI_AGAIN', 'ERR_NETWORK', 'ERR_AUDIO_NETWORK'].includes(e.code ?? '');
+}
+
 function isResolveTimeoutError(error: unknown, aborted: boolean): boolean {
   if (aborted || error == null || isCancelError(error)) return false;
   const err = error as { code?: unknown; name?: unknown; message?: unknown };
@@ -527,6 +539,7 @@ export interface PlayWithCoordinatorOptions {
   canReplacePendingStart?: (url: string) => boolean;
   canRetryColdStart?: () => boolean;
   canRetryTimeout?: () => boolean;
+  canRetryTransientResolve?: () => boolean;
   preserveSourceOrder?: boolean;
   preferredFallbackKey?: string | null;
   onProviderFailure?: (providerKey: string) => void;
@@ -935,6 +948,7 @@ function isSameAudioUrlIgnoringFragment(a: string, b: string): boolean {
 }
 
 interface PlaybackRequestTiming {
+  transportRetried?: boolean;
   firstStartMs: number | null;
   previousMs: number;
   rotations: number;
@@ -1330,7 +1344,7 @@ export class PlaybackSourceCoordinator {
         firstStartMs: timing.firstStartMs,
         elapsedMs: result.elapsedMs,
         rotations: timing.rotations,
-        retry,
+        retry: retry || Boolean(timing.transportRetried),
         fromCache: result.fromCache
       });
       if (this.timings.length > 12) this.timings.shift();
@@ -1360,7 +1374,10 @@ export class PlaybackSourceCoordinator {
     if (firstEpoch === this.cacheEpoch && !first.fromCache && first.outcome !== 'cancelled' && first.elapsedMs >= 5500) {
       this.slowUntil = this.nowFn() + 90000;
     }
-    if (first.outcome !== 'timeout') return finish(first);
+    if (first.outcome !== 'timeout' || timing.transportRetried) {
+      if (first.outcome === 'timeout' && !opts.externalSignal?.aborted) opts.onStateChange?.(first.uiState);
+      return finish(first);
+    }
     if (opts.externalSignal?.aborted || !mayRetry()) {
       if (!opts.externalSignal?.aborted) opts.onStateChange?.(first.uiState);
       return finish(first);
@@ -1489,6 +1506,7 @@ export class PlaybackSourceCoordinator {
       reusedRemoteUrl?: boolean,
       cachedUrlToInvalidate?: string
     ): Promise<void> => {
+      if (timing.transportRetried && !transportContextValid()) onExternalAbort();
       if (masterAbort.signal.aborted || signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
@@ -1646,6 +1664,7 @@ export class PlaybackSourceCoordinator {
       this.authEpoch === startAuthEpoch &&
       this.qqBindEpoch === startQqBindEpoch &&
       opts.canRetryTimeout?.() !== false;
+    const transportContextValid = () => recoveryIsCurrent() && opts.canRetryTransientResolve?.() === true;
     let switchedDuringCachedTakeover = false;
     const excludeKeysInMainRace = new Set<string>();
 
@@ -2629,8 +2648,39 @@ export class PlaybackSourceCoordinator {
           });
         };
 
+        let transientProvider: SourceProviderDescriptor | undefined;
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
         const finishAllFailed = () => {
           if (settled) return;
+          if (retryTimer && !masterAbort.signal.aborted) return;
+          // No URL was produced. Spend only the unused part of this race on
+          // one failed provider, after all normal candidates and prefetches.
+          if (transientProvider && !timing.transportRetried && !retry && !forceRefresh &&
+              !requestTimedOut && !optimisticClaimed && !anyNormalCandidateProduced &&
+              !opts.preserveSourceOrder && !timing.autoplayBlocked && !attemptState.earlyOfficialRetryStarted &&
+              !inFlight && !switchingInProgress && !standbyVerifiedQueue.length &&
+              nextIdx >= fallbackList.length && !delivered.size && !captureCurrentPosition() &&
+              !attemptState.rotatedKeys.size && !masterAbort.signal.aborted &&
+              startedAt + budgetMs - this.nowFn() >= 1200 && transportContextValid()) {
+            const provider = transientProvider;
+            timing.transportRetried = true;
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              if (settled) return;
+              if (!transportContextValid()) { onExternalAbort(); return; }
+              if (startedAt + budgetMs - this.nowFn() < 350) {
+                requestTimedOut = true;
+                finishAllFailed();
+                return;
+              }
+              forceRefresh = true;
+              fallbackList.push(provider);
+              pumpWorkers();
+            }, 300);
+            emitPhase('retrying');
+            return;
+          }
+          clearTimeout(retryTimer);
           settled = true;
           clearEarlyPrefetchTimer();
           if (budgetTimedOut && !externallyCancelled) {
@@ -3456,8 +3506,9 @@ export class PlaybackSourceCoordinator {
               let serviceError = false;
               let candidate: ResolvedCandidateAudio | undefined;
               let neutralSkipped = false;
-              const useSkipProbe = !optimisticClaimed && !(provider as any).__forceServerProbe;
+              const useSkipProbe = !timing.transportRetried && !optimisticClaimed && !(provider as any).__forceServerProbe;
               const queueStandardRecovery = (failed: ResolvedCandidateAudio, error?: unknown) => {
+                if (timing.transportRetried) return;
                 const recover = provider.recoverStandard;
                 if (!recover || !provider.isOfficial || retry || standardQueued || opts.preserveSourceOrder ||
                     failed.temporaryDowngrade || failed.strategy === 'official-standard' ||
@@ -3614,7 +3665,7 @@ export class PlaybackSourceCoordinator {
                     signal: workerCtrl.signal,
                     skipProbe: useSkipProbe,
                     forceRefresh: forceRefresh || isEarlyOfficialRetry,
-                    timeoutMs: resolveTimeoutMs,
+                    timeoutMs: timing.transportRetried ? Math.min(2200, remainingBudgetMs, resolveTimeoutMs) : resolveTimeoutMs,
                     markNeutralSkip: () => {
                       neutralSkipped = true;
                     },
@@ -3626,6 +3677,19 @@ export class PlaybackSourceCoordinator {
                       : {})
                   });
                 } catch (error) {
+                  if (timing.transportRetried && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
+                    if (!transportContextValid()) onExternalAbort();
+                    else if (isTransientResolveFailure(error)) requestTimedOut = true;
+                  }
+                  if (opts.canRetryTransientResolve && !settled && !workerCtrl.signal.aborted &&
+                      !masterAbort.signal.aborted && !isPendingStandbyBackfill && !inherited &&
+                      !retry && !timing.transportRetried && !isEarlyOfficialRetry &&
+                      !provider.key.endsWith('#verified') && !['custom', 'lxMusic'].includes(provider.key) &&
+                      isTransientResolveFailure(error)) {
+                    if (!transientProvider || provider.isOfficial || (provider.key === 'qq-bound' && !transientProvider.isOfficial)) {
+                      transientProvider = provider;
+                    }
+                  }
                   if (
                     isResolveTimeoutError(
                       error,
@@ -3645,6 +3709,7 @@ export class PlaybackSourceCoordinator {
                   clearRotateTimers();
                 }
 
+                if (timing.transportRetried && !settled && !transportContextValid()) onExternalAbort();
                 if (rawCand?.url) {
                   anyNormalCandidateProduced = true;
                   clearEarlyPrefetchTimer();

@@ -1909,6 +1909,12 @@ export const usePlayerCoreStore = defineStore(
                 current.id === originalMusic.id && playMusicUrl.value === url &&
                 preloadService.isPendingRemoteStart(current.id, url) && !audioService.isActuallyPlaying());
             } : undefined,
+            canRetryTransientResolve: isRealAndroidEnv && !preserveSourceOrder && !hasSongCustomConfig &&
+              !options?.manualSourceHandoff && !useCustomApi && !isDirectPlaybackInput && !isBiliInput &&
+              !originalMusic.isPodcast && !originalMusic.program && !originalMusic.isDownloadedTrack &&
+              !originalMusic.manualSourceNoCache
+              ? () => isAndroidRequestStillCurrent('standard') && !autoplayBlockedDuringCoord
+              : undefined,
             canRetryTimeout: () =>
               userPlayIntent.value && !isOfflineNow() && playbackRequestManager.isRequestValid(requestId) &&
               String(playMusic.value?.id) === String(originalMusic.id) && !autoplayBlockedDuringCoord,

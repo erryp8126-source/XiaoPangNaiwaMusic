@@ -526,6 +526,9 @@ export async function resolveSingleUnblockSource(
     if (resp?.data?.reason === 'timeout' && !options.signal?.aborted) {
       throw new Error('Playback source timeout');
     }
+    if (resp?.data?.reason === 'network_error' && resp.data.code === 503 && !options.signal?.aborted) {
+      throw Object.assign(new Error('Audio network request failed'), { code: 'ERR_AUDIO_NETWORK' });
+    }
     const resolved = resp?.data?.data;
     if (!resolved?.url || typeof resolved.url !== 'string') {
       return null;

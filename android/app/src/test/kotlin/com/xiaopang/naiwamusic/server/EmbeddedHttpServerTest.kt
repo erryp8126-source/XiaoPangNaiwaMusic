@@ -1,12 +1,23 @@
 package com.xiaopang.naiwamusic.server
 
 import com.google.gson.JsonParser
+import com.xiaopang.naiwamusic.server.MusicUnblockEngine.Companion.SourceOutcomeCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EmbeddedHttpServerTest {
+    @Test
+    fun onlyAnUnambiguousNetworkErrorCanTriggerConnectionRecovery() {
+        assertFalse(EmbeddedHttpServer.isSingleNetworkFailure(emptyList()))
+        for (category in SourceOutcomeCategory.values()) {
+            assertEquals(category == SourceOutcomeCategory.NETWORK_ERROR,
+                EmbeddedHttpServer.isSingleNetworkFailure(listOf(category)))
+            assertFalse(EmbeddedHttpServer.isSingleNetworkFailure(listOf(category, SourceOutcomeCategory.NETWORK_ERROR)))
+        }
+    }
+
     @Test
     fun resolveHttpStatusPreserves5xxAndCustomCodesWithoutDowngradingTo200() {
         val status502 = EmbeddedHttpServer.resolveHttpStatus(502)

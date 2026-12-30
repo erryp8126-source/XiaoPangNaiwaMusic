@@ -122,6 +122,129 @@ import {
 } from '../src/renderer/utils/bridge/core.ts';
 import { compactStoredTrackRecord } from '../src/renderer/utils/storageQuota.ts';
 
+const connectionFault = (code = 'ERR_AUDIO_NETWORK') => Object.assign(new Error('connection lost'), { code });
+const recoveredTrack = { url: 'https://example.invalid/recovered.mp3', source: 'migu', time: 223000 };
+
+async function runConnectionCase(resolve, options = {}) {
+  const coordinator = new PlaybackSourceCoordinator();
+  const calls = [], starts = [], states = [], phases = [];
+  let stops = 0;
+  const result = await coordinator.playWithVerificationAndFallback({
+    cacheKey: 'first-tap',
+    budgetMs: 3000,
+    canRetryTimeout: () => true,
+    canRetryTransientResolve: () => true,
+    fallbackProviders: [{ key: 'migu', resolve: async ctx => {
+      calls.push(ctx);
+      return resolve(calls.length, coordinator);
+    }}],
+    probeUrl: async () => true,
+    startPlayer: async candidate => { starts.push(candidate.url); },
+    stopPlayer: () => { stops++; },
+    onStateChange: state => states.push(state.status),
+    ...options,
+    onPhase: phase => { phases.push(phase); options.onPhase?.(phase, coordinator); }
+  });
+  return { result, calls, starts, states, phases, stops, timings: coordinator.recentTimings() };
+}
+
+test('Android 首点连接故障仅在剩余预算内恢复一次，不闪报无源', async () => {
+  const run = await runConnectionCase(n => {
+    if (n === 1) throw connectionFault();
+    return recoveredTrack;
+  });
+  assert.equal(run.result.outcome, 'playing');
+  assert.equal(run.calls.length, 2);
+  assert.equal(run.calls[1].forceRefresh, true);
+  assert.equal(run.calls[1].skipProbe, false);
+  assert.ok(run.calls[1].timeoutMs > 0 && run.calls[1].timeoutMs <= 2200);
+  assert.deepEqual(run.starts, [recoveredTrack.url]);
+  assert.equal(run.stops, 0);
+  assert.equal(run.states.some(s => s === 'timeout' || s === 'no-source'), false);
+  assert.equal(run.timings.length, 1);
+  assert.equal(run.timings[0].retry, true);
+});
+
+test('Android 首点已有并发可用地址就直接播放，全部瞬断只恢复官方一路', async () => {
+  for (const available of [true, false]) {
+    let official = 0;
+    const run = await runConnectionCase(() => {
+      if (available) return recoveredTrack;
+      throw connectionFault();
+    }, {
+      officialProvider: { key: 'official', isOfficial: true, resolve: async () => {
+        if (++official === 1) throw { response: { status: 502, data: { code: 502 } } };
+        return { ...recoveredTrack, source: 'official' };
+      }}
+    });
+    assert.equal(run.result.outcome, 'playing');
+    assert.equal(official, available ? 1 : 2);
+    assert.equal(run.calls.length, 1);
+    assert.equal(run.starts.length, 1);
+    assert.equal(run.timings[0].retry, !available);
+  }
+});
+
+test('Android 首点恢复请求发出后换号，丢弃迟到的地址', async () => {
+  const run = await runConnectionCase((n, coordinator) => {
+    if (n === 1) throw connectionFault('EAI_AGAIN');
+    coordinator.bumpAuthContext();
+    return recoveredTrack;
+  });
+  assert.equal(run.result.outcome, 'cancelled');
+  assert.equal(run.calls.length, 2);
+  assert.equal(run.starts.length + run.stops, 0);
+});
+
+test('Android 首点重试失败不再开启整轮超时重试，重试无源仍显示无源', async () => {
+  for (const outcome of ['timeout', 'no-source']) {
+    const run = await runConnectionCase(n => {
+      if (n === 1) throw { response: { status: 502 } };
+      if (outcome === 'timeout') throw connectionFault('ECONNRESET');
+      return null;
+    });
+    assert.equal(run.calls.length, 2);
+    assert.equal(run.result.outcome, outcome);
+    assert.equal(run.states.filter(s => s === outcome).length, 1);
+    assert.equal(run.stops, 1);
+  }
+});
+
+test('Android 首点不重试无源、拒绝、限流、手动顺序或预算不足的请求', async () => {
+  for (const fault of [null, { response: { status: 403 } }, { response: { status: 429 } },
+    { code: 'ERR_NETWORK', response: { status: 503, data: { code: -110 } } }]) {
+    const run = await runConnectionCase(() => { if (fault) throw fault; return null; });
+    assert.equal(run.calls.length, 1);
+    assert.equal(run.result.outcome, 'no-source');
+  }
+  for (const opt of [{ preserveSourceOrder: true }, { budgetMs: 900 }, { forceRefresh: true },
+    { canRetryTransientResolve: undefined }, { canRetryTransientResolve: () => false }]) {
+    const run = await runConnectionCase(() => { throw connectionFault(); }, opt);
+    assert.equal(run.calls.length, 1);
+    assert.ok(!run.phases.includes('retrying'));
+  }
+});
+
+test('Android 首点在退避期间切歌、暂停或换号后不重试也不停新歌', async () => {
+  for (const action of ['switch', 'pause', 'auth']) {
+    const controller = new AbortController();
+    let playing = true;
+    const run = await runConnectionCase(() => { throw connectionFault('ERR_NETWORK'); }, {
+      canRetryTimeout: () => playing,
+      externalSignal: controller.signal,
+      onPhase: (phase, coordinator) => {
+        if (phase !== 'retrying') return;
+        if (action === 'switch') controller.abort();
+        if (action === 'pause') playing = false;
+        if (action === 'auth') coordinator.bumpAuthContext();
+      }
+    });
+    assert.equal(run.result.outcome, 'cancelled', action);
+    assert.equal(run.calls.length, 1);
+    assert.equal(run.starts.length + run.stops, 0);
+  }
+});
+
 test('后台缓存给首播留出时间，切歌取消旧任务，预加载不抢占当前歌曲', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const cache = new MusicCacheQueue();

@@ -45,6 +45,10 @@ class EmbeddedHttpServer(
 ) : NanoHTTPD("127.0.0.1", port) {
 
     companion object {
+        internal fun isSingleNetworkFailure(
+            categories: Collection<MusicUnblockEngine.Companion.SourceOutcomeCategory>
+        ): Boolean = categories.singleOrNull() == MusicUnblockEngine.Companion.SourceOutcomeCategory.NETWORK_ERROR
+
         private const val TAG = "EmbeddedHttpServer"
         private const val ALLOWED_WEBVIEW_ORIGIN = "https://appassets.androidplatform.net"
         internal const val MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
@@ -731,6 +735,7 @@ class EmbeddedHttpServer(
             forceRefresh = forceRefresh
         )
         var cooledSkipped = false
+        var networkFailed = false
 
         val timeoutSeen = AtomicBoolean()
         val originalSource = resolveUnblockOriginalSource(params)
@@ -749,6 +754,8 @@ class EmbeddedHttpServer(
             allowPrefetchHandoff = allowPrefetchHandoff,
             allowKugouStdHashDowngrade = allowKugouStdHashDowngrade,
             onRequestDiagnostics = { diag ->
+                networkFailed = sources.size == 1 && diag.winnerSource == null &&
+                    isSingleNetworkFailure(diag.outcomes.values.map { it.category })
                 cooledSkipped = diag.winnerSource == null &&
                     diag.outcomes.isNotEmpty() &&
                     diag.outcomes.values.all {
@@ -779,6 +786,8 @@ class EmbeddedHttpServer(
                 gson.toJson(mapOf("code" to 504, "reason" to "timeout", "message" to "音源响应超时"))
             } else if (cooledSkipped) {
                 gson.toJson(mapOf("code" to 404, "reason" to "cooled_skipped", "message" to "共享音源冷却跳过"))
+            } else if (networkFailed) {
+                gson.toJson(mapOf("code" to 503, "reason" to "network_error", "message" to "音源连接失败"))
             } else {
                 gson.toJson(mapOf("code" to 404, "message" to "未能解析到可用音源"))
             }
