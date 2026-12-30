@@ -548,7 +548,7 @@ export interface PlayWithCoordinatorOptions {
     seekTimeSec: number,
     signal: AbortSignal,
     reusedRemoteUrl?: boolean
-  ) => Promise<void | 'autoplay-blocked'>;
+  ) => Promise<void | 'autoplay-blocked' | 'paused'>;
   stopPlayer?: () => void;
   getPlayerPositionSec?: () => number;
   onStateChange?: (state: CoordinatorUiState) => void;
@@ -1462,6 +1462,13 @@ export class PlaybackSourceCoordinator {
       try {
         const status = await opts.startPlayer(candidate, position, signal, reusedRemoteUrl);
         if (!signal.aborted && !masterAbort.signal.aborted) {
+          if (status === 'paused') {
+            externallyCancelled = true;
+            masterAborted = true;
+            masterAbort.abort();
+            resolveBudgetTimeout();
+            throw new DOMException('Aborted', 'AbortError');
+          }
           timing.autoplayBlocked = status === 'autoplay-blocked';
         }
       } finally {
@@ -2520,7 +2527,7 @@ export class PlaybackSourceCoordinator {
           didSwitch = false,
           didSkipProbe = false
         ) => {
-          if (settled) return;
+          if (settled || masterAbort.signal.aborted || opts.externalSignal?.aborted) return;
           settled = true;
           clearEarlyPrefetchTimer();
           const source = sourceStarts.get(winner);
@@ -3624,23 +3631,28 @@ export class PlaybackSourceCoordinator {
                 });
                 // A standard replacement for an unavailable quality must pass the probe before
                 // playback, even if recent official links were stable. Do not hold the other slot.
-                let canSkipOfficialProbe = !inherited && Boolean(cand.fromOfficial && this.isOfficialSourceStable());
-                if (cand.strategy === 'official-standard') {
-                  canSkipOfficialProbe = await opts.probeUrl(cand.url, {
+                const isOfficialStandard = cand.strategy === 'official-standard';
+                const canSkipOfficialProbe =
+                  !inherited &&
+                  !isOfficialStandard &&
+                  Boolean(cand.fromOfficial && this.isOfficialSourceStable());
+                let officialStandardProbed = false;
+                if (isOfficialStandard) {
+                  officialStandardProbed = await opts.probeUrl(cand.url, {
                     expectedDurationMs,
                     bitrateBps: cand.br,
                     timeoutMs: PLAYBACK_PROBE_TIMEOUT_MS,
                     signal: workerCtrl.signal
                   }).catch(() => false);
                   if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) return;
-                  if (!canSkipOfficialProbe) {
+                  if (!officialStandardProbed) {
                     officialAttemptedAndFailed = true;
                     return;
                   }
                 }
 
                 // Already verified or stable official candidate.
-                if (canSkipOfficialProbe && !optimisticClaimed) {
+                if ((canSkipOfficialProbe || officialStandardProbed) && !optimisticClaimed) {
                   optimisticClaimed = true;
                   optimisticVerifiedAndFinishing = true;
                   try {
@@ -3651,10 +3663,13 @@ export class PlaybackSourceCoordinator {
                       return;
                     }
                     if (!settled && !masterAbort.signal.aborted && !workerCtrl.signal.aborted) {
-                      finishWithWinner(cand, workerCtrl, false, true);
+                      finishWithWinner(cand, workerCtrl, false, canSkipOfficialProbe);
                       return;
                     }
                   } catch {
+                    if (settled || masterAbort.signal.aborted || workerCtrl.signal.aborted) {
+                      return;
+                    }
                     this.recordOfficialFailure();
                     officialAttemptedAndFailed = true;
                     optimisticVerifiedAndFinishing = false;
@@ -3755,7 +3770,8 @@ export class PlaybackSourceCoordinator {
 
                 // Non-first candidate: verify with 1-byte Range probe before switching (skip probe if official stable or server already verified)
                 const alreadyVerified =
-                  !isPendingStandbyBackfill && (canSkipOfficialProbe || (!useSkipProbe && cand.verified));
+                  officialStandardProbed ||
+                  (!isPendingStandbyBackfill && (canSkipOfficialProbe || (!useSkipProbe && cand.verified)));
                 const probePassed = inherited
                   ? await inherited.result
                   : alreadyVerified || await opts

@@ -83,9 +83,18 @@ export class NativeHowl {
   private pendingLoadCancelSent = false;
   private readonly confirmStartup: boolean;
   private replacementPending = false;
+  private _startupPaused = false;
 
   get awaitingReplacement(): boolean {
     return this.replacementPending && activeNativeHowl === this;
+  }
+
+  get startupPaused(): boolean {
+    return this._startupPaused;
+  }
+
+  get isStartupConfirmationPending(): boolean {
+    return this.confirmStartup && !this.loadedEmitted && this._state === 'loading';
   }
 
   // End only the failed attempt we still own. A late callback must not stop a replacement.
@@ -223,6 +232,7 @@ export class NativeHowl {
     activeNativeHowl = this;
     this._state = 'loading';
     this.loadedEmitted = false;
+    this._startupPaused = false;
     this.startupSeekSeconds = this._initialSeekTime;
 
     if (!this.url) {
@@ -334,17 +344,31 @@ export class NativeHowl {
           this._emit('buffering', this.instanceId, true);
         }
         break;
-      case 'loaded':
+      case 'loaded': {
+        const pausedBeforeConfirm =
+          evt.startupPaused === true ||
+          (this.confirmStartup && !this.loadedEmitted && evt.playing === false);
         this._state = 'loaded';
         this.clearBuffering();
+        if (pausedBeforeConfirm) {
+          this._playing = false;
+          this._startupPaused = true;
+          if (!this.loadedEmitted) {
+            this.loadedEmitted = true;
+            this._emit('startup-paused', this.instanceId);
+          }
+          break;
+        }
         if (!this.loadedEmitted) {
           this.loadedEmitted = true;
           this._emit('load', this.instanceId);
         }
         break;
+      }
       case 'play':
         this._state = 'loaded';
         this._playing = true;
+        this._startupPaused = false;
         this.clearBuffering();
         if (!this.loadedEmitted) {
           this.loadedEmitted = true;
@@ -353,6 +377,9 @@ export class NativeHowl {
         this._emit('play', this.instanceId);
         break;
       case 'pause':
+        if (this.confirmStartup && !this.loadedEmitted && this._state === 'loading') {
+          this._startupPaused = true;
+        }
         this._playing = false;
         this.clearBuffering();
         this._emit('pause', this.instanceId);
@@ -487,6 +514,7 @@ export class NativeHowl {
   }
 
   public play(): number {
+    this._startupPaused = false;
     if (activeNativeHowl !== this) {
       this.activateAndLoad(true);
     } else {
@@ -633,6 +661,16 @@ export class NativeHowl {
 
 export function getActiveNativeHowl(): NativeHowl | null {
   return activeNativeHowl;
+}
+
+export function isAndroidPendingStartReplaceable(
+  sound: { instanceId: number; state(): string; isStartupConfirmationPending?: boolean } | null | undefined,
+  state: { instanceId?: unknown; playing?: unknown; position?: unknown } | null | undefined
+): boolean {
+  if (!sound || !state || sound.state() !== 'loading') return false;
+  if (state.instanceId !== sound.instanceId) return false;
+  if (state.position !== 0) return false;
+  return state.playing === false || Boolean(sound.isStartupConfirmationPending);
 }
 
 export function syncAndroidPlaybackQueue(params: {

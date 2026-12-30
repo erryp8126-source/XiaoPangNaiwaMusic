@@ -13,8 +13,11 @@ internal object BufferingRecovery {
     /** Read on the WebView bridge thread while Media3 changes songs on the main thread. */
     data class Progress(
         val instanceId: Int, val songId: String, val position: Double = 0.0,
-        val duration: Double = 0.0, val playing: Boolean = false
+        val duration: Double = 0.0, val playing: Boolean = false,
+        val unconfirmedStartup: Boolean = false
     ) {
+        val reportedPlaying: Boolean get() = playing && !unconfirmedStartup
+
         fun forTrack(instance: Int, id: String) =
             if (instance == instanceId && id == songId) this else Progress(instance, id)
     }

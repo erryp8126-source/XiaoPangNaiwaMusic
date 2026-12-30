@@ -1430,8 +1430,67 @@ test('官方标准音质补查先验后播，不写高音质缓存，实测码�
     });
     assert.deepEqual(calls, allowed ? ['probe', 'play'] : ['probe']);
     assert.equal(Boolean(outcome.winner), allowed);
+    if (allowed) {
+      assert.equal(outcome.skippedProbe, false, 'official-standard executed probeUrl and must report skippedProbe=false');
+    }
     assert.equal(pc.getCachedVerifiedUrl(cacheKey), null);
   }
+  // Even when official is marked stable, official-standard still probes and reports skippedProbe=false,
+  // whereas normal stable official links still skip probing and report skippedProbe=true.
+  const stablePc = new PlaybackSourceCoordinator();
+  stablePc.recordOfficialSuccess();
+  assert.equal(stablePc.isOfficialSourceStable(), true);
+  let standardProbes = 0;
+  const standardOutcome = await stablePc.playWithVerificationAndFallback({
+    cacheKey: 'official-standard-stable|higher',
+    expectedDurationMs: 258866,
+    budgetMs: 2500,
+    fallbackProviders: [],
+    officialProvider: {
+      key: 'official',
+      isOfficial: true,
+      resolve: async () => ({
+        url: 'https://example.invalid/standard-stable.mp3',
+        source: 'official',
+        strategy: 'official-standard',
+        temporaryDowngrade: true,
+        requestedQuality: 'higher',
+        effectiveQuality: 'standard'
+      })
+    },
+    probeUrl: async () => {
+      standardProbes += 1;
+      return true;
+    },
+    startPlayer: async () => {}
+  });
+  assert.equal(standardOutcome.outcome, 'playing');
+  assert.equal(standardProbes, 1);
+  assert.equal(standardOutcome.skippedProbe, false);
+
+  let normalProbes = 0;
+  const normalOutcome = await stablePc.playWithVerificationAndFallback({
+    cacheKey: 'official-normal-stable|higher',
+    expectedDurationMs: 258866,
+    budgetMs: 2500,
+    fallbackProviders: [],
+    officialProvider: {
+      key: 'official',
+      isOfficial: true,
+      resolve: async () => ({
+        url: 'https://example.invalid/normal-stable.mp3',
+        source: 'official'
+      })
+    },
+    probeUrl: async () => {
+      normalProbes += 1;
+      return true;
+    },
+    startPlayer: async () => {}
+  });
+  assert.equal(normalOutcome.outcome, 'playing');
+  assert.equal(normalProbes, 0);
+  assert.equal(normalOutcome.skippedProbe, true);
   const info = { br: 128000, rawSource: 'official', temporaryDowngrade: true, effectiveQuality: 'standard' };
   assert.match(buildPlaybackMeta(info).qualityLabel, /弱网降档/);
   const meta = buildPlaybackMeta({ ...info, standardReplacement: true });

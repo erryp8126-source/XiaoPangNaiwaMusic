@@ -54,6 +54,12 @@ import {
   type SyncCustomPlaylist,
   type SyncMergePreview
 } from '@/utils/cloudSyncMerge';
+import {
+  evaluateNativeSyncHostCheck,
+  isTrustedGithubGistRawUrl,
+  parseRemoteSyncJsonSnapshotResponse,
+  validateSyncHttpsServerUrl
+} from '@/utils/cloudSyncTransportGuards';
 import { compactStoredTrackRecord } from '@/utils/storageQuota';
 import { haveSyncablePreferencesChanged, SYNCABLE_PREF_KEYS } from '@/utils/syncPreferences';
 import {
@@ -934,35 +940,59 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     );
   };
 
-  const collectActiveSyncUrls = (providerOverride?: SyncProvider): string[] => {
+  const collectRawActiveSyncUrls = (providerOverride?: SyncProvider): string[] => {
     const p = providerOverride || config.value.provider;
     const candidates: string[] = [];
     if (p === 'quick') {
-      candidates.push(config.value.quick.customSupabaseUrl, BUILTIN_QUICK_SYNC_CONFIG.supabaseUrl);
+      if (config.value.quick.customSupabaseUrl.trim()) {
+        candidates.push(config.value.quick.customSupabaseUrl);
+      }
+      if (BUILTIN_QUICK_SYNC_CONFIG.supabaseUrl.trim()) {
+        candidates.push(BUILTIN_QUICK_SYNC_CONFIG.supabaseUrl);
+      }
     } else if (p === 'webdav') {
       candidates.push(config.value.webdav.serverUrl);
     } else if (p === 'github') {
       candidates.push('https://api.github.com', 'https://gist.githubusercontent.com');
     }
     return Array.from(
-      new Set(
-        candidates
-          .map((u) => String(u || '').trim())
-          .filter((u) => /^https:\/\//i.test(u))
-      )
+      new Set(candidates.map((u) => String(u || '').trim()).filter(Boolean))
     );
+  };
+
+  const collectActiveSyncUrls = (providerOverride?: SyncProvider): string[] => {
+    return collectRawActiveSyncUrls(providerOverride).filter((u) => /^https:\/\//i.test(u));
   };
 
   interface NativeHostRegistrationResult {
     ok: boolean;
     status: 'approved' | 'pending_confirmation' | 'rejected';
     pendingHosts: string[];
+    errorMessage?: string;
   }
 
   const syncNativeAllowedHosts = async (options?: {
     interactive?: boolean;
     provider?: SyncProvider;
   }): Promise<NativeHostRegistrationResult> => {
+    const activeRawUrls = options?.provider
+      ? collectRawActiveSyncUrls(options.provider)
+      : collectConfiguredSyncUrls();
+    const preCheck = evaluateNativeSyncHostCheck({
+      activeRawUrls,
+      requireNonEmptyActiveUrls: Boolean(options?.provider),
+      bridgeResponse: { status: 'approved', pendingHosts: [], rejectedUrls: [] }
+    });
+    if (!preCheck.ok) {
+      pendingSyncHostConfirm.value = null;
+      return {
+        ok: false,
+        status: preCheck.status,
+        pendingHosts: preCheck.pendingHosts,
+        errorMessage: preCheck.errorMessage
+      };
+    }
+
     if (!isAndroid()) {
       pendingSyncHostConfirm.value = null;
       return { ok: true, status: 'approved', pendingHosts: [] };
@@ -975,31 +1005,48 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         ok?: boolean;
         status?: 'approved' | 'pending_confirmation' | 'rejected';
         pendingHosts?: string[];
+        rejectedUrls?: string[];
       }>(
         'set-sync-hosts',
         { urls, retainUrls, interactive },
         interactive ? 60000 : 5000
       );
-      const pending = Array.isArray(res?.pendingHosts)
-        ? res.pendingHosts.map((h) => String(h || '').trim()).filter(Boolean)
-        : [];
-      const status = res?.status || (pending.length === 0 ? 'approved' : 'pending_confirmation');
-      if (status === 'approved' && pending.length === 0) {
+      const evaluation = evaluateNativeSyncHostCheck({
+        activeRawUrls,
+        requireNonEmptyActiveUrls: Boolean(options?.provider),
+        bridgeResponse: res
+      });
+      if (evaluation.ok) {
         pendingSyncHostConfirm.value = null;
         return { ok: true, status: 'approved', pendingHosts: [] };
       }
-      pendingSyncHostConfirm.value = {
-        hosts: pending,
-        provider: options?.provider || config.value.provider,
-        detectedAt: Date.now()
-      };
+      if (evaluation.pendingHosts.length > 0) {
+        pendingSyncHostConfirm.value = {
+          hosts: evaluation.pendingHosts,
+          provider: options?.provider || config.value.provider,
+          detectedAt: Date.now()
+        };
+      } else {
+        pendingSyncHostConfirm.value = null;
+      }
       return {
         ok: false,
-        status: status === 'rejected' ? 'rejected' : 'pending_confirmation',
-        pendingHosts: pending
+        status: evaluation.status,
+        pendingHosts: evaluation.pendingHosts,
+        errorMessage: evaluation.errorMessage
       };
-    } catch {
-      return { ok: true, status: 'approved', pendingHosts: [] };
+    } catch (err) {
+      const failed = evaluateNativeSyncHostCheck({
+        activeRawUrls,
+        requireNonEmptyActiveUrls: Boolean(options?.provider),
+        bridgeError: err
+      });
+      return {
+        ok: false,
+        status: failed.status,
+        pendingHosts: [],
+        errorMessage: failed.errorMessage
+      };
     }
   };
 
@@ -2827,8 +2874,23 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!w.serverUrl.trim() || !w.username.trim() || !w.password.trim()) {
       return { ok: false, message: '请先填写 WebDAV 服务器地址、账号和应用密码' };
     }
+    const urlCheck = validateSyncHttpsServerUrl(w.serverUrl, 'WebDAV 服务器地址');
+    if (!urlCheck.ok) {
+      return buildClassifiedFailureResult({
+        errorCode: 'unsupported_url',
+        rawMessage: urlCheck.reason,
+        provider: 'webdav'
+      });
+    }
     const hostCheck = await syncNativeAllowedHosts({ interactive: true, provider: 'webdav' });
     if (!hostCheck.ok) {
+      if (hostCheck.errorMessage && hostCheck.status === 'rejected' && hostCheck.pendingHosts.length === 0) {
+        return buildClassifiedFailureResult({
+          errorCode: 'unsupported_url',
+          rawMessage: hostCheck.errorMessage,
+          provider: 'webdav'
+        });
+      }
       return {
         ok: false,
         pendingHostConfirm: true,
@@ -2884,6 +2946,14 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     if (!isWebdavConfigured.value) {
       return { ok: false, message: '请先填写完整的 WebDAV 配置' };
     }
+    const urlCheck = validateSyncHttpsServerUrl(w.serverUrl, 'WebDAV 服务器地址');
+    if (!urlCheck.ok) {
+      return buildClassifiedFailureResult({
+        errorCode: 'unsupported_url',
+        rawMessage: urlCheck.reason,
+        provider: 'webdav'
+      });
+    }
     const authHeaders = getWebdavAuthHeaders();
     const { base, cleanFolder, fileUrl } = normalizeWebdavUrls(w);
 
@@ -2919,24 +2989,22 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
       timeout: 20000
     });
 
-    if (getRes.statusCode === 200) {
-      const parsed = parseJsonBody(getRes.body);
-      if (parsed && typeof parsed === 'object') {
-        remoteSnapshot = parsed as CloudSyncSnapshot;
-      }
-    } else if (getRes.statusCode === 401 || getRes.statusCode === 403) {
+    const parsedGet = parseRemoteSyncJsonSnapshotResponse({
+      provider: 'webdav',
+      statusCode: getRes.statusCode,
+      body: getRes.body,
+      allow404Empty: true,
+      errorText: extractBodyErrorText(getRes.body)
+    });
+    if (!parsedGet.ok) {
       return buildClassifiedFailureResult({
-        statusCode: getRes.statusCode,
-        rawMessage: extractBodyErrorText(getRes.body) || `GET HTTP ${getRes.statusCode}`,
-        provider: 'webdav'
-      });
-    } else if (getRes.statusCode !== 404) {
-      return buildClassifiedFailureResult({
-        statusCode: getRes.statusCode,
-        rawMessage: extractBodyErrorText(getRes.body) || `GET HTTP ${getRes.statusCode}`,
+        statusCode: parsedGet.statusCode,
+        errorCode: parsedGet.errorCode,
+        rawMessage: parsedGet.rawMessage,
         provider: 'webdav'
       });
     }
+    remoteSnapshot = parsedGet.snapshot as CloudSyncSnapshot | null;
 
     const parsedLastMod = Date.parse(getRes.headers['last-modified'] || '');
     const remoteUpdatedAt =
@@ -3143,17 +3211,48 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const remoteFile = gistObj?.files?.[GIST_FILENAME];
     if (remoteFile) {
       if (remoteFile.truncated && remoteFile.raw_url) {
+        if (!isTrustedGithubGistRawUrl(remoteFile.raw_url)) {
+          return buildClassifiedFailureResult({
+            errorCode: 'unsupported_url',
+            rawMessage: 'Blocked unsafe GitHub Gist raw_url host',
+            provider: 'github'
+          });
+        }
         const rawRes = await nativeAwareRequest({
           url: remoteFile.raw_url,
           method: 'GET',
           headers,
           timeout: 25000
         });
-        if (rawRes.statusCode === 200) {
-          remoteSnapshot = parseJsonBody(rawRes.body);
+        const parsedRaw = parseRemoteSyncJsonSnapshotResponse({
+          provider: 'github',
+          statusCode: rawRes.statusCode,
+          body: rawRes.body,
+          errorText: extractBodyErrorText(rawRes.body)
+        });
+        if (!parsedRaw.ok) {
+          return buildClassifiedFailureResult({
+            statusCode: parsedRaw.statusCode,
+            errorCode: parsedRaw.errorCode,
+            rawMessage: parsedRaw.rawMessage,
+            provider: 'github'
+          });
         }
+        remoteSnapshot = parsedRaw.snapshot as CloudSyncSnapshot;
       } else if (typeof remoteFile.content === 'string') {
-        remoteSnapshot = parseJsonBody(remoteFile.content);
+        const parsedInline = parseRemoteSyncJsonSnapshotResponse({
+          provider: 'github',
+          statusCode: 200,
+          body: remoteFile.content
+        });
+        if (!parsedInline.ok) {
+          return buildClassifiedFailureResult({
+            errorCode: parsedInline.errorCode,
+            rawMessage: parsedInline.rawMessage,
+            provider: 'github'
+          });
+        }
+        remoteSnapshot = parsedInline.snapshot as CloudSyncSnapshot;
       }
     }
 
@@ -3384,6 +3483,18 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
           remoteUpdatedAt: 0
         };
       }
+      const urlCheck = validateSyncHttpsServerUrl(config.value.webdav.serverUrl, 'WebDAV 服务器地址');
+      if (!urlCheck.ok) {
+        return {
+          ...buildClassifiedFailureResult({
+            errorCode: 'unsupported_url',
+            rawMessage: urlCheck.reason,
+            provider: 'webdav'
+          }),
+          remoteSnapshot: null,
+          remoteUpdatedAt: 0
+        };
+      }
       const authHeaders = getWebdavAuthHeaders();
       const { fileUrl } = normalizeWebdavUrls(config.value.webdav);
       const getRes = await nativeAwareRequest({
@@ -3395,33 +3506,26 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         },
         timeout: 20000
       });
-      let remoteSnapshot: CloudSyncSnapshot | null = null;
-      if (getRes.statusCode === 200) {
-        const parsed = parseJsonBody(getRes.body);
-        if (parsed && typeof parsed === 'object') {
-          remoteSnapshot = parsed as CloudSyncSnapshot;
-        }
-      } else if (getRes.statusCode === 401 || getRes.statusCode === 403) {
+      const parsedGet = parseRemoteSyncJsonSnapshotResponse({
+        provider: 'webdav',
+        statusCode: getRes.statusCode,
+        body: getRes.body,
+        allow404Empty: true,
+        errorText: extractBodyErrorText(getRes.body)
+      });
+      if (!parsedGet.ok) {
         return {
           ...buildClassifiedFailureResult({
-            statusCode: getRes.statusCode,
-            rawMessage: extractBodyErrorText(getRes.body) || `WebDAV GET HTTP ${getRes.statusCode}`,
-            provider: 'webdav'
-          }),
-          remoteSnapshot: null,
-          remoteUpdatedAt: 0
-        };
-      } else if (getRes.statusCode !== 404) {
-        return {
-          ...buildClassifiedFailureResult({
-            statusCode: getRes.statusCode,
-            rawMessage: extractBodyErrorText(getRes.body) || `读取云端文件失败（HTTP ${getRes.statusCode}）`,
+            statusCode: parsedGet.statusCode,
+            errorCode: parsedGet.errorCode,
+            rawMessage: parsedGet.rawMessage,
             provider: 'webdav'
           }),
           remoteSnapshot: null,
           remoteUpdatedAt: 0
         };
       }
+      const remoteSnapshot = parsedGet.snapshot as CloudSyncSnapshot | null;
       const parsedLastMod = Date.parse(getRes.headers['last-modified'] || '');
       const remoteUpdatedAt =
         (Number.isFinite(parsedLastMod) ? parsedLastMod : 0) ||
@@ -3519,17 +3623,60 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
     const remoteFile = gistObj?.files?.[GIST_FILENAME];
     if (remoteFile) {
       if (remoteFile.truncated && remoteFile.raw_url) {
+        if (!isTrustedGithubGistRawUrl(remoteFile.raw_url)) {
+          return {
+            ...buildClassifiedFailureResult({
+              errorCode: 'unsupported_url',
+              rawMessage: 'Blocked unsafe GitHub Gist raw_url host',
+              provider: 'github'
+            }),
+            remoteSnapshot: null,
+            remoteUpdatedAt: 0
+          };
+        }
         const rawRes = await nativeAwareRequest({
           url: remoteFile.raw_url,
           method: 'GET',
           headers,
           timeout: 25000
         });
-        if (rawRes.statusCode === 200) {
-          remoteSnapshot = parseJsonBody(rawRes.body);
+        const parsedRaw = parseRemoteSyncJsonSnapshotResponse({
+          provider: 'github',
+          statusCode: rawRes.statusCode,
+          body: rawRes.body,
+          errorText: extractBodyErrorText(rawRes.body)
+        });
+        if (!parsedRaw.ok) {
+          return {
+            ...buildClassifiedFailureResult({
+              statusCode: parsedRaw.statusCode,
+              errorCode: parsedRaw.errorCode,
+              rawMessage: parsedRaw.rawMessage,
+              provider: 'github'
+            }),
+            remoteSnapshot: null,
+            remoteUpdatedAt: 0
+          };
         }
+        remoteSnapshot = parsedRaw.snapshot as CloudSyncSnapshot;
       } else if (typeof remoteFile.content === 'string') {
-        remoteSnapshot = parseJsonBody(remoteFile.content);
+        const parsedInline = parseRemoteSyncJsonSnapshotResponse({
+          provider: 'github',
+          statusCode: 200,
+          body: remoteFile.content
+        });
+        if (!parsedInline.ok) {
+          return {
+            ...buildClassifiedFailureResult({
+              errorCode: parsedInline.errorCode,
+              rawMessage: parsedInline.rawMessage,
+              provider: 'github'
+            }),
+            remoteSnapshot: null,
+            remoteUpdatedAt: 0
+          };
+        }
+        remoteSnapshot = parsedInline.snapshot as CloudSyncSnapshot;
       }
     }
     const parsedGistUpdatedAt = Date.parse(gistObj?.updated_at || '');
@@ -3734,6 +3881,13 @@ export const useCloudSyncStore = defineStore('cloudSync', () => {
         provider: config.value.provider
       });
       if (!hostCheck.ok) {
+        if (hostCheck.errorMessage && hostCheck.status === 'rejected' && hostCheck.pendingHosts.length === 0) {
+          return buildClassifiedFailureResult({
+            errorCode: 'unsupported_url',
+            rawMessage: hostCheck.errorMessage,
+            provider: config.value.provider
+          });
+        }
         return {
           ok: false,
           pendingHostConfirm: true,

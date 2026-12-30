@@ -30,7 +30,7 @@ globalThis.window = {
   }
 };
 
-const { NativeHowl, shouldConfirmNativeStartup } = await import(
+const { NativeHowl, isAndroidPendingStartReplaceable, shouldConfirmNativeStartup } = await import(
   '../src/renderer/utils/bridge/nativeHowl.ts'
 );
 const { PlaybackSourceCoordinator } = await import(
@@ -314,4 +314,268 @@ test('a failed startup ends on exhaustion, accepts user pause and ignores stale 
   assert.equal(pendingCancels.length, 1);
   assert.equal(c.playing(), true);
   assert.equal(c.state(), 'loaded');
+});
+
+test('A2: pausing during startup confirmation never resolves as playing or poisons verified cache', async () => {
+  for (const mode of ['loaded-startupPaused', 'loaded-playing-false', 'pause-before-ready']) {
+    audioLoads.length = 0;
+    const coordinator = new PlaybackSourceCoordinator();
+    const url = `https://synthetic-cdn.invalid/${mode}.mp3`;
+    const cacheKey = `synth:a2:${mode}`;
+    const events = [];
+    let stopPlayerCalls = 0;
+    let standbyCalled = false;
+    let activeHowl;
+
+    const result = await coordinator.playWithVerificationAndFallback({
+      cacheKey,
+      expectedDurationMs: 240_000,
+      budgetMs: 2500,
+      startupWindowMs: 5000,
+      officialProvider: null,
+      fallbackProviders: [
+        {
+          key: 'pyncmd',
+          resolve: async () => ({ url, source: 'pyncmd', time: 240_000, size: 4_000_000 })
+        },
+        {
+          key: 'gdmusic',
+          resolve: async ({ signal }) =>
+            await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                standbyCalled = true;
+                resolve({
+                  url: 'https://synthetic-cdn.invalid/standby.mp3',
+                  source: 'gdmusic',
+                  time: 240_000,
+                  size: 4_000_000
+                });
+              }, 80);
+              signal.addEventListener('abort', () => {
+                clearTimeout(timer);
+                resolve(null);
+              });
+            })
+        }
+      ],
+      probeUrl: async () => true,
+      stopPlayer: () => {
+        stopPlayerCalls += 1;
+      },
+      startPlayer: async (candidate, seekTime, signal) => {
+        return await new Promise((resolve, reject) => {
+          const howl = new NativeHowl({
+            src: [candidate.url],
+            track: { id: '5001', name: 'PausedStartup', dt: 240_000 },
+            autoplay: true,
+            deferLoad: true,
+            seekTime,
+            coordinatedStartup: Boolean(signal)
+          });
+          activeHowl = howl;
+          for (const type of ['load', 'play', 'pause', 'startup-paused']) {
+            howl.on(type, () => events.push(type));
+          }
+          howl.once('load', () => resolve());
+          howl.once('startup-paused', () => resolve('paused'));
+          howl.once('pause', () => resolve('paused'));
+          howl.once('loaderror', (_id, err) => reject(new Error(String(err))));
+          howl.activateAndLoad(true);
+
+          setTimeout(() => {
+            if (mode === 'loaded-startupPaused') {
+              howl.handleNativeEvent({
+                type: 'loaded',
+                instanceId: howl.instanceId,
+                position: 0,
+                duration: 240,
+                playing: false,
+                startupPaused: true
+              });
+              howl.handleNativeEvent({
+                type: 'pause',
+                instanceId: howl.instanceId,
+                position: 0,
+                duration: 240,
+                playing: false
+              });
+            } else if (mode === 'loaded-playing-false') {
+              howl.handleNativeEvent({
+                type: 'loaded',
+                instanceId: howl.instanceId,
+                position: 0,
+                duration: 240,
+                playing: false
+              });
+              howl.handleNativeEvent({
+                type: 'pause',
+                instanceId: howl.instanceId,
+                position: 0,
+                duration: 240,
+                playing: false
+              });
+            } else {
+              howl.handleNativeEvent({
+                type: 'pause',
+                instanceId: howl.instanceId,
+                position: 0,
+                duration: 240,
+                playing: false
+              });
+            }
+          }, 15);
+        });
+      }
+    });
+
+    assert.equal(result.outcome, 'cancelled', `${mode}: must settle as cancelled, not playing`);
+    assert.equal(result.winner, undefined, `${mode}: must not report a winner`);
+    assert.equal(
+      coordinator.getCachedVerifiedUrl(cacheKey),
+      null,
+      `${mode}: must not write unconfirmed URL into verified cache`
+    );
+    assert.equal(stopPlayerCalls, 0, `${mode}: must not stop user-paused track`);
+    assert.equal(standbyCalled, false, `${mode}: must not switch to standby after user pause`);
+    assert.equal(events.includes('load'), false, `${mode}: must not emit load for unconfirmed pause`);
+    assert.equal(activeHowl.startupPaused, true, `${mode}: tracks startupPaused`);
+    if (mode !== 'pause-before-ready') {
+      assert.equal(activeHowl.state(), 'loaded', `${mode}: preserves ready-paused state for later resume`);
+      activeHowl.play();
+      assert.equal(activeHowl.startupPaused, false, `${mode}: play() clears startupPaused`);
+    }
+  }
+
+  // Explicit autoplay:false loads are not startup-gated and still emit load normally.
+  const explicitPaused = new NativeHowl({
+    src: ['https://synthetic-cdn.invalid/explicit-paused.mp3'],
+    track: { id: '5002', name: 'ExplicitPaused', dt: 240_000 },
+    autoplay: false,
+    deferLoad: true,
+    coordinatedStartup: true
+  });
+  let explicitLoaded = false;
+  explicitPaused.once('load', () => {
+    explicitLoaded = true;
+  });
+  explicitPaused.activateAndLoad(false);
+  explicitPaused.handleNativeEvent({
+    type: 'loaded',
+    instanceId: explicitPaused.instanceId,
+    position: 0,
+    duration: 240,
+    playing: false
+  });
+  assert.equal(explicitLoaded, true);
+  assert.equal(explicitPaused.startupPaused, false);
+});
+
+test('A3: zero-progress unconfirmed startup still allows 2.5s standby takeover even if raw playing=true', async () => {
+  const stalled = new NativeHowl({
+    src: ['https://synthetic-cdn.invalid/stalled-zero.mp3'],
+    track: { id: '6001', name: 'StalledZero', dt: 240_000 },
+    autoplay: true,
+    deferLoad: true,
+    coordinatedStartup: true
+  });
+  stalled.activateAndLoad(true);
+  assert.equal(stalled.isStartupConfirmationPending, true);
+  assert.equal(
+    isAndroidPendingStartReplaceable(stalled, {
+      instanceId: stalled.instanceId,
+      playing: true,
+      position: 0
+    }),
+    true
+  );
+  assert.equal(
+    isAndroidPendingStartReplaceable(stalled, {
+      instanceId: stalled.instanceId,
+      playing: false,
+      position: 0
+    }),
+    true
+  );
+  assert.equal(
+    isAndroidPendingStartReplaceable(stalled, {
+      instanceId: stalled.instanceId,
+      playing: true,
+      position: 0.25
+    }),
+    false
+  );
+
+  // Full coordinator 2.5s takeover check when native reports playing=true at position=0.
+  const coordinator = new PlaybackSourceCoordinator();
+  const url1 = 'https://synthetic-cdn-a.invalid/zero-stall.mp3';
+  const url2 = 'https://synthetic-cdn-b.invalid/healthy-standby.mp3';
+  let activeHowl = null;
+  let currentUrl = '';
+
+  const result = await coordinator.playWithVerificationAndFallback({
+    cacheKey: 'synth:a3:zero-stall',
+    expectedDurationMs: 240_000,
+    budgetMs: 6000,
+    startupWindowMs: 5000,
+    officialProvider: null,
+    fallbackProviders: [
+      {
+        key: 'pyncmd',
+        resolve: async () => ({ url: url1, source: 'pyncmd', time: 240_000, size: 4_000_000 })
+      },
+      {
+        key: 'gdmusic',
+        resolve: async () => ({ url: url2, source: 'gdmusic', time: 240_000, size: 4_000_000 })
+      }
+    ],
+    probeUrl: async () => true,
+    canReplacePendingStart: (url) =>
+      currentUrl === url &&
+      isAndroidPendingStartReplaceable(activeHowl, {
+        instanceId: activeHowl?.instanceId,
+        playing: true,
+        position: 0
+      }),
+    startPlayer: async (candidate, seekTime, signal) => {
+      await new Promise((resolve, reject) => {
+        const howl = new NativeHowl({
+          src: [candidate.url],
+          track: { id: '6002', name: 'ZeroStallTakeover', dt: 240_000 },
+          autoplay: true,
+          deferLoad: true,
+          seekTime,
+          coordinatedStartup: Boolean(signal)
+        });
+        activeHowl = howl;
+        currentUrl = candidate.url;
+        const onAbort = () => {
+          howl.cancelPendingLoad();
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        howl.once('load', () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        });
+        howl.activateAndLoad(true);
+
+        if (candidate.url === url2) {
+          setTimeout(() => {
+            howl.handleNativeEvent({
+              type: 'loaded',
+              instanceId: howl.instanceId,
+              position: 0.2,
+              duration: 240,
+              playing: true
+            });
+          }, 20);
+        }
+      });
+    }
+  });
+
+  assert.equal(result.outcome, 'playing');
+  assert.equal(result.winner?.url, url2);
+  assert.equal(result.switchedAfterFailure, true);
+  assert.equal(coordinator.getPendingStartTakeoverCount(), 1);
 });

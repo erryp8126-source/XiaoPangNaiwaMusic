@@ -1070,6 +1070,7 @@ class AndroidJsBridge(
     }
 
     private fun clearNeteaseCookiesInternal(onDone: (() -> Unit)? = null) {
+        MusicPlaybackService.clearCachedUserCookieFromSyncedQueue()
         MusicPlaybackService.instance?.clearNativeUserCookie()
         secureStore.removeSecret(NETEASE_AUTH_COOKIE_SECRET_KEY)
         mainHandler.post {

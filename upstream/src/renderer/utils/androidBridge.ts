@@ -80,6 +80,7 @@ export { getNativeIpc } from './bridge/ipcAdapter';
 
 export {
   getActiveNativeHowl,
+  isAndroidPendingStartReplaceable,
   NativeHowl,
   syncAndroidPlaybackQueue
 } from './bridge/nativeHowl';

@@ -1239,26 +1239,46 @@ class AudioService {
 
         cancelPending = (options?: { explicitStop?: boolean }) => {
           if (settled) return;
+          const pausedStartup = Boolean(nativeSound?.startupPaused && !options?.explicitStop);
           // 显式 stop() 交由随后的 currentSound.stop()/unload() 发送 audioStop（兼容旧桥及原生已 READY 尚未回调场景），
           // 绝不先调用 cancelPendingLoad() 清空 activeNativeHowl；切歌/接管/超时取消则仅按实例撤销挂起装载。
-          try {
-            nativeSound?.off();
-          } catch {
-            // ignore
-          }
-          if (!options?.explicitStop) {
+          // 用户在起播确认前主动暂停时保留原生已准备的暂停态实例，仅结束本次起播确认 Promise。
+          if (!pausedStartup) {
             try {
-              nativeSound?.cancelPendingLoad();
+              nativeSound?.off();
             } catch {
               // ignore
             }
+            if (!options?.explicitStop) {
+              try {
+                nativeSound?.cancelPendingLoad();
+              } catch {
+                // ignore
+              }
+            }
           }
-          finishReject(createPlaybackCancelledError());
+          const err = createPlaybackCancelledError();
+          if (pausedStartup) {
+            (err as any).pausedDuringStartup = true;
+          }
+          finishReject(err);
         };
         this.pendingNativeLoadCancel = cancelPending;
         sourceSignal?.addEventListener('abort', onAbort, { once: true });
 
         this.bindNativeSoundEvents(nativeSound, track, finishReject, generation);
+
+        const rejectStartupPaused = () => {
+          if (settled || !sourceSignal) return;
+          this.emit('buffering', false);
+          const err = createPlaybackCancelledError();
+          (err as any).pausedDuringStartup = true;
+          finishReject(err);
+        };
+        nativeSound.once('startup-paused', rejectStartupPaused);
+        if (sourceSignal) {
+          nativeSound.once('pause', rejectStartupPaused);
+        }
 
         nativeSound.once('load', () => {
           if (

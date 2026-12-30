@@ -1177,6 +1177,8 @@ class MusicPlaybackService : MediaSessionService() {
         }
 
         private const val AUDIO_BUFFER_TIMEOUT_MS = 10_000L
+        // Cover full foreground weak-network retry budgets (~36s) before abandoning a torn-down WebView handoff.
+        internal const val STARTUP_HANDOFF_TIMEOUT_MS = 40_000L
 
         internal fun sanitizeSyncUrl(rawUrl: String): String =
             if (AudioCacheManager.isCacheOnlyUrl(rawUrl)) "" else rawUrl
@@ -1425,6 +1427,30 @@ class MusicPlaybackService : MediaSessionService() {
 
         @Volatile
         var latestSyncedQueue: JsonObject? = null
+
+        internal fun stripUserCookieFromSyncedQueue(payload: JsonObject): JsonObject {
+            val copy = payload.deepCopy()
+            copy.addProperty("cookie", "")
+            copy.getAsJsonArray("items")?.forEach { el ->
+                if (el != null && el.isJsonObject) {
+                    val itemObj = el.asJsonObject
+                    val itemUrl = itemObj.get("url")
+                        ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                        ?.asString
+                        ?.trim()
+                        ?: ""
+                    if (itemUrl.isNotEmpty() && isRemoteCacheableHttpUrl(itemUrl)) {
+                        itemObj.addProperty("url", "")
+                    }
+                }
+            }
+            return copy
+        }
+
+        internal fun clearCachedUserCookieFromSyncedQueue() {
+            val snapshot = latestSyncedQueue ?: return
+            latestSyncedQueue = stripUserCookieFromSyncedQueue(snapshot)
+        }
 
         @Volatile
         var latestEqEnabled: Boolean = false
@@ -1937,7 +1963,7 @@ class MusicPlaybackService : MediaSessionService() {
         if (startupConfirmationGate.releaseIfReadyOnUserPause(currentInstanceId, currentSongId, currentPlayUrl)) {
             hasNotifiedLoaded = true
             activePendingLoadTicket = null
-            emitAudioEvent("loaded")
+            emitAudioEvent("loaded", startupPaused = true)
             emitAudioEvent("pause")
         }
     }
@@ -2288,9 +2314,16 @@ class MusicPlaybackService : MediaSessionService() {
 
     private fun snapshotPlayerState() {
         if (!::exoPlayer.isInitialized) return
+        val pendingStartup = startupConfirmationGate.isPendingFor(
+            currentInstanceId, currentSongId, currentPlayUrl
+        ) || awaitingStartupReplacement()
         preparing.position(currentInstanceId)?.let {
-            progress = BufferingRecovery.Progress(currentInstanceId, currentSongId,
-                it / 1000.0, currentExpectedDurationMs.coerceAtLeast(0L) / 1000.0)
+            progress = BufferingRecovery.Progress(
+                currentInstanceId, currentSongId,
+                it / 1000.0, currentExpectedDurationMs.coerceAtLeast(0L) / 1000.0,
+                playing = false,
+                unconfirmedStartup = pendingStartup
+            )
             return
         }
         // stop() can synchronously emit callbacks for the item we just replaced.
@@ -2298,8 +2331,12 @@ class MusicPlaybackService : MediaSessionService() {
         val pending = pausedRecoveryState?.forInstance(currentInstanceId)
         val posMs = pending?.resumePosMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
         val durMs = pending?.expectedDurationMs?.takeIf { it > 0 } ?: exoPlayer.duration
-        progress = BufferingRecovery.Progress(currentInstanceId, currentSongId, posMs / 1000.0,
-            if (durMs > 0 && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0, exoPlayer.isPlaying)
+        progress = BufferingRecovery.Progress(
+            currentInstanceId, currentSongId, posMs / 1000.0,
+            if (durMs > 0 && durMs != C.TIME_UNSET) durMs / 1000.0 else 0.0,
+            exoPlayer.isPlaying,
+            unconfirmedStartup = pendingStartup
+        )
     }
 
     private fun captureStreamQuality(): Map<String, Any>? {
@@ -2413,7 +2450,7 @@ class MusicPlaybackService : MediaSessionService() {
                                 StartupConfirmationGate.ReadyDecision.RELEASE_PAUSED_LOAD -> {
                                     hasNotifiedLoaded = true
                                     activePendingLoadTicket = null
-                                    emitAudioEvent("loaded")
+                                    emitAudioEvent("loaded", startupPaused = true)
                                     emitAudioEvent("pause")
                                 }
                                 StartupConfirmationGate.ReadyDecision.HOLD_FIRST_READY,
@@ -2664,7 +2701,7 @@ class MusicPlaybackService : MediaSessionService() {
                     ) {
                         startupHandoff = StartupHandoff(ticket, error)
                         // A torn-down WebView may never send a terminal response.
-                        uiHandler.postDelayed(endAbandonedHandoff, AUDIO_BUFFER_TIMEOUT_MS)
+                        uiHandler.postDelayed(endAbandonedHandoff, STARTUP_HANDOFF_TIMEOUT_MS)
                     }
                 }
                 clearPendingSeek()
@@ -5009,6 +5046,7 @@ class MusicPlaybackService : MediaSessionService() {
     }
 
     fun clearNativeUserCookie() {
+        clearCachedUserCookieFromSyncedQueue()
         uiHandler.post {
             nativeUserCookie = ""
             queueRevision += 1L
@@ -5845,7 +5883,7 @@ class MusicPlaybackService : MediaSessionService() {
                 "instanceId" to state.instanceId,
                 "position" to state.position,
                 "duration" to state.duration,
-                "playing" to state.playing
+                "playing" to state.reportedPlaying
             )
         )
     }
@@ -6198,14 +6236,20 @@ class MusicPlaybackService : MediaSessionService() {
 
     // ==================== 事件回传至 WebView ====================
 
-    private fun emitAudioEvent(type: String, errorMsg: String? = null, seekTarget: Double? = null) {
+    private fun emitAudioEvent(
+        type: String,
+        errorMsg: String? = null,
+        seekTarget: Double? = null,
+        startupPaused: Boolean = false
+    ) {
         snapshotPlayerState()
         val map = LinkedHashMap<String, Any>()
         map["type"] = type
         map["instanceId"] = currentInstanceId
         map["position"] = cachedPositionSec
         map["duration"] = cachedDurationSec
-        map["playing"] = cachedIsPlaying
+        map["playing"] = if (startupPaused) false else cachedIsPlaying
+        if (startupPaused) map["startupPaused"] = true
         if (type == "loaderror" && awaitingStartupReplacement()) map["awaitingReplacement"] = true
         if (type == "sync-state") {
             val pendingStartup = startupConfirmationGate.isPendingFor(

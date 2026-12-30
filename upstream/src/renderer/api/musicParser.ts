@@ -159,12 +159,14 @@ export class CacheManager {
         cached?.createTime &&
         Date.now() - cached.createTime < CACHE_CONFIG.MUSIC_URL_CACHE_TIME
       ) {
-        // 检查缓存的音源配置是否与当前配置一致
-        const cachedSources = cached.musicSources || [];
-        const currentSources = musicSources || [];
+        // 检查缓存的音源配置是否与当前配置一致（仅比较排序后的浅拷贝，不原地修改调用方的音源顺序）
+        const cachedSources = Array.isArray(cached.musicSources) ? cached.musicSources : [];
+        const currentSources = Array.isArray(musicSources) ? musicSources : [];
 
         // 如果音源配置不一致，清除缓存
-        if (JSON.stringify(cachedSources.sort()) !== JSON.stringify(currentSources.sort())) {
+        if (
+          JSON.stringify([...cachedSources].sort()) !== JSON.stringify([...currentSources].sort())
+        ) {
           console.log(`音源配置已变更，清除歌曲 ${id} 的缓存`);
           await deleteData('music_url_cache', id);
           return null;

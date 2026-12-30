@@ -358,12 +358,18 @@ function mergeCustomPlaylistsWithTombstones(params: {
         const existingTs = Number(existing.updatedAt) || 0;
         const incomingTs = Number(pl.updatedAt) || 0;
         const newerMeta = incomingTs > existingTs ? pl : existing;
+        const mergedUpdatedAt = Math.max(existingTs, incomingTs);
+        const prevSecondary = Array.isArray((existing as any)._secondaryTracks)
+          ? ((existing as any)._secondaryTracks as any[])
+          : [];
+        const nextSecondary = Array.isArray(pl.tracks) ? pl.tracks : [];
         map.set(key, {
           ...existing,
           ...newerMeta,
           tracks: existing.tracks,
-          _secondaryTracks: Array.isArray(pl.tracks) ? pl.tracks : [],
-          updatedAt: Math.max(existingTs, incomingTs) || nowMs
+          _secondaryTracks:
+            prevSecondary.length > 0 ? [...prevSecondary, ...nextSecondary] : nextSecondary,
+          updatedAt: mergedUpdatedAt > 0 ? mergedUpdatedAt : undefined
         } as any);
       }
     }

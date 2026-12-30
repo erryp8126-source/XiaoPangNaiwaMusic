@@ -382,4 +382,26 @@ class StartupConfirmationGateTest {
         assertFalse(gateRebuffer.onProgress(42, "songRebuf", remoteUrlA, "songRebuf", remoteUrlA, true, 2_100L, 180L))
         assertTrue(gateRebuffer.onProgress(42, "songRebuf", remoteUrlA, "songRebuf", remoteUrlA, true, 2_200L, 280L))
     }
+
+    @Test
+    fun unconfirmedStartupMasksReportedPlayingForGetStateJsonAndHandoffCoversWeakNetBudget() {
+        val unconfirmedZero = BufferingRecovery.Progress(
+            instanceId = 51,
+            songId = "songZero",
+            position = 0.0,
+            duration = 240.0,
+            playing = true,
+            unconfirmedStartup = true
+        )
+        assertTrue(unconfirmedZero.playing)
+        assertFalse(unconfirmedZero.reportedPlaying)
+
+        val confirmedPlaying = unconfirmedZero.copy(position = 0.25, unconfirmedStartup = false)
+        assertTrue(confirmedPlaying.reportedPlaying)
+
+        assertTrue(
+            "Startup handoff timeout (${MusicPlaybackService.STARTUP_HANDOFF_TIMEOUT_MS}ms) must cover full weak-network retry budget",
+            MusicPlaybackService.STARTUP_HANDOFF_TIMEOUT_MS >= 36_000L
+        )
+    }
 }

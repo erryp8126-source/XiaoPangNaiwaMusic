@@ -85,6 +85,7 @@ import {
   getNativeIpc,
   isAndroid,
   isAndroidAudioCached,
+  isAndroidPendingStartReplaceable,
   isExternalAudioOutputConnected,
   isIOSNativeEnv
 } from '@/utils/androidBridge';
@@ -242,8 +243,14 @@ export const usePlayerCoreStore = defineStore(
     audioService.on('load', clearBufferingState);
     audioService.on('play', clearBufferingState);
     audioService.on('pause', () => {
-      if (isAndroid() && getActiveNativeHowl()?.awaitingReplacement) {
-        // A pause from the lock screen also cancels an unresolved replacement.
+      const activeNative = isAndroid() ? getActiveNativeHowl() : null;
+      if (
+        activeNative &&
+        (activeNative.awaitingReplacement ||
+          activeNative.state() === 'loading' ||
+          activeNative.startupPaused)
+      ) {
+        // A pause from the lock screen also cancels an unresolved startup or replacement.
         playbackRequestManager.cancelAllRequests();
       }
       clearBufferingState();
@@ -1868,7 +1875,7 @@ export const usePlayerCoreStore = defineStore(
                   String(playMusic.value?.id) !== String(originalMusic.id)) return false;
               try {
                 const state = JSON.parse(window.AlgerAndroid!.audioGetState());
-                return state.instanceId === sound.instanceId && state.playing === false && state.position === 0;
+                return isAndroidPendingStartReplaceable(sound, state);
               } catch {
                 return false;
               }
@@ -2001,11 +2008,25 @@ export const usePlayerCoreStore = defineStore(
 
               playMusic.value = nextTrackState;
               playMusicUrl.value = finalPlayUrl;
-              const soundInstance = await playAudio(requestId, seekSec, true, signal, reusedRemoteUrl);
+              let soundInstance: Howl | null;
+              try {
+                soundInstance = await playAudio(requestId, seekSec, true, signal, reusedRemoteUrl);
+              } catch (err: any) {
+                if (err?.pausedDuringStartup) {
+                  userPlayIntent.value = false;
+                  setIsPlay(false);
+                  playbackRequestManager.cancelAllRequests();
+                  return 'paused' as const;
+                }
+                throw err;
+              }
               if (signal.aborted) throw new Error('Request cancelled');
               if (lastPlaybackOutcome.value === 'autoplay-blocked') {
                 autoplayBlockedDuringCoord = true;
                 return 'autoplay-blocked' as const;
+              }
+              if (!userPlayIntent.value || !play.value) {
+                return 'paused' as const;
               }
               if (!soundInstance) {
                 const active = isAndroid() ? getActiveNativeHowl() : null;
