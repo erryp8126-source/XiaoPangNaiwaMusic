@@ -198,12 +198,15 @@ export function createOfficialStandardCheck(
         !Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(expectedMs) || expectedMs < 90_000 ||
         !resolveTemporaryDowngradeQuality(requested)) return null;
     const first = sameAuthorizedTrack(primary, id);
-    if (!first || first.level === 'standard' ||
-        (first.url && !isRestrictedAudioPreview(first, expectedMs) &&
-          !isUndersizedOfficialAudio(first, expectedMs)) || !isCurrent()) return null;
+    if (!first || first.level === 'standard') return null;
+    const preview = isRestrictedAudioPreview(first, expectedMs);
+    if ((first.url && !preview && !isUndersizedOfficialAudio(first, expectedMs)) || !isCurrent()) return null;
 
     attempted = true;
-    const detail = sameAuthorizedTrack(await request(Math.min(1200, Math.floor(remainingMs))), id);
+    // A preview cannot start playback. Let the same-account standard lookup use
+    // more of this worker's existing budget, without extending the race or retrying.
+    const timeoutMs = Math.min(preview ? 2000 : 1200, Math.floor(remainingMs));
+    const detail = sameAuthorizedTrack(await request(timeoutMs), id);
     if (signal.aborted || !isCurrent() || !detail?.url || (detail.level && detail.level !== 'standard') ||
         isRestrictedAudioPreview(detail, expectedMs) || isUndersizedOfficialAudio(detail, expectedMs) ||
         !Number.isFinite(Number(detail.time)) || Math.abs(Number(detail.time) - expectedMs) > 10_000 ||

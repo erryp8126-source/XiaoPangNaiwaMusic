@@ -1319,13 +1319,33 @@ test('官方标准音质补查仅对当前歌曲尝试一次，空地址、短�
     let calls = 0;
     const request = async ms => {
       calls++;
-      assert.equal(ms, 1200);
+      assert.equal(ms, first.freeTrialInfo || first.time === 52000 ? 2000 : 1200);
       return { code: 200, data: [complete] };
     };
     assert.equal(await check(initial, signal, 290, request), null);
     assert.equal(await check(initial, signal, 5000, request), complete);
     assert.equal(await check(initial, signal, 5000, request), null);
     assert.equal(calls, 1);
+  }
+});
+
+test('试听后查询标准音质可等到 1.48 秒的完整响应，不突破当前请求预算或重复查询', async () => {
+  const first = { code: 200, data: [{ id: 123, url: null, time: 52000, freeTrialInfo: {} }] };
+  const full = { id: 123, level: 'standard', time: 276338, url: 'https://example.invalid/ok' };
+  for (const remaining of [349, 880.4, 1640, 5000]) {
+    const controller = new AbortController();
+    const check = createOfficialStandardCheck(123, full.time, 'higher', () => true);
+    const calls = [];
+    const request = async ms => {
+      calls.push(ms);
+      if (ms < 1480) throw Object.assign(new Error('network timeout'), { code: 'ECONNABORTED' });
+      return { code: 200, data: [full] };
+    };
+    const run = () => check(first, controller.signal, remaining, request);
+    if (remaining === 880.4) await assert.rejects(run(), { code: 'ECONNABORTED' });
+    else assert.equal(await run(), remaining >= 1480 ? full : null);
+    assert.equal(await run(), null);
+    assert.deepEqual(calls, remaining < 350 ? [] : [Math.min(2000, Math.floor(remaining))]);
   }
 });
 
