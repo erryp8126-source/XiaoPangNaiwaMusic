@@ -23,7 +23,7 @@ export function isTrustedApkMirrorUrl(rawUrl: unknown): boolean {
       return false;
     }
     const host = mirror.hostname.toLowerCase();
-    if (!host || PRIVATE_OR_LOCAL_HOST_RE.test(host)) return false;
+    if (mirror.port || host.includes(':') || !host.includes('.') || PRIVATE_OR_LOCAL_HOST_RE.test(host)) return false;
     return /\.apk$/i.test(mirror.pathname);
   } catch {
     return false;
@@ -41,6 +41,13 @@ export interface RemoteRelease {
   notice?: RemoteNotice;
 }
 
+export function verifiedApkDownload(info: RemoteRelease, original = false) {
+  if (!info.apkSha256 || !/^[a-f0-9]{64}$/i.test(info.apkSha256)) return null;
+  if (!info.apkUrl?.startsWith(REPO + 'download/') || !isTrustedApkMirrorUrl(info.apkUrl)) return null;
+  const url = !original && isTrustedApkMirrorUrl(info.apkMirrorUrl) ? info.apkMirrorUrl! : info.apkUrl;
+  return { url, sha256: info.apkSha256 };
+}
+
 export const localAnnouncementVisible = ref(false);
 export const manualRemoteRelease = shallowRef<RemoteRelease | null>(null);
 export const remoteReleaseSnapshot = shallowRef<RemoteRelease | null>(null);
@@ -48,7 +55,7 @@ export const remoteReleaseSnapshot = shallowRef<RemoteRelease | null>(null);
 let inFlight: Promise<RemoteRelease | null> | undefined;
 export function fetchRemoteRelease(): Promise<RemoteRelease | null> {
   inFlight ??= (async () => {
-    const response = await fetch(API, { credentials: 'omit', signal: AbortSignal.timeout(7000) });
+    const response = await fetch(API, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(7000) });
     if (!response.ok) return null;
     const data = await response.json();
     if (!data || typeof data !== 'object') return null;

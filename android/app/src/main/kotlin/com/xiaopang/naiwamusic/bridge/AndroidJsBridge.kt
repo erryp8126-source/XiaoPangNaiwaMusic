@@ -19,6 +19,7 @@ import com.xiaopang.naiwamusic.MainActivity
 import com.xiaopang.naiwamusic.config.CrashLogManager
 import com.xiaopang.naiwamusic.config.SecureCredentialStore
 import com.xiaopang.naiwamusic.download.NativeDownloadManager
+import com.xiaopang.naiwamusic.download.VerifiedUpdate
 import com.xiaopang.naiwamusic.local.LocalMusicScanner
 import com.xiaopang.naiwamusic.lyric.FloatingLyricManager
 import com.xiaopang.naiwamusic.player.AudioCacheManager
@@ -125,13 +126,13 @@ class AndroidJsBridge(
             return ""
         }
 
-        internal fun isBridgeAccessibleSecretKey(key: String): Boolean {
-            val clean = key.trim()
-            if (clean.isEmpty()) return false
-            // 严禁前端 JS 通过通用凭据桥读写原生自托管曲库专属密钥
-            if (clean.startsWith("sh_lib_secret_", ignoreCase = true)) return false
-            return true
-        }
+        private val bridgeSecrets = setOf(
+            NETEASE_AUTH_COOKIE_SECRET_KEY, "bilibili_auth_cookie", "qqmusic_auth_cookie",
+            "cloud_sync_github_token", "cloud_sync_webdav_password",
+            "cloud_sync_quick_code", "cloud_sync_pending_migration_code"
+        )
+
+        internal fun isBridgeAccessibleSecretKey(key: String): Boolean = key in bridgeSecrets
 
         internal fun buildCheckSongDownloadedJson(
             payloadJson: String,
@@ -251,6 +252,11 @@ class AndroidJsBridge(
                 }.getOrElse { JsonObject() }
 
                 when (action) {
+                    "download-verified-update" -> {
+                        val result = VerifiedUpdate.save(app, payload.get("url")?.asString.orEmpty(),
+                            payload.get("sha256")?.asString.orEmpty())
+                        callbackDispatcher(callbackId, true, gson.toJson(mapOf("status" to result)))
+                    }
                     "unblock-music" -> handleUnblockMusic(callbackId, payload)
                     "http-request" -> handleHttpRequest(callbackId, payload)
                     "set-sync-hosts" -> handleSetSyncHosts(callbackId, payload)

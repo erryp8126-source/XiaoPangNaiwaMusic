@@ -1038,7 +1038,8 @@ async function loadLatestRelease() {
     publishedAt: releaseText(data.published_at, 40),
     notes: releaseText(data.body, 12_000),
     apkUrl,
-    apkMirrorUrl: selectReleaseApkMirror(version, assets, process.env.APP_APK_MIRROR_JSON),
+    apkMirrorUrl: apkSha256 ? selectReleaseApkMirror(version,
+      assets.filter((asset) => asset.browser_download_url === apkUrl), process.env.APP_APK_MIRROR_JSON) : null,
     ...(apkSha256 ? { apkSha256 } : {}),
     releaseUrl: releaseLink(data.html_url, "tag") || `${RELEASE_PAGE}/latest`,
   };

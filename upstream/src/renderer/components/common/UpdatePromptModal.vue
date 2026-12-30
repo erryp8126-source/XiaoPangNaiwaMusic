@@ -8,18 +8,20 @@
         </component>
         <p v-if="!prompt.notice && !isNative">刷新页面以加载最新网页资源。</p>
         <button
-          v-if="!prompt.notice && isRealAndroid && prompt.apkMirrorUrl && prompt.apkUrl"
+          v-if="!prompt.notice && isRealAndroid && prompt.apkMirrorUrl && verifiedApkDownload(prompt) && !downloading && !saved"
           type="button"
           class="update-fallback"
           @click="installUpdate(true)"
         >备用下载（GitHub）</button>
+        <p v-if="updateStatus" role="status">{{ updateStatus }}</p>
       </div>
       <div class="update-actions">
         <n-button v-if="prompt.notice" type="primary" @click="dismiss('seen')">知道了</n-button>
+        <n-button v-else-if="saved" type="primary" @click="dismiss('later')">完成</n-button>
         <template v-else>
-          <n-button quaternary @click="dismiss('ignore')">忽略此版本</n-button>
+          <n-button v-if="!downloading" quaternary @click="dismiss('ignore')">忽略此版本</n-button>
           <n-button @click="dismiss('later')">稍后提醒</n-button>
-          <n-button type="primary" @click="installUpdate()">立即更新</n-button>
+          <n-button type="primary" :loading="downloading" @click="installUpdate()">立即更新</n-button>
         </template>
       </div>
     </section>
@@ -31,9 +33,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 
 import { isLyricWindow, isNative, isRealAndroid } from '@/utils';
-import { registerAndroidBackHandler } from '@/utils/androidBridge';
+import { invokeAndroidAsync, registerAndroidBackHandler } from '@/utils/androidBridge';
 import { ONBOARDING_STATE_EVENT } from '@/utils/announcementPolicy';
-import { fetchRemoteRelease, localAnnouncementVisible, manualRemoteRelease, type RemoteRelease } from '@/utils/remoteRelease';
+import { fetchRemoteRelease, localAnnouncementVisible, manualRemoteRelease, verifiedApkDownload, type RemoteRelease } from '@/utils/remoteRelease';
 import { parseSafeReleaseNotes } from '@/utils/safeReleaseNotes';
 import { canCheckAutomatically, shouldPromptUpdate, UPDATE_CHECK_INTERVAL, UPDATE_SNOOZE_INTERVAL } from '@/utils/updatePromptPolicy';
 
@@ -150,14 +152,37 @@ function dismiss(action: 'ignore' | 'later' | 'seen') {
   prompt.value = null;
 }
 
-function installUpdate(useOriginal = false) {
+const downloading = ref(false);
+const saved = ref(false);
+const updateStatus = ref('');
+watch(prompt, () => { saved.value = false; updateStatus.value = ''; });
+
+async function installUpdate(useOriginal = false) {
   const current = prompt.value;
-  if (!current) return;
+  if (!current || downloading.value) return;
+  const download = isRealAndroid ? verifiedApkDownload(current, useOriginal) : null;
+  if (download) {
+    downloading.value = true;
+    updateStatus.value = '正在下载并校验安装包，请保持应用打开。';
+    try {
+      const result = await invokeAndroidAsync<{ status: string }>('download-verified-update', download, 390000);
+      if (current !== prompt.value) return;
+      if (result?.status === 'saved') {
+        saved.value = true;
+        updateStatus.value = '文件和签名校验通过，请在文件管理的“下载”中打开安装包。';
+        return;
+      }
+      if (result?.status !== 'unsupported') throw new Error('Download failed');
+    } catch {
+      if (current === prompt.value) updateStatus.value = '下载或校验失败，未保存安装包。请稍后重试。';
+      return;
+    } finally {
+      downloading.value = false;
+    }
+  }
   dismiss('later');
   if (isNative) {
-    const url = (isRealAndroid && ((!useOriginal && current.apkMirrorUrl) || current.apkUrl)) ||
-      current.releaseUrl;
-    window.AlgerAndroid?.openExternalUrl(url);
+    window.AlgerAndroid?.openExternalUrl(current.releaseUrl);
   } else {
     window.location.reload();
   }

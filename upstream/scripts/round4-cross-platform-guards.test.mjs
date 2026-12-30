@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { isTrustedApkMirrorUrl } from '../src/renderer/utils/remoteRelease.ts';
+import { isTrustedApkMirrorUrl, verifiedApkDownload } from '../src/renderer/utils/remoteRelease.ts';
 import { parseQqPtuiCB } from '../src/renderer/utils/platformAuth.ts';
 import { ALLOWED_CLOUD_SYNC_SECRET_KEYS } from '../src/main/modules/secureSecretVault.ts';
 
@@ -41,6 +41,19 @@ test('W5: isTrustedApkMirrorUrl rejects non-HTTPS, IP literals, private hosts, c
   assert.match(updateSrc, /export function sanitizeGithubProxyNodeUrl\(/);
   assert.match(updateSrc, /PRIVATE_PROXY_HOST_RE/);
   assert.match(updateSrc, /sanitizeGithubProxyNodeUrl\(node\?\.url\)/);
+});
+
+test('APK downloads require a digest and an official asset even when a mirror is present', () => {
+  const apkUrl = 'https://github.com/erryp8126-source/XiaoPangNaiwaMusic/releases/download/v1/app.apk';
+  const apkMirrorUrl = 'https://cdn.example.org/app.apk';
+  const sha256 = 'ab'.repeat(32);
+  const release = { apkUrl, apkMirrorUrl, apkSha256: sha256 };
+  assert.deepEqual(verifiedApkDownload(release), { url: apkMirrorUrl, sha256 });
+  assert.deepEqual(verifiedApkDownload(release, true), { url: apkUrl, sha256 });
+  assert.equal(verifiedApkDownload({ ...release, apkSha256: undefined }), null);
+  assert.equal(verifiedApkDownload({ ...release, apkSha256: 'bad' }), null);
+  assert.equal(verifiedApkDownload({ ...release, apkUrl: apkMirrorUrl }), null);
+  assert.equal(verifiedApkDownload({ ...release, apkMirrorUrl: 'https://[::1]/bad.apk' }).url, apkUrl);
 });
 
 test('W6: custom web API validation, header-preferred cookie transport, and strict Android loopback token binding', () => {
