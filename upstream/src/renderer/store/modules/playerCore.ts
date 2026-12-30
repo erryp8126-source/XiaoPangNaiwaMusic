@@ -615,6 +615,7 @@ export const usePlayerCoreStore = defineStore(
       options?: {
         singleSourceOverride?: { platform: ManualSourceTargetPlatform; lxScriptId?: string };
         canCheckStandard?: () => boolean;
+        storedAudio?: 'partial' | 'expired';
       }
     ) => {
       const idStr = String(originalMusic.id || '').trim();
@@ -642,6 +643,7 @@ export const usePlayerCoreStore = defineStore(
           Boolean(settingsStore.setData?.customApiPlugin);
 
       let officialFailureEvidence: OfficialFailureEvidence = null;
+      let firstOfficialLookup = true;
       const checkStandard = options?.canCheckStandard && isNumericNetease
         ? createOfficialStandardCheck(numericId, expectedDurationMs, currentQuality, options.canCheckStandard)
         : null;
@@ -654,6 +656,8 @@ export const usePlayerCoreStore = defineStore(
               isOfficial: true,
               resolve: async ({ signal, timeoutMs, temporaryDowngrade, downgradeQuality, forceRefresh }) => {
                 if (signal.aborted) return null;
+                const storedAudio = firstOfficialLookup ? options?.storedAudio : undefined;
+                firstOfficialLookup = false;
                 const started = performance.now();
                 let useDowngrade = Boolean(temporaryDowngrade && downgradeQuality);
                 let standardReplacement = false;
@@ -681,12 +685,13 @@ export const usePlayerCoreStore = defineStore(
                     expectedDurationMs,
                     isRestrictedAudioPreview
                   ) ?? (tooSmall ? 'official-unavailable' : null);
-                  if (!checkStandard || useDowngrade || forceRefresh || !timeoutMs) return null;
+                  if (!checkStandard || useDowngrade || !timeoutMs) return null;
                   try {
                     detail = await checkStandard(data, signal, timeoutMs - (performance.now() - started),
                       async remainingMs => (await getMusicUrl(numericId, false, expectedDurationMs, {
                         signal, timeoutMs: remainingMs, qualityOverride: 'standard'
-                      }))?.data
+                      }))?.data,
+                      { forceRefresh, storedAudio }
                     );
                   } catch (err) {
                     // Preserve the original evidence. A failed optional check is not a new timeout round.
@@ -1624,10 +1629,11 @@ export const usePlayerCoreStore = defineStore(
             qqGenAtStart,
             getOfficialFailureEvidence
           } = await buildSources(originalMusic, settingsStore, currentQuality, {
+            storedAudio: discardPartialAudioCache ? 'partial' : expiredUrl ? 'expired' : undefined,
             // Invoked only when the coordinator resolves this foreground selection.
             canCheckStandard: isRealAndroidEnv && !options?.manualSourceHandoff &&
               !originalMusic.program && !originalMusic.isDownloadedTrack &&
-              !originalMusic.manualSourceNoCache && !discardPartialAudioCache &&
+              !originalMusic.manualSourceNoCache &&
               getNativeCapabilities().supportsTemporaryQualityDowngrade
               ? () => !preserveSourceOrder && isAndroidRequestStillCurrent('standard')
               : undefined

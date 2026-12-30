@@ -188,8 +188,12 @@ export function createOfficialStandardCheck(
     primary: OfficialQualityResponse,
     signal: AbortSignal,
     remainingMs: number,
-    request: (timeoutMs: number) => Promise<OfficialQualityResponse>
+    request: (timeoutMs: number) => Promise<OfficialQualityResponse>,
+    refresh?: { forceRefresh?: boolean; storedAudio?: 'partial' | 'expired' }
   ) => {
+    // An expired link or partial cache makes the *first* lookup skip stored URLs.
+    // It has not used its quality check yet. Keep forced retries excluded.
+    if (refresh?.forceRefresh && !refresh.storedAudio) return null;
     if (attempted || signal.aborted || !Number.isFinite(remainingMs) || remainingMs < 350 ||
         !Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(expectedMs) || expectedMs < 90_000 ||
         !resolveTemporaryDowngradeQuality(requested)) return null;

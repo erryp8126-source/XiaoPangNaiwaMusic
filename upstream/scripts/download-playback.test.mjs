@@ -1329,6 +1329,29 @@ test('官方标准音质补查仅对当前歌曲尝试一次，空地址、短�
   }
 });
 
+test('半截缓存和过期链接的首次刷新可以补查完整标准音质，内部重试不能额外补查', async () => {
+  const signal = new AbortController().signal;
+  const trial = { code: 200, data: [{ id: 123, level: 'higher', time: 52000, freeTrialInfo: {} }] };
+  const full = { id: 123, level: 'standard', time: 276338, url: 'https://example.invalid/full' };
+  for (const reason of ['partial', 'expired', undefined]) {
+    const check = createOfficialStandardCheck(123, 276338, 'higher', () => true);
+    const refresh = { forceRefresh: true, storedAudio: reason };
+    let calls = 0;
+    const request = async () => {
+      calls++;
+      return { code: 200, data: [full] };
+    };
+    assert.equal(await check(trial, signal, 900, request, refresh), reason ? full : null);
+    assert.equal(await check(trial, signal, 900, request, refresh), null);
+    assert.equal(calls, reason ? 1 : 0);
+  }
+  const check = createOfficialStandardCheck(123, 276338, 'higher', () => true);
+  const refresh = { forceRefresh: true, storedAudio: 'partial' };
+  const denied = { code: 200, data: [{ ...trial.data[0], code: -110 }] };
+  assert.equal(await check(denied, signal, 900, () => assert.fail('permission denied'), refresh), null);
+  assert.equal(await check(trial, signal, 900, async () => trial, refresh), null);
+});
+
 test('官方标准音质补查不重试权限拒绝、错歌、已可播放或已标准音质的请求', async () => {
   const signal = new AbortController().signal;
   const check = createOfficialStandardCheck(123, 258866, 'lossless', () => true);
