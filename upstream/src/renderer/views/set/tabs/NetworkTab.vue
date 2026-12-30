@@ -246,11 +246,12 @@ import {
   type AndroidServerConfig,
   getAndroidApiBaseUrl,
   getAndroidLocalAuthToken,
+  getAndroidLocalServerUrl,
   getAndroidServerConfig,
   getNativeCapabilities,
   saveAndroidServerConfig
 } from '@/utils/androidBridge';
-import { getDefaultWebApiBaseUrl } from '@/utils/request';
+import { getDefaultWebApiBaseUrl, isNativeLocalRequest } from '@/utils/request';
 
 import { SETTINGS_DATA_KEY, SETTINGS_MESSAGE_KEY } from '../keys';
 import SBtn from '../SBtn.vue';
@@ -358,6 +359,11 @@ const refreshAndroidStatus = () => {
 
 const handleSaveAndroidConfig = () => {
   if (!isAndroid) return;
+  if ([androidCfg.value.customApiUrl, androidCfg.value.customMusicApiUrl].some(value =>
+    value?.trim() && (!/^https:\/\//i.test(value.trim()) || !isSafePwaCustomApiUrl(value.trim())))) {
+    message.error('自定义接口请填写不含账号密码的 HTTPS 地址');
+    return;
+  }
   const saved = saveAndroidServerConfig({
     mode: androidCfg.value.mode,
     customApiUrl: androidCfg.value.customApiUrl?.trim() || '',
@@ -372,7 +378,7 @@ const testCurrentApi = async () => {
   try {
     const base = getAndroidApiBaseUrl();
     const headers: Record<string, string> = {};
-    if (base.startsWith('http://127.0.0.1:')) {
+    if (isNativeLocalRequest({ baseURL: base }, getAndroidLocalServerUrl())) {
       const token = getAndroidLocalAuthToken();
       if (token) headers['X-Alger-Token'] = token;
     }

@@ -640,6 +640,10 @@ class SelfHostedLibraryManagerTest {
         assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("SH_LIB_SECRET_foo"))
         assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("   "))
         assertTrue(AndroidJsBridge.isBridgeAccessibleSecretKey("netease_auth_cookie"))
+        assertTrue(AndroidJsBridge.isBridgeAccessibleSecretKey("cloud_sync_pending_migration_code"))
+        assertTrue(AndroidJsBridge.isBridgeAccessibleSecretKey("qqmusic_auth_cookie"))
+        assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey("unknown_secret"))
+        assertFalse(AndroidJsBridge.isBridgeAccessibleSecretKey(" netease_auth_cookie "))
 
         // 4. 修改 baseUrl 或 type 但留空 password 时，禁止复用原服务器 Keystore 密码（防跨源窃密）
         val cfgStore = FakeConfigStore()

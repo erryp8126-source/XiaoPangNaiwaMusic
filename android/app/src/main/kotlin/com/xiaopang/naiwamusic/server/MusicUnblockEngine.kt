@@ -4528,7 +4528,7 @@ class MusicUnblockEngine internal constructor(
         fun fetchKugouItems(queryText: String, pageSize: Int): Pair<SourceOutcomeCategory?, List<JsonObject>> {
             val q = enc(queryText)
             val searchUrl =
-                "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$q&page=1&pagesize=$pageSize&showtype=1"
+                "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$q&page=1&pagesize=$pageSize&showtype=1"
             val body = httpGetText(searchUrl, mapOf("User-Agent" to DEFAULT_UA))
                 ?: return (activeWorkerContext.get()?.lastHttpOutcome?.get() ?: SourceOutcomeCategory.HTTP_EMPTY) to emptyList()
             val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()

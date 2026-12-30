@@ -34,6 +34,23 @@ interface CustomAxiosRequestConfig extends InternalAxiosRequestConfig {
 const STRICT_LOOPBACK_ORIGIN_REGEX = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
 const STRICT_LOCAL_AUTH_TOKEN_REGEX = /^[A-Za-z0-9._~+/=-]{16,256}$/;
 
+export function isRelativeApiRoute(route = ''): boolean {
+  return !/^(?:[a-z][a-z\d+.\-]*:|\/\/)|[\\\s\x00-\x1f]/i.test(route);
+}
+
+// The API clients accept only relative route names. Re-evaluate the native port
+// on each dispatch, including retries after a local server restart.
+export function isNativeLocalRequest(
+  config: { baseURL?: string; url?: string },
+  expectedLocalOrigin: string
+): boolean {
+  if (!config.baseURL || !STRICT_LOOPBACK_ORIGIN_REGEX.test(expectedLocalOrigin)) return false;
+  const port = Number(expectedLocalOrigin.split(':').pop());
+  if (port < 1 || port > 65535) return false;
+  return config.baseURL.replace(/\/+$/, '') === expectedLocalOrigin &&
+    isRelativeApiRoute(config.url);
+}
+
 function resolveStrictAndroidLocalLoopbackEndpoint(): { baseURL: string; localToken: string } | null {
   if (typeof window === 'undefined') return null;
   if (!isAndroid() || isIOSNativeEnv() || (window as any).electron) return null;
@@ -159,7 +176,7 @@ request.interceptors.request.use(
   (config: CustomAxiosRequestConfig) => {
     if (config.androidLocalLoopbackOnly) {
       const trusted = resolveStrictAndroidLocalLoopbackEndpoint();
-      if (!trusted) {
+      if (!trusted || !isNativeLocalRequest({ baseURL: trusted.baseURL, url: config.url }, trusted.baseURL)) {
         const err: any = new Error('untrusted_endpoint');
         err.code = 'ERR_UNTRUSTED_LOOPBACK_ENDPOINT';
         return Promise.reject(err);
@@ -176,15 +193,21 @@ request.interceptors.request.use(
       // 访问本机内置回环代理时严格核对精确 origin + 端口后才携带每进程随机鉴权令牌，防止被构造前缀或同机其他端口截获
       if (isAndroid() && typeof config.baseURL === 'string') {
         const expectedLocalOrigin = getAndroidLocalServerUrl();
-        if (
-          expectedLocalOrigin &&
-          STRICT_LOOPBACK_ORIGIN_REGEX.test(expectedLocalOrigin) &&
-          config.baseURL.replace(/\/+$/, '') === expectedLocalOrigin
-        ) {
+        if (isNativeLocalRequest(config, expectedLocalOrigin)) {
           const localToken = getAndroidLocalAuthToken();
           if (localToken) {
             config.headers = config.headers || ({} as any);
             (config.headers as any)['X-Alger-Token'] = localToken;
+          }
+        } else {
+          if (config.headers) {
+            for (const key of Object.keys(config.headers)) {
+              if (key.toLowerCase() === 'x-alger-token') delete config.headers[key];
+            }
+          }
+          if (!/^https:\/\//i.test(config.baseURL) || !isValidCustomWebApiUrl(config.baseURL) ||
+              !isRelativeApiRoute(config.url)) {
+            throw new Error('自定义接口必须使用 HTTPS 和相对请求路径');
           }
         }
       }

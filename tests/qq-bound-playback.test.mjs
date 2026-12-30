@@ -1490,6 +1490,15 @@ test("R136b-4: non-Android (iOS/Web/Desktop) and custom/remote endpoints are blo
   );
 
   // Valid Android local loopback dispatches with locked 127.0.0.1 baseURL, X-Alger-Token, no redirects, no credentials
+  const origin = 'http://127.0.0.1:30488';
+  const local = realRequestMod.isNativeLocalRequest;
+  assert.equal(local({ baseURL: origin, url: '/music' }, origin), true);
+  for (const baseURL of ['http://127.0.0.1:30489', origin + '/api', 'https://demo.invalid']) {
+    assert.equal(local({ baseURL, url: '/music' }, origin), false);
+  }
+  for (const url of ['//demo.invalid', 'https://demo.invalid', '/\\demo.invalid']) {
+    assert.equal(local({ baseURL: origin, url }, origin), false);
+  }
   await realPlatformBindMod.verifyQqProfile(ACCOUNT_A.cookie, { androidLocalLoopbackOnly: true });
   assert.equal(env.axiosDispatches.length, 1);
   assert.equal(env.axiosDispatches[0].baseURL, "http://127.0.0.1:30488");

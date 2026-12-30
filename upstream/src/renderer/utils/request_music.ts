@@ -1,8 +1,8 @@
 import axios from 'axios';
 
-import { getAndroidLocalAuthToken, getAndroidMusicApiBaseUrl, isAndroid } from '@/utils/androidBridge';
+import { getAndroidLocalAuthToken, getAndroidLocalServerUrl, getAndroidMusicApiBaseUrl, isAndroid } from '@/utils/androidBridge';
 import { authorizeDesktopRequest, desktopMusicApi } from '@/utils/desktopMusicApi';
-import { getDefaultWebApiBaseUrl } from '@/utils/request';
+import { getDefaultWebApiBaseUrl, isNativeLocalRequest, isRelativeApiRoute, isValidCustomWebApiUrl } from '@/utils/request';
 
 const resolveMusicBaseUrl = () => {
   if (window.electron) return desktopMusicApi?.baseURL || '';
@@ -11,7 +11,7 @@ const resolveMusicBaseUrl = () => {
   }
   const pwaMusicApi =
     typeof localStorage !== 'undefined' ? localStorage.getItem('alger_pwa_music_api_url')?.trim() : '';
-  if (pwaMusicApi) {
+  if (pwaMusicApi && isValidCustomWebApiUrl(pwaMusicApi)) {
     return pwaMusicApi.replace(/\/+$/, '');
   }
   const envMusicApi =
@@ -33,7 +33,13 @@ request.interceptors.request.use(
   (config) => {
     config.baseURL = resolveMusicBaseUrl();
     if (window.electron) authorizeDesktopRequest(config);
-    if (isAndroid() && typeof config.baseURL === 'string' && config.baseURL.startsWith('http://127.0.0.1:')) {
+    if (isAndroid() && !window.electron) {
+      config.headers.delete('X-Alger-Token');
+      if (!isNativeLocalRequest(config, getAndroidLocalServerUrl())) {
+        if (!isRelativeApiRoute(config.url) || !/^https:\/\//i.test(config.baseURL) ||
+            !isValidCustomWebApiUrl(config.baseURL)) throw new Error('音乐接口地址无效，请检查 HTTPS 设置');
+        return config;
+      }
       const localToken = getAndroidLocalAuthToken();
       if (localToken) {
         config.headers = config.headers || ({} as any);

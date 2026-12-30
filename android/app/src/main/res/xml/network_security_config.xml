@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- 保留全局明文兼容以支持第三方音源音频流（如酷狗/酷我/自建局域网音频 CDN），
-         同时对核心云同步、平台鉴权与托管域强制禁止明文 HTTP 降级 -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- 自定义服务器和媒体请求默认只允许 HTTPS。 -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
@@ -21,7 +20,7 @@
         <domain includeSubdomains="true">graph.qq.com</domain>
     </domain-config>
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">127.0.0.1</domain>
-        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
     </domain-config>
 </network-security-config>
