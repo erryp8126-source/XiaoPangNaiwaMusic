@@ -3772,13 +3772,41 @@ test("music-api observability & tiered rate limits: health syncs package.json ve
   }
 });
 
+test("a recovered Android start stays quiet without consuming feedback or hiding a final failure", async () => {
+  const feedback = await import(
+    pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/playbackFeedback.ts")).href
+  );
+  const messages = [];
+  const searches = [];
+  feedback.resetPlaybackFeedbackThrottle();
+  feedback.registerPlaybackToastSink((text, _icon, _delay, action) => messages.push({ text, action }));
+  feedback.registerPlaybackSearchNavigator((query) => searches.push(query));
+  try {
+    feedback.notifyPlaybackAutoFallback("泡沫", { recoveredDuringStartup: true });
+    assert.equal(messages.length, 0);
+    feedback.notifyPlaybackAutoFallback("泡沫");
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].text, "已自动切换音源");
+    feedback.notifyPlaybackUnavailable("泡沫");
+    assert.equal(messages.length, 2);
+    assert.equal(messages[1].text, "该歌曲暂不可播放");
+    assert.equal(messages[1].action.label, "搜其他版本");
+    messages[1].action.onClick();
+    assert.deepEqual(searches, ["泡沫"]);
+  } finally {
+    feedback.registerPlaybackToastSink(null);
+    feedback.registerPlaybackSearchNavigator(null);
+    feedback.resetPlaybackFeedbackThrottle();
+  }
+});
+
 test("iteration 1 UX: unified playback feedback throttling, offline quiet mode, TrackOriginTag & unified My Music hub", async () => {
   const feedbackMod = await import(
     pathToFileURL(path.join(repoRoot, "upstream/src/renderer/utils/playbackFeedback.ts")).href
   );
 
   // 1. Canonical human-readable copy & sanitizer
-  assert.equal(feedbackMod.PLAYBACK_FEEDBACK_COPY.AUTO_FALLBACK, "当前音源不可用，已自动切换");
+  assert.equal(feedbackMod.PLAYBACK_FEEDBACK_COPY.AUTO_FALLBACK, "已自动切换音源");
   assert.equal(feedbackMod.PLAYBACK_FEEDBACK_COPY.BUFFERING_BETTER_SOURCE, "正在缓冲更稳定的版本");
   assert.equal(feedbackMod.PLAYBACK_FEEDBACK_COPY.UNAVAILABLE, "该歌曲暂不可播放");
   assert.equal(feedbackMod.PLAYBACK_FEEDBACK_COPY.SEARCH_OTHER_VERSION, "搜其他版本");
@@ -3799,8 +3827,8 @@ test("iteration 1 UX: unified playback feedback throttling, offline quiet mode, 
     );
   }
   assert.equal(
-    feedbackMod.sanitizePlaybackFeedbackText("当前音源不可用，已自动切换", "auto-fallback"),
-    "当前音源不可用，已自动切换"
+    feedbackMod.sanitizePlaybackFeedbackText("已自动切换音源", "auto-fallback"),
+    "已自动切换音源"
   );
 
   // 2. Throttler dedup, severity precedence & offline quiet suppression
@@ -3809,7 +3837,7 @@ test("iteration 1 UX: unified playback feedback throttling, offline quiet mode, 
 
   const firstFallback = throttler.evaluate("auto-fallback", { trackName: "晴天" });
   assert.equal(firstFallback.shouldShow, true);
-  assert.equal(firstFallback.text, "当前音源不可用，已自动切换");
+  assert.equal(firstFallback.text, "已自动切换音源");
 
   now += 500;
   const dupFallback = throttler.evaluate("auto-fallback", { trackName: "七里香" });

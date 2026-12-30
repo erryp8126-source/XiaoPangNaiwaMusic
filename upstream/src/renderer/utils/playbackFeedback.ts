@@ -4,7 +4,7 @@
  */
 
 export const PLAYBACK_FEEDBACK_COPY = {
-  AUTO_FALLBACK: '当前音源不可用，已自动切换',
+  AUTO_FALLBACK: '已自动切换音源',
   BUFFERING_BETTER_SOURCE: '正在缓冲更稳定的版本',
   UNAVAILABLE: '该歌曲暂不可播放',
   SEARCH_OTHER_VERSION: '搜其他版本',
@@ -258,8 +258,11 @@ function dispatchToast(
 
 export function notifyPlaybackAutoFallback(
   trackName?: string,
-  opts: { isOffline?: boolean } = {}
+  opts: { isOffline?: boolean; recoveredDuringStartup?: boolean } = {}
 ): void {
+  // A rejected candidate never became a confirmed playback. Keep the successful
+  // handoff silent without consuming the cooldown for a later, real interruption.
+  if (opts.recoveredDuringStartup) return;
   const decision = playbackFeedbackThrottle.evaluate('auto-fallback', {
     trackName,
     isOffline: opts.isOffline

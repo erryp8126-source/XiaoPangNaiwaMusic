@@ -2049,7 +2049,10 @@ export const usePlayerCoreStore = defineStore(
               coordResult.switchedAfterFailure ||
               coordResult.winner?.fallbackFrom === 'official'
             ) {
-              notifyPlaybackAutoFallback(playMusic.value.name, { isOffline: isOfflineNow() });
+              notifyPlaybackAutoFallback(playMusic.value.name, {
+                isOffline: isOfflineNow(),
+                recoveredDuringStartup: Boolean(failedStart)
+              });
             }
             checkPlaybackState(playMusic.value, requestId);
 
